@@ -81,18 +81,18 @@ test("English display preserves click targets", () => {
   expect(show("bash", "a").compact.label[0].t).toBe("▾ 2 commands");
   fire("session_shutdown");
 });
-test("File and shell detail rows open independently", () => {
+test("File and shell detail rows in one batch open independently", () => {
   const { fire, call, show, toggle } = setup();
   fire("tool_execution_start", {
     toolName: "write",
     toolCallId: "w",
     args: { path: "new.txt", content: "one\ntwo\nthree" },
   });
+  call("bash", "s");
   fire("tool_execution_end", {
     toolCallId: "w",
     result: { content: [{ type: "text", text: "written ok" }] },
   });
-  call("bash", "s");
   fire("tool_execution_end", {
     toolCallId: "s",
     result: { content: [{ type: "text", text: "hello from shell\nnext line" }] },
@@ -210,6 +210,100 @@ test("a failed edit leads with the error and clearly identifies the requested pa
 });
 
 const labelText = (block) => block.compact.label.map((s) => s.t).join("");
+const creation = (path, content = "saved\n") => ({
+  tool: "write",
+  args: { path, content },
+  inner: { resolvedPath: path },
+});
+
+test("a settled write ends the group before later commands", () => {
+  const { fire, call, show, toggle } = setup();
+  call("bash", "a");
+  fire("tool_execution_start", {
+    toolName: "write",
+    toolCallId: "w",
+    args: { path: "report.md", content: "hello" },
+  });
+  fire("tool_execution_end", { toolCallId: "w", result: { content: "saved" } });
+  call("bash", "b");
+  call("bash", "c");
+  toggle(1);
+  toggle(2);
+  expect(bodyText(show("bash", "a"))).toContain("write  report.md");
+  expect(bodyText(show("bash", "a"))).not.toContain("echo b");
+  expect(bodyText(show("bash", "b"))).toContain("echo c");
+  fire("session_shutdown");
+});
+
+test("parallel calls keep file effects beside their owner, including late and duplicate events", () => {
+  const { fire, call, show, toggle } = setup();
+  call("bash", "a");
+  call("eval", "b");
+  call("bash", "c");
+  const finish = (id, changes) => {
+    const result = { details: { changes } };
+    fire("tool_execution_end", { toolCallId: id, result });
+    fire("message_end", { message: { role: "toolResult", toolCallId: id, ...result } });
+  };
+  finish("b", [{ tool: "edit", args: { path: "middle.txt" }, inner: { diff: "-1|old\n+1|new" } }]);
+  finish("c", []);
+  finish("a", [creation("one.txt"), creation("two.txt")]);
+  expect(labelText(show("bash", "a"))).toContain("6 项操作");
+  toggle(1);
+  const view = () => bodyText(show("bash", "a"));
+  expect(
+    view()
+      .split("\n")
+      .map((s) => s.split("✓ ")[1])
+  ).toEqual([
+    "bash  echo a",
+    "write  one.txt  新建  +1",
+    "write  two.txt  新建  +1",
+    "eval  echo b",
+    "edit  middle.txt",
+    "bash  echo c",
+  ]);
+  expect(show("write", "a:change:1")).toBe("hidden");
+  expect(show("edit", "b:change:0")).toBe("hidden");
+  expect(show("write", "unrelated:change:0")).toBe("compact");
+  toggle("1.2");
+  toggle("1.5");
+  expect(view()).toContain("+1|saved");
+  expect(view()).toContain("-1|old");
+  fire("session_switch");
+  expect(show("write", "a:change:1")).toBe("compact");
+  fire("session_shutdown");
+});
+
+test("the same boundary is rebuilt from history and native batch cards do not appear twice", () => {
+  const changes = Array.from({ length: 10 }, (_, i) =>
+    creation("item" + i + ".txt", i ? "ok" : "preview\n… (truncated)")
+  );
+  const branch = [
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", name: "bash", id: "before", arguments: { command: "emit" } }],
+    },
+    { role: "toolResult", toolCallId: "before", details: { changes } },
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", name: "bash", id: "after", arguments: { command: "later" } }],
+    },
+  ].map((message) => ({ type: "message", message }));
+  const { show, fire, toggle } = setup("en", { getBranch: () => branch });
+  expect(show("changes", "before:changes")).toBe("hidden");
+  expect(show("changes", "other:changes")).toBeUndefined();
+  expect(labelText(show("bash", "before"))).toContain("11 actions");
+  expect(labelText(show("bash", "after"))).toContain("#2.1");
+  toggle("1");
+  toggle("1.2");
+  const body = bodyText(show("bash", "before"));
+  expect(body).toContain("item0.txt  Created  preview");
+  expect(body).toContain("(truncated)");
+  expect(body).not.toContain("later");
+  fire("session_shutdown");
+});
+
 test("MCP names, nested fields, literal values, results and independent paging", () => {
   const name = "mcp__team_tools_get_item";
   const { fire, show, toggle, call } = setup("zh", {}, [

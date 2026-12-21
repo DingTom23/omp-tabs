@@ -29,7 +29,9 @@ Click a group to list its commands, then click an individual row to show its inp
 
 **MCP** shows the server, tool and argument count. Open a call to see the recorded inputs by name, indented objects, indexed arrays and a separate result or error. If the original names are unavailable the card keeps the registered identifier. Expanded arguments can contain sensitive values.
 
-Edits, file writes and MCP calls can share a group with commands. Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Detail rendering stops at about one million characters or 30,000 lines per item.
+Actions follow invocation order. File changes reported by **bash** and **eval** appear immediately after the command that produced them. Open the corresponding **write** or **edit** row for details. Once a group ends with a completed file change, the next command starts a fresh group. Parallel calls in one batch keep their original order regardless of completion time.
+
+Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Only changes OMP recorded are displayed. Truncated writes are marked as previews. Detail rendering stops at about one million characters or 30,000 lines per item.
 
 ## Quick start
 
@@ -91,7 +93,7 @@ Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format ve
 
 Tabs share project files, provider accounts and OMP's normal user configuration. Avoid overlapping edits. A tab is a live ConPTY process with a 4,096-line display buffer. Closing the entire terminal ends the group and bypasses individual close confirmations. Unsaved drafts and running processes do not survive exit.
 
-Command folding groups consecutive shell, read, search, edit, write, evaluation and MCP calls in the main view. A group counts each tool invocation once. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
+Command folding groups consecutive shell, read, search, edit, write, evaluation and MCP calls in the main view. Group counts include the individual file changes shown under a shell or evaluation call. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
 
 ## Build and test
 

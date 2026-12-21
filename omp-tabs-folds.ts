@@ -288,7 +288,8 @@ function writeDetail(entry, put, en) {
             : "- 文件末尾换行",
         diff.eol > 0 ? green : red
       );
-    if (diff.created && !diff.added) put(en ? "(empty file)" : "（空文件）", muted);
+    if (diff.clipped) put(en ? "… (truncated)" : "…（已截断）", muted);
+    else if (diff.created && !diff.added) put(en ? "(empty file)" : "（空文件）", muted);
     return;
   }
   if (
@@ -438,7 +439,8 @@ function diffLabel(spans, entry) {
   const d = entry.writeDiff;
   if (!d) return;
   if (d.created) spans.push(span(entry.en ? "  Created" : "  新建", muted));
-  if (d.added || d.created) spans.push(span("  +" + d.added, green));
+  if (d.clipped) spans.push(span(entry.en ? "  preview" : "  预览", amber));
+  else if (d.added || d.created) spans.push(span("  +" + d.added, green));
   if (d.removed) spans.push(span("  -" + d.removed, red));
   if (!d.added && !d.removed && d.eol)
     spans.push(span(d.eol > 0 ? "  +EOL" : "  -EOL", d.eol > 0 ? green : red));
@@ -481,6 +483,21 @@ const roles = new Map([
 ]);
 const span = (t, fg) => ({ t, fg: fg.startsWith("#") ? fg : undefined, s: roles.get(fg) });
 
+// OMP records bash/eval file effects on the parent result, not as toolCall
+// messages. A write here specifically means the file did not exist before.
+function recordedCreation(content) {
+  const clipped = content.endsWith("\n… (truncated)");
+  const fresh = content.split("\n");
+  if (clipped || fresh.at(-1) === "") fresh.pop();
+  return {
+    created: true,
+    clipped,
+    added: fresh.length,
+    removed: 0,
+    hunks: [{ start: 0, next: 0, old: [], fresh }],
+  };
+}
+
 export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
   const en = lang === "en";
   const category = (name) => {
@@ -491,7 +508,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
       : key;
   };
   const calls = new Map(),
-    groups = new Map();
+    groups = new Map(),
+    fileCards = new Set();
   let last,
     serial = 0,
     owner,
@@ -551,7 +569,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     timer ??= setTimeout(() => {
       timer = undefined;
       const ids = [];
-      for (const g of dirty) for (const item of g.items) ids.push(item.id);
+      for (const g of dirty)
+        for (const item of g.items) {
+          ids.push(item.id);
+          if (item.hasFileCards) ids.push(item.id + ":changes");
+        }
       dirty.clear();
       if (ids.length) owner?.ui.refreshTranscript(ids);
     }, 20);
@@ -562,6 +584,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
       return;
     }
     if (calls.has(id)) return;
+    // End a run at a settled file change. Calls already issued together
+    // keep their original slots even if they finish out of order.
+    const tail = last?.items.at(-1);
+    if (tail?.done && (tail.name === "write" || tail.name === "edit" || tail.result?.details?.changesOmitted))
+      last = undefined;
     if (!last) {
       last = { seq: ++serial, items: [], open: false };
       groups.set(last.seq, last);
@@ -591,6 +618,47 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     calls.set(id, item);
     refresh(last);
   }
+
+  function placeFileCards(item) {
+    if (item.hasFileCards || (item.name !== "bash" && item.name !== "eval")) return;
+    const changes = item.result?.details?.changes;
+    if (!Array.isArray(changes) || !changes.length) return;
+    const group = item.group;
+    const cards = [];
+    for (const [index, change] of changes.entries()) {
+      const name = change?.tool,
+        args = change?.args;
+      if ((name !== "write" && name !== "edit") || !args || typeof args !== "object" || Array.isArray(args))
+        continue;
+      const id = item.id + ":change:" + index;
+      const card = {
+        id,
+        name,
+        args,
+        en,
+        group,
+        what: what(name, args),
+        done: true,
+        error: false,
+        open: false,
+        offset: 0,
+        result: { content: [], details: change.inner },
+        writeDiff:
+          name === "write" && typeof args.content === "string" ? recordedCreation(args.content) : undefined,
+      };
+      cards.push(card);
+      fileCards.add(id);
+    }
+    if (!cards.length) return;
+    // The native transcript emits either individual :change:N blocks or
+    // a single :changes block. Suppress only copies we already represent.
+    item.hasFileCards = true;
+    fileCards.add(item.id + ":changes");
+    if (group.items.length === 1 && item.open) group.open = true;
+    group.items.splice(group.items.indexOf(item) + 1, 0, ...cards);
+    refresh(group);
+  }
+
   function finish(id, result, failed, at = Date.now()) {
     const item = calls.get(id);
     if (!item) return;
@@ -599,6 +667,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     item.result = mergeResult(item.result, result);
     item.error = !!failed || !!item.result?.details?.isError;
     item.at = at;
+    placeFileCards(item);
     if (item.error) item.writeDiff = undefined;
     queueWrite(item);
     if (
@@ -634,6 +703,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     timer = undefined;
     dirty.clear();
     calls.clear();
+    fileCards.clear();
     groups.clear();
     serial = 0;
     last = owner = undefined;
@@ -679,7 +749,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
   });
 
   pi.registerTranscriptPresenter((block) => {
-    if (block.type !== "toolCall" || !supported(block.toolName)) return;
+    if (block.type !== "toolCall") return;
+    if (fileCards.has(block.id) && !calls.has(block.id)) return "hidden";
+    if (!supported(block.toolName)) return;
     const item = calls.get(block.id),
       g = item?.group;
     if (!g) return "compact";
@@ -687,6 +759,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
       item.result = mergeResult(item.result, block.result);
       item.done = true;
       item.error = !!block.isError || !!item.result?.details?.isError;
+      placeFileCards(item);
       item.cache = undefined;
     }
     if (g.items.length === 1) {

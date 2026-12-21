@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -94,13 +95,20 @@ func TestProjectTabs(t *testing.T) {
 	base := t.TempDir()
 	cwd := filepath.Join(base, "项目 with space")
 	dir := filepath.Join(base, ".omp", "agent")
-	for _, d := range []string{cwd, dir, filepath.Join(base, "local"), filepath.Join(base, "roaming")} {
+	tmp := filepath.Join(base, "tmp")
+	for _, d := range []string{cwd, dir, tmp, filepath.Join(base, "local"), filepath.Join(base, "roaming")} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var requests atomic.Int32
 	folds := os.Getenv("OMP_TABS_TEST_FOLDS") == "1"
+	if folds {
+		// OMP's shell reports file effects for the destination worktree.
+		if data, err := exec.Command("git", "init", "--quiet", cwd).CombinedOutput(); err != nil {
+			t.Fatal(err, string(data))
+		}
+	}
 	trace := os.Getenv("OMP_TABS_TEST_CHIMES") == "1"
 	gate := make(chan struct{})
 	var release sync.Once
@@ -123,8 +131,11 @@ func TestProjectTabs(t *testing.T) {
 			fileView := bytes.Contains(body, []byte("file-detail-request"))
 			overwrite := bytes.Contains(body, []byte("overwrite-detail-request"))
 			mcp := bytes.Contains(body, []byte("mcp-detail-request"))
+			timeline := bytes.Contains(body, []byte("timeline-request"))
 			finalCall := "call_fe"
 			switch {
+			case timeline:
+				finalCall = "call_later"
 			case mcp:
 				finalCall = "call_fixture"
 			case overwrite:
@@ -142,7 +153,11 @@ func TestProjectTabs(t *testing.T) {
 				arg, _ := json.Marshal(args)
 				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", index, id, name, string(arg))
 			}
-			if mcp {
+			if timeline && !bytes.Contains(body, []byte("call_redirect")) {
+				call(0, "bash", "call_redirect", map[string]string{"command": "echo TIMELINE-CONTENT > timeline.txt"})
+			} else if timeline {
+				call(0, "bash", "call_later", map[string]string{"command": "echo AFTER-FILE"})
+			} else if mcp {
 				call(0, "mcp__fixture_inspect_item", "call_fixture", map[string]any{"query": "sample-query", "limit": 0, "flags": map[string]bool{"archived": false}})
 			} else if overwrite {
 				call(0, "write", "call_rewrite", map[string]string{"path": "notes.txt", "content": "after-overwrite\nsecond-line-from-file\n"})
@@ -259,7 +274,10 @@ func TestProjectTabs(t *testing.T) {
 		cmd.Env = append(cmd.Env, "OMP_TABS_SOUND=off")
 	}
 	cmd.Dir = cwd
-	for _, k := range strings.Fields("SYSTEMROOT WINDIR SYSTEMDRIVE PROGRAMFILES PROGRAMDATA COMSPEC PATH PATHEXT USERNAME TEMP TMP NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE") {
+	// Keep OMP's private temporary files separate from the fixture worktree.
+	// The shell intentionally does not report writes under its own temp root.
+	cmd.Env = append(cmd.Env, "TEMP="+tmp, "TMP="+tmp)
+	for _, k := range strings.Fields("SYSTEMROOT WINDIR SYSTEMDRIVE PROGRAMFILES PROGRAMDATA COMSPEC PATH PATHEXT USERNAME NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE") {
 		cmd.Env = append(cmd.Env, k+"="+os.Getenv(k))
 	}
 	cmd.Env = append(cmd.Env, "OMP_TABS_LANG=zh", "USERPROFILE="+base, "HOME="+base, "LOCALAPPDATA="+filepath.Join(base, "local"), "APPDATA="+filepath.Join(base, "roaming"), "PI_CODING_AGENT_DIR="+dir, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "OMP_OFFLINE=1", "TERM=xterm-256color")
@@ -546,6 +564,32 @@ func TestProjectTabs(t *testing.T) {
 		has("sample-query")
 		has("返回结果")
 		t.Log("mcp details", strings.Join(strings.Fields(view()), " "))
+		toggle("#7.1")
+		wait("mcp closed", func() bool { return !strings.Contains(view(), "MCP-FIXTURE-RESULT") })
+		send("timeline-request\r")
+		checkTimeline := func() {
+			t.Helper()
+			has("echo AFTER-FILE")
+			has("#8  ")
+			toggle("#8  ")
+			has("write  ")
+			has("TIMELINE-CONTENT > timeline.txt")
+			has("#8.2")
+			has("#9.1")
+			screenText := view()
+			parent := strings.Index(screenText, "TIMELINE-CONTENT > timeline.txt")
+			write := strings.Index(screenText, "#8.2")
+			next := strings.Index(screenText, "echo AFTER-FILE")
+			if !(parent < write && write < next) || strings.Contains(screenText, "Write ·") {
+				t.Fatal("out of order or duplicated file change", screenText)
+			}
+			toggle("#8.2")
+			has("+1|TIMELINE-CONTENT")
+			t.Log("timeline", strings.Join(strings.Fields(screenText[parent:]), " "))
+			toggle("#8  ")
+			wait("timeline closed", func() bool { return !strings.Contains(view(), "+1|TIMELINE-CONTENT") })
+		}
+		checkTimeline()
 		send("/chats\r")
 		has("＋ 新对话")
 		send("n")
@@ -558,6 +602,7 @@ func TestProjectTabs(t *testing.T) {
 		has("fixture › inspect_item")
 		has("+1  -23")
 		has("新建  +2")
+		checkTimeline()
 		toggle("#6.1")
 		has("-1|new-line-from-edit")
 		toggle("#7.1")
