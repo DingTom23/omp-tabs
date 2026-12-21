@@ -396,6 +396,21 @@ func (a *app) panelKey(key string) bool {
 		a.togglePanel()
 	case "\x1b[D", "\x1b[C":
 		a.filterPanel(key == "\x1b[C")
+	case "\x1b[5~", "\x1b[6~", "\x1b[5;1~", "\x1b[6;1~":
+		if len(s.rows) == 0 {
+			return true
+		}
+		step := 1
+		if strings.HasPrefix(key, "\x1b[5") {
+			step = -1
+		}
+		target := max(0, min(len(s.rows)-1, s.cursor+step*a.panelHeight()))
+		if s.rows[target].section {
+			target += step
+		}
+		s.cursor = max(0, min(len(s.rows)-1, target))
+		s.top = max(0, min(max(0, len(s.rows)-a.panelHeight()), s.top+step*a.panelHeight()))
+		a.barDirty = true
 	case "\x1b[A", "\x1b[B":
 		step := 1
 		if key == "\x1b[A" {

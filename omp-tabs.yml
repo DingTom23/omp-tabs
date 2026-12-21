@@ -6,3 +6,5 @@ error:
   notify: on
 extensionRenderers:
   transcriptPresenters: true
+read:
+  toolResultPreview: true

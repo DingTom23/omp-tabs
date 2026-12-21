@@ -21,6 +21,10 @@ Keep several [Oh My Pi](https://github.com/can1357/oh-my-pi) conversations in on
 
 Click a group to list its commands, then click an individual row to show its input, output, duration when available and final status. Each row toggles independently. A single command opens directly. Scroll over a detail to browse long output, or click **Prev / Next** in its footer. **Ctrl+O** toggles OMP's native tool cards.
 
+**PgUp / PgDn** page through the last selected multi-page detail. Click inside another open card to target it. Collapse the card or click outside it to page the transcript again. The sidebar takes these keys while it has keyboard focus.
+
+**read** starts with the recorded text and any available source line numbers. **edit** leads with the saved diff, or compares before/after snapshots when available. Parameters follow the result. Historical reads never load a newer copy from disk. OMP may retain a summary or truncated result only.
+
 Edits and file writes can share a group with commands. Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Detail rendering stops at about one million characters or 30,000 lines per item.
 
 ## Quick start
@@ -56,7 +60,8 @@ No admin access, extra runtime or profile change is required. To uninstall, fini
 | **×** or **Alt+W** | Close the chosen tab or the current one. Click again within 4.5 s to discard a draft or interrupt work |
 | Left-drag, then right-click or **Ctrl+C** | Copy the selected text. With no selection, Ctrl+C reaches OMP |
 | **Esc** with a selection | Clear the selection and resume the live display |
-| Wheel over text or **PgUp / PgDn** | Scroll the current tab's history |
+| **PgUp / PgDn** | Page the focused detail, sidebar or transcript |
+| Mouse wheel | Scroll the detail, sidebar or transcript under the pointer |
 | **/exit** | Exit the active OMP. Closing the last tab returns to the shell |
 
 **◉** working · **!** waiting · **●** unread activity. While selecting, the visible text stays still as output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection.

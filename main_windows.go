@@ -31,6 +31,7 @@ type tab struct {
 	dormant            bool
 	visited            uint64
 	channel            string
+	detailFocus        string
 	scroll             int
 	closeSent, confirm time.Time
 	label
@@ -300,10 +301,16 @@ func (a *app) typeIn(b []byte) {
 	t := a.active
 	if !t.vt.IsAltScreen() {
 		switch string(b) {
-		case "\x1b[5~":
+		case "\x1b[5~", "\x1b[5;1~":
+			if a.pageDetail(":prev") {
+				return
+			}
 			a.scrollBy(max(1, a.h-2))
 			return
-		case "\x1b[6~":
+		case "\x1b[6~", "\x1b[6;1~":
+			if a.pageDetail(":next") {
+				return
+			}
 			a.scrollBy(-max(1, a.h-2))
 			return
 		}
@@ -316,6 +323,7 @@ func (a *app) typeIn(b []byte) {
 }
 func (a *app) scrollBy(delta int) {
 	t := a.active
+	t.detailFocus = ""
 	t.scroll = max(0, min(t.vt.ScrollbackLen(), t.scroll+delta))
 	a.dirty = true
 }
@@ -628,7 +636,7 @@ func readConsole(in chan<- event) {
 	}
 }
 
-const version = "1.6.0"
+const version = "1.6.1"
 
 // Prefer a pinned OMP installation. Never pick up omp.exe from the project
 // being worked on through a relative PATH component.

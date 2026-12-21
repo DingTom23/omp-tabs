@@ -26,7 +26,7 @@ function setup(lang = "zh") {
     toggle,
     call: (toolName, id) =>
       fire("tool_execution_start", { toolName, toolCallId: id, args: { command: "echo " + id } }),
-    show: (toolName, id) => draw({ type: "toolCall", toolName, id }),
+    show: (toolName, id, extra = {}) => draw({ type: "toolCall", toolName, id, ...extra }),
   };
 }
 
@@ -125,5 +125,85 @@ test("A single command has a detail toggle, and control sequences never pass thr
   expect(state).not.toContain("AAAA");
   toggle("1.1");
   expect(JSON.stringify(show("bash", "s"))).not.toContain("displayed");
+  fire("session_shutdown");
+});
+
+const bodyText = (block) => block.compact.rows.map((r) => r.map((s) => s.t).join("")).join("\n");
+
+test("read starts with the returned slice and keeps source line numbers across elisions", () => {
+  const { fire, toggle, show } = setup();
+  const args = { i: "explain ".repeat(300), path: "source.ts:51-102" };
+  fire("tool_execution_start", { toolCallId: "r", toolName: "read", args });
+  fire("tool_execution_end", {
+    toolCallId: "r",
+    result: {
+      details: {
+        displayContent: { text: "标题\n结尾", startLine: 51, lineNumbers: [51, 102] },
+        totalLines: 200,
+      },
+      content: [{ type: "text", text: "model-view-only" }],
+    },
+  });
+  fire("message_end", { message: { role: "toolResult", toolCallId: "r", content: [], details: {} } });
+  toggle("1.1");
+  const view = bodyText(show("read", "r"));
+  expect(view.split("\n")[1]).toContain("51  标题");
+  expect(view).toContain("102  结尾");
+  expect(view).not.toContain("model-view-only");
+  fire("session_shutdown");
+});
+test("edit displays the actual diff ahead of a large multiline patch and preserves the edit path", () => {
+  const { fire, toggle, show } = setup();
+  const args = { i: "intent", input: "@@:open sample.md\n@@:find\n" + "data\n".repeat(500) };
+  fire("tool_execution_start", { toolName: "edit", toolCallId: "e", args });
+  fire("tool_execution_end", {
+    toolCallId: "e",
+    result: {
+      details: { diff: "-2|before\n+2|after", path: "absolute/sample.md" },
+      content: [{ type: "text", text: "Updated" }],
+    },
+  });
+  fire("message_end", { message: { role: "toolResult", toolCallId: "e", content: [] } });
+  toggle("1.1");
+  const view = show("edit", "e");
+  expect(view.compact.label.at(-1).t).toBe("sample.md");
+  expect(bodyText(view).split("\n")[1]).toContain("-2|before");
+  expect(bodyText(view).split("\n")[2]).toContain("+2|after");
+  expect(view.compact.rows[1][1].fg).not.toBe(view.compact.rows[2][1].fg);
+  expect(bodyText(view)).not.toContain("@@:find");
+  fire("session_shutdown");
+});
+test("file cards can use presenter results, plain output and old/new snapshots without a live result", () => {
+  const { fire, toggle, show, call } = setup("en");
+  call("edit", "e");
+  toggle("1.1");
+  const shared = "not modified\n".repeat(500);
+  const result = { details: { oldText: shared + "old", newText: shared + "new" } };
+  const edit = bodyText(show("edit", "e", { result, isPartial: false }));
+  expect(edit).toContain("- old");
+  expect(edit).toContain("+ new");
+  expect(edit).not.toContain("not modified");
+  fire("agent_end");
+  call("read", "r");
+  toggle("2.1");
+  expect(bodyText(show("read", "r", { result: { content: "file data" } }))).toContain("file data");
+  fire("session_shutdown");
+});
+test("a failed edit leads with the error and clearly identifies the requested patch", () => {
+  const { fire, toggle, show } = setup("en");
+  fire("tool_execution_start", {
+    toolCallId: "e",
+    toolName: "edit",
+    args: { input: "@@:open notes\n@@:find\nbefore" },
+  });
+  fire("tool_execution_end", {
+    toolCallId: "e",
+    isError: true,
+    result: { content: [{ type: "text", text: "Failed to match" }] },
+  });
+  toggle("1.1");
+  const text = bodyText(show("edit", "e"));
+  expect(text.split("\n")[1]).toContain("Failed to match");
+  expect(text).toContain("Requested edit");
   fire("session_shutdown");
 });

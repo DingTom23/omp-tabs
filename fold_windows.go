@@ -15,7 +15,50 @@ var commandFold = regexp.MustCompile(`[▸▾]\s+[1-9][0-9]* (?:条命令|comman
 var commandItem = regexp.MustCompile(`^\s*(?:[•●·]\s*)?[▸▾]\s+#([1-9][0-9]{0,8}\.[1-9][0-9]{0,8})(?:\s|$)`)
 var detailFooter = regexp.MustCompile(`^\s*╰─ #([1-9][0-9]{0,8}\.[1-9][0-9]{0,8})\s+`)
 
+// Only page the last detail the user interacted with. An open detail in a
+// different tab, off screen, or with a single page must not eat PgUp/PgDn.
+var detailPages = regexp.MustCompile("[0-9]+–[0-9]+/[0-9]+")
+
+func (a *app) pageDetail(action string) bool {
+	t := a.active
+	if t == nil || t.detailFocus == "" || t.vt.IsAltScreen() {
+		return false
+	}
+	for _, frame := range a.frames {
+		line := ansi.Strip(frame)
+		if m := detailFooter.FindStringSubmatch(line); m != nil && m[1] == t.detailFocus && detailPages.MatchString(line) {
+			a.sendFold(t, t.detailFocus+action)
+			return true
+		}
+	}
+	t.detailFocus = ""
+	return false
+}
+
+// Find the owning detail even when its command row is above the viewport.
+func (a *app) detailAt(row int) string {
+	if row < 0 || row >= len(a.frames) {
+		return ""
+	}
+	for j := row; j < len(a.frames) && j <= row+12; j++ {
+		line := strings.TrimSpace(ansi.Strip(a.frames[j]))
+		if end := detailFooter.FindStringSubmatch(line); end != nil {
+			return end[1]
+		}
+		if !strings.HasPrefix(line, "│") && !strings.HasPrefix(line, "╭─") {
+			break
+		}
+	}
+	return ""
+}
+
 func (a *app) sendFold(t *tab, id string) {
+	ref, _, _ := strings.Cut(id, ":")
+	if strings.Contains(ref, ".") {
+		t.detailFocus = ref
+	} else {
+		t.detailFocus = ""
+	}
 	path := t.channel + ".fold"
 	// The reader renames the batch before consuming it. Several scroll ticks
 	// arriving in the same frame must not overwrite each other.
@@ -107,6 +150,9 @@ func (a *app) foldedAt(p pointer) string {
 	return ""
 }
 func (a *app) handleFold(p pointer) bool {
+	if a.active != nil && p.y >= 2 && !p.release && p.code == 0 {
+		a.active.detailFocus = a.detailAt(p.y - 2)
+	}
 	if a.scrollDetail(p) {
 		return true
 	}

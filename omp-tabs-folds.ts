@@ -31,6 +31,12 @@ function clean(value, max = 140) {
 }
 function what(name, args) {
   const a = args ?? {};
+  if (name === "edit" && typeof a.input === "string") {
+    const file =
+      a.input.match(/^@@:open\s+(.+)$/m)?.[1] ??
+      a.input.match(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/m)?.[1];
+    if (file) return clean(file);
+  }
   const cmd = a.command ?? a.cmd ?? a.code ?? a.script ?? a.pattern ?? a.query ?? a.path ?? a.file ?? a.url;
   return clean(Array.isArray(cmd) ? cmd.join(" ") : cmd) || clean(a.intent) || name;
 }
@@ -69,53 +75,182 @@ function wrapLine(text, width) {
   return lines;
 }
 
+function hasText(s) {
+  return typeof s === "string" && s.length > 0;
+}
+
+function readDisplay(result) {
+  const content = result?.details?.displayContent;
+  return typeof content === "string" ? { text: content } : content;
+}
+function textParts(result) {
+  if (typeof result === "string") return [result];
+  if (hasText(result?.content)) return [result.content];
+  const chunks = Array.isArray(result?.content) ? result.content : [];
+  const out = chunks
+    .map((p) => (typeof p === "string" ? p : p?.type === "text" ? p.text : undefined))
+    .filter(hasText);
+  if (!out.length && hasText(result?.text)) out.push(result.text);
+  return out;
+}
+// OMP can send both a live result and a persisted toolResult. Keep the
+// display payload if a later event is only an acknowledgement.
+function mergeResult(previous, next) {
+  if (!previous) return next;
+  if (!next || previous === next) return previous;
+  const details = { ...previous.details, ...next.details };
+  if (!hasText(readDisplay(next)?.text) && hasText(readDisplay(previous)?.text))
+    details.displayContent = previous.details.displayContent;
+  if (!hasText(next.details?.diff) && hasText(previous.details?.diff)) details.diff = previous.details.diff;
+  const base = textParts(next).length || !textParts(previous).length ? next : previous;
+  return typeof base === "string" ? { text: base, details } : { ...base, details };
+}
+
+function fileDetail(entry, put, en) {
+  const a = entry.args ?? {},
+    result = entry.result,
+    details = result?.details ?? {};
+  const parts = textParts(result);
+  const visible = readDisplay(result);
+  const messages = (items = parts) => {
+    for (const part of items) put(part, entry.error ? red : "#d0dbe7");
+  };
+  const read = entry.name === "read";
+  let displayed = false;
+  if (entry.error && parts.length) {
+    messages();
+    displayed = true;
+  }
+  if (read && !entry.error && hasText(visible?.text)) {
+    // Display the recorded slice, never re-read the working file. Summary
+    // output and prefixes already supplied by OMP keep their own numbering.
+    const numbers = Array.isArray(visible.lineNumbers) ? visible.lineNumbers : null;
+    const start = Number.isInteger(visible.startLine) ? visible.startLine : null;
+    const lineAt = (i) => (numbers ? numbers[i] : start != null && !details.summary ? start + i : null);
+    const digits = String(details.totalLines || numbers?.at(-1) || start || 1).length;
+    const linePrefix = (i) => {
+      const n = lineAt(i);
+      if (details.rowPrefixes || !Number.isInteger(n)) return "";
+      return String(n).padStart(digits) + "  ";
+    };
+    put(visible.text, "#d0dbe7", linePrefix);
+    displayed = true;
+  } else if (!read) {
+    const diff = details.diff;
+    if (hasText(diff)) {
+      put(diff, (line) =>
+        line.startsWith("+") ? green : line.startsWith("-") ? red : line.startsWith("@@") ? blue : "#c6ced8"
+      );
+      displayed = true;
+    } else if (typeof details.oldText === "string" && typeof details.newText === "string") {
+      const left = details.oldText.split("\n"),
+        right = details.newText.split("\n");
+      let from = 0,
+        tail = 0;
+      while (from < left.length && from < right.length && left[from] === right[from]) from++;
+      while (
+        tail < left.length - from &&
+        tail < right.length - from &&
+        left[left.length - tail - 1] === right[right.length - tail - 1]
+      )
+        tail++;
+      if (from < left.length || from < right.length) {
+        put("@@ " + (from + 1) + " @@", blue);
+        for (const line of left.slice(from, left.length - tail)) put("- " + line, red);
+        for (const line of right.slice(from, right.length - tail)) put("+ " + line, green);
+        displayed = true;
+      }
+    }
+  }
+  if (!displayed && parts.length) {
+    messages();
+    displayed = true;
+  }
+  if (!displayed) {
+    const media = result?.content?.[0]?.type;
+    const note = !entry.done
+      ? en
+        ? "Running…"
+        : "执行中…"
+      : media && media !== "text"
+        ? en
+          ? "Non-text result · Ctrl+O"
+          : "非文本结果 · Ctrl+O"
+        : en
+          ? "No recorded text · Ctrl+O"
+          : "没有保存文本结果 · Ctrl+O";
+    put(note, muted);
+  }
+  if (!read && !hasText(details.diff) && typeof details.newText !== "string" && hasText(a.input)) {
+    put(en ? "── Requested edit" : "── 编辑请求", blue);
+    put(a.input, "#c6ced8");
+  }
+  const { input, ...other } = a;
+  const args = read ? a : other;
+  if (Object.keys(args).length) {
+    put(en ? "── Parameters" : "── 参数", muted);
+    put(JSON.stringify(args, null, 2), muted);
+  }
+}
+
 function detailLines(entry, width, en) {
   if (entry.cache?.width === width) return entry.cache.lines;
   const lines = [];
   let remaining = 1024 * 1024;
-  function put(raw, color) {
+  function put(raw, color, prefix) {
     if (remaining <= 0) return;
     const s = formatText(String(raw).slice(0, remaining));
     remaining -= String(raw).length;
+    let lineIndex = 0;
     for (const line of s.split("\n")) {
-      for (const part of wrapLine(line, width)) {
+      const lead = prefix?.(lineIndex++) ?? "";
+      const ink = typeof color === "function" ? color(line) : color;
+      for (const part of wrapLine(lead + line, width)) {
         if (lines.length >= 30000) {
           remaining = 0;
           return;
         }
-        lines.push(span(part || " ", color));
+        lines.push(span(part || " ", ink));
       }
     }
   }
-  const a = entry.args ?? {};
-  const input = a.command ?? a.cmd ?? a.code ?? a.script;
-  if (input != null) {
-    put("$ " + (Array.isArray(input) ? input.join(" ") : input), "#dce5ef");
-  } else if (entry.name === "write" && typeof a.content === "string") {
-    put(a.path || entry.what, blue);
-    put(a.content, "#dce5ef");
-  } else {
-    put(JSON.stringify(a, null, 2) ?? entry.what, "#dce5ef");
-  }
-  const result = entry.result;
-  const diff = result?.details?.diff;
-  if (typeof diff === "string" && diff) {
-    put(en ? "── Changes" : "── 改动", blue);
-    put(diff, "#c5dece");
-  }
-  put(en ? "── Output" : "── 输出", blue);
-  const parts = Array.isArray(result?.content)
-    ? result.content
-    : typeof result?.text === "string"
-      ? [{ type: "text", text: result.text }]
-      : [];
-  if (parts.length) {
-    for (const p of parts) {
-      const body =
-        typeof p === "string" ? p : p?.type === "text" ? p.text : "[" + (clean(p?.type, 24) || "media") + "]";
-      if (body) put(body, entry.error ? red : "#c6ced8");
+  if (entry.name === "read" || entry.name === "edit") fileDetail(entry, put, en);
+  else {
+    const a = entry.args ?? {};
+    const input = a.command ?? a.cmd ?? a.code ?? a.script;
+    if (input != null) {
+      put("$ " + (Array.isArray(input) ? input.join(" ") : input), "#dce5ef");
+    } else if (entry.name === "write" && typeof a.content === "string") {
+      put(a.path || entry.what, blue);
+      put(a.content, "#dce5ef");
+    } else {
+      put(JSON.stringify(a, null, 2) ?? entry.what, "#dce5ef");
     }
-  } else put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
+    const result = entry.result;
+    const diff = result?.details?.diff;
+    if (typeof diff === "string" && diff) {
+      put(en ? "── Changes" : "── 改动", blue);
+      put(diff, "#c5dece");
+    }
+    put(en ? "── Output" : "── 输出", blue);
+    const parts = Array.isArray(result?.content)
+      ? result.content
+      : typeof result?.text === "string"
+        ? [{ type: "text", text: result.text }]
+        : [];
+    if (parts.length) {
+      for (const p of parts) {
+        const body =
+          typeof p === "string"
+            ? p
+            : p?.type === "text"
+              ? p.text
+              : "[" + (clean(p?.type, 24) || "media") + "]";
+        if (body) put(body, entry.error ? red : "#c6ced8");
+      }
+    } else
+      put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
+  }
   if (remaining <= 0)
     lines.push(span(en ? "… Ctrl+O for the native card" : "… 按 Ctrl+O 查看原生详情", amber));
   entry.cache = { width, lines };
@@ -129,7 +264,15 @@ function paintDetails(rows, entry, ref, en) {
   entry.limit = limit;
   entry.offset = Math.max(0, Math.min(entry.offset || 0, Math.max(0, lines.length - limit)));
   const last = Math.min(lines.length, entry.offset + limit);
-  const title = entry.name === "bash" ? "Shell" : entry.name;
+  let title = entry.name === "bash" ? "Shell" : entry.name;
+  const details = entry.result?.details;
+  if (entry.name === "read") {
+    if (details?.summary) title += en ? " · summary" : " · 摘要";
+    if (details?.truncation?.truncated) title += en ? " · clipped" : " · 已截断";
+    if (details?.isDirectory) title += en ? " · directory" : " · 目录";
+  } else if (entry.name === "edit" && hasText(details?.diff)) {
+    title += en ? " · Changes" : " · 改动";
+  }
   const duration =
     entry.ms === undefined
       ? ""
@@ -156,6 +299,7 @@ function paintDetails(rows, entry, ref, en) {
     footer.push(span("  " + (entry.offset + 1) + "–" + last + "/" + lines.length + "  ", muted));
     footer.push(span(en ? "‹ Prev" : "‹ 上页", entry.offset > 0 ? blue : muted));
     footer.push(span(en ? "    Next ›" : "    下页 ›", last < lines.length ? blue : muted));
+    if (width >= 61) footer.push(span("   PgUp / PgDn", muted));
   }
   rows.push(footer);
 }
@@ -242,7 +386,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     if (item.start !== undefined && !item.done) item.ms = Math.max(0, performance.now() - item.start);
     item.done = true;
     item.error = !!failed;
-    item.result = result;
+    item.result = mergeResult(item.result, result);
+    if (
+      item.name === "edit" &&
+      (!item.what || item.what === "edit" || item.what === clean(item.args?.intent)) &&
+      hasText(item.result?.details?.path)
+    )
+      item.what = clean(item.result.details.path);
     item.cache = undefined;
     refresh(item.group);
   }
@@ -308,6 +458,12 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     const item = calls.get(block.id),
       g = item?.group;
     if (!g) return "compact";
+    if (block.result && !block.isPartial && (!item.done || !item.result)) {
+      item.result = mergeResult(item.result, block.result);
+      item.done = true;
+      item.error = !!block.isError;
+      item.cache = undefined;
+    }
     if (g.items.length === 1) {
       const ref = g.seq + ".1",
         rows = [];

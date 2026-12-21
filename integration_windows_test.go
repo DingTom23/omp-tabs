@@ -83,7 +83,8 @@ func TestProjectTabs(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			more := bytes.Contains(body, []byte("mixed-detail-request"))
-			if (!more && bytes.Contains(body, []byte("call_fe"))) || (more && bytes.Contains(body, []byte("call_solo"))) {
+			fileView := bytes.Contains(body, []byte("file-detail-request"))
+			if (!more && bytes.Contains(body, []byte("call_fe"))) || (more && !fileView && bytes.Contains(body, []byte("call_solo"))) || (fileView && bytes.Contains(body, []byte("call_change"))) {
 				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-test\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Group test finished.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 				return
 			}
@@ -91,7 +92,11 @@ func TestProjectTabs(t *testing.T) {
 				arg, _ := json.Marshal(args)
 				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", index, id, name, string(arg))
 			}
-			if more && !bytes.Contains(body, []byte("call_file")) {
+			if fileView && !bytes.Contains(body, []byte("call_readback")) {
+				call(0, "read", "call_readback", map[string]string{"path": "notes.txt"})
+			} else if fileView {
+				call(0, "edit", "call_change", map[string]string{"input": "@@:open notes.txt\n@@:find\nfirst-line-from-file\n@@:rep\nnew-line-from-edit\n" + strings.Repeat("追加行\n", 22)})
+			} else if more && !bytes.Contains(body, []byte("call_file")) {
 				call(0, "write", "call_file", map[string]string{"path": "notes.txt", "content": "first-line-from-file\nsecond-line-from-file\n"})
 				call(1, "bash", "call_next", map[string]string{"command": "echo MIXED"})
 			} else if more {
@@ -146,7 +151,7 @@ func TestProjectTabs(t *testing.T) {
 	defer unlock()
 	config := "setupVersion: 3\ncomposer:\n  shape: box\nupdate:\n  auto: false\nmodelRoles:\n  default: local-fixture/probe\nmodels:\n  offline: true\n  noJudge: true\n  noSpotlight: true\nretry:\n  enabled: false\n"
 	models, _ := json.Marshal(map[string]any{"providers": map[string]any{"local-fixture": map[string]any{"api": "openai-completions", "apiKey": "test-dummy", "baseUrl": server.URL + "/v1", "models": []any{map[string]any{"name": "Local Probe", "id": "probe", "input": []string{"text"}, "contextWindow": 200000, "maxTokens": 4096}, map[string]any{"name": "Other Choice", "id": "other-choice", "input": []string{"text"}, "contextWindow": 200000, "maxTokens": 4096}}}}})
-	config += "hideThinkingBlock: true\nthinkingProgressUpdates: true\npersonality: none\n"
+	config += "hideThinkingBlock: true\nthinkingProgressUpdates: true\npersonality: none\nedit:\n  mode: sloppy\n"
 	for file, data := range map[string]string{"config.yml": config, "models.yml": string(models), "last-changelog-version": "19.8.6"} {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
 			t.Fatal(err)
@@ -324,6 +329,13 @@ func TestProjectTabs(t *testing.T) {
 		toggle("apple.txt")
 		has("fruit line 01")
 		has("下页")
+		send("\x1b[6~")
+		has("fruit line 15")
+		send("\x1b[5~")
+		has("fruit line 01")
+		wait("read first page without raw parameters", func() bool {
+			return !strings.Contains(view(), "fruit line 15") && !strings.Contains(view(), "\"path\":")
+		})
 		for i, line := range strings.Split(view(), "\n") {
 			if strings.Contains(line, "fruit line 01") {
 				send(fmt.Sprintf("\x1b[<65;14;%dM", i+1))
@@ -394,6 +406,33 @@ func TestProjectTabs(t *testing.T) {
 			t.Fatal("opening a write expanded the shell")
 		}
 		t.Log("mixed details", strings.Join(strings.Fields(view()), " "))
+		toggle("2 项操作")
+		wait("file group closed", func() bool { return !strings.Contains(view(), "second-line-from-file") })
+		send("file-detail-request\r")
+		has("#5  ")
+		wait("test edit on disk", func() bool {
+			data, _ := os.ReadFile(filepath.Join(cwd, "notes.txt"))
+			return bytes.Contains(data, []byte("new-line-from-edit"))
+		})
+		time.Sleep(300 * time.Millisecond)
+		toggle("#5  ")
+		has("read  notes.txt")
+		has("edit  notes.txt")
+		toggle("read  notes.txt")
+		has("first-line-from-file")
+		toggle("edit  notes.txt")
+		has("new-line-from-edit")
+		has("追加行")
+		if strings.Contains(view(), "@@:rep") {
+			t.Fatal("exposed patch payload instead of diff")
+		}
+		t.Log("file details", strings.Join(strings.Fields(view()), " "))
+		send("\x1b[6~")
+		wait("page edit independently", func() bool {
+			return !strings.Contains(view(), "new-line-from-edit") && strings.Contains(view(), "first-line-from-file") && strings.Contains(view(), "追加行")
+		})
+		send("\x1b[5~")
+		has("new-line-from-edit")
 		click(31)
 		select {
 		case err := <-ended:
