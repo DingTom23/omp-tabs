@@ -654,7 +654,7 @@ func readConsole(in chan<- event) {
 	}
 }
 
-const version = "1.6.2"
+const version = "1.6.3"
 
 // Prefer a pinned OMP installation. Never pick up omp.exe from the project
 // being worked on through a relative PATH component.
@@ -693,7 +693,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}

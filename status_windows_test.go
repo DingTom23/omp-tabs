@@ -20,6 +20,26 @@ func TestInlineWorkingStatus(t *testing.T) {
 		}
 	}
 }
+func TestWorkingStatusAcrossDockPadding(t *testing.T) {
+	lines := []string{"last tool", " ✳ Thinking"}
+	for i := 0; i < 15; i++ {
+		lines = append(lines, "\x1b[2m      \x1b[0m")
+	}
+	lines = append(lines, "  ⎋ Listing working directory for theme \x1b[95mfiles\x1b[0m", "", "composer", "input")
+	original := slices.Clone(lines)
+	s := packStatus(lines, 96)
+	if s.removed != 16 || ansi.Strip(lines[1]) != " ✳ Thinking · Listing working directory for theme files" || !strings.Contains(lines[1], "\x1b[95m") {
+		t.Fatalf("dock status: %q", lines)
+	}
+	if lines[3] != "composer" || s.sourceY(3) != 19 || s.visibleY(20) != 4 {
+		t.Fatalf("dock mapping: %+v", s)
+	}
+	original[9] = "intervening tool output"
+	if packStatus(original, 96).removed != 0 {
+		t.Fatal("merged across nonblank row")
+	}
+}
+
 func TestNarrowAndIdleStatus(t *testing.T) {
 	const head = " ✶ Thinking · 1.2k · 23.6 toks/s"
 	for _, width := range []int{10, 18, 29, 91} {

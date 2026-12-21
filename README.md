@@ -25,14 +25,18 @@ Click a group to list its commands, then click an individual row to show its inp
 
 **read** starts with the recorded text and any available source line numbers. **edit** leads with the saved diff, or compares before/after snapshots when available. Parameters follow the result. Historical reads never load a newer copy from disk. OMP may retain a summary or truncated result only.
 
-Edits and file writes can share a group with commands. Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Detail rendering stops at about one million characters or 30,000 lines per item.
+**write** shows change counts in the summary and numbered deletions and additions in the detail. The footer counts wrapped screen rows. For local files the extension checks the saved OMP change journal and snapshots, including on resume. If a change cannot be verified, the card labels the write content as a fallback. A failed write shows the request and error.
+
+**MCP** shows the server, tool and argument count. Open a call to see the recorded inputs by name, indented objects, indexed arrays and a separate result or error. If the original names are unavailable the card keeps the registered identifier. Expanded arguments can contain sensitive values.
+
+Edits, file writes and MCP calls can share a group with commands. Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Detail rendering stops at about one million characters or 30,000 lines per item.
 
 ## Quick start
 
 Tested on Windows x64 with Windows Terminal, PowerShell 7 and standalone **Oh My Pi 19.8.6**. OMP's extension API may change between releases. This is an independent launcher.
 
 1. Install and configure the standalone `omp.exe` from [Oh My Pi releases](https://github.com/can1357/oh-my-pi/releases). Verify that it works by itself.
-2. Download the [OMP Tabs release zip](https://github.com/DingTom23/omp-tabs/releases/latest) and extract the **entire folder**. Keep the two TypeScript files, YAML and sounds together with the launcher. OMP loads the extensions directly.
+2. Download the [OMP Tabs release zip](https://github.com/DingTom23/omp-tabs/releases/latest) and extract the **entire folder**. Keep all TypeScript files, YAML and sounds together with the launcher. OMP loads the extensions directly.
 3. In a project directory, launch the extracted executable. For example, with the files in `$HOME\Tools\omp-tabs`, use the following command.
 
 ```powershell
@@ -78,7 +82,7 @@ Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format ve
 
 ## Preferences
 
-- When OMP hides detailed thinking, the live `Thinking` pulse and the following working label share one row. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted. This only changes the launcher display.
+- When OMP hides detailed thinking, the live `Thinking` pulse and the following working label share one row even across a tall gap of blank rows. Intervening text keeps them separate. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted. This only changes the launcher display.
 - Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the Windows UI language. This does not set the model's language.
 - [omp-tabs.yml](omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.
@@ -87,7 +91,7 @@ Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format ve
 
 Tabs share project files, provider accounts and OMP's normal user configuration. Avoid overlapping edits. A tab is a live ConPTY process with a 4,096-line display buffer. Closing the entire terminal ends the group and bypasses individual close confirmations. Unsaved drafts and running processes do not survive exit.
 
-Command folding targets consecutive shell, read, search, edit, write and evaluation tools in the main view. A group counts tool calls, not shell statements inside a script. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
+Command folding groups consecutive shell, read, search, edit, write, evaluation and MCP calls in the main view. A group counts each tool invocation once. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
 
 ## Build and test
 

@@ -25,6 +25,10 @@ import (
 // The optional 'go test -c' launcher records cue names in the isolated test
 // home, so integration tests never have to ring the user's speakers.
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--fixture-mcp" {
+		serveFixtureMCP()
+		return
+	}
 	if os.Getenv("OMP_TABS_RECORD_TEST") == "1" {
 		writeSelectedText = func(s string) error {
 			return os.WriteFile(filepath.Join(os.Getenv("USERPROFILE"), "selection.txt"), []byte(s), 0600)
@@ -45,6 +49,39 @@ func TestMain(m *testing.M) {
 		return
 	}
 	os.Exit(m.Run())
+}
+
+// Minimal local stdio MCP server for exercising OMP's real tool bridge.
+func serveFixtureMCP() {
+	input, output := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	for {
+		var req struct {
+			ID     json.RawMessage
+			Method string
+			Params map[string]any
+		}
+		if input.Decode(&req) != nil {
+			return
+		}
+		if len(req.ID) == 0 {
+			continue
+		}
+		result := map[string]any{}
+		switch req.Method {
+		case "initialize":
+			result["protocolVersion"] = req.Params["protocolVersion"]
+			result["capabilities"] = map[string]any{"tools": map[string]any{}}
+			result["serverInfo"] = map[string]string{"name": "fixture", "version": "1"}
+		case "tools/list":
+			result["tools"] = []any{map[string]any{"name": "inspect_item", "description": "Show a local fixture",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]string{"type": "string"}, "limit": map[string]string{"type": "integer"}, "flags": map[string]string{"type": "object"}}}}}
+		case "tools/call":
+			result["content"] = []any{map[string]string{"type": "text", "text": "MCP-FIXTURE-RESULT"}}
+		}
+		if output.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}) != nil {
+			return
+		}
+	}
 }
 
 // Drive the actual release of OMP using an isolated home, a loopback-only
@@ -84,15 +121,32 @@ func TestProjectTabs(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			more := bytes.Contains(body, []byte("mixed-detail-request"))
 			fileView := bytes.Contains(body, []byte("file-detail-request"))
-			if (!more && bytes.Contains(body, []byte("call_fe"))) || (more && !fileView && bytes.Contains(body, []byte("call_solo"))) || (fileView && bytes.Contains(body, []byte("call_change"))) {
+			overwrite := bytes.Contains(body, []byte("overwrite-detail-request"))
+			mcp := bytes.Contains(body, []byte("mcp-detail-request"))
+			finalCall := "call_fe"
+			switch {
+			case mcp:
+				finalCall = "call_fixture"
+			case overwrite:
+				finalCall = "call_rewrite"
+			case fileView:
+				finalCall = "call_change"
+			case more:
+				finalCall = "call_solo"
+			}
+			if bytes.Contains(body, []byte(finalCall)) {
 				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-test\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Group test finished.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 				return
 			}
-			call := func(index int, name, id string, args map[string]string) {
+			call := func(index int, name, id string, args any) {
 				arg, _ := json.Marshal(args)
 				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", index, id, name, string(arg))
 			}
-			if fileView && !bytes.Contains(body, []byte("call_readback")) {
+			if mcp {
+				call(0, "mcp__fixture_inspect_item", "call_fixture", map[string]any{"query": "sample-query", "limit": 0, "flags": map[string]bool{"archived": false}})
+			} else if overwrite {
+				call(0, "write", "call_rewrite", map[string]string{"path": "notes.txt", "content": "after-overwrite\nsecond-line-from-file\n"})
+			} else if fileView && !bytes.Contains(body, []byte("call_readback")) {
 				call(0, "read", "call_readback", map[string]string{"path": "notes.txt"})
 			} else if fileView {
 				call(0, "edit", "call_change", map[string]string{"input": "@@:open notes.txt\n@@:find\nfirst-line-from-file\n@@:rep\nnew-line-from-edit\n" + strings.Repeat("追加行\n", 22)})
@@ -155,6 +209,19 @@ func TestProjectTabs(t *testing.T) {
 	config := "setupVersion: 3\ncomposer:\n  shape: box\nupdate:\n  auto: false\nmodelRoles:\n  default: local-fixture/probe\nmodels:\n  offline: true\n  noJudge: true\n  noSpotlight: true\nretry:\n  enabled: false\n"
 	models, _ := json.Marshal(map[string]any{"providers": map[string]any{"local-fixture": map[string]any{"api": "openai-completions", "apiKey": "test-dummy", "baseUrl": server.URL + "/v1", "models": []any{map[string]any{"name": "Local Probe", "id": "probe", "input": []string{"text"}, "contextWindow": 200000, "maxTokens": 4096}, map[string]any{"name": "Other Choice", "id": "other-choice", "input": []string{"text"}, "contextWindow": 200000, "maxTokens": 4096}}}}})
 	config += "hideThinkingBlock: true\nthinkingProgressUpdates: true\npersonality: none\nedit:\n  mode: sloppy\n"
+	if folds {
+		fixture, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mcp, err := json.Marshal(map[string]any{"mcpServers": map[string]any{"fixture": map[string]any{"command": fixture, "args": []string{"--fixture-mcp"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "mcp.json"), mcp, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for file, data := range map[string]string{"config.yml": config, "models.yml": string(models), "last-changelog-version": "19.8.6"} {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
 			t.Fatal(err)
@@ -404,7 +471,27 @@ func TestProjectTabs(t *testing.T) {
 		toggle("2 项操作")
 		has("echo MIXED")
 		toggle("write  notes.txt")
-		has("second-line-from-file")
+		has("新建  +2")
+		has("+2|second-line-from-file")
+		if strings.Contains(view(), "+3|") {
+			t.Fatal("counted trailing newline as a line")
+		}
+		// Check the actual foreground delivered through both ConPTYs, not
+		// just the extension's span metadata.
+		lineInk := func(needle string) string {
+			for _, line := range strings.Split(screen.Render(), "\n") {
+				if before, _, ok := strings.Cut(line, needle); ok {
+					if i := strings.LastIndex(before, "\x1b["); i >= 0 {
+						return before[i:]
+					}
+				}
+			}
+			return ""
+		}
+		addInk := lineInk("+2|second-line-from-file")
+		if !strings.HasPrefix(addInk, "\x1b[38;") {
+			t.Fatalf("missing write color: %q", addInk)
+		}
 		if strings.Contains(view(), "$ echo MIXED") {
 			t.Fatal("opening a write expanded the shell")
 		}
@@ -436,6 +523,45 @@ func TestProjectTabs(t *testing.T) {
 		})
 		send("\x1b[5~")
 		has("new-line-from-edit")
+		toggle("#5  ")
+		wait("edit group closed", func() bool { return !strings.Contains(view(), "new-line-from-edit") })
+		send("overwrite-detail-request\r")
+		has("+1  -23")
+		toggle("#6.1")
+		has("-1|new-line-from-edit")
+		if delInk := lineInk("-1|new-line-from-edit"); !strings.HasPrefix(delInk, "\x1b[38;") || addInk == delInk {
+			t.Fatalf("diff colors: %q, %q", addInk, delInk)
+		}
+		send("\x1b[6~\x1b[6~")
+		has("+1|after-overwrite")
+		toggle("▾ #6.1")
+		wait("overwrite closed", func() bool { return !strings.Contains(view(), "+1|after-overwrite") })
+		send("mcp-detail-request\r")
+		has("fixture › inspect_item")
+		toggle("#7.1")
+		has("MCP-FIXTURE-RESULT")
+		has("参数 · 3")
+		has("limit  0")
+		has("archived  false")
+		has("sample-query")
+		has("返回结果")
+		t.Log("mcp details", strings.Join(strings.Fields(view()), " "))
+		send("/chats\r")
+		has("＋ 新对话")
+		send("n")
+		wait("empty after files", func() bool {
+			return !strings.Contains(view(), "项操作") && !strings.Contains(view(), "条对话") && strings.Contains(view(), "Local Probe")
+		})
+		send("/chats\r")
+		has("＋ 新对话")
+		send("\x1b[B\r")
+		has("fixture › inspect_item")
+		has("+1  -23")
+		has("新建  +2")
+		toggle("#6.1")
+		has("-1|new-line-from-edit")
+		toggle("#7.1")
+		has("MCP-FIXTURE-RESULT")
 		click(31)
 		select {
 		case err := <-ended:

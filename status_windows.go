@@ -38,7 +38,9 @@ func packStatus(lines []string, width int) statusLayout {
 		if m == nil {
 			continue
 		}
-		for j := i + 1; j < len(lines) && j <= i+3; j++ {
+		// The dock can stay at the bottom of a tall terminal. Only cross
+		// blank rows, regardless of how far it is from the transcript.
+		for j := i + 1; j < len(lines); j++ {
 			work := strings.TrimRight(ansi.Strip(lines[j]), " \r\t")
 			if strings.TrimSpace(work) == "" {
 				continue

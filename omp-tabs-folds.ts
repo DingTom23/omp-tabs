@@ -1,5 +1,7 @@
 // Display only: events reference OMP's records. Closing a detail clears
 // its wrapped text cache. Neither session data nor tool execution changes.
+import { readWriteDiffs } from "./omp-tabs-writes.ts";
+
 const families = new Map([
   ["write", "写入"],
   ["edit", "编辑"],
@@ -18,6 +20,19 @@ const families = new Map([
   ["search", "搜索"],
   ["web_search", "搜索"],
 ]);
+const isMcp = (name) => typeof name === "string" && name.startsWith("mcp__");
+const supported = (name) => families.has(name) || isMcp(name);
+
+function mcpName(entry) {
+  const d = entry.result?.details;
+  const server = clean(d?.serverName || entry.info?.mcpServerName);
+  const tool = clean(d?.mcpToolName || entry.info?.mcpToolName);
+  if (server && tool) return server + " › " + tool;
+  // A single underscore is ambiguous when both names contain underscores.
+  const id = clean(entry.name.slice(5));
+  if (id.includes("__")) return id.replace("__", " › ");
+  return id.split("_").length === 2 ? id.replace("_", " › ") : id;
+}
 
 function clean(value, max = 140) {
   if (typeof value !== "string") return "";
@@ -193,11 +208,120 @@ function fileDetail(entry, put, en) {
   }
 }
 
+function mcpDetail(entry, put, en) {
+  const args = entry.args ?? {};
+  const fields = Object.entries(args);
+  put((en ? "── Parameters" : "── 参数") + " · " + fields.length, blue);
+  if (!fields.length) put(en ? "(none)" : "（无参数）", muted);
+  // Preserve JSON types, including false, 0 and null. Never flatten nested
+  // keys into paths that could be confused with a literal key containing dots.
+  let budget = 10000;
+  function field(name, value, depth) {
+    const indent = "  ".repeat(depth);
+    const label = indent + (name ? formatText(name).replaceAll("\n", "\\n") : '""');
+    if (--budget < 0 || depth > 24) {
+      put(label + "  … Ctrl+O", amber);
+      return;
+    }
+    if (value !== null && typeof value === "object") {
+      const list = Array.isArray(value);
+      const keys = Object.keys(value);
+      put(label + (list ? "  [" + keys.length + "]" : keys.length ? "" : "  {}"), "key");
+      for (const k of keys) {
+        field(list ? "[" + k + "]" : k, value[k], depth + 1);
+        if (budget < 0) break;
+      }
+    } else if (typeof value === "string" && value.includes("\n")) {
+      put(label, "key");
+      put(value, "text", () => indent + "  ");
+    } else {
+      put(label + "  " + JSON.stringify(value), typeof value === "string" ? "text" : amber, undefined, label);
+    }
+  }
+  for (const [name, value] of fields) {
+    field(name, value, 0);
+    if (budget < 0) break;
+  }
+  put(
+    entry.error ? (en ? "── Error" : "── 错误") : en ? "── Result" : "── 返回结果",
+    entry.error ? red : blue
+  );
+  const d = entry.result?.details;
+  const parts = textParts(entry.result);
+  if (!parts.length && d?.rawContent) parts.push(...textParts({ content: d.rawContent }));
+  if (!parts.length && d?.structuredContent != null) parts.push(JSON.stringify(d.structuredContent, null, 2));
+  for (let part of parts) {
+    if (part.length < 65536 && /^\s*[\[{]/.test(part) && !/\d{16}/.test(part)) {
+      try {
+        part = JSON.stringify(JSON.parse(part), null, 2);
+      } catch {}
+    }
+    put(part, entry.error ? red : "text");
+  }
+  const media = Array.isArray(entry.result?.content)
+    ? entry.result.content.filter((p) => p?.type && p.type !== "text")
+    : [];
+  for (const p of media) put("[" + clean(p.type, 24) + "] · Ctrl+O", muted);
+  if (!parts.length && !media.length)
+    put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
+}
+
+function writeDetail(entry, put, en) {
+  const d = entry.result?.details;
+  const diff = entry.writeDiff;
+  if (!entry.error && diff) {
+    for (const h of diff.hunks) {
+      // Keep shifted line numbers on their respective sides of a hunk.
+      for (let i = 0; i < h.old.length; i++)
+        if (!put("-" + (h.start + i + 1) + "|" + h.old[i].replace(/\r$/, ""), red)) return;
+      for (let i = 0; i < h.fresh.length; i++)
+        if (!put("+" + (h.next + i + 1) + "|" + h.fresh[i].replace(/\r$/, ""), green)) return;
+    }
+    if (diff.eol)
+      put(
+        diff.eol > 0
+          ? en
+            ? "+ Final newline"
+            : "+ 文件末尾换行"
+          : en
+            ? "- Final newline"
+            : "- 文件末尾换行",
+        diff.eol > 0 ? green : red
+      );
+    if (diff.created && !diff.added) put(en ? "(empty file)" : "（空文件）", muted);
+    return;
+  }
+  if (
+    !entry.error &&
+    (hasText(d?.diff) || (typeof d?.oldText === "string" && typeof d?.newText === "string"))
+  ) {
+    fileDetail({ ...entry, args: {} }, put, en);
+    return;
+  }
+  const parts = textParts(entry.result);
+  if (entry.error) for (const p of parts) put(p, red);
+  put(
+    entry.done && !entry.error
+      ? en
+        ? "── Write content · diff unavailable"
+        : "── 写入内容 · 无差异记录"
+      : en
+        ? "── Requested write"
+        : "── 写入请求",
+    muted
+  );
+  put(entry.args?.content ?? "", "text");
+  if (!entry.error && parts.length) {
+    put(en ? "── Output" : "── 输出", blue);
+    for (const p of parts) put(p, "text");
+  }
+}
+
 function detailLines(entry, width, en) {
   if (entry.cache?.width === width) return entry.cache.lines;
   const lines = [];
   let remaining = 1024 * 1024;
-  function put(raw, color, prefix) {
+  function put(raw, color, prefix, label?) {
     if (remaining <= 0) return;
     const s = formatText(String(raw).slice(0, remaining));
     remaining -= String(raw).length;
@@ -210,19 +334,22 @@ function detailLines(entry, width, en) {
           remaining = 0;
           return;
         }
-        lines.push(span(part || " ", ink));
+        if (label && part.startsWith(label)) {
+          lines.push([span(label, "key"), span(part.slice(label.length), ink)]);
+          label = undefined;
+        } else lines.push(span(part || " ", ink));
       }
     }
+    return true;
   }
   if (entry.name === "read" || entry.name === "edit") fileDetail(entry, put, en);
+  else if (entry.name === "write") writeDetail(entry, put, en);
+  else if (isMcp(entry.name)) mcpDetail(entry, put, en);
   else {
     const a = entry.args ?? {};
     const input = a.command ?? a.cmd ?? a.code ?? a.script;
     if (input != null) {
       put("$ " + (Array.isArray(input) ? input.join(" ") : input), "#dce5ef");
-    } else if (entry.name === "write" && typeof a.content === "string") {
-      put(a.path || entry.what, blue);
-      put(a.content, "#dce5ef");
     } else {
       put(JSON.stringify(a, null, 2) ?? entry.what, "#dce5ef");
     }
@@ -266,7 +393,10 @@ function paintDetails(rows, entry, ref, en) {
   const last = Math.min(lines.length, entry.offset + limit);
   let title = entry.name === "bash" ? "Shell" : entry.name;
   const details = entry.result?.details;
-  if (entry.name === "read") {
+  if (isMcp(entry.name)) title = "MCP · " + mcpName(entry);
+  else if (entry.name === "write" && entry.writeDiff)
+    title += entry.writeDiff.created ? (en ? " · Created" : " · 新建") : en ? " · Changes" : " · 改动";
+  else if (entry.name === "read") {
     if (details?.summary) title += en ? " · summary" : " · 摘要";
     if (details?.truncation?.truncated) title += en ? " · clipped" : " · 已截断";
     if (details?.isDirectory) title += en ? " · directory" : " · 目录";
@@ -279,7 +409,8 @@ function paintDetails(rows, entry, ref, en) {
       : "  ·  " +
         (entry.ms < 1000 ? Math.max(1, Math.round(entry.ms)) + " ms" : (entry.ms / 1000).toFixed(1) + " s");
   rows.push([span("    ╭─ " + clean(title) + duration, blue)]);
-  for (const line of lines.slice(entry.offset, last)) rows.push([span("    │ ", muted), line]);
+  for (const line of lines.slice(entry.offset, last))
+    rows.push([span("    │ ", muted), ...(Array.isArray(line) ? line : [line])]);
   const status = entry.error
     ? en
       ? "✗ Failed"
@@ -303,16 +434,29 @@ function paintDetails(rows, entry, ref, en) {
   }
   rows.push(footer);
 }
+function diffLabel(spans, entry) {
+  const d = entry.writeDiff;
+  if (!d) return;
+  if (d.created) spans.push(span(entry.en ? "  Created" : "  新建", muted));
+  if (d.added || d.created) spans.push(span("  +" + d.added, green));
+  if (d.removed) spans.push(span("  -" + d.removed, red));
+  if (!d.added && !d.removed && d.eol)
+    spans.push(span(d.eol > 0 ? "  +EOL" : "  -EOL", d.eol > 0 ? green : red));
+}
+
 function itemRow(entry, ref) {
   const glyph = entry.error ? "×" : entry.done ? "✓" : "·";
   const c = entry.error ? red : entry.done ? green : amber;
   const spans = [
     span((entry.open ? "▾ #" : "▸ #") + ref + "  ", blue),
     span(glyph + " ", c),
-    span(entry.name + "  ", muted),
-    span(entry.what, "#d7e1ed"),
+    span((isMcp(entry.name) ? "MCP" : entry.name) + "  ", muted),
+    span(isMcp(entry.name) ? mcpName(entry) : entry.what, "#d7e1ed"),
   ];
-  if (entry.name === "write" && typeof entry.args?.content === "string") {
+  if (isMcp(entry.name))
+    spans.push(span("  " + Object.keys(entry.args ?? {}).length + (entry.en ? " params" : " 个参数"), muted));
+  if (entry.writeDiff) diffLabel(spans, entry);
+  else if (entry.name === "write" && typeof entry.args?.content === "string") {
     const count = entry.args.content.length
       ? entry.args.content.split("\n").length - (entry.args.content.endsWith("\n") ? 1 : 0)
       : 0;
@@ -320,16 +464,27 @@ function itemRow(entry, ref) {
   }
   return spans;
 }
-const span = (t, fg) => ({ t, fg });
 const muted = "#8b99ab",
   blue = "#84baf1",
   green = "#83cda2",
   red = "#f28580",
   amber = "#f0bb6b";
+// The terminal presenter uses semantic roles. Wire clients may also
+// honor the explicit RGB foreground.
+const roles = new Map([
+  [red, "error"],
+  [green, "success"],
+  [blue, "accent"],
+  [amber, "warning"],
+  [muted, "muted"],
+  ["key", "accent"],
+]);
+const span = (t, fg) => ({ t, fg: fg.startsWith("#") ? fg : undefined, s: roles.get(fg) });
 
 export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
   const en = lang === "en";
   const category = (name) => {
+    if (isMcp(name)) return "MCP";
     const key = families.get(name);
     return en
       ? { 终端: "Shell", 搜索: "Search", 读取: "Read", 执行: "Run", 写入: "Write", 编辑: "Edit" }[key]
@@ -342,6 +497,54 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     owner,
     timer;
   const dirty = new Set();
+  let pending = new Set(),
+    claimed = new Set(),
+    writeTimer,
+    tools;
+  function queueWrite(item, delay = 35) {
+    if (
+      item.name !== "write" ||
+      item.error ||
+      item.writeDiff ||
+      !owner?.sessionManager.getArtifactsDir ||
+      hasText(item.result?.details?.diff) ||
+      typeof item.args?.content !== "string"
+    )
+      return;
+    pending.add(item);
+    writeTimer ??= setTimeout(async () => {
+      writeTimer = undefined;
+      const batch = pending,
+        session = owner;
+      pending = new Set();
+      const sm = session.sessionManager;
+      try {
+        const found = await readWriteDiffs(
+          sm.getArtifactsDir(),
+          sm.getCwd?.() || process.cwd(),
+          session.agent.id,
+          batch,
+          claimed
+        );
+        for (const entry of batch) {
+          if (calls.get(entry.id) !== entry || entry.error || entry.writeDiff) continue;
+          if (found.has(entry)) {
+            entry.writeDiff = found.get(entry);
+            entry.cache = undefined;
+            entry.offset = 0;
+            refresh(entry.group);
+          } else if (Date.now() - entry.at < 3000 && (entry.retries ?? 0) < 3) {
+            // OMP queues journal writes; a result may precede its blob.
+            entry.retries = (entry.retries ?? 0) + 1;
+            queueWrite(entry, 100 * entry.retries ** 2);
+          }
+        }
+      } catch {
+        /* Keep the plain write card when storage is unavailable. */
+      }
+    }, delay);
+    writeTimer.unref?.();
+  }
   function refresh(group) {
     if (!owner || !group?.items.length) return;
     dirty.add(group);
@@ -354,7 +557,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     }, 20);
   }
   function add(id, name, args) {
-    if (!id || !families.has(name)) {
+    if (!id || !supported(name)) {
       last = undefined;
       return;
     }
@@ -375,18 +578,29 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
       open: false,
       offset: 0,
     };
+    if (isMcp(name)) {
+      tools ??= new Map(
+        (pi.getAllTools?.() ?? [])
+          .filter((t) => t.mcpServerName)
+          .map(({ name, mcpServerName, mcpToolName }) => [name, { mcpServerName, mcpToolName }])
+      );
+      item.info = tools.get(name);
+    }
     if (last.items.length === 1 && last.items[0].open) last.open = true;
     last.items.push(item);
     calls.set(id, item);
     refresh(last);
   }
-  function finish(id, result, failed) {
+  function finish(id, result, failed, at = Date.now()) {
     const item = calls.get(id);
     if (!item) return;
     if (item.start !== undefined && !item.done) item.ms = Math.max(0, performance.now() - item.start);
     item.done = true;
-    item.error = !!failed;
     item.result = mergeResult(item.result, result);
+    item.error = !!failed || !!item.result?.details?.isError;
+    item.at = at;
+    if (item.error) item.writeDiff = undefined;
+    queueWrite(item);
     if (
       item.name === "edit" &&
       (!item.what || item.what === "edit" || item.what === clean(item.args?.intent)) &&
@@ -399,7 +613,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
   function message(m) {
     if (!m) return;
     if (m.role === "toolResult") {
-      finish(m.toolCallId, m, m.isError);
+      finish(m.toolCallId, m, m.isError, m.timestamp);
       return;
     }
     if (m.role !== "assistant" || !Array.isArray(m.content)) {
@@ -412,6 +626,10 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     }
   }
   function clear() {
+    clearTimeout(writeTimer);
+    pending.clear();
+    claimed = new Set();
+    tools = writeTimer = undefined;
     clearTimeout(timer);
     timer = undefined;
     dirty.clear();
@@ -446,7 +664,14 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
   on("tool_execution_start", (ev) => {
     add(ev.toolCallId, ev.toolName, ev.args);
     const entry = calls.get(ev.toolCallId);
-    if (entry) entry.start = performance.now();
+    if (entry) {
+      entry.start = performance.now();
+      if (isMcp(entry.name) && ev.args) {
+        entry.args = ev.args;
+        entry.cache = undefined;
+        refresh(entry.group);
+      }
+    }
   });
   on("tool_execution_end", (ev) => finish(ev.toolCallId, ev.result, ev.isError));
   on("agent_end", () => {
@@ -454,14 +679,14 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
   });
 
   pi.registerTranscriptPresenter((block) => {
-    if (block.type !== "toolCall" || !families.has(block.toolName)) return;
+    if (block.type !== "toolCall" || !supported(block.toolName)) return;
     const item = calls.get(block.id),
       g = item?.group;
     if (!g) return "compact";
     if (block.result && !block.isPartial && (!item.done || !item.result)) {
       item.result = mergeResult(item.result, block.result);
       item.done = true;
-      item.error = !!block.isError;
+      item.error = !!block.isError || !!item.result?.details?.isError;
       item.cache = undefined;
     }
     if (g.items.length === 1) {
@@ -482,14 +707,19 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
       if (!entry.done) running++;
     }
     const files = g.items.filter((x) => x.name === "edit" || x.name === "write");
-    const unit = files.length ? (en ? " actions" : " 项操作") : en ? " commands" : " 条命令";
+    const unit =
+      files.length || counts.has("MCP") ? (en ? " actions" : " 项操作") : en ? " commands" : " 条命令";
     const label = [
       span((g.open ? "▾ " : "▸ ") + g.items.length + unit, blue),
       span("  #" + g.seq + "  ", muted),
     ];
     if (failed) label.push(span(failed + (en ? " failed  " : " 条失败  "), red));
     if (running) label.push(span(running + (en ? " running  " : " 条运行中  "), amber));
-    if (files.length === 1) label.push(span(clean(files[0].what, 34) + "  ", "#d7e1ed"));
+    if (files.length === 1) {
+      label.push(span(clean(files[0].what, 34), "#d7e1ed"));
+      diffLabel(label, files[0]);
+      label.push(span("  ", muted));
+    }
     if (counts.size === 1) label.push(span(category(item.name), muted));
     else label.push(span([...counts].map(([k, n]) => k + " " + n).join(" · "), muted));
     if (!g.open) return { compact: { label } };

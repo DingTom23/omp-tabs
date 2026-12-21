@@ -1,12 +1,13 @@
 import { test, expect } from "bun:test";
 import { installFolds } from "./omp-tabs-folds.ts";
 
-function setup(lang = "zh") {
+function setup(lang = "zh", session = {}, tools = []) {
   const events = new Map();
   let draw;
   const toggle = installFolds(
     {
       on: (name, fn) => events.set(name, fn),
+      getAllTools: () => tools,
       registerTranscriptPresenter: (fn) => {
         draw = fn;
       },
@@ -16,7 +17,7 @@ function setup(lang = "zh") {
   const ctx = {
     mode: "tui",
     agent: { kind: "main" },
-    sessionManager: { getBranch: () => [] },
+    sessionManager: { getBranch: () => [], ...session },
     ui: { refreshTranscript() {} },
   };
   const fire = (name, ev = {}) => events.get(name)(ev, ctx);
@@ -205,5 +206,110 @@ test("a failed edit leads with the error and clearly identifies the requested pa
   const text = bodyText(show("edit", "e"));
   expect(text.split("\n")[1]).toContain("Failed to match");
   expect(text).toContain("Requested edit");
+  fire("session_shutdown");
+});
+
+const labelText = (block) => block.compact.label.map((s) => s.t).join("");
+test("MCP names, nested fields, literal values, results and independent paging", () => {
+  const name = "mcp__team_tools_get_item";
+  const { fire, show, toggle, call } = setup("zh", {}, [
+    { name, mcpServerName: "team_tools", mcpToolName: "get_item" },
+  ]);
+  const args = Object.freeze({
+    query: "hello",
+    flags: { enabled: false, limit: 0 },
+    fields: ["a", "b"],
+    none: null,
+    empty: "",
+  });
+  fire("tool_execution_start", { toolName: name, toolCallId: "m", args });
+  expect(labelText(show(name, "m"))).toContain("team_tools › get_item");
+  expect(labelText(show(name, "m"))).not.toContain("hello");
+  fire("tool_execution_end", {
+    toolCallId: "m",
+    result: {
+      details: { serverName: "team-tools", mcpToolName: "get.item", structuredContent: { match: 1 } },
+    },
+  });
+  call("bash", "s");
+  expect(labelText(show(name, "m"))).toContain("MCP 1");
+  toggle("1");
+  toggle("1.1");
+  const body = () => bodyText(show(name, "m"));
+  const start = body();
+  expect(start).toContain("team-tools › get.item");
+  expect(start).toContain("参数 · 5");
+  expect(start).toContain('query  "hello"');
+  expect(start).toContain("  enabled  false");
+  expect(start).toContain("  limit  0");
+  toggle("1.1:next");
+  const full = start + body();
+  expect(full).toContain('[0]  "a"');
+  expect(full).toContain("none  null");
+  expect(full).toContain('empty  ""');
+  expect(full).toContain("返回结果");
+  expect(full).toContain('"match": 1');
+  expect(full).not.toContain("╭─ Shell");
+  toggle("1.1:prev");
+  expect(body()).toBe(start);
+  fire("session_shutdown");
+});
+
+test("MCP history keeps errors, empty inputs and safe text without replay or media bytes", () => {
+  const name = "mcp__fixture__inspect";
+  const branch = [
+    {
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "c", name, arguments: {} }] },
+    },
+    {
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "c",
+        details: { isError: true },
+        content: [
+          { type: "text", text: "Rejected\x1b[2J!" },
+          { type: "image", data: "RAW_BINARY" },
+        ],
+      },
+    },
+  ];
+  const { fire, show, toggle } = setup("en", { getBranch: () => branch });
+  toggle("1.1");
+  const card = show(name, "c"),
+    text = bodyText(card);
+  expect(labelText(card)).toContain("fixture › inspect");
+  expect(text).toContain("(none)");
+  expect(text).toContain("Error");
+  expect(text).toContain("Rejected!");
+  expect(text).toContain("Failed");
+  expect(text).not.toContain("RAW_BINARY");
+  expect(text).not.toContain("\x1b");
+  fire("session_shutdown");
+});
+
+test("write prefers saved diff and never turns failed or unverified requests into additions", () => {
+  const { fire, show, toggle } = setup();
+  for (const [i, details] of [{ diff: "-8|old\n+8|new" }, {}, { diff: "+1|not-applied" }].entries()) {
+    const id = String(i + 1);
+    fire("tool_execution_start", {
+      toolName: "write",
+      toolCallId: id,
+      args: { path: "test", content: "requested" },
+    });
+    fire("tool_execution_end", { toolCallId: id, result: { details, content: "result" }, isError: i === 2 });
+    toggle(id + ".1");
+    const text = bodyText(show("write", id));
+    if (!i) {
+      expect(text).toContain("-8|old");
+      expect(text).not.toContain("requested");
+    } else {
+      expect(text).toContain(i === 1 ? "无差异记录" : "写入请求");
+      expect(text).toContain("requested");
+      expect(text).not.toContain("+1|");
+    }
+    fire("agent_end");
+  }
   fire("session_shutdown");
 });
