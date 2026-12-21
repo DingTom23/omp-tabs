@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -232,7 +233,7 @@ func (a *app) switchRecent() {
 	now := time.Now()
 	if now.After(a.cycleUntil) || len(a.cycle) != len(a.tabs) {
 		a.cycle = append(a.cycle[:0], a.tabs...)
-		slices.SortStableFunc(a.cycle, func(p, q *tab) int { return q.visited.Compare(p.visited) })
+		slices.SortStableFunc(a.cycle, func(p, q *tab) int { return cmp.Compare(q.visited, p.visited) })
 	}
 	i := (slices.Index(a.cycle, a.active) + 1) % len(a.cycle)
 	a.selectTab(slices.Index(a.tabs, a.cycle[i]))

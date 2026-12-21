@@ -29,7 +29,7 @@ type tab struct {
 	id                 string
 	caption            string
 	dormant            bool
-	visited            time.Time
+	visited            uint64
 	channel            string
 	scroll             int
 	closeSent, confirm time.Time
@@ -47,6 +47,7 @@ type app struct {
 	booting                   bool
 	cycle                     []*tab
 	cycleUntil                time.Time
+	visits                    uint64
 	side                      sidebar
 	total                     int
 	sel                       *selection
@@ -234,7 +235,10 @@ func (a *app) selectTab(i int) {
 	a.current = i
 	a.hits = nil
 	a.active.unread = false
-	a.active.visited = time.Now()
+	// Consecutive switches can share a timestamp on Windows VMs.
+	// Count selections for ordering. Time only delimits a burst of Ctrl+Q.
+	a.visits++
+	a.active.visited = a.visits
 	a.cycleUntil = time.Time{}
 	a.side.focus = false
 	a.side.cursor = i
