@@ -458,6 +458,28 @@ func TestProjectTabs(t *testing.T) {
 			}
 		}
 		has("fruit line 16")
+		has("复制全部")
+		if trace {
+			fixture, err := os.ReadFile(filepath.Join("testdata", "copy-fixture.ts"))
+			staged, readErr := os.ReadFile(filepath.Join(filepath.Dir(bin), "omp-tabs-folds.ts"))
+			if err != nil || readErr != nil || !bytes.Equal(fixture, staged) {
+				t.Fatal("Stage the clipboard fixture with scripts/integration.ps1 before testing Copy all")
+			}
+			for i, line := range strings.Split(view(), "\n") {
+				if before, _, ok := strings.Cut(line, "复制全部"); ok {
+					col := ansi.StringWidth(before) + 2
+					send(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", col, i+1, col, i+1))
+					break
+				}
+			}
+			wait("multi-page copy", func() bool {
+				data, _ := os.ReadFile(filepath.Join(base, "detail-copy.txt"))
+				return bytes.Contains(data, []byte("fruit line 01")) && bytes.Contains(data, []byte("fruit line 30")) && bytes.Count(data, []byte("fruit line ")) == 30
+			})
+			has("已复制")
+			has("fruit line 16")
+			t.Log("copied all 30 lines from the middle page")
+		}
 		toggle("apple.txt")
 		wait("close read detail", func() bool { return !strings.Contains(view(), "fruit line 16") })
 		toggle("3 条命令")
@@ -635,6 +657,23 @@ func TestProjectTabs(t *testing.T) {
 		has("-1|new-line-from-edit")
 		toggle("#7.1")
 		has("MCP-FIXTURE-RESULT")
+		if trace {
+			// Shrink the live view so there is scrollback above the selection.
+			const height = 18
+			if err := pt.Resize(w, height); err != nil {
+				t.Fatal(err)
+			}
+			screen.Resize(w, height)
+			time.Sleep(750 * time.Millisecond)
+			send(fmt.Sprintf("\x1b[<0;90;%dM\x1b[<32;1;2M\x1b[5~", height))
+			time.Sleep(250 * time.Millisecond)
+			send("\x1b[<0;1;2m\x1b[<2;3;3M\x1b[<2;3;3m")
+			wait("cross-screen selection", func() bool {
+				b, _ := os.ReadFile(filepath.Join(base, "selection.txt"))
+				return bytes.Count(b, []byte("\r\n")) >= height && bytes.Contains(b, []byte("MCP-FIXTURE-RESULT"))
+			})
+			t.Log("copied a range larger than one screen")
+		}
 		click(31)
 		select {
 		case err := <-ended:

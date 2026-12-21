@@ -1,0 +1,11 @@
+// Staged by integration.ps1 only. The fixture never touches the OS clipboard.
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { installFolds as realFolds } from "./folds-under-test.ts";
+
+export function installFolds(pi, lang) {
+  return realFolds(pi, lang, (text) => {
+    if (process.env.OMP_TABS_RECORD_TEST !== "1") throw Error("Not a test session");
+    writeFileSync(join(process.env.USERPROFILE, "detail-copy.txt"), text);
+  });
+}

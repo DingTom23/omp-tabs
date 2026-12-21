@@ -290,8 +290,25 @@ func (a *app) typeIn(b []byte) {
 	if a.side.open && a.panelKey(string(b)) {
 		return
 	}
-	if a.sel.showing() {
+	if s := a.sel; s != nil && (s.dragging || s.showing()) {
+		switch string(b) {
+		case "\x1b[5~", "\x1b[5;1~":
+			s.edge = 0
+			a.panSelection(-max(1, a.h-2))
+			return
+		case "\x1b[6~", "\x1b[6;1~":
+			s.edge = 0
+			a.panSelection(max(1, a.h-2))
+			return
+		}
+	}
+	if a.sel.visible() {
 		if string(b) == "\x03" || string(b) == "\x1b[99;5u" || string(b) == "\x1b[99;6u" {
+			a.sel.dragging = false
+			if !a.sel.showing() {
+				a.deselect()
+				return
+			}
 			a.copySelection()
 			return
 		}
@@ -339,6 +356,13 @@ func (a *app) pasteMode(on bool) {
 	}
 }
 func (a *app) focus(on bool) {
+	if !on && a.sel != nil {
+		a.sel.dragging = false
+		a.foldDown = nil
+		if !a.sel.showing() {
+			a.deselect()
+		}
+	}
 	if a.active != nil && a.active.modes[1004] {
 		if on {
 			a.typeIn([]byte("\x1b[I"))
@@ -603,8 +627,8 @@ func (a *app) paint() {
 			if !t.painted && time.Since(t.started) < 2*time.Second && y == 1 {
 				line = muted + "  Starting omp…" + reset
 			}
-			if a.sel.showing() {
-				line = a.sel.line(y, a.w, true)
+			if a.sel.visible() {
+				line = a.sel.line(a.sel.top+y, a.w, true)
 			}
 			if a.frames[y] != line {
 				if offset == 0 {
@@ -620,7 +644,7 @@ func (a *app) paint() {
 	pos := t.vt.CursorPosition()
 	pos.Y = t.status.visibleY(pos.Y) + t.statusHistory
 	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
-	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.showing() && !a.side.focus {
+	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus {
 		out.WriteString("\x1b[?25h")
 	}
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
@@ -654,7 +678,7 @@ func readConsole(in chan<- event) {
 	}
 }
 
-const version = "1.6.5"
+const version = "1.6.6"
 
 // Prefer a pinned OMP installation. Never pick up omp.exe from the project
 // being worked on through a relative PATH component.
@@ -783,6 +807,7 @@ func run() error {
 			}
 		case now := <-timer.C:
 			keys.flush(a)
+			a.selectionTick(now)
 			if now.Sub(last) > 120*time.Millisecond {
 				a.resize()
 				a.checkClose(now)

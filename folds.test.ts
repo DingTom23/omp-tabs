@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { installFolds } from "./omp-tabs-folds.ts";
 
-function setup(lang = "zh", session = {}, tools = []) {
+function setup(lang = "zh", session = {}, tools = [], copyText?) {
   const events = new Map();
   let draw;
   const toggle = installFolds(
@@ -12,7 +12,8 @@ function setup(lang = "zh", session = {}, tools = []) {
         draw = fn;
       },
     },
-    lang
+    lang,
+    copyText
   );
   const ctx = {
     mode: "tui",
@@ -210,6 +211,48 @@ test("a failed edit leads with the error and clearly identifies the requested pa
 });
 
 const labelText = (block) => block.compact.label.map((s) => s.t).join("");
+
+test("Copy all joins logical rows across pages and does not reflow or leak another card", async () => {
+  const copied = [];
+  const { fire, toggle, show, call } = setup("zh", {}, [], (text) => copied.push(text));
+  const lines = ["start", "一行中文".repeat(76), ...Array.from({ length: 30 }, (_, i) => "row " + i), "end"];
+  call("bash", "copy");
+  fire("tool_execution_end", {
+    toolCallId: "copy",
+    result: { content: [{ type: "text", text: "\x1b[33m" + lines.join("\n") + "\x1b[0m" }] },
+  });
+  call("bash", "other");
+  await toggle("1.1:copy");
+  expect(copied.length).toBe(0);
+  toggle(1);
+  toggle("1.1");
+  const card = () => bodyText(show("bash", "copy"));
+  expect(card()).toContain("复制全部");
+  toggle("1.1:next");
+  expect(card()).not.toContain("start");
+  await toggle("1.2:copy");
+  await toggle("1.1:copy");
+  expect(copied).toEqual([["$ echo copy", "── 输出", ...lines].join("\r\n")]);
+  expect(card()).toContain("已复制");
+  expect(card()).not.toContain("start");
+  fire("session_shutdown");
+});
+
+test("truncated detail labels and clipboard failures are explicit", async () => {
+  const { fire, toggle, show, call } = setup("en", {}, [], async () => {
+    throw Error("busy");
+  });
+  call("read", "r");
+  fire("tool_execution_end", {
+    toolCallId: "r",
+    result: { details: { displayContent: "Hello\n".repeat(30), truncation: { truncated: true } } },
+  });
+  toggle("1.1");
+  expect(bodyText(show("read", "r"))).toContain("Copy preview");
+  await toggle("1.1:copy");
+  expect(bodyText(show("read", "r"))).toContain("Retry copy");
+  fire("session_shutdown");
+});
 const creation = (path, content = "saved\n") => ({
   tool: "write",
   args: { path, content },

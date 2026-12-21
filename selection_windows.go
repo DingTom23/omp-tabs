@@ -7,17 +7,77 @@ import (
 	"time"
 )
 
-// Coordinates are zero-based terminal cells, excluding the fixed tab bar.
-// While a selection is visible, pin only its viewport. ConPTY keeps reading
-// and the active session can finish, notify, and update the bar as usual.
+// Coordinates address the frozen transcript, excluding the tab bar. The
+// terminal keeps receiving output while the selection moves independently.
 type location struct{ x, y int }
 type selection struct {
 	lines      []string
 	start, end location
 	dragging   bool
+	top        int
+	pinned     bool
+	edge       int
+	next       time.Time
 }
 
 func (s *selection) showing() bool { return s != nil && s.start != s.end }
+func (s *selection) visible() bool { return s != nil && (s.pinned || s.showing()) }
+
+// A click needs only the visible frame. Once a drag begins, capture the
+// adjoining rows as well. CVT reuses the scrollback's cells when it fills.
+func (a *app) pinSelection() {
+	s, t := a.sel, a.active
+	if s == nil || s.pinned || t == nil || t.vt == nil {
+		return
+	}
+	s.pinned = true
+	n := t.vt.ScrollbackLen()
+	below := min(t.scroll, n)
+	top := max(0, n-below-t.statusHistory)
+	if top == 0 && below == 0 {
+		return
+	}
+	// The visible frame already accounts for a compact live status line.
+	// Do not add the raw rows it displaced a second time.
+	firstBelow := top + len(s.lines)
+	rows := make([]string, firstBelow+below)
+	copy(rows[top:], s.lines)
+	for i := 0; i < n && i < len(rows); i++ {
+		if i >= top && i < firstBelow {
+			continue
+		}
+		rows[i] = cut(t.vt.Scrollback().Line(i).Render(), a.w)
+	}
+	if below > 0 {
+		screen := strings.Split(t.vt.Render(), "\n")
+		for i := max(n, firstBelow); i < len(rows) && i-n < len(screen); i++ {
+			rows[i] = strings.TrimSuffix(screen[i-n], "\r")
+		}
+	}
+	s.lines = rows
+	s.top = top
+	s.start.y += top
+	s.end.y += top
+}
+
+func (a *app) panSelection(delta int) {
+	a.pinSelection()
+	s := a.sel
+	old := s.top
+	s.top = max(0, min(len(s.lines)-a.h, s.top+delta))
+	s.end.y += s.top - old
+	a.foldDown = nil
+	a.dirty = true
+}
+
+func (a *app) selectionTick(now time.Time) {
+	s := a.sel
+	if s == nil || !s.dragging || s.edge == 0 || now.Before(s.next) {
+		return
+	}
+	s.next = now.Add(65 * time.Millisecond)
+	a.panSelection(s.edge)
+}
 func (s *selection) bounds() (location, location) {
 	lo, hi := s.start, s.end
 	if lo.y > hi.y || lo.y == hi.y && lo.x > hi.x {
@@ -80,7 +140,7 @@ func (s *selection) text(width int) string {
 	return strings.Join(rows, "\r\n")
 }
 func (a *app) deselect() {
-	if a.sel.showing() {
+	if a.sel.visible() {
 		a.dirty = true
 	}
 	a.sel = nil
@@ -111,13 +171,38 @@ func (a *app) selectionMouse(p pointer) bool {
 	at := location{max(0, min(a.w-1, p.x-1)), max(0, min(a.h-1, p.y-2))}
 	if s := a.sel; s != nil {
 		if p.code == 2 && !p.release && s.showing() {
+			s.dragging = false
 			a.copySelection()
 			return true
 		}
+		if s.dragging && !p.release && (p.code == 64 || p.code == 65) {
+			s.edge = 0
+			s.end = location{at.x, s.top + at.y}
+			step := min(3, max(1, a.h-1))
+			if p.code == 64 {
+				step = -step
+			}
+			a.panSelection(step)
+			return true
+		}
 		if s.dragging && (p.code == 32 || (p.code == 0 && p.release)) {
-			was := s.showing()
+			was := s.visible()
+			at.y += s.top
 			s.end = at
 			s.dragging = !p.release
+			if !p.release && (s.showing() || was) {
+				a.pinSelection()
+				edge := 0
+				if p.y <= 2 {
+					edge = -1
+				} else if p.y >= a.h+1 {
+					edge = 1
+				}
+				if edge != s.edge {
+					s.edge = edge
+					s.next = time.Now().Add(300 * time.Millisecond)
+				}
+			}
 			a.dirty = true
 			if was || s.showing() {
 				a.foldDown = nil

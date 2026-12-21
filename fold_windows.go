@@ -132,7 +132,11 @@ func (a *app) foldedAt(p pointer) string {
 		return m[1]
 	}
 	if m := detailFooter.FindStringSubmatch(line); m != nil {
-		for _, b := range []struct{ label, op string }{{"‹ 上页", ":prev"}, {"下页 ›", ":next"}, {"‹ Prev", ":prev"}, {"Next ›", ":next"}} {
+		for _, b := range []struct{ label, op string }{
+			{"‹ 上页", ":prev"}, {"下页 ›", ":next"}, {"‹ Prev", ":prev"}, {"Next ›", ":next"},
+			{"复制全部", ":copy"}, {"Copy all", ":copy"}, {"复制预览", ":copy"}, {"Copy preview", ":copy"},
+			{"已复制", ":copy"}, {"Copied", ":copy"}, {"复制失败", ":copy"}, {"Retry copy", ":copy"},
+		} {
 			pos := strings.Index(line, b.label)
 			if pos < 0 {
 				continue

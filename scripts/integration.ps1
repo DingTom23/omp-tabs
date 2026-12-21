@@ -9,9 +9,11 @@ $previous = $env:OMP_TABS_TEST_OMP, $env:OMP_TABS_TEST_EXE, $env:OMP_TABS_TEST_C
 try {
     $lab = Join-Path $root 'dist/integration'
     $null = New-Item -Path $lab -ItemType Directory -Force
-    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-folds.ts', 'omp-tabs-writes.ts', 'omp-tabs.yml') {
+    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-writes.ts', 'omp-tabs.yml') {
         Copy-Item -LiteralPath $asset -Destination $lab -Force
     }
+    Copy-Item -LiteralPath 'omp-tabs-folds.ts' -Destination (Join-Path $lab 'folds-under-test.ts') -Force
+    Copy-Item -LiteralPath 'testdata/copy-fixture.ts' -Destination (Join-Path $lab 'omp-tabs-folds.ts') -Force
     $env:OMP_TABS_TEST_OMP = $exe
     $env:OMP_TABS_TEST_EXE = Join-Path $lab 'test-launcher.exe'
     $opts = @()

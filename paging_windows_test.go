@@ -3,10 +3,29 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"charm.land/cvt"
+	"github.com/charmbracelet/x/ansi"
 )
+
+func TestCopyAllOnlyFiresForTheClickedFooter(t *testing.T) {
+	vt := cvt.NewEmulator(120, 4)
+	defer vt.Close()
+	for _, caption := range []string{"复制全部", "Copy all", "复制预览", "Copy preview"} {
+		front := &tab{channel: filepath.Join(t.TempDir(), "copy"), vt: vt, modes: map[int]bool{}}
+		line := "    ╰─ #17.3  ✓ 成功  1–9/31  ‹ 上页    下页 ›   " + caption + "   PgUp / PgDn"
+		a := &app{active: front, w: 120, h: 4, frames: []string{"    │ 复制全部", line, "", ""}}
+		x := ansi.StringWidth(line[:strings.Index(line, caption)]) + 2
+		a.pointer(pointer{0, x, 3, false})
+		a.pointer(pointer{0, x, 3, true})
+		data, err := os.ReadFile(front.channel + ".fold")
+		if err != nil || string(data) != "17.3:copy" {
+			t.Fatalf("copy action %q %v", data, err)
+		}
+	}
+}
 
 func TestPageKeysTargetOnlyFocusedVisibleDetail(t *testing.T) {
 	vt := cvt.NewEmulator(70, 4)

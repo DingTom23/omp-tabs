@@ -321,6 +321,7 @@ function writeDetail(entry, put, en) {
 function detailLines(entry, width, en) {
   if (entry.cache?.width === width) return entry.cache.lines;
   const lines = [];
+  const plain = [];
   let remaining = 1024 * 1024;
   function put(raw, color, prefix, label?) {
     if (remaining <= 0) return;
@@ -330,15 +331,21 @@ function detailLines(entry, width, en) {
     for (const line of s.split("\n")) {
       const lead = prefix?.(lineIndex++) ?? "";
       const ink = typeof color === "function" ? color(line) : color;
-      for (const part of wrapLine(lead + line, width)) {
-        if (lines.length >= 30000) {
-          remaining = 0;
-          return;
-        }
+      const wrapped = wrapLine(lead + line, width);
+      const available = 30000 - lines.length;
+      // Copy the visible detail across pages, without soft wraps, card
+      // borders or ANSI styling. Never include data beyond the preview.
+      const shown = wrapped.length > available ? wrapped.slice(0, available) : wrapped;
+      if (shown.length) plain.push(shown.join(""));
+      for (const part of shown) {
         if (label && part.startsWith(label)) {
           lines.push([span(label, "key"), span(part.slice(label.length), ink)]);
           label = undefined;
         } else lines.push(span(part || " ", ink));
+      }
+      if (shown.length !== wrapped.length) {
+        remaining = 0;
+        return;
       }
     }
     return true;
@@ -381,7 +388,7 @@ function detailLines(entry, width, en) {
   }
   if (remaining <= 0)
     lines.push(span(en ? "… Ctrl+O for the native card" : "… 按 Ctrl+O 查看原生详情", amber));
-  entry.cache = { width, lines };
+  entry.cache = { width, lines, plain, clipped: remaining <= 0 };
   return lines;
 }
 
@@ -429,9 +436,15 @@ function paintDetails(rows, entry, ref, en) {
   ];
   if (lines.length > limit) {
     footer.push(span("  " + (entry.offset + 1) + "–" + last + "/" + lines.length + "  ", muted));
+    const preview = entry.cache.clipped || entry.writeDiff?.clipped || details?.truncation?.truncated;
+    const label =
+      entry.copyStatus || (preview ? (en ? "Copy preview" : "复制预览") : en ? "Copy all" : "复制全部");
+    const action = span(label, entry.copyStatus ? (entry.copyFailed ? red : green) : blue);
+    if (width < 46) footer.push(action, span("   ", muted));
     footer.push(span(en ? "‹ Prev" : "‹ 上页", entry.offset > 0 ? blue : muted));
     footer.push(span(en ? "    Next ›" : "    下页 ›", last < lines.length ? blue : muted));
-    if (width >= 61) footer.push(span("   PgUp / PgDn", muted));
+    if (width >= 46) footer.push(span("   ", muted), action);
+    if (width >= 67) footer.push(span("   PgUp / PgDn", muted));
   }
   rows.push(footer);
 }
@@ -498,7 +511,12 @@ function recordedCreation(content) {
   };
 }
 
-export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
+async function copyDetailText(text) {
+  const { copyToClipboard } = await import("@oh-my-pi/pi-natives/clipboard");
+  await copyToClipboard(text);
+}
+
+export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = copyDetailText) {
   const en = lang === "en";
   const category = (name) => {
     if (isMcp(name)) return "MCP";
@@ -804,8 +822,28 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
     }
     return { compact: { label, rows } };
   });
+  const copyDetail = async (entry) => {
+    if (!entry.cache || entry.copyStatus || entry.cache.lines.length <= entry.limit) return;
+    const text = entry.cache.plain.join("\r\n");
+    if (!text.trim()) return;
+    entry.copyStatus = en ? "Copying…" : "复制中…";
+    entry.copyFailed = false;
+    try {
+      await copyText(text);
+      entry.copyStatus = en ? "Copied" : "已复制";
+    } catch {
+      entry.copyStatus = en ? "Retry copy" : "复制失败";
+      entry.copyFailed = true;
+    }
+    if (calls.get(entry.group.items[0].id)?.group !== entry.group) return;
+    refresh(entry.group);
+    setTimeout(() => {
+      entry.copyStatus = undefined;
+      if (calls.get(entry.group.items[0].id)?.group === entry.group && entry.open) refresh(entry.group);
+    }, 1300).unref?.();
+  };
   const toggle = (code) => {
-    const match = /^([1-9]\d{0,8})(?:\.([1-9]\d{0,8})(?::(up|down|prev|next))?)?$/.exec(String(code));
+    const match = /^([1-9]\d{0,8})(?:\.([1-9]\d{0,8})(?::(up|down|prev|next|copy))?)?$/.exec(String(code));
     if (!match) return;
     const group = groups.get(Number(match[1]));
     if (!group) return;
@@ -819,6 +857,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG) {
       const action = match[3];
       if (action) {
         if (!entry.open) return;
+        if (action === "copy") return copyDetail(entry);
         const delta = action === "prev" || action === "next" ? entry.limit || 6 : 3;
         entry.offset += action === "up" || action === "prev" ? -delta : delta;
       } else {

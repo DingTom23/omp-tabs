@@ -2,9 +2,12 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"charm.land/cvt"
 	"github.com/charmbracelet/x/ansi"
@@ -93,6 +96,107 @@ func TestSelectionGestures(t *testing.T) {
 	drag(3)
 	if a.sel != nil || len(front.out) != 3 {
 		t.Fatal("overlay input stolen")
+	}
+}
+
+func selectionViewport(t *testing.T, scroll int) (*app, *string) {
+	t.Helper()
+	vt := cvt.NewEmulator(40, 5)
+	t.Cleanup(func() { vt.Close() })
+	vt.SetScrollbackSize(10)
+	for i := 1; i <= 15; i++ {
+		line := fmt.Sprintf("row %02d", i)
+		if i < 15 {
+			line += "\r\n"
+		}
+		if _, err := vt.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frames := make([]string, 5)
+	for i := range frames {
+		frames[i] = fmt.Sprintf("row %02d", 11-scroll+i)
+	}
+	var copied string
+	a := &app{w: 40, h: 5, active: &tab{vt: vt, scroll: scroll, modes: map[int]bool{}, out: make(chan []byte, 8)}, frames: frames, clipboard: func(text string) error { copied = text; return nil }}
+	return a, &copied
+}
+
+func TestSelectionSpansScreensAndSurvivesOutput(t *testing.T) {
+	a, copied := selectionViewport(t, 0)
+	var p parser
+	p.feed(a, []byte("\x1b[<0;6;6M\x1b[<32;1;2M\x1b[<64;1;2M\x1b[5~"))
+	if a.sel.top != 4 || a.sel.end.y != 4 || a.sel.start.y != 14 {
+		t.Fatal(a.sel)
+	}
+	// Wrap the entire ring while this range is pinned.
+	if _, err := a.active.vt.Write([]byte(strings.Repeat("\r\nnew content", 30))); err != nil {
+		t.Fatal(err)
+	}
+	p.feed(a, []byte("\x1b[<0;1;2m\x1b[<2;1;2M\x1b[<2;1;2m"))
+	want := "row 05\r\nrow 06\r\nrow 07\r\nrow 08\r\nrow 09\r\nrow 10\r\nrow 11\r\nrow 12\r\nrow 13\r\nrow 14\r\nrow 15"
+	if *copied != want || a.sel != nil || len(a.active.out) != 0 {
+		t.Fatal(*copied)
+	}
+}
+
+func TestSelectionFromHistoryToBottomAndBack(t *testing.T) {
+	a, copied := selectionViewport(t, 10)
+	a.pointer(pointer{0, 1, 2, false})
+	a.pointer(pointer{32, 6, 6, false})
+	a.pointer(pointer{65, 6, 6, false})
+	a.typeIn([]byte("\x1b[6~"))
+	a.typeIn([]byte("\x1b[6~"))
+	a.typeIn([]byte("\x1b[6~"))
+	if a.sel.top != 10 || a.sel.end.y != 14 || strings.TrimRight(a.sel.lines[14], " ") != "row 15" {
+		t.Fatal(a.sel)
+	}
+	a.pointer(pointer{0, 6, 6, true})
+	a.typeIn([]byte("\x1b[5~"))
+	a.typeIn([]byte{3})
+	if !strings.HasPrefix(*copied, "row 01\r\nrow 02") || !strings.HasSuffix(*copied, "row 11\r\nrow 12") || strings.Count(*copied, "\n") != 11 || a.active.scroll != 10 {
+		t.Fatalf("range %q", *copied)
+	}
+}
+
+func TestSelectionAutoscrollDelayAndStop(t *testing.T) {
+	a, _ := selectionViewport(t, 3)
+	a.pointer(pointer{0, 1, 3, false})
+	a.pointer(pointer{32, 6, 6, false})
+	deadline := a.sel.next
+	a.selectionTick(deadline.Add(-time.Millisecond))
+	if a.sel.top != 7 {
+		t.Fatal("moved too soon", a.sel)
+	}
+	a.selectionTick(deadline)
+	if a.sel.top != 8 || a.sel.end.y != 12 {
+		t.Fatal(a.sel)
+	}
+	a.pointer(pointer{32, 1, 1, false})
+	a.selectionTick(a.sel.next)
+	if a.sel.top != 7 || a.sel.end.y != 7 {
+		t.Fatal(a.sel)
+	}
+	a.pointer(pointer{0, 1, 1, true})
+	a.selectionTick(deadline.Add(time.Second))
+	if a.sel.top != 7 {
+		t.Fatal("moved after release")
+	}
+	a.typeIn([]byte{27})
+	if a.sel != nil {
+		t.Fatal("selection not cancelled")
+	}
+}
+
+func TestSelectionPinnedWithMergedStatus(t *testing.T) {
+	a, _ := selectionViewport(t, 0)
+	a.active.statusHistory = 2
+	a.frames = []string{"row 09", "row 10", "row 11", "✳ Thinking · Testing", "prompt"}
+	a.pointer(pointer{0, 6, 6, false})
+	a.pointer(pointer{32, 1, 2, false})
+	a.typeIn([]byte("\x1b[5~"))
+	if a.sel.top != 5 || a.sel.start.y != 12 || strings.Count(a.sel.text(40), "row 09") != 1 || strings.Contains(a.sel.text(40), "row 12") {
+		t.Fatal(a.sel)
 	}
 }
 

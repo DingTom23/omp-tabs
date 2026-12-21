@@ -65,12 +65,15 @@ No admin access, extra runtime or profile change is required. To uninstall, fini
 | Drag a tab | Reorder visible tabs |
 | **×** or **Alt+W** | Close the chosen tab or the current one. Click again within 4.5 s to discard a draft or interrupt work |
 | Left-drag, then right-click or **Ctrl+C** | Copy the selected text. With no selection, Ctrl+C reaches OMP |
+| Hold the left button near the top or bottom row | Scroll automatically after a short pause. You can also use the wheel while dragging |
+| **PgUp / PgDn** with a selection | Move the selection endpoint by a page. Reverse direction to shrink it |
+| **Copy all** in a paged detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
 | **Esc** with a selection | Clear the selection and resume the live display |
 | **PgUp / PgDn** | Page the focused detail, sidebar or transcript |
 | Mouse wheel | Scroll the detail, sidebar or transcript under the pointer |
 | **/exit** | Exit the active OMP. Closing the last tab returns to the shell |
 
-**◉** working · **!** waiting · **●** unread activity. While selecting, the visible text stays still as output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection.
+**◉** working · **!** waiting · **●** unread activity. Dragging pins the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
 
 ## Picking up where you left off
 
