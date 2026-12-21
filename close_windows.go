@@ -17,6 +17,10 @@ func (a *app) requestClose(i int) {
 		return
 	}
 	t := a.tabs[i]
+	if t.dormant {
+		a.remove(t, nil)
+		return
+	}
 	now := time.Now()
 	if !t.closeSent.IsZero() {
 		return

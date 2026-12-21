@@ -26,6 +26,10 @@ type event struct {
 	err   error
 }
 type tab struct {
+	id                 string
+	caption            string
+	dormant            bool
+	visited            time.Time
 	channel            string
 	scroll             int
 	closeSent, confirm time.Time
@@ -39,6 +43,12 @@ type tab struct {
 	painted bool
 }
 type app struct {
+	storage                   *workspace
+	booting                   bool
+	cycle                     []*tab
+	cycleUntil                time.Time
+	side                      sidebar
+	total                     int
 	sel                       *selection
 	clipboard                 func(string) error
 	copiedUntil               time.Time
@@ -120,7 +130,31 @@ func (t *tab) send(data []byte) {
 	}
 }
 
-func (a *app) spawn() error {
+func (a *app) spawn() error { return a.openTab(newID()) }
+
+func (a *app) openTab(id string) error {
+	if !sessionUUID.MatchString(id) {
+		return errors.New("invalid session ID")
+	}
+	for i, t := range a.tabs {
+		if t.id == id {
+			a.selectTab(i)
+			return nil
+		}
+	}
+	if a.storage.ownedElsewhere(id) {
+		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
+	}
+	t := &tab{id: id, label: label{number: len(a.tabs) + 1}}
+	if err := a.startTab(t); err != nil {
+		return err
+	}
+	a.tabs = append(a.tabs, t)
+	a.selectTab(len(a.tabs) - 1)
+	return nil
+}
+
+func (a *app) startTab(t *tab) error {
 	p, err := pty.New()
 	if err != nil {
 		return err
@@ -129,13 +163,13 @@ func (a *app) spawn() error {
 		p.Close()
 		return err
 	}
-	// No shell and no interpolated command line. Every tab starts fresh in the
-	// folder from which this group was launched, never in the user's home by default.
+	// OMP treats an existing UUID as --resume, never --restore. An unused
+	// UUID opens an empty tab regardless of the autoResume setting.
 	a.serial++
 	channel := filepath.Join(a.controlDir, fmt.Sprintf("%d.close", a.serial))
-	cmd := p.Command(a.exe, "--config", a.config, "--extension", filepath.Join(filepath.Dir(a.exe), "omp-tabs-host.ts"))
+	cmd := p.Command(a.exe, "--session-id="+t.id, "--config", a.config, "--extension", filepath.Join(filepath.Dir(a.config), "omp-tabs-host.ts"))
 	cmd.Dir = a.cwd
-	cmd.Env = append(os.Environ(), "OMP_TABS_ACTIVE=1", "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
+	cmd.Env = append(os.Environ(), "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
 	if a.chimes != nil {
 		cmd.Env = append(cmd.Env, "OMP_TABS_CHIMES=1")
 	}
@@ -143,8 +177,13 @@ func (a *app) spawn() error {
 		p.Close()
 		return err
 	}
-	t := &tab{p: p, vt: cvt.NewEmulator(a.w, a.h), label: label{number: len(a.tabs) + 1}, modes: map[int]bool{},
-		out: make(chan []byte, 128), done: make(chan struct{}), started: time.Now()}
+	t.p = p
+	t.vt = cvt.NewEmulator(a.w, a.h)
+	t.modes = map[int]bool{}
+	t.out = make(chan []byte, 128)
+	t.done = make(chan struct{})
+	t.started = time.Now()
+	t.dormant = false
 	t.channel = channel
 	t.vt.SetScrollbackSize(4096)
 	t.vt.SetCallbacks(cvt.Callbacks{
@@ -169,15 +208,23 @@ func (a *app) spawn() error {
 		EnableMode:  func(m ansi.Mode) { t.modes[m.Mode()] = true },
 		DisableMode: func(m ansi.Mode) { delete(t.modes, m.Mode()) },
 	})
-	a.tabs = append(a.tabs, t)
 	t.pump(cmd, a.events)
-	a.selectTab(len(a.tabs) - 1)
 	return nil
 }
 
 func (a *app) selectTab(i int) {
 	if i < 0 || i >= len(a.tabs) {
 		return
+	}
+	if t := a.tabs[i]; t.dormant {
+		if a.storage.ownedElsewhere(t.id) {
+			a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
+			return
+		}
+		if err := a.startTab(t); err != nil {
+			a.alert(err.Error())
+			return
+		}
 	}
 	a.deselect()
 	if a.active != nil && a.active != a.tabs[i] {
@@ -187,13 +234,27 @@ func (a *app) selectTab(i int) {
 	a.current = i
 	a.hits = nil
 	a.active.unread = false
+	a.active.visited = time.Now()
+	a.cycleUntil = time.Time{}
+	a.side.focus = false
+	a.side.cursor = i
+	if a.side.open && (i < a.side.top || i >= a.side.top+a.h-2) {
+		a.side.top = max(0, i-a.h+3)
+	}
 	a.frames = nil
 	a.dirty = true
 	a.barDirty = true
 	a.focus(true)
+	a.checkpoint()
 }
 func (a *app) action(i int) {
 	switch i {
+	case toggleSidebar:
+		a.togglePanel()
+		return
+	case recentTab:
+		a.switchRecent()
+		return
 	case closeActive:
 		a.requestClose(a.current)
 		return
@@ -219,6 +280,9 @@ func (a *app) alert(s string) {
 	a.barDirty = true
 }
 func (a *app) typeIn(b []byte) {
+	if a.side.open && a.panelKey(string(b)) {
+		return
+	}
 	if a.sel.showing() {
 		if string(b) == "\x03" || string(b) == "\x1b[99;5u" || string(b) == "\x1b[99;6u" {
 			a.copySelection()
@@ -270,6 +334,9 @@ func (a *app) focus(on bool) {
 	}
 }
 func (a *app) pointer(p pointer) {
+	if a.panelMouse(&p) {
+		return
+	}
 	if a.selectionMouse(p) {
 		return
 	}
@@ -298,6 +365,8 @@ func (a *app) pointer(p pointer) {
 					t.number = i + 1
 				}
 				a.current = dst
+				a.side.cursor = dst
+				a.checkpoint()
 				a.barDirty = true
 				a.hits = nil
 			}
@@ -351,8 +420,11 @@ func (a *app) remove(t *tab, err error) {
 	if idx < 0 {
 		return
 	}
-	t.removeChannel()
-	_ = t.vt.Close()
+	if !t.dormant {
+		t.removeChannel()
+		_ = t.vt.Close()
+	}
+	a.cycle = nil
 	a.tabs = slices.Delete(a.tabs, idx, idx+1)
 	for i, remaining := range a.tabs {
 		remaining.number = i + 1
@@ -363,9 +435,23 @@ func (a *app) remove(t *tab, err error) {
 		a.active = nil
 		if len(a.tabs) > 0 {
 			a.selectTab(min(idx, len(a.tabs)-1))
+			// A restored tab may now be in use elsewhere. Keep the remaining
+			// tabs reachable even when its process cannot be started.
+			if a.active == nil {
+				if live := slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.dormant }); live >= 0 {
+					a.selectTab(live)
+				} else if e := a.spawn(); e != nil {
+					a.alert(e.Error())
+				}
+			}
 		}
 	} else if idx < a.current {
 		a.current--
+	}
+	a.side.cursor = a.current
+	a.checkpoint()
+	if a.side.open {
+		a.requestHistory()
 	}
 	if err != nil {
 		a.alert(fmt.Sprintf("Tab %d: %v", t.number, err))
@@ -383,19 +469,28 @@ func (a *app) resize() {
 		return
 	}
 	h--
-	if w == a.w && h == a.h {
+	if w == a.total && h == a.h {
 		return
 	}
+	a.fit(w, h)
+}
+func (a *app) fit(w, h int) {
 	a.deselect()
-	a.w = w
+	a.total = w
+	a.side.width = panelWidth(a.side.open, w)
+	a.w = w - a.panelOffset()
+	a.side.frames = nil
+	a.side.top = 0
 	a.h = h
 	a.hits = nil
 	a.frames = nil
 	a.dirty = true
 	a.barDirty = true
 	for _, t := range a.tabs {
-		t.vt.Resize(w, h)
-		_ = t.p.Resize(w, h)
+		if !t.dormant {
+			t.vt.Resize(a.w, h)
+			_ = t.p.Resize(a.w, h)
+		}
 	}
 }
 func (a *app) paint() {
@@ -417,23 +512,48 @@ func (a *app) paint() {
 		t.scroll = min(t.scroll, t.vt.ScrollbackLen())
 	}
 	var out strings.Builder
+	drawPanel := a.barDirty || a.side.frames == nil
 	if a.barDirty || a.frames == nil {
 		labels := make([]label, len(a.tabs))
 		for i, s := range a.tabs {
 			labels[i] = s.label
+			if labels[i].name == "" {
+				labels[i].name = s.caption
+			}
 		}
-		line, hits, first := bar(labels, a.current, a.w, a.first)
-		if !a.copiedUntil.IsZero() && len(hits) > 0 && a.w-hits[len(hits)-1].to >= 10 {
-			line = ansi.Cut(line, 0, a.w-10) + reset + bg + "\x1b[38;2;131;205;162m" + local("✓ 已复制  ", "✓ Copied  ") + reset
+		bw := a.total
+		if bw >= 52 {
+			bw -= 10
+		}
+		line, hits, first := bar(labels, a.current, bw, a.first)
+		if !a.copiedUntil.IsZero() && len(hits) > 0 && bw-hits[len(hits)-1].to >= 10 {
+			line = ansi.Cut(line, 0, bw-10) + reset + bg + "\x1b[38;2;131;205;162m" + local("✓ 已复制  ", "✓ Copied  ") + reset
+		}
+		if bw < a.total {
+			style := muted
+			if a.side.open {
+				style = highlight + accent
+			}
+			line += bg + style + "  [Alt+B] " + reset
+			hits = append(hits, hit{bw, a.total, toggleSidebar})
 		}
 		a.first = first
 		if a.notice != "" {
-			line = "\x1b[33m" + cut(a.notice, a.w) + reset
+			line = "\x1b[33m" + cut(a.notice, a.total) + reset
 			hits = nil
 		}
 		a.hits = hits
 		out.WriteString("\x1b[H\x1b[2K" + line)
 		a.barDirty = false
+	}
+	offset := a.panelOffset()
+	if a.side.open && drawPanel {
+		a.paintPanel(&out)
+	}
+	if a.side.width == a.total {
+		a.dirty = false
+		fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
+		return
 	}
 	if a.dirty {
 		lines := strings.Split(t.vt.Render(), "\n")
@@ -458,15 +578,19 @@ func (a *app) paint() {
 				line = a.sel.line(y, a.w, true)
 			}
 			if a.frames[y] != line {
-				fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", y+2, line, reset)
+				if offset == 0 {
+					fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", y+2, line, reset)
+				} else {
+					fmt.Fprintf(&out, "\x1b[%d;%dH\x1b[K%s%s", y+2, offset+1, line, reset)
+				}
 				a.frames[y] = line
 			}
 		}
 		a.dirty = false
 	}
 	pos := t.vt.CursorPosition()
-	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), max(1, min(a.w, pos.X+1)))
-	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.showing() {
+	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
+	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.showing() && !a.side.focus {
 		out.WriteString("\x1b[?25h")
 	}
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
@@ -500,7 +624,7 @@ func readConsole(in chan<- event) {
 	}
 }
 
-const version = "1.4.0"
+const version = "1.5.0"
 
 // Prefer a pinned OMP installation. Never pick up omp.exe from the project
 // being worked on through a relative PATH component.
@@ -579,8 +703,19 @@ func run() error {
 	if a.chimes != nil {
 		defer close(a.chimes)
 	}
-	if err = a.spawn(); err != nil {
+	var saved checkpoint
+	a.storage, saved, err = openWorkspace(cwd)
+	if err != nil {
+		a.alert(local("无法保存项目布局，本次仅临时使用", "Project storage unavailable. Temporary window."))
+	}
+	defer a.storage.close()
+	a.side.open = saved.Sidebar
+	a.fit(w, h-1)
+	if err = a.restore(saved); err != nil {
 		return err
+	}
+	if a.side.open || len(a.tabs) > 1 {
+		a.requestHistory()
 	}
 	go readConsole(a.events)
 	timer := time.NewTicker(25 * time.Millisecond)
@@ -599,6 +734,9 @@ func run() error {
 				a.remove(e.t, e.err)
 				if len(a.tabs) == 0 {
 					return e.err
+				}
+				if a.active == nil {
+					return errors.New("could not start another OMP session")
 				}
 			} else if slices.Contains(a.tabs, e.t) {
 				oldHistory := e.t.vt.ScrollbackLen()
@@ -619,6 +757,7 @@ func run() error {
 				a.resize()
 				a.checkClose(now)
 				a.checkSounds()
+				a.pollPanel()
 				last = now
 			}
 			a.paint()
@@ -629,7 +768,7 @@ func run() error {
 
 func main() {
 	if len(os.Args) > 1 {
-		fmt.Println("OMP Tabs " + version + " | Alt+T new, Alt+1…9 switch, Alt+W close, click command groups or Ctrl+O for details")
+		fmt.Println("OMP Tabs " + version + " | Ctrl+Q switch, Alt+B sidebar, Alt+T new, Alt+W close, Ctrl+O details")
 		if os.Args[1] != "--version" {
 			fmt.Println("Run omp-tabs without arguments in a terminal. See README.md for setup.")
 		}

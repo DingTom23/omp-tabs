@@ -241,7 +241,7 @@ func TestProjectTabs(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	t.Log("initial", header())
 	if !strings.Contains(header(), "×") {
-		t.Fatal("missing close button")
+		t.Fatal("missing close button\n" + view())
 	}
 	for y, line := range strings.Split(view(), "\n") {
 		if strings.Contains(line, "Local Probe") {
@@ -452,7 +452,7 @@ func TestProjectTabs(t *testing.T) {
 
 	send("\x1bt")
 	wait("third tab hotkey", func() bool {
-		return strings.Count(header(), "×") == 3 && strings.Contains(header(), "+ New session") && (strings.Contains(view(), "Local Probe") || strings.Contains(view(), "Other Choice")) && !strings.Contains(view(), "Simulated answer") && !strings.Contains(view(), "tab-two-456")
+		return strings.Count(header(), "×") == 3 && strings.Contains(header(), " + ") && (strings.Contains(view(), "Local Probe") || strings.Contains(view(), "Other Choice")) && !strings.Contains(view(), "Simulated answer") && !strings.Contains(view(), "tab-two-456")
 	})
 	time.Sleep(300 * time.Millisecond)
 	send("keep-this-draft")

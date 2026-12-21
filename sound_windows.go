@@ -69,6 +69,9 @@ func (a *app) checkSounds() {
 		return
 	}
 	for _, t := range a.tabs {
+		if t.dormant {
+			continue
+		}
 		path := t.channel + ".cue"
 		if _, err := os.Stat(path); err != nil {
 			continue
@@ -95,4 +98,7 @@ func (t *tab) removeChannel() {
 	_ = os.Remove(t.channel + ".cue")
 	_ = os.Remove(t.channel + ".cue.tmp")
 	_ = os.Remove(t.channel + ".fold")
+	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list"} {
+		_ = os.Remove(t.channel + suffix)
+	}
 }

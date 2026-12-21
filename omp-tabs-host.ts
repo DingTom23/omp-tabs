@@ -1,5 +1,6 @@
 // Loaded only by omp-tabs. Signalling never types into the user's composer.
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { resolve, normalize } from "node:path";
 import { installFolds } from "./omp-tabs-folds.ts";
 
 // A chime describes a settled user turn. Title changes and terminal BEL are
@@ -79,10 +80,78 @@ export function installChimes(pi, emit, now = () => performance.now()) {
   return reset;
 }
 
+// The launcher stores opaque IDs only. History comes from the same
+// directory-scoped picker as OMP, and only when the panel asks for it.
+function attachWorkspace(pi, channel) {
+  let current,
+    listing = false;
+  const publish = (suffix, data) => {
+    try {
+      const file = channel + suffix;
+      writeFileSync(file + ".tmp", data);
+      renameSync(file + ".tmp", file);
+    } catch {
+      /* the window is already gone */
+    }
+  };
+  function bind(_ev, ctx) {
+    if (ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
+    current = ctx;
+    publish(".id", ctx.sessionManager.getSessionId());
+  }
+  for (const name of ["session_start", "session_switch", "session_branch", "session_clear", "agent_end"])
+    pi.on(name, bind);
+  pi.registerCommand("tabs", {
+    description: process.env.OMP_TABS_LANG === "zh" ? "开关项目会话侧边栏" : "Toggle project sidebar",
+    handler: async (_, ctx) => {
+      if (ctx.mode === "tui" && ctx.agent.kind === "main") publish(".toggle", "toggle");
+    },
+  });
+  const pathKey = (p) => normalize(resolve(p)).toLowerCase();
+  const project = pathKey(process.cwd());
+  const list = async () => {
+    listing = true;
+    try {
+      const sm = current.sessionManager;
+      if (pathKey(sm.getCwd()) !== project) throw Error("Directory changed");
+      const listing = await pi.pi.SessionManager.listForPicker(
+        sm.getCwd(),
+        sm.getSessionDir(),
+        undefined,
+        "directory"
+      );
+      const rows = (await listing.complete)
+        .filter((s) => s.id && s.path && s.cwd && pathKey(s.cwd) === project)
+        .map((s) => ({
+          id: s.id,
+          // Match OMP's picker for untitled conversations. Do not put
+          // these temporary display labels in the layout checkpoint.
+          title: String(s.title?.trim() || s.firstMessage || "").split(/\r?\n/, 1)[0].slice(0, 80),
+          modified: Number(s.modified) || 0,
+        }));
+      publish(".history", JSON.stringify(rows));
+    } catch {
+      publish(".history", "null");
+    } finally {
+      listing = false;
+    }
+  };
+  return () => {
+    if (!current || listing || !existsSync(channel + ".list")) return;
+    try {
+      unlinkSync(channel + ".list");
+    } catch {
+      return;
+    }
+    void list();
+  };
+}
+
 export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
+  const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =
@@ -105,6 +174,7 @@ export default function tabHost(pi) {
     confirmUntil = 0;
     if (timer) return;
     timer = setInterval(() => {
+      workspace?.();
       if (toggle && existsSync(foldPath)) {
         try {
           const requested = readFileSync(foldPath, "utf8");

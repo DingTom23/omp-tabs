@@ -43,6 +43,8 @@ No admin access, extra runtime or profile change is required. To uninstall, fini
 | Input | Action |
 | --- | --- |
 | **+** or **Alt+T** | Open a session in the directory where the launcher started |
+| **Ctrl+Q** | Jump to the last active session. Press repeatedly to cycle through recent tabs. With a single tab, show the project sidebar |
+| **Alt+B**, click **[Alt+B]**, or **/tabs** | Toggle the project sidebar. Use ↑ / ↓ and Enter when it opens, or click a session |
 | Click a tab or **Alt+1…9** | Switch without pausing other sessions |
 | **Alt+← / →** or wheel over the bar | Previous or next tab |
 | Drag a tab | Reorder visible tabs |
@@ -54,6 +56,14 @@ No admin access, extra runtime or profile change is required. To uninstall, fini
 
 **◉** working · **!** waiting · **●** unread activity. While selecting, the visible text stays still as output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection.
 
+## Picking up where you left off
+
+Open OMP Tabs from the **same directory** again to bring back the tab strip, order, selected tab and sidebar visibility. Only the selected tab launches immediately. Select another restored tab to start its process. Already-running tabs continue to work when you switch away. An explicit ×, Alt+W or /exit removes that tab from the layout, leaving its saved chat in history.
+
+The sidebar lists open tabs first, followed by saved OMP conversations for this directory. Click **+** for a fresh conversation or **↕** to sort history by title. The wheel scrolls the list. Click the footer to refresh. On narrow screens the list takes the whole viewport until you choose a session. OMP's native **/tree** still navigates branches of the current session.
+
+Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format version, ordered session IDs, active ID and panel visibility. Live windows use separate locked slots. Session transcripts stay in OMP. OMP Tabs uses `--session-id` to open a saved conversation, never `--restore` to resume unfinished work. Missing or still-empty sessions may reopen as blank tabs. The first launch cannot infer which tabs were open in an older launcher.
+
 ## Preferences
 
 - Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
@@ -62,7 +72,7 @@ No admin access, extra runtime or profile change is required. To uninstall, fini
 
 ## Boundaries
 
-Tabs share project files, provider accounts and OMP's normal user configuration. Avoid overlapping edits. A tab is a live ConPTY process with a 4,096-line display buffer. Closing the entire terminal ends the group and bypasses individual close confirmations. Resume saved conversations through OMP. Unsaved drafts and running processes do not survive exit.
+Tabs share project files, provider accounts and OMP's normal user configuration. Avoid overlapping edits. A tab is a live ConPTY process with a 4,096-line display buffer. Closing the entire terminal ends the group and bypasses individual close confirmations. Unsaved drafts and running processes do not survive exit.
 
 Command folding targets consecutive shell, read, search and evaluation tools in the main view. A group counts tool calls, not shell statements inside a script. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
 

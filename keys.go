@@ -43,6 +43,16 @@ func (s *parser) feed(h inputHandler, p []byte) {
 	}
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, 27)
+		if !s.pasting {
+			if q := bytes.IndexByte(p, 17); q >= 0 && (i < 0 || q < i) {
+				if q > 0 {
+					h.typeIn(p[:q])
+				}
+				h.action(recentTab)
+				p = p[q+1:]
+				continue
+			}
+		}
 		if i < 0 {
 			h.typeIn(p)
 			return
@@ -81,6 +91,10 @@ func (s *parser) feed(h inputHandler, p []byte) {
 		}
 		seq := string(p[:n])
 		switch seq {
+		case "\x1b[113;5u", "\x1b[27;5;113~":
+			h.action(recentTab)
+		case "\x1bb", "\x1bB", "\x1b[98;3u":
+			h.action(toggleSidebar)
 		case "\x1bw", "\x1bW", "\x1b[119;3u":
 			h.action(closeActive)
 		case "\x1bt", "\x1bT", "\x1b[116;3u", "\x1b[116;4u", "\x1b[116;6u":
