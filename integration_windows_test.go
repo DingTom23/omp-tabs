@@ -364,9 +364,28 @@ func TestProjectTabs(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		send("fold-call-demo\r")
+		const prompt = "继续测试一下，保留 question 和中文。fold-call-demo"
+		checkPrompt := func() {
+			t.Helper()
+			for i, line := range strings.Split(screen.Render(), "\n") {
+				if !strings.Contains(ansi.Strip(line), prompt) {
+					continue
+				}
+				t.Logf("sent prompt on row %d: %s", i, strings.TrimSpace(ansi.Strip(line)))
+				if strings.TrimSpace(ansi.Strip(line)) != "▎ "+prompt {
+					t.Fatalf("unexpected sent prompt style: %q", line)
+				}
+				if ansi.StringWidth(strings.TrimRight(line, " ")) > ansi.StringWidth(prompt)+3 {
+					t.Fatalf("short prompt still fills the terminal: %q", line)
+				}
+				return
+			}
+			t.Fatal("missing prompt", view())
+		}
+		send(prompt + "\r")
 		has("Group test finished.")
 		time.Sleep(500 * time.Millisecond)
+		checkPrompt()
 		t.Log("folded\n" + view())
 		toggle := func(match string) {
 			for i, line := range strings.Split(view(), "\n") {
@@ -472,15 +491,24 @@ func TestProjectTabs(t *testing.T) {
 		send("\x1b[B\r")
 		has("3 条命令")
 		has("2 条命令")
+		checkPrompt()
 		toggle("2 条命令")
 		has("SECOND-PROBE")
 		toggle("exit 1")
 		has("exit code 1")
 		t.Log("resumed\n" + view())
 		toggle("2 条命令")
-		send("mixed-detail-request\r")
+		// The short row and the end of a wrapped paragraph must both survive.
+		send("\x1b[200~mixed-detail-request\r\r" + strings.Repeat("这是长消息，", 12) + "换行结束\x1b[201~\r")
 		has("2 项操作")
 		has("echo SOLO")
+		has("▎ mixed-detail-request")
+		has("换行结束")
+		paragraph := strings.Join(strings.Fields(view()), " ")
+		if !strings.Contains(paragraph, "▎ mixed-detail-request ▎ ▎ ") ||
+			!strings.Contains(strings.ReplaceAll(paragraph, " ▎ ", ""), strings.Repeat("这是长消息，", 12)+"换行结束") {
+			t.Fatal("wrapped message or paragraph break was lost", view())
+		}
 		time.Sleep(400 * time.Millisecond)
 		toggle("echo SOLO")
 		has("$ echo SOLO")

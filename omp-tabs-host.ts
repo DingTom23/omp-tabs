@@ -3,6 +3,88 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import { resolve, normalize } from "node:path";
 import { installFolds } from "./omp-tabs-folds.ts";
 
+// Restyle only OMP's sent user card, after its own Markdown, chips and
+// wrapping have been painted. Keep the transcript and editor untouched.
+export function compactUserBlock(block, cx, { stripEscapes, visibleWidth, sliceColumns }) {
+  const { rows, historyMark } = block;
+  const width = cx.width;
+  if (width < 5 || rows.length < 3 || block.hits?.length || block.cursor) return block;
+
+  // OMP 19.8 places images after a literal empty separator. Empty lines
+  // inside the message itself have a full-width background fill.
+  const images = rows.indexOf("");
+  const bottom = (images < 0 ? rows.length : images) - 1;
+  if (bottom < 2) return block;
+  const head = stripEscapes(rows[0]);
+  const foot = stripEscapes(rows[bottom]);
+  if (visibleWidth(head) !== width || foot.length !== width || foot.trim()) return block;
+  const body = rows.slice(1, bottom);
+  let longest = 0;
+  for (const row of body) {
+    const text = stripEscapes(row).trimEnd();
+    if (text && !text.startsWith(" ")) return block;
+    longest = Math.max(longest, visibleWidth(text));
+  }
+  if (longest >= width) return block;
+
+  // Leave the native one-cell left inset. Align a multiline fill to the
+  // longest line, keeping one trailing cell when the terminal has room.
+  const edge = Math.min(width - 1, longest + 1);
+  const rail = cx.theme.fg("accent", "▎");
+  const compact = body.map((row) => rail + sliceColumns(row, 0, edge));
+  // Steering and reactions normally occupy the empty top row.
+  const badge = head.trim().replace(/ +/g, " ");
+  if (badge) {
+    const tag = cx.theme.fg("accent", badge);
+    if (edge + 2 + visibleWidth(badge) <= width) compact[0] += " " + tag;
+    else compact.push("  " + tag);
+  }
+  const result = { ...block, rows: compact.concat(rows.slice(bottom + 1)) };
+  if (historyMark) result.historyMark = { ...historyMark, row: Math.max(0, historyMark.row - 1) };
+  return result;
+}
+
+function installCompactUserMessages(pi) {
+  let restore;
+  async function attach(_ev, ctx) {
+    if (restore || ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
+    try {
+      const { painterFor, defineRolePainter, rolePainterRegistrations } = await import(
+        "@oh-my-pi/pi-tui/term/paint"
+      );
+      const { stripEscapes } = await import("@oh-my-pi/pi-tui/text/ansi");
+      const { sliceColumns, visibleWidth } = await import("@oh-my-pi/pi-tui/text/width");
+      // Don't supersede a custom user renderer installed by another extension.
+      if (restore || rolePainterRegistrations().get("card|omp.user") !== 1) return;
+      const node = { kind: "card", props: () => ({ role: "omp.user" }) };
+      const original = painterFor(node);
+      if (!original) return;
+      const helpers = { stripEscapes, visibleWidth, sliceColumns };
+      const paint = (message, cx) => {
+        const native = original(message, cx);
+        try {
+          return compactUserBlock(native, cx, helpers);
+        } catch {
+          return native;
+        }
+      };
+      defineRolePainter("card", "omp.user", paint);
+      restore = () => {
+        if (painterFor(node) === paint) defineRolePainter("card", "omp.user", original);
+      };
+    } catch {
+      // Other OMP versions may not expose the terminal painter registry.
+    }
+  }
+  pi.on("session_start", attach);
+  pi.on("session_switch", attach);
+  pi.on("session_shutdown", (_ev, ctx) => {
+    if (ctx.agent.kind !== "main") return;
+    restore?.();
+    restore = undefined;
+  });
+}
+
 // A chime describes a settled user turn. Title changes and terminal BEL are
 // also emitted by other activity, and don't distinguish success from errors.
 export function installChimes(pi, emit, now = () => performance.now()) {
@@ -152,6 +234,7 @@ function attachWorkspace(pi, channel) {
 export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
+  if (process.env.OMP_TABS_MESSAGES !== "classic") installCompactUserMessages(pi);
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const foldPath = channel + ".fold";

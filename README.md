@@ -84,6 +84,7 @@ Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format ve
 
 ## Preferences
 
+- Sent messages have a thin accent line on the left. Short messages occupy one row. Longer messages retain paragraph breaks and the background fits the longest line. Set `$env:OMP_TABS_MESSAGES = 'classic'` before launch to use OMP's original full-width style.
 - When OMP hides detailed thinking, the live `Thinking` pulse and the following working label share one row even across a tall gap of blank rows. Intervening text keeps them separate. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted. This only changes the launcher display.
 - Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the Windows UI language. This does not set the model's language.

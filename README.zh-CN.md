@@ -84,6 +84,7 @@ $env:OMP_TABS_OMP = 'C:\Tools\omp\omp.exe'
 
 ## 设置
 
+- 已发送的消息左侧有一条主题色细线。短消息只占一行，多行消息的底色跟随最长一行，保留段落间距。启动前设置 `$env:OMP_TABS_MESSAGES = 'classic'` 可使用 OMP 原来的全宽样式。
 - OMP 隐藏详细思考时，实时的 `Thinking` 和工作说明会合成一行，中间有多行空白也能合并。遇到正文或命令输出会分开显示。进度文字保留高亮，空间不足时自动缩短。纯 `Working…` 会省略。此项仅作用于多标签终端的显示。
 - 运行前设置 `$env:OMP_TABS_SOUND = 'off'` 可静音。也支持 `PI_NOTIFICATIONS=off`。完成、等待输入和失败各有一段 [WAV 音效](sounds)。短于五秒的任务保持安静，手动中断不响完成音。
 - `$env:OMP_TABS_LANG = 'zh'` 或 `'en'` 控制命令组和启动器提示的语言，默认跟随 Windows 界面语言。模型语言不受影响。

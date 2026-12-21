@@ -187,6 +187,7 @@ func TestReopenProject(t *testing.T) {
 	w := start()
 	w.send("alpha-request\r")
 	w.has("alpha-completed")
+	w.has("▎ alpha-request")
 	w.send("\x1bt")
 	w.wait("second tab", func(v string) bool {
 		return strings.Count(strings.Split(v, "\n")[0], "×") == 2 && strings.Contains(v, "Local Probe") && !strings.Contains(v, "alpha-completed")
@@ -215,6 +216,7 @@ func TestReopenProject(t *testing.T) {
 	w.stop()
 	w = start()
 	w.has("alpha-completed")
+	w.has("▎ alpha-request")
 	w.has("演示 project")
 	if !strings.Contains(strings.Split(w.view(), "\n")[0], "×") {
 		t.Fatal(w.compact())
@@ -223,6 +225,7 @@ func TestReopenProject(t *testing.T) {
 	w.has("已打开 2")
 	w.click(5, 5)
 	w.has("beta-completed")
+	w.has("▎ beta-request")
 	time.Sleep(400 * time.Millisecond)
 	if requests.Load() != initialRequests {
 		t.Fatal("restore sent an unexpected model prompt", requests.Load())
