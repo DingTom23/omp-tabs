@@ -1,0 +1,30 @@
+#Requires -Version 7.0
+param([Parameter(Mandatory)][string]$Omp, [switch]$Race)
+$ErrorActionPreference = 'Stop'
+$exe = (Get-Item -LiteralPath $Omp).FullName
+if ([IO.Path]::GetExtension($exe) -ine '.exe') { throw 'Pass a standalone omp.exe.' }
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location -LiteralPath $root
+$previous = $env:OMP_TABS_TEST_OMP, $env:OMP_TABS_TEST_EXE, $env:OMP_TABS_TEST_CHIMES, $env:OMP_TABS_TEST_FOLDS
+try {
+    $lab = Join-Path $root 'dist/integration'
+    $null = New-Item -Path $lab -ItemType Directory -Force
+    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-folds.ts', 'omp-tabs.yml') {
+        Copy-Item -LiteralPath $asset -Destination $lab -Force
+    }
+    $env:OMP_TABS_TEST_OMP = $exe
+    $env:OMP_TABS_TEST_EXE = Join-Path $lab 'test-launcher.exe'
+    $opts = @()
+    if ($Race) { $opts += '-race' }
+    go test @opts -c -o $env:OMP_TABS_TEST_EXE .
+    if ($LASTEXITCODE -ne 0) { throw 'Test launcher build failed' }
+    $env:OMP_TABS_TEST_CHIMES = '1'
+    foreach ($folds in '1', '0') {
+        $env:OMP_TABS_TEST_FOLDS = $folds
+        go test @opts -count=1 -timeout 120s -run '^TestProjectTabs$' .
+        if ($LASTEXITCODE -ne 0) { throw 'ConPTY integration failed' }
+    }
+} finally {
+    $env:OMP_TABS_TEST_OMP, $env:OMP_TABS_TEST_EXE, $env:OMP_TABS_TEST_CHIMES, $env:OMP_TABS_TEST_FOLDS = $previous
+    Pop-Location
+}

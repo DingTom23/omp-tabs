@@ -1,0 +1,8 @@
+# This overlay applies only to interactive OMP Tabs sessions.
+tui:
+  screen: inline
+  titleState: true
+error:
+  notify: on
+extensionRenderers:
+  transcriptPresenters: true

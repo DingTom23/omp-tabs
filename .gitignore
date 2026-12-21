@@ -1,0 +1,16 @@
+/dist/
+/bin/
+*.exe
+*.exe~
+*.test
+*.tmp
+*.log
+*.prof
+coverage.*
+.env*
+.omp/
+.vscode/
+.idea/
+__pycache__/
+node_modules/
+OMP-chimes.wav

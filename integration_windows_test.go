@@ -1,0 +1,494 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"golang.org/x/sys/windows"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+
+	"charm.land/cvt"
+	"github.com/aymanbagabas/go-pty"
+	"github.com/charmbracelet/x/ansi"
+)
+
+// The optional 'go test -c' launcher records cue names in the isolated test
+// home, so integration tests never have to ring the user's speakers.
+func TestMain(m *testing.M) {
+	if os.Getenv("OMP_TABS_RECORD_TEST") == "1" {
+		writeSelectedText = func(s string) error {
+			return os.WriteFile(filepath.Join(os.Getenv("USERPROFILE"), "selection.txt"), []byte(s), 0600)
+		}
+		playSoundFile = func(p string) bool {
+			f, err := os.OpenFile(filepath.Join(os.Getenv("USERPROFILE"), "cues.txt"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				return false
+			}
+			defer f.Close()
+			_, err = fmt.Fprintln(f, filepath.Base(p))
+			return err == nil
+		}
+		if e := run(); e != nil {
+			fmt.Println(e)
+			os.Exit(1)
+		}
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// Drive the actual release of OMP using an isolated home, a loopback-only
+// completion server and two nested ConPTYs (outer terminal and each child).
+func TestProjectTabs(t *testing.T) {
+	bin := os.Getenv("OMP_TABS_TEST_EXE")
+	if bin == "" {
+		t.Skip("set OMP_TABS_TEST_EXE to an isolated deployment next to omp.exe")
+	}
+	base := t.TempDir()
+	cwd := filepath.Join(base, "项目 with space")
+	dir := filepath.Join(base, ".omp", "agent")
+	for _, d := range []string{cwd, dir, filepath.Join(base, "local"), filepath.Join(base, "roaming")} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var requests atomic.Int32
+	folds := os.Getenv("OMP_TABS_TEST_FOLDS") == "1"
+	trace := os.Getenv("OMP_TABS_TEST_CHIMES") == "1"
+	gate := make(chan struct{})
+	var release sync.Once
+	unlock := func() { release.Do(func() { close(gate) }) }
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("fold-call-demo")) {
+			var req struct{ Tools []json.RawMessage }
+			_ = json.Unmarshal(body, &req)
+			if len(req.Tools) == 0 {
+				http.Error(w, "no auxiliary model", 400)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			if bytes.Contains(body, []byte("call_fe")) {
+				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-test\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Group test finished.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+				return
+			}
+			call := func(index int, name, id string, args map[string]string) {
+				arg, _ := json.Marshal(args)
+				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", index, id, name, string(arg))
+			}
+			if !bytes.Contains(body, []byte("call_fa")) {
+				call(0, "read", "call_fa", map[string]string{"path": "apple.txt"})
+				call(1, "read", "call_fb", map[string]string{"path": "berry.txt"})
+			} else if !bytes.Contains(body, []byte("call_fc")) {
+				call(0, "bash", "call_fc", map[string]string{"command": "echo SOUND-PROBE"})
+			} else {
+				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Next command pair.\"},\"finish_reason\":null}]}\n\n")
+				call(0, "bash", "call_fd", map[string]string{"command": "echo SECOND-PROBE"})
+				call(1, "bash", "call_fe", map[string]string{"command": "exit 1"})
+			}
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		if bytes.Contains(body, []byte("failure-test-103")) && !bytes.Contains(body, []byte("question-test-120")) {
+			time.Sleep(5300 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			fmt.Fprint(w, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Simulated failure\"}}")
+			return
+		}
+		if bytes.Contains(body, []byte("question-test-120")) && !bytes.Contains(body, []byte("call_local")) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			args, _ := json.Marshal(map[string]string{"html": "<form><label>Choose the label<input name='label' required></label></form>"})
+			fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_local\",\"type\":\"function\",\"function\":{\"name\":\"ask\",\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", string(args))
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		if !bytes.Contains(body, []byte("tab-one-123")) && !bytes.Contains(body, []byte("tab-two-456")) {
+			http.Error(w, "not a test question", 400)
+			return
+		}
+		reply := "Tab two received."
+		if bytes.Contains(body, []byte("tab-one-123")) {
+			requests.Add(1)
+			select {
+			case <-gate:
+			case <-time.After(25 * time.Second):
+			}
+			reply = "Background job finished."
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"HIDDEN-MARKER-142\"},\"finish_reason\":null}]}\n\n")
+		fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":%q},\"finish_reason\":null}]}\n\n", reply)
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":5,\"total_tokens\":11}}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	defer unlock()
+	config := "setupVersion: 3\ncomposer:\n  shape: box\nupdate:\n  auto: false\nmodelRoles:\n  default: local-fixture/probe\nmodels:\n  offline: true\n  noJudge: true\n  noSpotlight: true\nretry:\n  enabled: false\n"
+	models, _ := json.Marshal(map[string]any{"providers": map[string]any{"local-fixture": map[string]any{"api": "openai-completions", "apiKey": "test-dummy", "baseUrl": server.URL + "/v1", "models": []any{map[string]any{"name": "Local Probe", "id": "probe", "input": []string{"text"}, "contextWindow": 200000, "maxTokens": 4096}, map[string]any{"name": "Other Choice", "id": "other-choice", "input": []string{"text"}, "contextWindow": 200000, "maxTokens": 4096}}}}})
+	config += "hideThinkingBlock: true\nthinkingProgressUpdates: true\npersonality: none\n"
+	for file, data := range map[string]string{"config.yml": config, "models.yml": string(models), "last-changelog-version": "19.8.6"} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "extensions"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	history, err := os.ReadFile(filepath.Join("testdata", "history.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "extensions", "history.ts"), history, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pt, e := pty.New()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer pt.Close()
+	w, h := 112, 29
+	if folds {
+		h = 48
+	} // leave space for both full cards during Ctrl+O
+	if e = pt.Resize(w, h); e != nil {
+		t.Fatal(e)
+	}
+	cmd := pt.Command(bin)
+	if override := os.Getenv("OMP_TABS_TEST_OMP"); override != "" {
+		cmd.Env = append(cmd.Env, "OMP_TABS_OMP="+override)
+	}
+	if trace {
+		cmd.Env = append(cmd.Env, "OMP_TABS_RECORD_TEST=1")
+	} else {
+		cmd.Env = append(cmd.Env, "OMP_TABS_SOUND=off")
+	}
+	cmd.Dir = cwd
+	for _, k := range strings.Fields("SYSTEMROOT WINDIR SYSTEMDRIVE PROGRAMFILES PROGRAMDATA COMSPEC PATH PATHEXT USERNAME TEMP TMP NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE") {
+		cmd.Env = append(cmd.Env, k+"="+os.Getenv(k))
+	}
+	cmd.Env = append(cmd.Env, "OMP_TABS_LANG=zh", "USERPROFILE="+base, "HOME="+base, "LOCALAPPDATA="+filepath.Join(base, "local"), "APPDATA="+filepath.Join(base, "roaming"), "PI_CODING_AGENT_DIR="+dir, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "OMP_OFFLINE=1", "TERM=xterm-256color")
+	// Keep the OMP worker daemon in this test's lifetime so it releases
+	// the native addon in t.TempDir even when a case fails.
+	job, e := windows.CreateJobObject(nil, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer func() { windows.CloseHandle(job); time.Sleep(450 * time.Millisecond) }()
+	var lim windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	lim.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, e = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&lim)), uint32(unsafe.Sizeof(lim))); e != nil {
+		t.Fatal(e)
+	}
+	if e = cmd.Start(); e != nil {
+		t.Fatal(e)
+	}
+	proc, e := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer windows.CloseHandle(proc)
+	if e = windows.AssignProcessToJobObject(job, proc); e != nil {
+		cmd.Process.Kill()
+		t.Fatal(e)
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+	screen := cvt.NewSafeEmulator(w, h)
+	defer screen.Close()
+	go io.Copy(pt, screen)
+	go io.Copy(screen, pt)
+	send := func(s string) {
+		t.Helper()
+		if _, err := pt.Write([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// SafeEmulator embeds String from its unsynchronized inner emulator.
+	// Render holds the read lock while ConPTY's output pump writes.
+	view := func() string { return ansi.Strip(screen.Render()) }
+	wait := func(s string, check func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(12 * time.Second)
+		for !check() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timeout waiting for %s\n%s", s, view())
+			}
+			select {
+			case err := <-ended:
+				t.Fatalf("early exit waiting for %s: %v\n%s", s, err, view())
+			case <-time.After(60 * time.Millisecond):
+			}
+		}
+	}
+	has := func(s string) { t.Helper(); wait(s, func() bool { return strings.Contains(view(), s) }) }
+	header := func() string { return strings.Split(view(), "\n")[0] }
+	click := func(x int) { send(fmt.Sprintf("\x1b[<0;%d;1M\x1b[<0;%d;1m", x, x)) }
+	has("Local Probe")
+	time.Sleep(300 * time.Millisecond)
+	t.Log("initial", header())
+	if !strings.Contains(header(), "×") {
+		t.Fatal("missing close button")
+	}
+	for y, line := range strings.Split(view(), "\n") {
+		if strings.Contains(line, "Local Probe") {
+			t.Log("prompt row", y+1, "of", h)
+			if y >= h-4 {
+				t.Fatal("composer still pinned to bottom")
+			}
+		}
+	}
+	has("项目 with space")
+	if folds {
+		for _, file := range []string{"apple.txt", "berry.txt"} {
+			if err := os.WriteFile(filepath.Join(cwd, file), []byte("sample "+file), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		send("fold-call-demo\r")
+		has("Group test finished.")
+		time.Sleep(500 * time.Millisecond)
+		t.Log("folded\n" + view())
+		toggle := func(match string) {
+			for i, line := range strings.Split(view(), "\n") {
+				if strings.Contains(line, match) {
+					send(fmt.Sprintf("\x1b[<0;8;%dM\x1b[<0;8;%dm", i+1, i+1))
+					return
+				}
+			}
+			t.Fatal("No group in transcript", view())
+		}
+		if strings.Contains(view(), "apple.txt") || strings.Contains(view(), "SOUND-PROBE") {
+			t.Fatal("exposed details")
+		}
+		toggle("3 条命令")
+		has("apple.txt")
+		has("berry.txt")
+		has("SOUND-PROBE")
+		if trace {
+			for i, line := range strings.Split(view(), "\n") {
+				start, _, found := strings.Cut(line, "echo SOUND-PROBE")
+				if !found {
+					continue
+				}
+				left := ansi.StringWidth(start) + 1
+				right := left + len("echo SOUND-PROBE") - 1
+				y := i + 1
+				send(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<32;%d;%dM\x1b[<0;%d;%dm", left, y, right, y, right, y))
+				time.Sleep(160 * time.Millisecond)
+				send(fmt.Sprintf("\x1b[<2;%d;%dM\x1b[<2;%d;%dm", left, y, left, y))
+				break
+			}
+			wait("right click copy", func() bool {
+				data, _ := os.ReadFile(filepath.Join(base, "selection.txt"))
+				return string(data) == "echo SOUND-PROBE"
+			})
+			t.Log("verified left drag -> right click on expanded command")
+		}
+		t.Log("open\n" + view())
+		toggle("3 条命令")
+		wait("closed again", func() bool { return !strings.Contains(view(), "apple.txt") && strings.Contains(view(), "3 条命令") })
+		has("1 条失败")
+		toggle("2 条命令")
+		has("SECOND-PROBE")
+		has("exit 1")
+		if strings.Contains(view(), "apple.txt") {
+			t.Fatal("unrelated group toggled")
+		}
+		toggle("2 条命令")
+		wait("close second", func() bool { return !strings.Contains(view(), "SECOND-PROBE") })
+		send("\x0f")
+		wait("native cards", func() bool { return !strings.Contains(view(), "条命令") && strings.Contains(view(), "SOUND-PROBE") })
+		send("\x0f")
+		has("3 条命令")
+		has("2 条命令")
+		send("/chats\r")
+		has("＋ 新对话")
+		send("n")
+		wait("new chat", func() bool {
+			return !strings.Contains(view(), "条命令") && !strings.Contains(view(), "条对话") && strings.Contains(view(), "Local Probe")
+		})
+		send("/chats\r")
+		has("＋ 新对话")
+		send("\x1b[B\r")
+		has("3 条命令")
+		has("2 条命令")
+		toggle("2 条命令")
+		has("SECOND-PROBE")
+		t.Log("resumed\n" + view())
+		click(31)
+		select {
+		case err := <-ended:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatal("exit", view())
+		}
+		return
+	}
+	startFirst := time.Now()
+	send("tab-one-123\r")
+	wait("first active", func() bool { return requests.Load() > 0 })
+	t.Log("running", header())
+	click(34)
+	wait("second session", func() bool {
+		return strings.Count(header(), "×") == 2 && strings.Contains(header(), "+ New session") && strings.Contains(view(), "Local Probe") && !strings.Contains(view(), "tab-one-123")
+	})
+	t.Log("new", header())
+	click(31)
+	has("任务中")
+	wait("still on second tab", func() bool {
+		return strings.Contains(view(), "Local Probe") && !strings.Contains(view(), "tab-one-123") && strings.Count(header(), "×") == 2
+	})
+	time.Sleep(230 * time.Millisecond)
+	send("tab-two-456\r")
+	has("Tab two received.")
+	if strings.Contains(view(), "HIDDEN-MARKER-142") {
+		t.Fatal("thinking block exposed")
+	}
+	cues := func() string {
+		b, _ := os.ReadFile(filepath.Join(base, "cues.txt"))
+		return strings.Join(strings.Fields(string(b)), " ")
+	}
+	if trace {
+		time.Sleep(5500*time.Millisecond - time.Since(startFirst))
+		if cues() != "" {
+			t.Fatal("short completion rang", cues())
+		}
+	}
+	unlock()
+	time.Sleep(4900 * time.Millisecond)
+	if trace && cues() != "complete.wav" {
+		t.Fatal("background completion", cues(), view())
+	}
+	t.Log("reply", header())
+	if strings.Contains(view(), "Background job finished.") {
+		t.Fatal("leaked output")
+	}
+	click(5)
+	has("Background job finished.")
+	t.Log("switched", header())
+	send("\x1b2")
+	has("Tab two received.")
+	send("中文草稿")
+	has("中文草稿")
+	send("\x1b1")
+	has("Background job finished.")
+	send("\x1b2")
+	has("中文草稿")
+	send("\x15")
+	time.Sleep(180 * time.Millisecond)
+	send("/chats\r")
+	has("条对话")
+	t.Log("picker", strings.Join(strings.Fields(view()), " "))
+	rows := strings.Split(view(), "\n")
+	row := 0
+	for n, s := range rows {
+		if n > 0 && strings.Contains(s, "＋ 新对话") {
+			row = n + 1
+			break
+		}
+	}
+	if row == 0 {
+		t.Fatal("New chat row missing")
+	}
+	send(fmt.Sprintf("\x1b[<0;7;%dM\x1b[<0;7;%dm", row, row))
+	wait("click in child /chats", func() bool {
+		return !strings.Contains(view(), "条对话") && !strings.Contains(view(), "tab-two-456") && strings.Contains(view(), "Local Probe")
+	})
+	send("/chats\r")
+	has("条对话")
+	row = 0
+	for n, s := range strings.Split(view(), "\n") {
+		if n > 0 && strings.Contains(s, "tab-two-456") {
+			row = n + 1
+			break
+		}
+	}
+	if row == 0 {
+		t.Fatal("previous session not found", view())
+	}
+	send(fmt.Sprintf("\x1b[<0;7;%dM\x1b[<0;7;%dm", row, row))
+	has("Tab two received.")
+	time.Sleep(200 * time.Millisecond)
+	if e := pt.Resize(62, 21); e != nil {
+		t.Fatal(e)
+	}
+	screen.Resize(62, 21)
+	time.Sleep(700 * time.Millisecond)
+	t.Log("resized", header())
+	click(5)
+	has("Background job finished.")
+	if e := pt.Resize(w, h); e != nil {
+		t.Fatal(e)
+	}
+	screen.Resize(w, h)
+	time.Sleep(700 * time.Millisecond)
+	click(38)
+	has("Tab two received.")
+	// Display of the underlying OMP controls remains usable through the overlay.
+	send("\x1bp")
+	has("Switch Model")
+	send("Other Choice")
+	time.Sleep(400 * time.Millisecond)
+	send("\r")
+	wait("second model", func() bool {
+		return !strings.Contains(view(), "Switch Model") && strings.Contains(view(), "Other Choice")
+	})
+
+	send("\x1bt")
+	wait("third tab hotkey", func() bool {
+		return strings.Count(header(), "×") == 3 && strings.Contains(header(), "+ New session") && (strings.Contains(view(), "Local Probe") || strings.Contains(view(), "Other Choice")) && !strings.Contains(view(), "Simulated answer") && !strings.Contains(view(), "tab-two-456")
+	})
+	time.Sleep(300 * time.Millisecond)
+	send("keep-this-draft")
+	has("keep-this-draft")
+	click(95)
+	has("有草稿")
+	has("keep-this-draft")
+	click(95)
+	has("Tab two received.")
+	click(63)
+	has("Background job finished.")
+
+	wait("one tab left", func() bool { return !strings.Contains(header(), "Tab two received") })
+	if trace {
+		send("failure-test-103\r")
+		wait("error sound", func() bool { return cues() == "complete.wav error.wav" })
+		send("question-test-120\r")
+		wait("waiting sound", func() bool { return cues() == "complete.wav error.wav ask.wav" })
+		t.Log("observed real OMP events", cues())
+		has("Choose the label")
+		click(31)
+		has("任务中")
+		if cues() != "complete.wav error.wav ask.wav" {
+			t.Fatal("extra cue on close", cues())
+		}
+	}
+	click(31)
+	select {
+	case e := <-ended:
+		if e != nil {
+			t.Fatal(e)
+		}
+		if trace && cues() != "complete.wav error.wav ask.wav" {
+			t.Fatal("extra chime during cancellation", cues())
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("last exit", view())
+	}
+}

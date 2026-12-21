@@ -1,0 +1,86 @@
+# OMP Tabs
+
+[简体中文](README.zh-CN.md) · [Download for Windows x64](https://github.com/DingTom23/omp-tabs/releases/latest) · [MIT](LICENSE)
+
+Keep several [Oh My Pi](https://github.com/can1357/oh-my-pi) conversations in one Windows terminal. Each tab has its own `omp.exe` process and draft. Start a long task, switch tabs, and come back when the dot or chime tells you it finished.
+
+```text
+  ● Check the build     ×    2 New session      ×    + New session
+
+  ▸ 3 commands  #1   Read 2 · Shell 1
+
+  ▾ 2 commands  #2   1 failed  Shell
+    ✓ bash  go version
+      └ go version go1.26.2 windows/amd64
+    × bash  go test ./...
+      └ FAIL  example.test/parser
+```
+
+Click a command group to inspect the commands and short output previews. Click again to fold it. Editing, writing and questions stay separate. **Ctrl+O** toggles OMP's full tool cards. The transcript presenter changes only the display. It preserves execution order, saved messages and model context.
+
+## Quick start
+
+Tested on Windows x64 with Windows Terminal, PowerShell 7 and standalone **Oh My Pi 19.8.6**. OMP's extension API may change between releases. This is an independent launcher.
+
+1. Install and configure the standalone `omp.exe` from [Oh My Pi releases](https://github.com/can1357/oh-my-pi/releases). Verify that it works by itself.
+2. Download the [OMP Tabs release zip](https://github.com/DingTom23/omp-tabs/releases/latest) and extract the **entire folder**. Keep the two TypeScript files, YAML and sounds together with the launcher. OMP loads the extensions directly.
+3. In a project directory, launch the extracted executable. For example, with the files in `$HOME\Tools\omp-tabs`, use the following command.
+
+```powershell
+& "$HOME\Tools\omp-tabs\omp-tabs.exe"
+```
+
+The launcher looks for an absolute `OMP_TABS_OMP` override, then a sibling `omp.exe`, then `omp.exe` on PATH. For a portable installation, set the override in the current PowerShell session.
+
+```powershell
+$env:OMP_TABS_OMP = 'C:\Tools\omp\omp.exe'
+```
+
+No admin access, extra runtime or profile change is required. To uninstall, finish your sessions and remove the extracted launcher folder. Keep your original OMP installation and settings.
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| **+** or **Alt+T** | Open a session in the directory where the launcher started |
+| Click a tab or **Alt+1…9** | Switch without pausing other sessions |
+| **Alt+← / →** or wheel over the bar | Previous or next tab |
+| Drag a tab | Reorder visible tabs |
+| **×** or **Alt+W** | Close the chosen tab or the current one. Click again within 4.5 s to discard a draft or interrupt work |
+| Left-drag, then right-click or **Ctrl+C** | Copy the selected text. With no selection, Ctrl+C reaches OMP |
+| **Esc** with a selection | Clear the selection and resume the live display |
+| Wheel over text or **PgUp / PgDn** | Scroll the current tab's history |
+| **/exit** | Exit the active OMP. Closing the last tab returns to the shell |
+
+**◉** working · **!** waiting · **●** unread activity. While selecting, the visible text stays still as output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection.
+
+## Preferences
+
+- Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
+- Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the Windows UI language. This does not set the model's language.
+- [omp-tabs.yml](omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.
+
+## Boundaries
+
+Tabs share project files, provider accounts and OMP's normal user configuration. Avoid overlapping edits. A tab is a live ConPTY process with a 4,096-line display buffer. Closing the entire terminal ends the group and bypasses individual close confirmations. Resume saved conversations through OMP. Unsaved drafts and running processes do not survive exit.
+
+Command folding targets consecutive shell, read, search and evaluation tools in the main view. A group counts tool calls, not shell statements inside a script. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
+
+## Build and test
+
+Use Go 1.26.2 or newer on Windows x64. Bun is only needed for the extension tests. PowerShell 7 runs the release and optional integration scripts.
+
+```powershell
+go mod verify
+go vet ./...
+go test ./...
+bun test
+./scripts/package.ps1
+./scripts/integration.ps1 -Omp (Get-Command omp.exe).Source
+```
+
+The integration suite drives nested ConPTYs with a temporary home, a loopback model fixture and disposable project files. It records copy and sound requests in the fixture instead of touching your clipboard or playing audio. Pass `-Race` with a compatible C compiler to instrument the test launcher and harness. Regenerate the original audio with `python compose.py` (NumPy and SciPy).
+
+## Credits
+
+[OpenCode's adaptive tab layout](https://github.com/anomalyco/opencode/blob/v2.6.6/packages/tui/src/context/session-tabs-model.ts) was ported to Go in [layout.go](layout.go). See [its MIT license](LICENSE-OpenCode.txt) and [third-party notices](THIRD_PARTY_NOTICES.txt). Oh My Pi is installed separately.
