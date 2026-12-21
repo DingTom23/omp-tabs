@@ -10,13 +10,18 @@ Keep several [Oh My Pi](https://github.com/can1357/oh-my-pi) conversations in on
   ▸ 3 commands  #1   Read 2 · Shell 1
 
   ▾ 2 commands  #2   1 failed  Shell
-    ✓ bash  go version
-      └ go version go1.26.2 windows/amd64
-    × bash  go test ./...
-      └ FAIL  example.test/parser
+    ▸ #2.1  ✓ bash  go version
+    ▾ #2.2  × bash  go test ./...
+      ╭─ Shell  ·  1.3 s
+      │ $ go test ./...
+      │ ── Output
+      │ FAIL  example.test/parser
+      ╰─ #2.2  ✗ Failed
 ```
 
-Click a command group to inspect the commands and short output previews. Click again to fold it. Editing, writing and questions stay separate. **Ctrl+O** toggles OMP's full tool cards. The transcript presenter changes only the display. It preserves execution order, saved messages and model context.
+Click a group to list its commands, then click an individual row to show its input, output, duration when available and final status. Each row toggles independently. A single command opens directly. Scroll over a detail to browse long output, or click **Prev / Next** in its footer. **Ctrl+O** toggles OMP's native tool cards.
+
+Edits and file writes can share a group with commands. Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Detail rendering stops at about one million characters or 30,000 lines per item.
 
 ## Quick start
 
@@ -76,7 +81,7 @@ Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format ve
 
 Tabs share project files, provider accounts and OMP's normal user configuration. Avoid overlapping edits. A tab is a live ConPTY process with a 4,096-line display buffer. Closing the entire terminal ends the group and bypasses individual close confirmations. Unsaved drafts and running processes do not survive exit.
 
-Command folding targets consecutive shell, read, search and evaluation tools in the main view. A group counts tool calls, not shell statements inside a script. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
+Command folding targets consecutive shell, read, search, edit, write and evaluation tools in the main view. A group counts tool calls, not shell statements inside a script. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
 
 ## Build and test
 

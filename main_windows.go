@@ -628,7 +628,7 @@ func readConsole(in chan<- event) {
 	}
 }
 
-const version = "1.5.1"
+const version = "1.6.0"
 
 // Prefer a pinned OMP installation. Never pick up omp.exe from the project
 // being worked on through a relative PATH component.

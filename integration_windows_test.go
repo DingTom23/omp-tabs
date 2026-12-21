@@ -82,7 +82,8 @@ func TestProjectTabs(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			if bytes.Contains(body, []byte("call_fe")) {
+			more := bytes.Contains(body, []byte("mixed-detail-request"))
+			if (!more && bytes.Contains(body, []byte("call_fe"))) || (more && bytes.Contains(body, []byte("call_solo"))) {
 				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-test\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Group test finished.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 				return
 			}
@@ -90,7 +91,13 @@ func TestProjectTabs(t *testing.T) {
 				arg, _ := json.Marshal(args)
 				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", index, id, name, string(arg))
 			}
-			if !bytes.Contains(body, []byte("call_fa")) {
+			if more && !bytes.Contains(body, []byte("call_file")) {
+				call(0, "write", "call_file", map[string]string{"path": "notes.txt", "content": "first-line-from-file\nsecond-line-from-file\n"})
+				call(1, "bash", "call_next", map[string]string{"command": "echo MIXED"})
+			} else if more {
+				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"One last command.\"},\"finish_reason\":null}]}\n\n")
+				call(0, "bash", "call_solo", map[string]string{"command": "echo SOLO"})
+			} else if !bytes.Contains(body, []byte("call_fa")) {
 				call(0, "read", "call_fa", map[string]string{"path": "apple.txt"})
 				call(1, "read", "call_fb", map[string]string{"path": "berry.txt"})
 			} else if !bytes.Contains(body, []byte("call_fc")) {
@@ -254,7 +261,13 @@ func TestProjectTabs(t *testing.T) {
 	has("项目 with space")
 	if folds {
 		for _, file := range []string{"apple.txt", "berry.txt"} {
-			if err := os.WriteFile(filepath.Join(cwd, file), []byte("sample "+file), 0600); err != nil {
+			body := "sample " + file
+			if file == "apple.txt" {
+				for i := 1; i <= 30; i++ {
+					body += fmt.Sprintf("\nfruit line %02d", i)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(cwd, file), []byte(body), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -298,13 +311,46 @@ func TestProjectTabs(t *testing.T) {
 			})
 			t.Log("verified left drag -> right click on expanded command")
 		}
+		toggle("echo SOUND-PROBE")
+		has("╭─ Shell")
+		has("╰─ #1.3")
+		has("✓ 成功")
+		if strings.Contains(view(), "fruit line 01") {
+			t.Fatal("other command also opened")
+		}
 		t.Log("open\n" + view())
+		toggle("echo SOUND-PROBE")
+		wait("close shell detail", func() bool { return !strings.Contains(view(), "╭─ Shell") })
+		toggle("apple.txt")
+		has("fruit line 01")
+		has("下页")
+		for i, line := range strings.Split(view(), "\n") {
+			if strings.Contains(line, "fruit line 01") {
+				send(fmt.Sprintf("\x1b[<65;14;%dM", i+1))
+				break
+			}
+		}
+		wait("detail scroll", func() bool { return strings.Contains(view(), "4–") && strings.Contains(view(), "下页") })
+		for i, line := range strings.Split(view(), "\n") {
+			if before, _, ok := strings.Cut(line, "下页"); ok {
+				col := ansi.StringWidth(before) + 2
+				send(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", col, i+1, col, i+1))
+				break
+			}
+		}
+		has("fruit line 16")
+		toggle("apple.txt")
+		wait("close read detail", func() bool { return !strings.Contains(view(), "fruit line 16") })
 		toggle("3 条命令")
 		wait("closed again", func() bool { return !strings.Contains(view(), "apple.txt") && strings.Contains(view(), "3 条命令") })
 		has("1 条失败")
 		toggle("2 条命令")
 		has("SECOND-PROBE")
 		has("exit 1")
+		toggle("exit 1")
+		has("exit code 1")
+		has("✗ 失败")
+		toggle("exit 1")
 		if strings.Contains(view(), "apple.txt") {
 			t.Fatal("unrelated group toggled")
 		}
@@ -328,7 +374,26 @@ func TestProjectTabs(t *testing.T) {
 		has("2 条命令")
 		toggle("2 条命令")
 		has("SECOND-PROBE")
+		toggle("exit 1")
+		has("exit code 1")
 		t.Log("resumed\n" + view())
+		toggle("2 条命令")
+		send("mixed-detail-request\r")
+		has("2 项操作")
+		has("echo SOLO")
+		time.Sleep(400 * time.Millisecond)
+		toggle("echo SOLO")
+		has("$ echo SOLO")
+		toggle("echo SOLO")
+		wait("close single", func() bool { return !strings.Contains(view(), "$ echo SOLO") })
+		toggle("2 项操作")
+		has("echo MIXED")
+		toggle("write  notes.txt")
+		has("second-line-from-file")
+		if strings.Contains(view(), "$ echo MIXED") {
+			t.Fatal("opening a write expanded the shell")
+		}
+		t.Log("mixed details", strings.Join(strings.Fields(view()), " "))
 		click(31)
 		select {
 		case err := <-ended:

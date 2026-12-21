@@ -126,7 +126,9 @@ function attachWorkspace(pi, channel) {
           id: s.id,
           // Match OMP's picker for untitled conversations. Do not put
           // these temporary display labels in the layout checkpoint.
-          title: String(s.title?.trim() || s.firstMessage || "").split(/\r?\n/, 1)[0].slice(0, 80),
+          title: String(s.title?.trim() || s.firstMessage || "")
+            .split(/\r?\n/, 1)[0]
+            .slice(0, 80),
           modified: Number(s.modified) || 0,
         }));
       publish(".history", JSON.stringify(rows));
@@ -175,13 +177,14 @@ export default function tabHost(pi) {
     if (timer) return;
     timer = setInterval(() => {
       workspace?.();
+      toggle?.resize();
       if (toggle && existsSync(foldPath)) {
         try {
-          const requested = readFileSync(foldPath, "utf8");
-          if (/^[1-9]\d{0,8}$/.test(requested)) {
-            unlinkSync(foldPath);
-            toggle(Number(requested));
-          }
+          const packet = foldPath + ".read";
+          renameSync(foldPath, packet);
+          const requested = readFileSync(packet, "utf8");
+          unlinkSync(packet);
+          for (const op of requested.split("\n")) if (op.length <= 28) toggle(op);
         } catch {
           /* The tab may have closed. */
         }
