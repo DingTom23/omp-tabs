@@ -78,6 +78,7 @@ $env:OMP_TABS_OMP = 'C:\Tools\omp\omp.exe'
 
 ## 设置
 
+- OMP 隐藏详细思考时，实时的 `Thinking` 和紧跟其后的工作说明会合成一行。进度文字保留高亮，空间不足时自动缩短。纯 `Working…` 会省略。此项仅作用于多标签终端的显示。
 - 运行前设置 `$env:OMP_TABS_SOUND = 'off'` 可静音。也支持 `PI_NOTIFICATIONS=off`。完成、等待输入和失败各有一段 [WAV 音效](sounds)。短于五秒的任务保持安静，手动中断不响完成音。
 - `$env:OMP_TABS_LANG = 'zh'` 或 `'en'` 控制命令组和启动器提示的语言，默认跟随 Windows 界面语言。模型语言不受影响。
 - [omp-tabs.yml](omp-tabs.yml) 只在多标签会话内生效。默认使用行内布局，开启 OMP 的对话显示扩展。启动器不写入人格、模型或 PowerShell 配置。

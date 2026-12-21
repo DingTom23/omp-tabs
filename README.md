@@ -78,6 +78,7 @@ Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format ve
 
 ## Preferences
 
+- When OMP hides detailed thinking, the live `Thinking` pulse and the following working label share one row. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted. This only changes the launcher display.
 - Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the Windows UI language. This does not set the model's language.
 - [omp-tabs.yml](omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.

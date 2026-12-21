@@ -32,6 +32,8 @@ type tab struct {
 	visited            uint64
 	channel            string
 	detailFocus        string
+	status             statusLayout
+	statusHistory      int
 	scroll             int
 	closeSent, confirm time.Time
 	label
@@ -417,6 +419,13 @@ func (a *app) pointer(p pointer) {
 	}
 	t := a.active
 	if t.modes[1000] || t.modes[1002] || t.modes[1003] {
+		if t.status.removed > 0 {
+			row := p.y - 2 - t.statusHistory
+			if row < 0 {
+				return
+			}
+			p.y = t.status.sourceY(row) + 2
+		}
 		t.send(p.sequence())
 	} else if !t.vt.IsAltScreen() && !p.release {
 		if p.code == 64 {
@@ -569,6 +578,14 @@ func (a *app) paint() {
 	}
 	if a.dirty {
 		lines := strings.Split(t.vt.Render(), "\n")
+		t.status = statusLayout{}
+		t.statusHistory = 0
+		if t.busy && !t.waiting && t.scroll == 0 && !t.vt.IsAltScreen() {
+			t.status = packStatus(lines, a.w)
+			// In a filled terminal, use the reclaimed rows for older output.
+			t.statusHistory = min(t.status.removed, t.vt.ScrollbackLen())
+		}
+		visibleHistory := t.scroll + t.statusHistory
 		if a.frames == nil {
 			a.frames = make([]string, a.h)
 			for i := range a.frames {
@@ -577,11 +594,11 @@ func (a *app) paint() {
 		}
 		for y := 0; y < a.h; y++ {
 			line := ""
-			if y < t.scroll {
-				row := t.vt.Scrollback().Line(t.vt.ScrollbackLen() - t.scroll + y)
+			if y < visibleHistory {
+				row := t.vt.Scrollback().Line(t.vt.ScrollbackLen() - visibleHistory + y)
 				line = cut(row.Render(), a.w)
-			} else if y-t.scroll < len(lines) {
-				line = strings.TrimSuffix(lines[y-t.scroll], "\r")
+			} else if y-visibleHistory < len(lines) {
+				line = strings.TrimSuffix(lines[y-visibleHistory], "\r")
 			}
 			if !t.painted && time.Since(t.started) < 2*time.Second && y == 1 {
 				line = muted + "  Starting omp…" + reset
@@ -601,6 +618,7 @@ func (a *app) paint() {
 		a.dirty = false
 	}
 	pos := t.vt.CursorPosition()
+	pos.Y = t.status.visibleY(pos.Y) + t.statusHistory
 	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
 	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.showing() && !a.side.focus {
 		out.WriteString("\x1b[?25h")
@@ -636,7 +654,7 @@ func readConsole(in chan<- event) {
 	}
 }
 
-const version = "1.6.1"
+const version = "1.6.2"
 
 // Prefer a pinned OMP installation. Never pick up omp.exe from the project
 // being worked on through a relative PATH component.

@@ -133,6 +133,9 @@ func TestProjectTabs(t *testing.T) {
 			http.Error(w, "not a test question", 400)
 			return
 		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"HIDDEN-SYNTHETIC-TEST\"},\"finish_reason\":null}]}\n\n")
+		w.(http.Flusher).Flush()
 		reply := "Tab two received."
 		if bytes.Contains(body, []byte("tab-one-123")) {
 			requests.Add(1)
@@ -447,6 +450,18 @@ func TestProjectTabs(t *testing.T) {
 	startFirst := time.Now()
 	send("tab-one-123\r")
 	wait("first active", func() bool { return requests.Load() > 0 })
+	wait("one live status row", func() bool {
+		for _, line := range strings.Split(view(), "\n") {
+			if strings.Contains(line, "Thinking") && strings.Contains(line, "Reviewing fixture files") {
+				return true
+			}
+		}
+		return false
+	})
+	if strings.Contains(view(), "HIDDEN-SYNTHETIC-TEST") {
+		t.Fatal("exposed hidden block")
+	}
+	t.Log("stream", strings.Join(strings.Fields(view()), " "))
 	t.Log("running", header())
 	click(34)
 	wait("second session", func() bool {

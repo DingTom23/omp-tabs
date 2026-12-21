@@ -1,6 +1,9 @@
 // A two-row picker for the ConPTY fixture. Only loaded by the test instance.
 import { jsx, signal } from "@oh-my-pi/pi-tui";
 export default function historyFixture(pi) {
+  pi.on("agent_start", (_, ctx) => {
+    ctx.ui.setWorkingMessage("Reviewing fixture files");
+  });
   pi.registerCommand("chats", {
     description: "Test history switching and overlay mouse routing",
     async handler(_, ctx) {
