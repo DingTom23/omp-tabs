@@ -133,8 +133,8 @@ func TestCycleAndSidebarHitTargets(t *testing.T) {
 			t.Fatalf("sidebar width %d (%q)", ansi.StringWidth(line), ansi.Strip(line))
 		}
 	}
-	a.pointer(pointer{0, 5, 3, false})
-	a.pointer(pointer{0, 5, 3, true})
+	a.pointer(pointer{0, 5, 4, false})
+	a.pointer(pointer{0, 5, 4, true})
 	if a.current != 0 {
 		t.Fatal("wrong tab", a.current)
 	}

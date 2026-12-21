@@ -242,8 +242,8 @@ func (a *app) selectTab(i int) {
 	a.cycleUntil = time.Time{}
 	a.side.focus = false
 	a.side.cursor = i
-	if a.side.open && (i < a.side.top || i >= a.side.top+a.h-2) {
-		a.side.top = max(0, i-a.h+3)
+	if a.side.open && (i < a.side.top || i >= a.side.top+a.panelHeight()) {
+		a.side.top = max(0, i-a.panelHeight()+1)
 	}
 	a.frames = nil
 	a.dirty = true
@@ -628,7 +628,7 @@ func readConsole(in chan<- event) {
 	}
 }
 
-const version = "1.5.0"
+const version = "1.5.1"
 
 // Prefer a pinned OMP installation. Never pick up omp.exe from the project
 // being worked on through a relative PATH component.

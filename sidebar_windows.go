@@ -28,6 +28,8 @@ type historyEntry struct {
 }
 type sidebar struct {
 	open, focus, alpha, loading, failed bool
+	onlyOpen                            bool
+	totalSessions                       int
 	width, top, cursor                  int
 	history                             []historyEntry
 	frames                              []string
@@ -200,11 +202,18 @@ func (a *app) panelRows() []panelItem {
 		rows = append(rows, panelItem{name, icon, color, t.id, t, false})
 	}
 	history := len(rows)
+	// The picker also lists most of the open tabs. Count each session once,
+	// including new tabs that have not yet been written to OMP's journal.
+	a.side.totalSessions = len(seen)
 	for _, e := range a.side.history {
 		if seen[e.ID] {
 			continue
 		}
 		seen[e.ID] = true
+		a.side.totalSessions++
+		if a.side.onlyOpen {
+			continue
+		}
 		if len(rows) == history {
 			rows = append(rows, panelItem{name: local("历史会话", "History"), section: true})
 		}
@@ -215,6 +224,44 @@ func (a *app) panelRows() []panelItem {
 		rows = append(rows, panelItem{name, " ", muted, e.ID, nil, false})
 	}
 	return rows
+}
+
+func (a *app) panelHeight() int { return max(1, a.h-3) }
+
+func (a *app) filterPanel(onlyOpen bool) {
+	s := &a.side
+	s.onlyOpen = onlyOpen
+	s.focus = true
+	s.cursor = a.current
+	s.top = max(0, s.cursor-a.panelHeight()+1)
+	a.barDirty = true
+	if !onlyOpen && !s.loading && a.controlDir != "" {
+		a.requestHistory()
+	}
+}
+
+func (a *app) panelCounts() string {
+	s := &a.side
+	all := fmt.Sprint(s.totalSessions)
+	if s.failed {
+		all = "?"
+	} else if s.loading && s.history == nil {
+		all = "…"
+	}
+	n := s.width / 2
+	chip := func(label, value string, width int, on bool) string {
+		txt := label + " " + value
+		if ansi.StringWidth(txt) > width {
+			txt = value
+		}
+		indent := max(0, (width-ansi.StringWidth(txt))/2)
+		style := panelBG + muted
+		if on {
+			style = selectedBG + accent + "\x1b[1m"
+		}
+		return reset + style + fillLine(strings.Repeat(" ", indent)+txt, width)
+	}
+	return chip(local("全部", "All"), all, n, !s.onlyOpen) + chip(local("已打开", "Open"), fmt.Sprint(len(a.tabs)), s.width-n, s.onlyOpen)
 }
 func fillLine(text string, w int) string {
 	text = cut(text, max(0, w))
@@ -227,7 +274,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 		return
 	}
 	s.rows = a.panelRows()
-	height := a.h - 2
+	height := a.panelHeight()
 	s.top = min(s.top, max(0, len(s.rows)-height))
 	s.cursor = max(0, min(s.cursor, len(s.rows)-1))
 	if s.focus {
@@ -245,14 +292,16 @@ func (a *app) paintPanel(out *strings.Builder) {
 	for y := range a.h {
 		s.hits[y] = ignore
 		var line string
-		switch y {
-		case 0:
+		switch {
+		case y == 0:
 			order := "↕"
 			if s.alpha {
 				order = "A"
 			}
 			line = highlight + pale + "\x1b[1m " + fillLine(cut(clean(a.folder), w-11)+" ▾", w-9) + reset + highlight + muted + " " + order + "  " + pale + " +  "
-		case a.h - 1:
+		case y == 1:
+			line = a.panelCounts()
+		case y == a.h-1 && a.h >= 4:
 			hint := local("Ctrl+Q 切换  ·  Alt+B", "Ctrl+Q swap  ·  Alt+B")
 			if s.loading {
 				hint = local("读取历史中…", "Reading history…")
@@ -266,7 +315,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 			line = panelBG + muted + fillLine(" "+hint, w)
 			s.hits[y] = panelRefresh
 		default:
-			i := s.top + y - 1
+			i := s.top + y - 2
 			line = panelBG + strings.Repeat(" ", w)
 			if i >= len(s.rows) {
 				break
@@ -286,7 +335,11 @@ func (a *app) paintPanel(out *strings.Builder) {
 				style = "\x1b[48;2;45;65;85m"
 				fg = pale
 			}
-			line = style + row.color + " " + row.icon + " " + fg + fillLine(row.name, w-4) + " "
+			badge := ""
+			if row.tab != nil && w >= 20 {
+				badge = fmt.Sprintf("  #%d", i+1)
+			}
+			line = style + row.color + " " + row.icon + " " + fg + fillLine(row.name, w-4-len(badge)) + reset + style + muted + badge + " "
 		}
 		if line != s.frames[y] {
 			fmt.Fprintf(out, "\x1b[%d;1H%s%s%s", y+2, reset, line, reset)
@@ -326,8 +379,8 @@ func (a *app) pickPanel(i int) {
 	}
 	s.focus = false
 	s.top = min(s.top, a.current)
-	if a.current >= s.top+a.h-2 {
-		s.top = max(0, a.current-a.h+3)
+	if a.current >= s.top+a.panelHeight() {
+		s.top = max(0, a.current-a.panelHeight()+1)
 	}
 	if s.width == a.total {
 		a.togglePanel()
@@ -341,6 +394,8 @@ func (a *app) panelKey(key string) bool {
 	switch key {
 	case "\x1b":
 		a.togglePanel()
+	case "\x1b[D", "\x1b[C":
+		a.filterPanel(key == "\x1b[C")
 	case "\x1b[A", "\x1b[B":
 		step := 1
 		if key == "\x1b[A" {
@@ -397,7 +452,7 @@ func (a *app) panelMouse(p *pointer) bool {
 			if p.code == 64 {
 				s.top = max(0, s.top-3)
 			} else {
-				s.top = min(s.top+3, max(0, len(s.rows)-(a.h-2)))
+				s.top = min(s.top+3, max(0, len(s.rows)-a.panelHeight()))
 			}
 			a.barDirty = true
 		case 0:
@@ -412,6 +467,8 @@ func (a *app) panelMouse(p *pointer) bool {
 				default:
 					a.pickPanel(toggleSidebar)
 				}
+			} else if p.y == 3 {
+				a.filterPanel(p.x > s.width/2)
 			} else if p.y-2 < len(s.hits) {
 				a.pickPanel(s.hits[p.y-2])
 			}

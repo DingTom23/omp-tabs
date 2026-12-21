@@ -219,7 +219,9 @@ func TestReopenProject(t *testing.T) {
 	if !strings.Contains(strings.Split(w.view(), "\n")[0], "×") {
 		t.Fatal(w.compact())
 	}
-	w.click(5, 4)
+	w.has("全部 2")
+	w.has("已打开 2")
+	w.click(5, 5)
 	w.has("beta-completed")
 	time.Sleep(400 * time.Millisecond)
 	if requests.Load() != initialRequests {
@@ -229,8 +231,18 @@ func TestReopenProject(t *testing.T) {
 	w.send("\x1bw")
 	w.has("alpha-completed")
 	w.has("历史会话")
-	w.click(5, 5)
+	w.has("已打开 1")
+	w.has("全部 2")
+	w.click(22, 3)
+	w.wait("open tabs only", func(v string) bool {
+		return strings.Contains(v, "已打开 1") && !strings.Contains(v, "历史会话") && !strings.Contains(v, "beta-request")
+	})
+	w.click(4, 3)
+	w.has("历史会话")
+	w.click(5, 6)
 	w.has("beta-completed")
+	w.has("已打开 2")
+	w.has("全部 2")
 	w.send("/tabs\r")
 	w.wait("command toggles sidebar", func(v string) bool { return !strings.Contains(v, "Ctrl+Q") && !loadCheckpoint(stateFile).Sidebar })
 	if requests.Load() != initialRequests {

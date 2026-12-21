@@ -60,7 +60,9 @@ No admin access, extra runtime or profile change is required. To uninstall, fini
 
 Open OMP Tabs from the **same directory** again to bring back the tab strip, order, selected tab and sidebar visibility. Only the selected tab launches immediately. Select another restored tab to start its process. Already-running tabs continue to work when you switch away. An explicit ×, Alt+W or /exit removes that tab from the layout, leaving its saved chat in history.
 
-The sidebar lists open tabs first, followed by saved OMP conversations for this directory. Click **+** for a fresh conversation or **↕** to sort history by title. The wheel scrolls the list. Click the footer to refresh. On narrow screens the list takes the whole viewport until you choose a session. OMP's native **/tree** still navigates branches of the current session.
+The sidebar counts each session once. **All** includes this directory’s saved conversations and the tabs in this window. **Open** shows only the tabs on the top bar. Row numbers such as `#2` match the tab positions. Click a filter or press ← / → while the panel has focus. Closing a saved tab leaves its conversation available in All.
+
+Click **+** for a fresh conversation or **↕** to sort history by title. The wheel scrolls the list. Click the footer to refresh. On narrow screens the list takes the whole viewport until you choose a session. OMP's native **/tree** still navigates branches of the current session.
 
 Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format version, ordered session IDs, active ID and panel visibility. Live windows use separate locked slots. Session transcripts stay in OMP. OMP Tabs uses `--session-id` to open a saved conversation, never `--restore` to resume unfinished work. Missing or still-empty sessions may reopen as blank tabs. The first launch cannot infer which tabs were open in an older launcher.
 
