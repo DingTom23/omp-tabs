@@ -7,7 +7,7 @@ try {
     if (-not $IsWindows -or (go env GOARCH) -ne 'amd64') {
         throw 'Build on 64-bit Windows with the amd64 Go toolchain.'
     }
-    $version = [regex]::Match((Get-Content -Raw -LiteralPath 'cmd/omp-tabs/main_windows.go'), 'const version = "(\d+\.\d+\.\d+)"').Groups[1].Value
+    $version = [regex]::Match((Get-Content -Raw -LiteralPath 'cmd/omp-tabs/main.go'), 'const version = "(\d+\.\d+\.\d+)"').Groups[1].Value
     if (-not $version) { throw 'Missing version' }
     $dist = Join-Path $root 'dist'
     $null = New-Item -Path $dist -ItemType Directory -Force

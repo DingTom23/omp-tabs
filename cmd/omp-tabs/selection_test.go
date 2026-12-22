@@ -202,8 +202,8 @@ func TestSelectionPinnedWithMergedStatus(t *testing.T) {
 
 func TestResolveOMP(t *testing.T) {
 	d := t.TempDir()
-	local := filepath.Join(d, "omp.exe")
-	if err := os.WriteFile(local, []byte("test"), 0600); err != nil {
+	local := filepath.Join(d, ompName)
+	if err := os.WriteFile(local, []byte("test"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("OMP_TABS_OMP", "")

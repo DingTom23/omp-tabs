@@ -4,19 +4,17 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf16"
 
 	"charm.land/cvt"
 	"github.com/aymanbagabas/go-pty"
 	"github.com/charmbracelet/x/ansi"
-	"golang.org/x/sys/windows"
 )
 
 type event struct {
@@ -39,6 +37,7 @@ type tab struct {
 	fresh              bool
 	closeSent, confirm time.Time
 	label
+	process *os.Process
 	p       pty.Pty
 	vt      *cvt.Emulator
 	modes   map[int]bool
@@ -79,7 +78,7 @@ type app struct {
 	until                     time.Time
 }
 
-// Keep both sides of each ConPTY serviced even when another tab has focus.
+// Keep both sides of each PTY serviced even when another tab has focus.
 // The single UI goroutine owns all emulators and tab selection.
 func (t *tab) pump(cmd *pty.Cmd, events chan<- event) {
 	go func() {
@@ -184,6 +183,8 @@ func (a *app) startTab(t *tab) error {
 		p.Close()
 		return err
 	}
+	afterStart(p)
+	t.process = cmd.Process
 	t.p = p
 	t.vt = cvt.NewEmulator(a.w, a.h)
 	t.modes = map[int]bool{}
@@ -521,11 +522,6 @@ func (a *app) remove(t *tab, err error) {
 	}
 }
 
-func size() (int, int, error) {
-	var info windows.ConsoleScreenBufferInfo
-	err := windows.GetConsoleScreenBufferInfo(windows.Stdout, &info)
-	return int(info.Window.Right - info.Window.Left + 1), int(info.Window.Bottom - info.Window.Top + 1), err
-}
 func (a *app) resize() {
 	w, h, err := size()
 	if err != nil || w < 10 || h < 4 {
@@ -675,62 +671,37 @@ func (a *app) paint() {
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
 }
 
-func readConsole(in chan<- event) {
-	buf := make([]uint16, 8192)
-	var lead uint16
-	for {
-		var n uint32
-		err := windows.ReadConsole(windows.Stdin, &buf[0], uint32(len(buf)), &n, nil)
-		if err != nil || n == 0 {
-			if err == nil {
-				err = io.EOF
-			}
-			in <- event{err: err, ended: true}
-			return
-		}
-		data := buf[:n]
-		if lead != 0 {
-			data = append([]uint16{lead}, data...)
-			lead = 0
-		}
-		if last := data[len(data)-1]; last >= 0xd800 && last <= 0xdbff {
-			lead = last
-			data = data[:len(data)-1]
-		}
-		if len(data) > 0 {
-			in <- event{data: []byte(string(utf16.Decode(data)))}
-		}
-	}
-}
+const version = "1.7.0"
 
-const version = "1.6.8"
-
-// Prefer a pinned OMP installation. Never pick up omp.exe from the project
+// Prefer a pinned OMP installation. Never pick up omp from the project
 // being worked on through a relative PATH component.
 func resolveOMP(dir string) (string, error) {
 	if env := os.Getenv("OMP_TABS_OMP"); env != "" {
-		if !filepath.IsAbs(env) || !strings.EqualFold(filepath.Ext(env), ".exe") {
+		if !filepath.IsAbs(env) {
 			return "", errors.New("OMP_TABS_OMP must be an absolute path to an executable")
 		}
-		if f, e := os.Stat(env); e != nil || f.IsDir() {
-			return "", errors.New("OMP_TABS_OMP does not point to a file")
+		if !executable(env) {
+			return "", errors.New("OMP_TABS_OMP does not point to an executable file")
 		}
 		return env, nil
 	}
-	sibling := filepath.Join(dir, "omp.exe")
-	if f, e := os.Stat(sibling); e == nil && !f.IsDir() {
+	sibling := filepath.Join(dir, ompName)
+	if executable(sibling) {
 		return sibling, nil
 	}
-	if path, e := exec.LookPath("omp.exe"); e == nil && filepath.IsAbs(path) {
+	if path, e := exec.LookPath(ompName); e == nil && filepath.IsAbs(path) {
 		return path, nil
 	}
-	return "", errors.New("omp.exe not found. Install Oh My Pi, then set OMP_TABS_OMP to its full path or add its directory to PATH")
+	return "", errors.New(ompName + " not found. Install Oh My Pi, then set OMP_TABS_OMP to its full path or add its directory to PATH")
 }
 
 func run() error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
+	}
+	if target, e := filepath.EvalSymlinks(self); e == nil {
+		self = target
 	}
 	dir := filepath.Dir(self)
 	cwd, err := os.Getwd()
@@ -754,21 +725,14 @@ func run() error {
 	if err != nil || w < 10 || h < 4 {
 		return errors.New("start omp-tabs inside a terminal")
 	}
-	var inMode, outMode uint32
-	if err = windows.GetConsoleMode(windows.Stdin, &inMode); err != nil {
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, exitSignals...)
+	defer signal.Stop(quit)
+	restoreTerminal, err := enterTerminal()
+	if err != nil {
 		return err
 	}
-	if err = windows.GetConsoleMode(windows.Stdout, &outMode); err != nil {
-		return err
-	}
-	if err = windows.SetConsoleMode(windows.Stdout, outMode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING|windows.ENABLE_PROCESSED_OUTPUT|windows.DISABLE_NEWLINE_AUTO_RETURN); err != nil {
-		return err
-	}
-	defer windows.SetConsoleMode(windows.Stdout, outMode)
-	if err = windows.SetConsoleMode(windows.Stdin, windows.ENABLE_EXTENDED_FLAGS|windows.ENABLE_VIRTUAL_TERMINAL_INPUT|windows.ENABLE_MOUSE_INPUT|windows.ENABLE_WINDOW_INPUT); err != nil {
-		return err
-	}
-	defer windows.SetConsoleMode(windows.Stdin, inMode)
+	defer restoreTerminal()
 	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h")
 	defer fmt.Print("\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l")
 	a := &app{exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, w: w, h: h - 1, events: make(chan event, 128)}
@@ -777,7 +741,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer a.cleanup()
+	defer func() { a.cleanup(); a.storage.close() }()
 	a.startSound(dir)
 	if a.chimes != nil {
 		defer close(a.chimes)
@@ -787,7 +751,6 @@ func run() error {
 	if err != nil {
 		a.alert(local("无法保存项目布局，本次仅临时使用", "Project storage unavailable. Temporary window."))
 	}
-	defer a.storage.close()
 	a.side.open = saved.Sidebar
 	a.fit(w, h-1)
 	if err = a.restore(saved); err != nil {
@@ -803,6 +766,8 @@ func run() error {
 	last := time.Now()
 	for len(a.tabs) > 0 {
 		select {
+		case <-quit:
+			return nil
 		case e := <-a.events:
 			if e.t == nil {
 				if e.ended {

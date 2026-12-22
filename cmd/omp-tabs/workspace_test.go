@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,8 @@ import (
 func TestWindowSlots(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("HOME", root)
 	cwd := filepath.Join(root, "中文 folder")
 	if err := os.Mkdir(cwd, 0700); err != nil {
 		t.Fatal(err)
@@ -39,7 +42,11 @@ func TestWindowSlots(t *testing.T) {
 	if err := a.save(state); err != nil {
 		t.Fatal(err)
 	}
-	b, blank := open(strings.ToUpper(cwd))
+	same := cwd
+	if runtime.GOOS == "windows" {
+		same = strings.ToUpper(cwd)
+	}
+	b, blank := open(same)
 	if len(blank.Tabs) != 0 || b.file == a.file || !b.ownedElsewhere(first) {
 		t.Fatal("duplicate window", blank)
 	}

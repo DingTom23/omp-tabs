@@ -1,8 +1,8 @@
 # OMP Tabs
 
-[English](README.md) · [Windows x64 下载](https://github.com/DingTom23/omp-tabs/releases/latest) · [MIT 协议](LICENSE)
+[English](README.md) · [下载 Windows · Linux · macOS](https://github.com/DingTom23/omp-tabs/releases/latest) · [MIT 协议](LICENSE)
 
-在同一个 Windows 终端里开多个 [Oh My Pi](https://github.com/can1357/oh-my-pi) 会话。每个标签都有独立的 `omp.exe` 进程和输入草稿。一个标签跑测试，另一个标签可以接着对话。后台有进展时，顶栏会亮起蓝点。
+在同一个终端里开多个 [Oh My Pi](https://github.com/can1357/oh-my-pi) 会话。每个标签都有独立的 OMP 进程和输入草稿。一个标签跑测试，另一个标签可以接着对话。后台有进展时，顶栏会亮起蓝点。
 
 ```text
   ● 构建检查      ×    2 New session       ×    + New session
@@ -34,23 +34,32 @@
 
 ## 安装
 
-在 Windows x64、Windows Terminal、PowerShell 7 和独立版 **Oh My Pi 19.8.6 / 19.8.9** 上测试。其他 OMP 版本的扩展接口可能不同。
+先安装并配置 [Oh My Pi 独立版](https://github.com/can1357/oh-my-pi/releases)，确认 `omp`（Windows 下为 `omp.exe`）可以单独启动。集成测试使用 OMP 19.8.9，其他版本的扩展接口可能不同。到 [Releases](https://github.com/DingTom23/omp-tabs/releases/latest) 选择对应压缩包，**完整解压**，保留启动器旁的 TypeScript、YAML 和音效目录。
 
-1. 安装并配置 [Oh My Pi 独立版](https://github.com/can1357/oh-my-pi/releases)，确认 `omp.exe` 可以运行。
-2. 从 [Releases](https://github.com/DingTom23/omp-tabs/releases/latest) 下载 Windows x64 压缩包，完整解压，保留所有 TypeScript 文件、YAML 和音效文件夹。
-3. 进入项目目录，运行解压后的启动器。如果解压到用户目录下的 Tools，可以这样启动。
+| 系统 | x86-64 | ARM64 |
+| --- | --- | --- |
+| Windows | `windows-amd64.zip` | — |
+| Linux | `linux-amd64.tar.gz` | `linux-arm64.tar.gz` |
+| macOS | `darwin-amd64.tar.gz` | `darwin-arm64.tar.gz` |
+
+**Linux 和 macOS** 在下载目录解压。以下以 Linux x86-64 为例，换平台时替换文件名。启动器所在的目录加入 PATH 后，进入项目目录执行 `omp-tabs`。
+
+```sh
+mkdir -p "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.7.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
+export PATH="$HOME/.local/opt/omp-tabs:$PATH"
+omp-tabs --version
+```
+
+macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊字符输入，可将它设为 Meta。Linux 选区复制使用 Wayland 的 `wl-copy` 或 X11 的 `xclip`、`xsel`，音效使用 `pw-play`、`paplay` 或 `aplay`。缺少这些工具也能启动。通过 SSH 连接无桌面的主机时，可用本地终端的原生选区复制。断开连接后如需继续运行，请在 tmux 等持久会话中启动。
+
+**Windows** 可将 ZIP 解压到 `$HOME\Tools\omp-tabs`，然后在项目目录运行。
 
 ```powershell
 & "$HOME\Tools\omp-tabs\omp-tabs.exe"
 ```
 
-程序按顺序查找 `OMP_TABS_OMP` 指定的绝对路径、启动器旁的 `omp.exe` 和 PATH 里的 `omp.exe`。需要指定路径时，在当前 PowerShell 里设置环境变量。
-
-```powershell
-$env:OMP_TABS_OMP = 'C:\Tools\omp\omp.exe'
-```
-
-无需管理员权限、额外运行时或修改 PowerShell 配置。卸载时先退出会话，移除解压出来的启动器文件即可。请保留自己的 OMP 程序和配置。
+启动器依次查找环境变量 `OMP_TABS_OMP` 指定的绝对路径、启动器旁的 OMP、PATH 里的 OMP。无需修改 shell 配置。卸载时退出所有标签，删除解压的启动器目录，保留 OMP 和自己的配置。
 
 ## 操作
 
@@ -83,7 +92,9 @@ $env:OMP_TABS_OMP = 'C:\Tools\omp\omp.exe'
 
 点击 **+** 新建，点击 **↕** 切换按标题或时间排序，滚轮翻看列表，点击底部提示刷新。窄窗口会暂时全屏显示列表，选中后回到对话。OMP 自带的 **/tree** 仍用于浏览当前会话里的分支。
 
-布局保存在 `%LOCALAPPDATA%\omp-tabs\workspaces`，只记录格式版本、按顺序排列的会话编号、当前会话编号和侧边栏开关。同一目录的不同窗口各自占用一个位置。聊天正文由 OMP 原本的存储机制管理。启动器用 `--session-id` 打开会话，不使用会接着执行未完成任务的 `--restore`。被删除或尚未保存内容的会话可能重新打开为空白标签。首次使用时无法推断旧版关闭前开过哪些标签。
+布局文件只记录格式版本、按顺序排列的会话编号、当前会话编号和侧边栏开关。同一目录的不同窗口各自占用一个位置。聊天正文由 OMP 原本的存储机制管理。启动器用 `--session-id` 打开会话，不使用会接着执行未完成任务的 `--restore`。被删除或尚未保存内容的会话可能重新打开为空白标签。首次使用时无法推断旧版关闭前开过哪些标签。
+
+Windows 默认保存在 `%LOCALAPPDATA%\omp-tabs\workspaces`，Linux 默认在 `~/.local/state/omp-tabs/workspaces`，macOS 默认在 `~/Library/Application Support/omp-tabs/workspaces`。Linux 和 macOS 也可用绝对路径 `XDG_STATE_HOME` 指定状态根目录。
 
 ## 设置
 
@@ -93,31 +104,41 @@ $env:OMP_TABS_OMP = 'C:\Tools\omp\omp.exe'
 - 已发送的消息左侧有一条主题色细线。短消息只占一行，多行消息的底色跟随最长一行，保留段落间距。启动前设置 `$env:OMP_TABS_MESSAGES = 'classic'` 可使用 OMP 原来的全宽样式。
 - OMP 隐藏详细思考时，`Thinking` 和实时进度显示在同一行。`Steering` 和 `After yield` 队列紧跟在下方，保留消息顺序和编辑提示。按 **Alt+↑** 取回最后一条待发消息。正文或命令输出仍会隔开两行状态。进度文字保留高亮，空间不足时自动缩短。纯 `Working…` 会省略。
 - 运行前设置 `$env:OMP_TABS_SOUND = 'off'` 可静音。也支持 `PI_NOTIFICATIONS=off`。完成、等待输入和失败各有一段 [WAV 音效](sounds)。短于五秒的任务保持安静，手动中断不响完成音。
-- `$env:OMP_TABS_LANG = 'zh'` 或 `'en'` 控制命令组和启动器提示的语言，默认跟随 Windows 界面语言。模型语言不受影响。
+- `$env:OMP_TABS_LANG = 'zh'` 或 `'en'` 控制命令组和启动器提示的语言，默认跟随 系统语言。模型语言不受影响。
 - [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) 只在多标签会话内生效。默认使用行内布局，开启 OMP 的对话显示扩展。启动器不写入人格、模型或 PowerShell 配置。
 
 ## 使用边界
 
 不同标签共享项目文件、模型账户和 OMP 用户设置。请避免同时改同一文件。每个标签保留 4096 行终端滚动历史。直接关闭整个终端会结束该组进程，不会逐个确认。已保存的会话可以通过 OMP 恢复，未发送的草稿和运行中的任务无法在进程退出后恢复。
 
-折叠针对主会话的连续工具调用。启动器不完整透传图片协议、OSC 52 剪贴板写入及部分增强键盘协议。需要原生终端功能或其他 CLI 参数时，可直接用 `omp.exe`。
+折叠针对主会话的连续工具调用。启动器不完整透传图片协议、OSC 52 剪贴板写入及部分增强键盘协议。需要原生终端功能或其他 CLI 参数时，可直接用 `omp`（Windows 下用 `omp.exe`）。
 
 ## 构建和测试
 
-Go 启动器和 ConPTY 集成测试在 `cmd/omp-tabs/`。TypeScript 扩展和会话配置在 `extension/`，对应的 Bun 测试在 `extension/tests/`。以下命令在仓库根目录运行。
+Go 启动器和伪终端测试在 `cmd/omp-tabs/`，扩展及其单元测试在 `extension/`。以下命令使用 Go 1.26.2 或更新版本。Bun 仅用于扩展测试。集成测试要有独立版 OMP，它使用临时用户目录和本地模拟接口，不会发送真实模型请求。带竞态检测的测试还需 C 编译器。
 
-Windows x64、Go 1.26.2 或更高版本、PowerShell 7。扩展单元测试需要 Bun。
-
-```powershell
+```sh
 go mod verify
 go vet ./...
 go test ./...
-bun test
+bun test ./extension/tests
+```
+
+Linux 和 macOS 使用以下命令打包并测试刚生成的压缩包。
+
+```sh
+./scripts/package.sh
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
+```
+
+Windows 使用 PowerShell 7。可选加 `-Race` 开启竞态检测。
+
+```powershell
 ./scripts/package.ps1
 ./scripts/integration.ps1 -Omp (Get-Command omp.exe).Source
 ```
 
-集成测试使用真实 ConPTY、临时用户目录和回环地址上的模拟模型，复制和声音事件写到临时测试文件。安装兼容的 C 编译器后可以追加 `-Race` 开启竞态检测。若要重新合成音效，安装 NumPy 和 SciPy 后运行 `python scripts/compose.py`。
+若要重新合成音效，安装 NumPy 和 SciPy 后运行 `python scripts/compose.py`。
 
 ## 致谢
 

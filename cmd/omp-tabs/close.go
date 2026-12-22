@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Each ConPTY has a private channel in this launcher's temporary directory.
+// Each PTY has a private channel in this launcher's temporary directory.
 // Only a timestamp and an acknowledgement are exchanged, never session text.
 const closeBase = -100
 const closeActive = -5
@@ -95,6 +95,7 @@ func (a *app) handleX(p pointer) bool {
 }
 
 func (a *app) cleanup() {
+	shutdownTabs(a.tabs)
 	// Delete only control files created for this instance.
 	for _, t := range a.tabs {
 		if filepath.Dir(t.channel) == a.controlDir {

@@ -869,7 +869,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   });
   const copyDetail = async (entry) => {
     if (!entry.cache || entry.copyStatus || entry.cache.lines.length <= entry.limit) return;
-    const text = entry.cache.plain.join("\r\n");
+    const text = entry.cache.plain.join(process.platform === "win32" ? "\r\n" : "\n");
     if (!text.trim()) return;
     entry.copyStatus = en ? "Copying…" : "复制中…";
     entry.copyFailed = false;

@@ -190,7 +190,10 @@ function attachWorkspace(pi, channel) {
       if (ctx.mode === "tui" && ctx.agent.kind === "main") publish(".toggle", "toggle");
     },
   });
-  const pathKey = (p) => normalize(resolve(p)).toLowerCase();
+  const pathKey = (p) => {
+    const path = normalize(resolve(p));
+    return process.platform === "win32" ? path.toLowerCase() : path;
+  };
   const project = pathKey(process.cwd());
   const list = async () => {
     listing = true;

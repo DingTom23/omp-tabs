@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { EOL } from "node:os";
 import { installFolds } from "../omp-tabs-folds.ts";
 
 function setup(lang = "zh", session = {}, tools = [], copyText?) {
@@ -169,7 +170,7 @@ test("A wrapped quoted argument keeps its color, and the rail follows paged erro
   toggle("1.1:next");
   expect(rows().every((row) => row[0].s === "accent" && row[1].s === "error")).toBe(true);
   await toggle("1.1:copy");
-  expect(copied).toEqual([["$ " + command, ...output].join("\r\n")]);
+  expect(copied).toEqual([["$ " + command, ...output].join(EOL)]);
   fire("session_shutdown");
 });
 
@@ -273,7 +274,7 @@ test("Copy all joins logical rows across pages and does not reflow or leak anoth
   expect(card()).not.toContain("start");
   await toggle("1.2:copy");
   await toggle("1.1:copy");
-  expect(copied).toEqual([["$ echo copy", ...lines].join("\r\n")]);
+  expect(copied).toEqual([["$ echo copy", ...lines].join(EOL)]);
   expect(card()).toContain("已复制");
   expect(card()).not.toContain("start");
   fire("session_shutdown");
