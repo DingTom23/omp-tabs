@@ -108,6 +108,169 @@ function textParts(result) {
   if (!out.length && hasText(result?.text)) out.push(result.text);
   return out;
 }
+
+// Keep notices and standalone tool results in their own timeline positions.
+// Only opt in known, non-interactive records. Native dialogs and active agent
+// rows own their input and click targets, even when other cards are folded.
+const recordTools = new Map([
+  ["todo", "Todo"],
+  ["goal", "Goal"],
+  ["debug", "Debug"],
+  ["github", "GitHub"],
+  ["gitlab", "GitLab"],
+  ["ast_edit", "AST Edit"],
+  ["apply_patch", "Patch"],
+  ["task", "Task"],
+]);
+
+function todoSummary(result, failed, en) {
+  const tasks = (result?.details?.phases ?? []).flatMap((p) => p.tasks ?? []);
+  const closed = tasks.filter((t) => t.status === "completed" || t.status === "abandoned").length;
+  const progress = tasks.length ? closed + "/" + tasks.length : "";
+  if (failed) {
+    const error = textParts(result)[0] ?? "";
+    const reason = /must be a task's exact text|Task "[\s\S]*?" not found/.test(error)
+      ? en ? "Task name not found" : "任务名未匹配"
+      : en ? "Update failed" : "更新失败";
+    return [reason, progress].filter(Boolean).join(" · ");
+  }
+  const active = tasks.find((t) => t.status === "in_progress");
+  return [progress, active?.content].filter(Boolean).join(" · ") || (en ? "Updated" : "已更新");
+}
+
+function recordCard(block, en) {
+  if (block.type === "event") {
+    const event = block.event;
+    if (event?.type === "ttsr_triggered" && event.rules?.length) {
+      const rules = event.rules;
+      return {
+        name: en ? "Rule" : "规则",
+        summary: (rules.length > 1 ? rules.length + " · " : "") + rules.map((r) => r.name).join(", "),
+        ink: amber,
+        detail(put) {
+          for (const r of rules) {
+            put(r.name, amber);
+            const body = r.description?.trim() || r.content?.trim();
+            if (body) put(body, "text");
+          }
+        },
+      };
+    }
+    if (event?.type === "todo_reminder" && event.todos?.length) {
+      const count = event.todos.filter((t) => !["completed", "abandoned"].includes(t.status)).length;
+      return {
+        name: "Todo",
+        summary: count + (en ? " open · reminder " : " 项未完成 · 提醒 ") + event.attempt + "/" + event.maxAttempts,
+        ink: amber,
+        detail(put) {
+          for (const t of event.todos) put("[" + t.status + "] " + t.content, t.status === "in_progress" ? blue : "text");
+        },
+      };
+    }
+    return;
+  }
+  if (block.type === "toolCall") {
+    const name = recordTools.get(block.toolName);
+    if (!name) return;
+    const result = block.result;
+    const running = block.isPartial || !result;
+    if (running && block.toolName === "task") return;
+    const args = block.args ?? {};
+    const failed = block.isError || result?.details?.isError;
+    const target = args.op ?? args.action ?? args.intent ?? args.i ?? args.path ?? args.objective ?? args.agent;
+    return {
+      name,
+      todoError: failed && name === "Todo" ? clean(textParts(result)[0], 200) : undefined,
+      summary: block.toolName === "todo" && !running
+        ? todoSummary(result, failed, en)
+        : [failed ? (en ? "Failed" : "失败") : "", clean(target)].filter(Boolean).join(" · "),
+      ink: failed ? red : running ? muted : green,
+      detail(put) {
+        const body = textParts(result);
+        for (const text of body) put(text, failed ? red : "text");
+        if (!body.length && result?.details?.phases) {
+          for (const p of result.details.phases) {
+            put(p.name, blue);
+            for (const t of p.tasks) put("[" + t.status + "] " + t.content, "text");
+          }
+        } else if (!body.length) {
+          put(running ? (en ? "Running…" : "执行中…") : (en ? "No text · Ctrl+O" : "无文本 · Ctrl+O"), muted);
+        }
+        if (Object.keys(args).length) {
+          put(en ? "Arguments" : "参数", blue);
+          put(JSON.stringify(args, null, 2), muted);
+        }
+      },
+    };
+  }
+  if (block.type !== "message") return;
+  const m = block.message;
+  if (!m || m.display === false || m.role !== "custom") return;
+  const d = m.details ?? {};
+  if (m.customType === "lsp-late-diagnostic" && d.files?.length) {
+    const failed = d.files.some((file) => file.errored);
+    return {
+      name: en ? "Diagnostics" : "诊断",
+      summary: d.files.length + (en ? " files · " : " 个文件 · ") + (d.files[0].summary || d.files[0].path || "LSP"),
+      ink: failed ? red : amber,
+      detail(put) {
+        for (const file of d.files) {
+          if (file.path) put(file.path, blue);
+          if (file.summary) put(file.summary, muted);
+          for (const line of file.messages ?? []) put(line, file.errored ? red : "text");
+        }
+      },
+    };
+  }
+  if (m.customType !== "skill-prompt" && m.customType !== "async-result") return;
+  if (Array.isArray(m.content) && m.content.some((p) => typeof p !== "string" && p?.type !== "text")) return;
+  const body = textParts(m);
+  if (!body.length) return;
+  const skill = m.customType === "skill-prompt";
+  const jobs = d.jobs?.length ? d.jobs : [d];
+  const failed = jobs.some((j) => j.status === "failed" || j.exitCode || j.meta?.artifactError);
+  return {
+    name: skill ? (en ? "Skill" : "技能") : (en ? "Background" : "后台任务"),
+    summary: skill ? d.name : jobs.map((j) => j.intent || j.label || j.jobId || j.status).filter(Boolean).join(", "),
+    ink: skill ? blue : failed ? red : jobs.some((j) => j.status === "cancelled") ? amber : green,
+    detail(put) {
+      for (const text of body) put(text, failed ? red : "text");
+    },
+  };
+}
+
+// OMP 19.8 also emits a plain warning containing the first 110 cells of
+// each Todo error. Deduplicate only a matching preview of a rendered error.
+export function duplicateTodoWarning(line, errors) {
+  const prefix = "Todo update failed: ";
+  if (!line?.message?.startsWith(prefix)) return false;
+  const preview = clean(line.message.slice(prefix.length), 200);
+  if (errors.has(preview)) return true;
+  const stem = preview.replace(/(?:…|\.{3})$/, "").trimEnd();
+  if (stem === preview || Bun.stringWidth(stem) < 90) return false;
+  for (const error of errors) if (error.startsWith(stem)) return true;
+  return false;
+}
+
+async function foldTodoWarnings(errors) {
+  try {
+    const { painterFor, defineRolePainter, rolePainterRegistrations } = await import("@oh-my-pi/pi-tui/term/paint");
+    const role = "omp.notice.warning";
+    const spec = { kind: "row", props: () => ({ role }) };
+    const registered = rolePainterRegistrations();
+    if (registered.has("row|" + role) || registered.get("row|omp.notice.*") !== 1) return;
+    const native = painterFor(spec);
+    if (!native) return;
+    const paint = (node, cx) =>
+      duplicateTodoWarning(node.props().term?.line, errors) ? { rows: [] } : native(node, cx);
+    defineRolePainter("row", role, paint);
+    return () => {
+      if (painterFor(spec) === paint) defineRolePainter("row", role, native);
+    };
+  } catch {
+    // Older versions still show the extra warning.
+  }
+}
 // OMP can send both a live result and a persisted toolResult. Keep the
 // display payload if a later event is only an acknowledgement.
 function mergeResult(previous, next) {
@@ -391,7 +554,8 @@ function detailLines(entry, width, en) {
     }
     return true;
   }
-  if (entry.name === "read" || entry.name === "edit") fileDetail(entry, put, en);
+  if (entry.card) entry.card.detail(put);
+  else if (entry.name === "read" || entry.name === "edit") fileDetail(entry, put, en);
   else if (entry.name === "write") writeDetail(entry, put, en, startOutput);
   else if (isMcp(entry.name)) mcpDetail(entry, put, en);
   else {
@@ -464,7 +628,7 @@ function paintDetails(rows, entry, ref, en) {
     const rail = i >= entry.cache.outputStart ? blue : muted;
     rows.push([span("    │ ", rail), ...(Array.isArray(line) ? line : [line])]);
   }
-  const status = entry.error
+  const status = entry.card ? (en ? "Collapse" : "收起") : entry.error
     ? en
       ? "✗ Failed"
       : "✗ 失败"
@@ -477,7 +641,7 @@ function paintDetails(rows, entry, ref, en) {
         : "· 执行中";
   const footer = [
     span("    ╰─ #" + ref + "  ", muted),
-    span(status, entry.error ? red : entry.done ? green : amber),
+    span(status, entry.card ? blue : entry.error ? red : entry.done ? green : amber),
   ];
   if (lines.length > limit) {
     footer.push(span("  " + (entry.offset + 1) + "–" + last + "/" + lines.length + "  ", muted));
@@ -571,6 +735,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       : key;
   };
   const calls = new Map(),
+    records = new Map(),
+    todoErrors = new Set(),
     groups = new Map(),
     fileCards = new Set();
   let last,
@@ -766,6 +932,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     timer = undefined;
     dirty.clear();
     calls.clear();
+    records.clear();
+    todoErrors.clear();
     fileCards.clear();
     groups.clear();
     serial = 0;
@@ -787,9 +955,18 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (ctx.mode === "tui" && ctx.agent.kind === "main") fn(ev, ctx);
     });
   }
-  for (const event of ["session_start", "session_switch", "session_tree", "session_branch", "session_clear"])
+  for (const event of ["session_switch", "session_tree", "session_branch", "session_clear"])
     on(event, load);
-  on("session_shutdown", clear);
+  let restoreWarnings;
+  on("session_start", async (ev, ctx) => {
+    load(ev, ctx);
+    restoreWarnings ??= await foldTodoWarnings(todoErrors);
+  });
+  on("session_shutdown", () => {
+    restoreWarnings?.();
+    restoreWarnings = undefined;
+    clear();
+  });
   on("agent_start", () => {
     last = undefined;
   });
@@ -810,8 +987,42 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   on("agent_end", () => {
     last = undefined;
   });
+  for (const event of ["ttsr_triggered", "todo_reminder"]) on(event, () => { last = undefined; });
 
   pi.registerTranscriptPresenter((block) => {
+    const card = recordCard(block, en);
+    if (card && block.id) {
+      if (card.todoError) todoErrors.add(card.todoError);
+      // Message ids are millisecond timestamps and can collide. The object
+      // identifies the row, while refreshTranscript still needs the native id.
+      const key = block.type === "message" ? block.message : block.type + ":" + block.id;
+      let item = records.get(key);
+      if (!item) {
+        // Notices can arrive before their triggering command settles. They
+        // must not renumber commands in the live or restored transcript.
+        const group = { seq: "N" + (records.size + 1), items: [], open: false };
+        item = { id: block.id, group, offset: 0, open: false };
+        group.items.push(item);
+        groups.set(group.seq, group);
+        records.set(key, item);
+      }
+      // OMP can merge later rule hits into an already displayed notice.
+      const source = block.event ?? block.result ?? block.message;
+      if (source !== item.source || card.summary !== item.card?.summary || card.ink !== item.card?.ink)
+        item.cache = undefined;
+      Object.assign(item, { source, card, name: card.name });
+      const ref = item.group.seq;
+      const glyph = card.ink === red ? "×" : card.ink === amber ? "⚠" : card.ink === green ? "✓" : "·";
+      const label = [
+        span((item.open ? "▾ #" : "▸ #") + ref + "  ", muted),
+        span(glyph + " " + card.name, card.ink),
+        span("  " + clean(card.summary), "#d7e1ed"),
+      ];
+      if (!item.open) return { compact: { label } };
+      const rows = [];
+      paintDetails(rows, item, ref, en);
+      return { compact: { label, rows } };
+    }
     if (block.type !== "toolCall") return;
     if (fileCards.has(block.id) && !calls.has(block.id)) return "hidden";
     if (!supported(block.toolName)) return;
@@ -880,24 +1091,27 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       entry.copyStatus = en ? "Retry copy" : "复制失败";
       entry.copyFailed = true;
     }
-    if (calls.get(entry.group.items[0].id)?.group !== entry.group) return;
+    if (groups.get(entry.group.seq) !== entry.group) return;
     refresh(entry.group);
     setTimeout(() => {
       entry.copyStatus = undefined;
-      if (calls.get(entry.group.items[0].id)?.group === entry.group && entry.open) refresh(entry.group);
+      if (groups.get(entry.group.seq) === entry.group && entry.open) refresh(entry.group);
     }, 1300).unref?.();
   };
   const toggle = (code) => {
-    const match = /^([1-9]\d{0,8})(?:\.([1-9]\d{0,8})(?::(up|down|prev|next|copy))?)?$/.exec(String(code));
+    const match = /^(N?[1-9]\d{0,8})(?:\.([1-9]\d{0,8}))?(?::(up|down|prev|next|copy))?$/.exec(String(code));
     if (!match) return;
-    const group = groups.get(Number(match[1]));
+    const notice = match[1].startsWith("N");
+    if (notice && match[2]) return;
+    const group = groups.get(notice ? match[1] : Number(match[1]));
     if (!group) return;
-    if (!match[2]) {
+    if (!notice && !match[2]) {
+      if (match[3]) return;
       if (group.items.length < 2) return;
       group.open = !group.open;
       if (!group.open) for (const item of group.items) item.cache = undefined;
     } else {
-      const entry = group.items[Number(match[2]) - 1];
+      const entry = group.items[notice ? 0 : Number(match[2]) - 1];
       if (!entry || (group.items.length > 1 && !group.open)) return;
       const action = match[3];
       if (action) {

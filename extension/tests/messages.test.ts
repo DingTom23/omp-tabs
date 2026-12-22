@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { compactUserBlock } from "../omp-tabs-host.ts";
+import { compactUserBlock, trimMessageFrame } from "../omp-tabs-host.ts";
 
 // The ConPTY test exercises OMP's actual styled slices. These plain
 // fixtures check the layout and preservation of non-text rows.
@@ -19,6 +19,17 @@ const cx = { width: 28, theme: { fg: (_color, text) => text } };
 const pad = (s = "") => s + " ".repeat(cx.width - Bun.stringWidth(s));
 const mark = { key: {}, row: 1, before: "zone-start", after: "zone-end" };
 const draw = (block) => compactUserBlock(block, cx, tools);
+
+test("trim only a known non-interactive frame, keeping blank lines inside the message", () => {
+  const box = { topLeft: "╭", topRight: "╮", bottomLeft: "╰", bottomRight: "╯", horizontal: "─", vertical: "│" };
+  const context = { width: 10, theme: { ...cx.theme, symbols: { box }, bg: () => "" } };
+  const helpers = { ...tools, sliceColumns: (s, from, to) => s.slice(from, to) };
+  const rows = ["╭────────╮", "│        │", "│ Hook   │", "│        │", "│  text  │", "│        │", "╰────────╯"];
+  const render = (block) => trimMessageFrame(block, context, helpers);
+  expect(render({ rows }).rows).toEqual(["│ Hook", "│", "│  text"]);
+  for (const block of [{ rows, hits: [{}] }, { rows, historyMark: mark }, { rows: rows.slice(1) }])
+    expect(render(block)).toBe(block);
+});
 
 test("a one-line prompt occupies one row with a short fill and the same history key", () => {
   const rows = Object.freeze([pad(), pad(" 你好，question"), pad()]);

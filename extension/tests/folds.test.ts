@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { EOL } from "node:os";
-import { installFolds } from "../omp-tabs-folds.ts";
+import { duplicateTodoWarning, installFolds } from "../omp-tabs-folds.ts";
 
 function setup(lang = "zh", session = {}, tools = [], copyText?) {
   const events = new Map();
@@ -27,6 +27,7 @@ function setup(lang = "zh", session = {}, tools = [], copyText?) {
   return {
     fire,
     toggle,
+    draw,
     call: (toolName, id) =>
       fire("tool_execution_start", { toolName, toolCallId: id, args: { command: "echo " + id } }),
     show: (toolName, id, extra = {}) => draw({ type: "toolCall", toolName, id, ...extra }),
@@ -253,6 +254,111 @@ test("a failed edit leads with the error and clearly identifies the requested pa
 });
 
 const labelText = (block) => block.compact.label.map((s) => s.t).join("");
+
+test("only suppress a second warning for an error the folded Todo already displays", () => {
+  const first = 'Errors: Task "unknown" not found';
+  const second = "Errors: " + "missing ".repeat(32);
+  const errors = new Set([first, second]);
+  const check = (message) => duplicateTodoWarning({ message }, errors);
+  expect(check("Todo update failed: " + first)).toBe(true);
+  expect(check("Todo update failed: " + second.slice(0, 108) + "…")).toBe(true);
+  expect(check("Todo update failed: other problem")).toBe(false);
+  expect(check("Todo update failed: Errors: …")).toBe(false);
+  expect(check("Connection failed: " + first)).toBe(false);
+  expect(check("Todo update failed. Progress may be stale until todo succeeds.")).toBe(false);
+});
+
+test("rules stay one row, merge on the same id and never join a command group across a warning", () => {
+  const { call, show, draw, fire, toggle } = setup();
+  call("bash", "before");
+  const rule = Object.freeze({ name: "ts-no-tiny-functions", description: "Use inline expressions" });
+  const event = { type: "ttsr_triggered", rules: [rule] };
+  fire(event.type, event);
+  const view = (value = event) => draw({ type: "event", id: "ttsr_triggered:3", event: value });
+  expect(labelText(view())).toContain("⚠ 规则  ts-no-tiny-functions");
+  expect(view().compact.rows).toBeUndefined();
+  toggle("N1");
+  expect(bodyText(view())).toContain("Use inline expressions");
+  const merged = { ...event, rules: [rule, { name: "next", content: "second rule" }] };
+  expect(bodyText(view(merged))).toContain("second rule");
+  expect(labelText(view(merged))).toContain("▾ #N1");
+  call("bash", "after");
+  expect(labelText(show("bash", "before"))).toContain("#1.1");
+  expect(labelText(show("bash", "after"))).toContain("#2.1");
+  toggle("N1");
+  expect(view(merged).compact.rows).toBeUndefined();
+  fire("session_switch");
+  expect(labelText(view())).toContain("▸ #N1");
+  fire("session_shutdown");
+});
+
+test("an erroneous Todo, a later success and a reminder fold independently with original details", async () => {
+  const copied = [];
+  const { draw, show, fire, toggle } = setup("en", {}, [], (s) => copied.push(s));
+  const tasks = Array.from({ length: 16 }, (_, i) => ({ content: "row " + i, status: i ? "pending" : "in_progress" }));
+  const text = 'Errors: Task "<item>A</item>" not found\n' + tasks.map((t) => t.content).join("\n");
+  const details = { phases: [{ name: "build", tasks }] };
+  const result = { content: [{ type: "text", text }], details };
+  const failed = () => show("todo", "bad", { isError: true, result, args: { op: "done", task: "A" } });
+  expect(labelText(failed())).toContain("× Todo  Task name not found · 0/16");
+  expect(failed().compact.rows).toBeUndefined();
+  const reminder = () => draw({
+    type: "event",
+    id: "todo_reminder:5",
+    event: { type: "todo_reminder", todos: tasks, attempt: 1, maxAttempts: 3 },
+  });
+  expect(labelText(reminder())).toContain("16 open · reminder 1/3");
+  const updated = { details: { phases: [{ tasks: [{ ...tasks[0], status: "completed" }] }] } };
+  expect(labelText(show("todo", "ok", { result: updated }))).toContain("✓ Todo  1/1");
+  toggle("N1");
+  expect(bodyText(failed())).toContain("<item>A</item>");
+  toggle("N1:next");
+  expect(bodyText(failed())).not.toContain("<item>A</item>");
+  toggle("N2");
+  expect(bodyText(reminder())).toContain("[in_progress] row 0");
+  await toggle("N1:copy");
+  expect(copied[0]).toContain(text.replaceAll("\n", EOL));
+  expect(copied[0]).not.toContain("in_progress");
+  expect(bodyText(failed())).toContain("Copied");
+  expect(result.content[0].text).toBe(text);
+  fire("session_shutdown");
+});
+
+test("preserve active agents, prompts, interactive messages and unknown events", () => {
+  const { draw, show, fire, toggle } = setup();
+  const result = { content: [{ type: "text", text: "completed" }] };
+  for (const name of ["task", "ask", "approve", "unknown"])
+    expect(show(name, name, { result, isPartial: true })).toBeUndefined();
+  for (const name of ["ask", "approve", "unknown"])
+    expect(show(name, name, { result })).toBeUndefined();
+  expect(draw({ type: "event", id: "wait", event: { type: "auth_required" } })).toBeUndefined();
+  expect(draw({ type: "message", id: "usr", message: { role: "user", content: "hello" } })).toBeUndefined();
+  for (const name of ["task", "goal", "debug", "github", "gitlab", "ast_edit", "apply_patch"]) {
+    const tool = () => show(name, name, { result, args: { op: "sample" } });
+    expect(tool().compact.rows).toBeUndefined();
+    toggle(labelText(tool()).match(/#(N\d+)/)[1]);
+    expect(bodyText(tool())).toContain("completed");
+  }
+  fire("session_shutdown");
+});
+
+test("same-millisecond background messages can be opened separately and media stays native", () => {
+  const { draw, fire, toggle } = setup();
+  const background = { role: "custom", customType: "async-result", content: "job failed", details: { jobs: [{ status: "failed", label: "check" }] } };
+  const diagnostics = { role: "custom", customType: "lsp-late-diagnostic", details: { files: [{ path: "a.ts", errored: true, messages: ["bad type"] }] } };
+  const skill = { role: "custom", customType: "skill-prompt", content: "instructions", details: { name: "test" } };
+  const view = (message) => draw({ type: "message", id: "12345", message });
+  expect(labelText(view(background))).toContain("× 后台任务");
+  expect(labelText(view(diagnostics))).toContain("× 诊断");
+  expect(labelText(view(skill))).toContain("技能  test");
+  expect(view({ ...skill, content: [{ type: "image" }] })).toBeUndefined();
+  expect(view({ ...skill, display: false })).toBeUndefined();
+  toggle("N2");
+  expect(bodyText(view(diagnostics))).toContain("bad type");
+  expect(view(background).compact.rows).toBeUndefined();
+  expect(view(skill).compact.rows).toBeUndefined();
+  fire("session_shutdown");
+});
 
 test("Copy all joins logical rows across pages and does not reflow or leak another card", async () => {
   const copied = [];

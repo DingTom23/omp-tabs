@@ -9,11 +9,13 @@ import (
 )
 
 // Match the actual painted row, including a scrolled viewport. A click only
-// sends a local numeric group index. It never writes into the child console.
+// sends a local group or notice reference. It never writes into the child console.
 var commandFold = regexp.MustCompile(`[▸▾]\s+[1-9][0-9]* (?:条命令|commands|项操作|actions)\s+#([1-9][0-9]{0,8})(?:\s|$)`)
 
-var commandItem = regexp.MustCompile(`^\s*(?:[•●·]\s*)?[▸▾]\s+#([1-9][0-9]{0,8}\.[1-9][0-9]{0,8})(?:\s|$)`)
-var detailFooter = regexp.MustCompile(`^\s*╰─ #([1-9][0-9]{0,8}\.[1-9][0-9]{0,8})\s+`)
+const detailRef = `(N[1-9][0-9]{0,8}|[1-9][0-9]{0,8}\.[1-9][0-9]{0,8})`
+
+var commandItem = regexp.MustCompile(`^\s*(?:[•●·]\s*)?[▸▾]\s+#` + detailRef + `(?:\s|$)`)
+var detailFooter = regexp.MustCompile(`^\s*╰─ #` + detailRef + `\s+`)
 
 // Only page the last detail the user interacted with. An open detail in a
 // different tab, off screen, or with a single page must not eat PgUp/PgDn.
@@ -54,7 +56,7 @@ func (a *app) detailAt(row int) string {
 
 func (a *app) sendFold(t *tab, id string) {
 	ref, _, _ := strings.Cut(id, ":")
-	if strings.Contains(ref, ".") {
+	if strings.Contains(ref, ".") || strings.HasPrefix(ref, "N") {
 		t.detailFocus = ref
 	} else {
 		t.detailFocus = ""

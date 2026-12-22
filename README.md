@@ -32,6 +32,8 @@ Actions follow invocation order. File changes reported by **bash** and **eval** 
 
 Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Only changes OMP recorded are displayed. Truncated writes are marked as previews. Detail rendering stops at about one million characters or 30,000 lines per item.
 
+**Notices and activity** use separate `#N1`, `#N2` references. Rule hits, Todo reminders and updates, background results, skills and late diagnostics start as a single row. Click for details, paging and copying. Plain hook and extension messages keep their text without the outer frame. Questions, approvals and running agents retain native controls. Rules still apply.
+
 ## Quick start
 
 Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and check that `omp` (`omp.exe` on Windows) works on its own. Integration tests use OMP 19.8.9. Extension APIs may change between versions. Choose the matching archive from [Releases](https://github.com/DingTom23/omp-tabs/releases/latest) and **extract it in full**. Keep the TypeScript files, YAML and sounds beside the launcher.
@@ -46,7 +48,7 @@ Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and 
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.7.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.7.1-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -126,7 +128,7 @@ On Linux or macOS, build and test the packaged launcher.
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.1-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 On Windows, use PowerShell 7. Add `-Race` to the integration command for race detection.

@@ -10,6 +10,24 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+func TestNoticeHasSeparateClickAndPagingTargets(t *testing.T) {
+	vt := cvt.NewEmulator(88, 4)
+	defer vt.Close()
+	tab := &tab{channel: filepath.Join(t.TempDir(), "notice"), vt: vt, out: make(chan []byte, 8)}
+	a := &app{active: tab, h: 4, w: 88, frames: []string{
+		"• ▾ #N3  ⚠ 规则  ts-no-tiny-functions", "    ╭─ 规则", "    │ content",
+		"    ╰─ #N3  收起  1–9/20  ‹ 上页   下页 ›   复制全部",
+	}}
+	a.pointer(pointer{0, 8, 2, false})
+	a.pointer(pointer{0, 8, 2, true})
+	a.typeIn([]byte("\x1b[6~"))
+	a.pointer(pointer{65, 7, 4, false})
+	data, err := os.ReadFile(tab.channel + ".fold")
+	if err != nil || string(data) != "N3\nN3:next\nN3:down" {
+		t.Fatal(string(data), err)
+	}
+}
+
 func TestCopyAllOnlyFiresForTheClickedFooter(t *testing.T) {
 	vt := cvt.NewEmulator(120, 4)
 	defer vt.Close()

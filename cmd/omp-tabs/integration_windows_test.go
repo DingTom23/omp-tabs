@@ -133,8 +133,11 @@ func TestProjectTabs(t *testing.T) {
 			overwrite := bytes.Contains(body, []byte("overwrite-detail-request"))
 			mcp := bytes.Contains(body, []byte("mcp-detail-request"))
 			timeline := bytes.Contains(body, []byte("timeline-request"))
+			notices := bytes.Contains(body, []byte("notice-card-request"))
 			finalCall := "call_fe"
 			switch {
+			case notices:
+				finalCall = "call_bad_todo"
 			case timeline:
 				finalCall = "call_later"
 			case mcp:
@@ -154,7 +157,11 @@ func TestProjectTabs(t *testing.T) {
 				arg, _ := json.Marshal(args)
 				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]},\"finish_reason\":null}]}\n\n", index, id, name, string(arg))
 			}
-			if timeline && !bytes.Contains(body, []byte("call_redirect")) {
+			if notices && !bytes.Contains(body, []byte("call_rule_trigger")) {
+				call(0, "write", "call_rule_trigger", map[string]string{"path": "sample.ts", "content": "function double(x: number) { return x * 2; }\n"})
+			} else if notices {
+				call(0, "todo", "call_bad_todo", map[string]string{"op": "done", "task": "MISSING-TODO-412"})
+			} else if timeline && !bytes.Contains(body, []byte("call_redirect")) {
 				call(0, "bash", "call_redirect", map[string]string{"command": "echo TIMELINE-CONTENT > timeline.txt"})
 			} else if timeline {
 				call(0, "bash", "call_later", map[string]string{"command": "echo AFTER-FILE"})
@@ -698,6 +705,32 @@ func TestProjectTabs(t *testing.T) {
 			wait("timeline closed", func() bool { return !strings.Contains(view(), "+1|TIMELINE-CONTENT") })
 		}
 		checkTimeline()
+		send("notice-card-request\r")
+		has("ts-no-tiny-functions")
+		has("任务名未匹配")
+		has("#N1")
+		has("#N2")
+		if strings.Contains(view(), "Injecting rule:") || strings.Contains(view(), "MISSING-TODO-412") ||
+			strings.Contains(view(), "Todo update failed:") {
+			t.Fatal("unfolded notice or Todo error", view())
+		}
+		toggle("ts-no-tiny-functions")
+		has("Do not extract")
+		toggle("任务名未匹配")
+		has("MISSING-TODO-412")
+		toggle("ts-no-tiny-functions")
+		wait("rule closed without closing Todo", func() bool {
+			return !strings.Contains(view(), "Do not extract") && strings.Contains(view(), "MISSING-TODO-412")
+		})
+		toggle("任务名未匹配")
+		wait("Todo closed", func() bool { return !strings.Contains(view(), "MISSING-TODO-412") })
+		send("\x0f")
+		has("Injecting rule:")
+		has("MISSING-TODO-412")
+		send("\x0f")
+		wait("compact notices restored", func() bool {
+			return strings.Contains(view(), "任务名未匹配") && !strings.Contains(view(), "Injecting rule:")
+		})
 		send("/chats\r")
 		has("＋ 新对话")
 		send("n")
@@ -710,6 +743,7 @@ func TestProjectTabs(t *testing.T) {
 		has("fixture › inspect_item")
 		has("+1  -23")
 		has("新建  +2")
+		has("任务名未匹配")
 		checkTimeline()
 		toggle("#6.1")
 		has("-1|new-line-from-edit")

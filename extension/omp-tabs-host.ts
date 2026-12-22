@@ -45,7 +45,31 @@ export function compactUserBlock(block, cx, { stripEscapes, visibleWidth, sliceC
   return result;
 }
 
-function installCompactUserMessages(pi) {
+// Plain hook and extension cards don't have a presenter id. Trim only the
+// shell of OMP's standard frame. Preserve its Markdown, folding and links.
+export function trimMessageFrame(block, cx, { stripEscapes, visibleWidth, sliceColumns }) {
+  const { rows } = block;
+  if (rows.length < 5 || block.hits?.length || block.cursor || block.historyMark) return block;
+  const box = cx.theme.symbols.box;
+  const width = cx.width;
+  if (width < 5 || stripEscapes(rows[0]) !== box.topLeft + box.horizontal.repeat(width - 2) + box.topRight ||
+      stripEscapes(rows.at(-1)) !== box.bottomLeft + box.horizontal.repeat(width - 2) + box.bottomRight) return block;
+  const fill = cx.theme.bg("customMessageBg", "").split("\x1b[49m")[0];
+  const body = [];
+  for (const row of rows.slice(1, -1)) {
+    const plain = stripEscapes(row);
+    if (!plain.startsWith(box.vertical) || !plain.endsWith(box.vertical) || visibleWidth(plain) !== width)
+      return block;
+    const right = visibleWidth(plain.slice(0, -box.vertical.length).trimEnd());
+    const content = right > 1 ? sliceColumns(row, 1, right) : "";
+    body.push(fill ? content.replaceAll(fill, "") : content);
+  }
+  if (body[0] || body.at(-1)) return block;
+  const rail = cx.theme.fg("muted", "│");
+  return { ...block, rows: body.slice(1, -1).map((line) => rail + line) };
+}
+
+function installCompactMessages(pi) {
   let restore;
   async function attach(_ev, ctx) {
     if (restore || ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
@@ -55,24 +79,29 @@ function installCompactUserMessages(pi) {
       );
       const { stripEscapes } = await import("@oh-my-pi/pi-tui/text/ansi");
       const { sliceColumns, visibleWidth } = await import("@oh-my-pi/pi-tui/text/width");
-      // Don't supersede a custom user renderer installed by another extension.
-      if (restore || rolePainterRegistrations().get("card|omp.user") !== 1) return;
-      const node = { kind: "card", props: () => ({ role: "omp.user" }) };
-      const original = painterFor(node);
-      if (!original) return;
+      if (restore) return;
       const helpers = { stripEscapes, visibleWidth, sliceColumns };
-      const paint = (message, cx) => {
-        const native = original(message, cx);
-        try {
-          return compactUserBlock(native, cx, helpers);
-        } catch {
-          return native;
-        }
-      };
-      defineRolePainter("card", "omp.user", paint);
-      restore = () => {
-        if (painterFor(node) === paint) defineRolePainter("card", "omp.user", original);
-      };
+      const undo = [];
+      restore = () => undo.forEach((fn) => fn());
+      for (const role of ["omp.user", "omp.hook", "omp.custom"]) {
+        if (rolePainterRegistrations().get("card|" + role) !== 1) continue;
+        const node = { kind: "card", props: () => ({ role }) };
+        const original = painterFor(node);
+        if (!original) continue;
+        const transform = role === "omp.user" ? compactUserBlock : trimMessageFrame;
+        const paint = (message, cx) => {
+          const native = original(message, cx);
+          try {
+            return transform(native, cx, helpers);
+          } catch {
+            return native;
+          }
+        };
+        defineRolePainter("card", role, paint);
+        undo.push(() => {
+          if (painterFor(node) === paint) defineRolePainter("card", role, original);
+        });
+      }
     } catch {
       // Other OMP versions may not expose the terminal painter registry.
     }
@@ -255,7 +284,7 @@ export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
   const progress = installProgress(pi, channel);
-  if (process.env.OMP_TABS_MESSAGES !== "classic") installCompactUserMessages(pi);
+  if (process.env.OMP_TABS_MESSAGES !== "classic") installCompactMessages(pi);
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const foldPath = channel + ".fold";

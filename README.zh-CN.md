@@ -32,6 +32,8 @@
 
 正文、提问和审批仍然分开显示。展开不会重新执行工具。只展示 OMP 记录的文件变更，截断的写入会注明是预览。特别长的内容在约 100 万字符或 3 万行处截断，保留原生详情入口。
 
+**通知和执行记录** 以 `#N1`、`#N2` 独立编号。规则命中、待办提醒、Todo 更新、后台结果、技能和延迟诊断默认只占一行。点击查看详情，长内容可以翻页和复制。普通扩展消息和 Hook 消息去掉外框，保留正文。等待回答、权限审批和运行中的子代理保留原生操作。这里只改变显示，规则仍会生效。
+
 ## 安装
 
 先安装并配置 [Oh My Pi 独立版](https://github.com/can1357/oh-my-pi/releases)，确认 `omp`（Windows 下为 `omp.exe`）可以单独启动。集成测试使用 OMP 19.8.9，其他版本的扩展接口可能不同。到 [Releases](https://github.com/DingTom23/omp-tabs/releases/latest) 选择对应压缩包，**完整解压**，保留启动器旁的 TypeScript、YAML 和音效目录。
@@ -46,7 +48,7 @@
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.7.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.7.1-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -128,7 +130,7 @@ Linux 和 macOS 使用以下命令打包并测试刚生成的压缩包。
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.1-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 Windows 使用 PowerShell 7。可选加 `-Race` 开启竞态检测。
