@@ -576,6 +576,22 @@ func TestProjectTabs(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		toggle("echo SOLO")
 		has("$ echo SOLO")
+		wait("colored command and output rail", func() bool {
+			for y, line := range strings.Split(view(), "\n") {
+				before, _, ok := strings.Cut(line, "│ $ echo SOLO")
+				if !ok {
+					continue
+				}
+				x := ansi.StringWidth(before)
+				input, output := screen.CellAt(x, y), screen.CellAt(x, y+1)
+				cmd, arg := screen.CellAt(x+4, y), screen.CellAt(x+9, y)
+				return input != nil && output != nil && cmd != nil && arg != nil &&
+					output.Content == "│" && output.Style.Fg != nil && output.Style.Fg != input.Style.Fg &&
+					cmd.Style.Fg == output.Style.Fg && cmd.Style.Fg != arg.Style.Fg &&
+					!strings.Contains(view(), "── 输出")
+			}
+			return false
+		})
 		toggle("echo SOLO")
 		wait("close single", func() bool { return !strings.Contains(view(), "$ echo SOLO") })
 		toggle("2 项操作")

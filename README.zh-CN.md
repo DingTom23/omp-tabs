@@ -14,7 +14,6 @@
     ▾ #2.2  × bash  go test ./...
       ╭─ Shell  ·  1.3 s
       │ $ go test ./...
-      │ ── 输出
       │ FAIL  example.test/parser
       ╰─ #2.2  ✗ 失败
 ```

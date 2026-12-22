@@ -14,7 +14,6 @@ Keep several [Oh My Pi](https://github.com/can1357/oh-my-pi) conversations in on
     ▾ #2.2  × bash  go test ./...
       ╭─ Shell  ·  1.3 s
       │ $ go test ./...
-      │ ── Output
       │ FAIL  example.test/parser
       ╰─ #2.2  ✗ Failed
 ```

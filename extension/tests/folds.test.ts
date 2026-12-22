@@ -132,6 +132,47 @@ test("A single command has a detail toggle, and control sequences never pass thr
 
 const bodyText = (block) => block.compact.rows.map((r) => r.map((s) => s.t).join("")).join("\n");
 
+test("Shell colors separate commands, flags, strings and operators from plain output", () => {
+  const { fire, show, toggle } = setup("en");
+  const command = 'uname -a; echo "a | b"; df -h . 2>/dev/null | head -5';
+  fire("tool_execution_start", { toolCallId: "s", toolName: "bash", args: { command } });
+  fire("tool_execution_end", { toolCallId: "s", result: { text: "echo --plain | head" } });
+  toggle("1.1");
+  const card = show("bash", "s");
+  const rows = card.compact.rows;
+  const input = rows.slice(1, -2).flatMap((r) => r.slice(1));
+  expect(input.map((s) => s.t).join("")).toBe("$ " + command);
+  expect(input.filter((s) => s.s === "accent").map((s) => s.t)).toEqual(["uname", "echo", "df", "head"]);
+  expect(input.filter((s) => s.s === "warning").map((s) => s.t)).toEqual(["-a", "-h", "-5"]);
+  expect(input.find((s) => s.t === '"a | b"').s).toBe("success");
+  expect(input.find((s) => s.t === "2>").s).toBe("muted");
+  expect(rows[1][0].s).toBe("muted");
+  expect(rows.at(-2)[0].s).toBe("accent");
+  expect(rows.at(-2)[1].t).toBe("echo --plain | head");
+  expect(bodyText(card)).not.toContain("── Output");
+  fire("session_shutdown");
+});
+
+test("A wrapped quoted argument keeps its color, and the rail follows paged errors", async () => {
+  const copied = [];
+  const { fire, show, toggle } = setup("zh", {}, [], (s) => copied.push(s));
+  const quoted = "'" + "中文 | ".repeat(Math.ceil((process.stdout.columns || 80) / 5)) + "'";
+  const command = "Write-Host " + quoted + "; Get-Date";
+  fire("tool_execution_start", { toolCallId: "p", toolName: "powershell", args: { script: command } });
+  const output = Array.from({ length: 25 }, (_, i) => "row " + i);
+  fire("tool_execution_end", { toolCallId: "p", isError: true, result: { text: output.join("\n") } });
+  toggle("1.1");
+  const rows = () => show("powershell", "p").compact.rows.slice(1, -1);
+  const colored = rows().flat().filter((s) => s.s === "success");
+  expect(colored.length).toBeGreaterThan(1);
+  expect(colored.map((s) => s.t).join("")).toBe(quoted);
+  toggle("1.1:next");
+  expect(rows().every((row) => row[0].s === "accent" && row[1].s === "error")).toBe(true);
+  await toggle("1.1:copy");
+  expect(copied).toEqual([["$ " + command, ...output].join("\r\n")]);
+  fire("session_shutdown");
+});
+
 test("read starts with the returned slice and keeps source line numbers across elisions", () => {
   const { fire, toggle, show } = setup();
   const args = { i: "explain ".repeat(300), path: "source.ts:51-102" };
@@ -232,7 +273,7 @@ test("Copy all joins logical rows across pages and does not reflow or leak anoth
   expect(card()).not.toContain("start");
   await toggle("1.2:copy");
   await toggle("1.1:copy");
-  expect(copied).toEqual([["$ echo copy", "── 输出", ...lines].join("\r\n")]);
+  expect(copied).toEqual([["$ echo copy", ...lines].join("\r\n")]);
   expect(card()).toContain("已复制");
   expect(card()).not.toContain("start");
   fire("session_shutdown");

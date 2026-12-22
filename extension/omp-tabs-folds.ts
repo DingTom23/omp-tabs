@@ -266,7 +266,7 @@ function mcpDetail(entry, put, en) {
     put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
 }
 
-function writeDetail(entry, put, en) {
+function writeDetail(entry, put, en, startOutput) {
   const d = entry.result?.details;
   const diff = entry.writeDiff;
   if (!entry.error && diff) {
@@ -313,15 +313,52 @@ function writeDetail(entry, put, en) {
   );
   put(entry.args?.content ?? "", "text");
   if (!entry.error && parts.length) {
-    put(en ? "── Output" : "── 输出", blue);
+    startOutput();
     for (const p of parts) put(p, "text");
   }
+}
+
+const shellTools = new Set(["bash", "shell", "exec", "powershell"]);
+// Tokenize one sanitized logical line. Split the colors at the existing wrap
+// boundaries so an argument never becomes a command halfway through a word.
+function shellRows(parts) {
+  const text = parts.join("");
+  const token = /\s+|"(?:\\.|[^"\\])*"?|'[^']*'?|[|&;]+|\d*[<>]+(?:&\d+)?|[^\s"'|&;<>]+/gu;
+  let head = true,
+    pos = 0,
+    ink;
+  return parts.map((part) => {
+    const row = [];
+    const end = pos + part.length;
+    while (pos < end) {
+      if (pos === token.lastIndex) {
+        const word = token.exec(text)[0];
+        ink = "#dce5ef";
+        if (/^[|&;]/.test(word)) {
+          ink = muted;
+          head = true;
+        } else if (word === "$" || /^\d*[<>]/.test(word)) ink = muted;
+        else if (!/^\s/.test(word)) {
+          if (/^["']/.test(word)) ink = green;
+          else if (head) ink = blue;
+          else if (/^-\S/.test(word)) ink = amber;
+          head = false;
+        }
+      }
+      const stop = Math.min(end, token.lastIndex);
+      row.push(span(text.slice(pos, stop), ink));
+      pos = stop;
+    }
+    return row;
+  });
 }
 
 function detailLines(entry, width, en) {
   if (entry.cache?.width === width) return entry.cache.lines;
   const lines = [];
   const plain = [];
+  let outputStart = Infinity;
+  const startOutput = () => { outputStart = lines.length; };
   let remaining = 1024 * 1024;
   function put(raw, color, prefix, label?) {
     if (remaining <= 0) return;
@@ -337,11 +374,15 @@ function detailLines(entry, width, en) {
       // borders or ANSI styling. Never include data beyond the preview.
       const shown = wrapped.length > available ? wrapped.slice(0, available) : wrapped;
       if (shown.length) plain.push(shown.join(""));
-      for (const part of shown) {
-        if (label && part.startsWith(label)) {
-          lines.push([span(label, "key"), span(part.slice(label.length), ink)]);
-          label = undefined;
-        } else lines.push(span(part || " ", ink));
+      if (ink === "shell" && line.length && line.length <= 8192) {
+        for (const row of shellRows(shown)) lines.push(row);
+      } else {
+        for (const part of shown) {
+          if (label && part.startsWith(label)) {
+            lines.push([span(label, "key"), span(part.slice(label.length), ink)]);
+            label = undefined;
+          } else lines.push(span(part || " ", ink === "shell" ? "#dce5ef" : ink));
+        }
       }
       if (shown.length !== wrapped.length) {
         remaining = 0;
@@ -351,13 +392,14 @@ function detailLines(entry, width, en) {
     return true;
   }
   if (entry.name === "read" || entry.name === "edit") fileDetail(entry, put, en);
-  else if (entry.name === "write") writeDetail(entry, put, en);
+  else if (entry.name === "write") writeDetail(entry, put, en, startOutput);
   else if (isMcp(entry.name)) mcpDetail(entry, put, en);
   else {
     const a = entry.args ?? {};
     const input = a.command ?? a.cmd ?? a.code ?? a.script;
     if (input != null) {
-      put("$ " + (Array.isArray(input) ? input.join(" ") : input), "#dce5ef");
+      const command = Array.isArray(input) ? input.join(" ") : input;
+      put("$ " + command, shellTools.has(entry.name) ? "shell" : "#dce5ef");
     } else {
       put(JSON.stringify(a, null, 2) ?? entry.what, "#dce5ef");
     }
@@ -367,7 +409,7 @@ function detailLines(entry, width, en) {
       put(en ? "── Changes" : "── 改动", blue);
       put(diff, "#c5dece");
     }
-    put(en ? "── Output" : "── 输出", blue);
+    startOutput();
     const parts = Array.isArray(result?.content)
       ? result.content
       : typeof result?.text === "string"
@@ -388,7 +430,7 @@ function detailLines(entry, width, en) {
   }
   if (remaining <= 0)
     lines.push(span(en ? "… Ctrl+O for the native card" : "… 按 Ctrl+O 查看原生详情", amber));
-  entry.cache = { width, lines, plain, clipped: remaining <= 0 };
+  entry.cache = { width, lines, plain, outputStart, clipped: remaining <= 0 };
   return lines;
 }
 
@@ -417,8 +459,11 @@ function paintDetails(rows, entry, ref, en) {
       : "  ·  " +
         (entry.ms < 1000 ? Math.max(1, Math.round(entry.ms)) + " ms" : (entry.ms / 1000).toFixed(1) + " s");
   rows.push([span("    ╭─ " + clean(title) + duration, blue)]);
-  for (const line of lines.slice(entry.offset, last))
-    rows.push([span("    │ ", muted), ...(Array.isArray(line) ? line : [line])]);
+  for (let i = entry.offset; i < last; i++) {
+    const line = lines[i];
+    const rail = i >= entry.cache.outputStart ? blue : muted;
+    rows.push([span("    │ ", rail), ...(Array.isArray(line) ? line : [line])]);
+  }
   const status = entry.error
     ? en
       ? "✗ Failed"
