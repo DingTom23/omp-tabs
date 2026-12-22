@@ -2,8 +2,8 @@ import { test, expect, afterEach } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readWriteDiffs } from "./omp-tabs-writes.ts";
-import { installFolds } from "./omp-tabs-folds.ts";
+import { readWriteDiffs } from "../omp-tabs-writes.ts";
+import { installFolds } from "../omp-tabs-folds.ts";
 const hash = (s) => Bun.hash(s).toString(36);
 const temp = new Set<string>();
 afterEach(() => {

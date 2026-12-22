@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { installFolds } from "./omp-tabs-folds.ts";
+import { installFolds } from "../omp-tabs-folds.ts";
 
 function setup(lang = "zh", session = {}, tools = [], copyText?) {
   const events = new Map();

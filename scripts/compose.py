@@ -6,8 +6,8 @@ from scipy.signal import butter, sosfilt, fftconvolve
 from scipy.io.wavfile import write
 
 RATE = 48000
-HERE = Path(__file__).resolve().parent
-OUT = HERE / "sounds"
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "sounds"
 OUT.mkdir(exist_ok=True)
 rng = np.random.default_rng(1729)
 def timeline(seconds):
@@ -67,4 +67,4 @@ done=compose("complete",[(0,74,.91,-.14),(.153,81,.80,.15)],.94,.86,-11.5)
 ask=compose("ask",[(0,69,.73,-.17),(.123,74,.76,0),(.338,76,.92,.17)],1.16,1.16,-10)
 error=compose("error",[(0,62,.90,.12),(.195,59,1,-.09)],1.04,.69,-9.5)
 gap=np.zeros((round(.42*RATE),2))
-save(HERE/"OMP-chimes.wav",np.concatenate((done,gap,ask,gap,error)))
+save(ROOT/"OMP-chimes.wav",np.concatenate((done,gap,ask,gap,error)))

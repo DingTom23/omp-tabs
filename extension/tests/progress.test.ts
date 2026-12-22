@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createMeter, meterLabel } from "./omp-tabs-progress.ts";
+import { createMeter, meterLabel } from "../omp-tabs-progress.ts";
 
 test("Waiting, estimated increments, silence and recovery are separate states", () => {
   let clock = 0;

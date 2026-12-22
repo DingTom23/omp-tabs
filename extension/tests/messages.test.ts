@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { compactUserBlock } from "./omp-tabs-host.ts";
+import { compactUserBlock } from "../omp-tabs-host.ts";
 
 // The ConPTY test exercises OMP's actual styled slices. These plain
 // fixtures check the layout and preservation of non-text rows.

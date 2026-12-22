@@ -95,7 +95,7 @@ $env:OMP_TABS_OMP = 'C:\Tools\omp\omp.exe'
 - OMP 隐藏详细思考时，`Thinking` 和实时进度显示在同一行。`Steering` 和 `After yield` 队列紧跟在下方，保留消息顺序和编辑提示。按 **Alt+↑** 取回最后一条待发消息。正文或命令输出仍会隔开两行状态。进度文字保留高亮，空间不足时自动缩短。纯 `Working…` 会省略。
 - 运行前设置 `$env:OMP_TABS_SOUND = 'off'` 可静音。也支持 `PI_NOTIFICATIONS=off`。完成、等待输入和失败各有一段 [WAV 音效](sounds)。短于五秒的任务保持安静，手动中断不响完成音。
 - `$env:OMP_TABS_LANG = 'zh'` 或 `'en'` 控制命令组和启动器提示的语言，默认跟随 Windows 界面语言。模型语言不受影响。
-- [omp-tabs.yml](omp-tabs.yml) 只在多标签会话内生效。默认使用行内布局，开启 OMP 的对话显示扩展。启动器不写入人格、模型或 PowerShell 配置。
+- [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) 只在多标签会话内生效。默认使用行内布局，开启 OMP 的对话显示扩展。启动器不写入人格、模型或 PowerShell 配置。
 
 ## 使用边界
 
@@ -104,6 +104,8 @@ $env:OMP_TABS_OMP = 'C:\Tools\omp\omp.exe'
 折叠针对主会话的连续工具调用。启动器不完整透传图片协议、OSC 52 剪贴板写入及部分增强键盘协议。需要原生终端功能或其他 CLI 参数时，可直接用 `omp.exe`。
 
 ## 构建和测试
+
+Go 启动器和 ConPTY 集成测试在 `cmd/omp-tabs/`。TypeScript 扩展和会话配置在 `extension/`，对应的 Bun 测试在 `extension/tests/`。以下命令在仓库根目录运行。
 
 Windows x64、Go 1.26.2 或更高版本、PowerShell 7。扩展单元测试需要 Bun。
 
@@ -116,6 +118,8 @@ bun test
 ./scripts/integration.ps1 -Omp (Get-Command omp.exe).Source
 ```
 
-集成测试使用真实 ConPTY、临时用户目录和回环地址上的模拟模型，复制和声音事件写到临时测试文件。安装兼容的 C 编译器后可以追加 `-Race` 开启竞态检测。若要重新合成音效，安装 NumPy 和 SciPy 后运行 `python compose.py`。
+集成测试使用真实 ConPTY、临时用户目录和回环地址上的模拟模型，复制和声音事件写到临时测试文件。安装兼容的 C 编译器后可以追加 `-Race` 开启竞态检测。若要重新合成音效，安装 NumPy 和 SciPy 后运行 `python scripts/compose.py`。
 
-[layout.go](layout.go) 移植了 [OpenCode 的标签宽度算法](https://github.com/anomalyco/opencode/blob/v2.6.6/packages/tui/src/context/session-tabs-model.ts)。详见 [OpenCode MIT 声明](LICENSE-OpenCode.txt) 和 [第三方许可](THIRD_PARTY_NOTICES.txt)。Oh My Pi 需独立安装。
+## 致谢
+
+[layout.go](https://github.com/DingTom23/omp-tabs/blob/main/cmd/omp-tabs/layout.go) 移植了 [OpenCode 的标签宽度算法](https://github.com/anomalyco/opencode/blob/v2.6.6/packages/tui/src/context/session-tabs-model.ts)。详见 [OpenCode MIT 声明](https://github.com/DingTom23/omp-tabs/blob/main/licenses/LICENSE-OpenCode.txt) 和 [第三方许可](https://github.com/DingTom23/omp-tabs/blob/main/licenses/THIRD_PARTY_NOTICES.txt)。Oh My Pi 需独立安装。

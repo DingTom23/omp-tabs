@@ -95,7 +95,7 @@ Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format ve
 - When OMP hides detailed thinking, `Thinking` and live progress share one row. The `Steering` and `After yield` queues appear directly below it with the original item order and edit hint. **Alt+↑** restores the last queued message. Intervening replies or tool output keep the two status rows separate. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted.
 - Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the Windows UI language. This does not set the model's language.
-- [omp-tabs.yml](omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.
+- [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.
 
 ## Boundaries
 
@@ -104,6 +104,8 @@ Tabs share project files, provider accounts and OMP's normal user configuration.
 Command folding groups consecutive shell, read, search, edit, write, evaluation and MCP calls in the main view. Group counts include the individual file changes shown under a shell or evaluation call. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp.exe` directly.
 
 ## Build and test
+
+The Go launcher and its ConPTY tests live in `cmd/omp-tabs/`. The TypeScript extensions and session settings live in `extension/`, with Bun tests in `extension/tests/`. Run the following commands from the repository root.
 
 Use Go 1.26.2 or newer on Windows x64. Bun is only needed for the extension tests. PowerShell 7 runs the release and optional integration scripts.
 
@@ -116,8 +118,8 @@ bun test
 ./scripts/integration.ps1 -Omp (Get-Command omp.exe).Source
 ```
 
-The integration suite drives nested ConPTYs with a temporary home, a loopback model fixture and disposable project files. It records copy and sound requests in the fixture instead of touching your clipboard or playing audio. Pass `-Race` with a compatible C compiler to instrument the test launcher and harness. Regenerate the original audio with `python compose.py` (NumPy and SciPy).
+The integration suite drives nested ConPTYs with a temporary home, a loopback model fixture and disposable project files. It records copy and sound requests in the fixture instead of touching your clipboard or playing audio. Pass `-Race` with a compatible C compiler to instrument the test launcher and harness. Regenerate the original audio with `python scripts/compose.py` (NumPy and SciPy).
 
 ## Credits
 
-[OpenCode's adaptive tab layout](https://github.com/anomalyco/opencode/blob/v2.6.6/packages/tui/src/context/session-tabs-model.ts) was ported to Go in [layout.go](layout.go). See [its MIT license](LICENSE-OpenCode.txt) and [third-party notices](THIRD_PARTY_NOTICES.txt). Oh My Pi is installed separately.
+[OpenCode's adaptive tab layout](https://github.com/anomalyco/opencode/blob/v2.6.6/packages/tui/src/context/session-tabs-model.ts) was ported to Go in [layout.go](https://github.com/DingTom23/omp-tabs/blob/main/cmd/omp-tabs/layout.go). See [its MIT license](https://github.com/DingTom23/omp-tabs/blob/main/licenses/LICENSE-OpenCode.txt) and [third-party notices](https://github.com/DingTom23/omp-tabs/blob/main/licenses/THIRD_PARTY_NOTICES.txt). Oh My Pi is installed separately.

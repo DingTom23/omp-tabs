@@ -10,20 +10,20 @@ try {
     $lab = Join-Path $root 'dist/integration'
     $null = New-Item -Path $lab -ItemType Directory -Force
     foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts', 'omp-tabs.yml') {
-        Copy-Item -LiteralPath $asset -Destination $lab -Force
+        Copy-Item -LiteralPath (Join-Path 'extension' $asset) -Destination $lab -Force
     }
-    Copy-Item -LiteralPath 'omp-tabs-folds.ts' -Destination (Join-Path $lab 'folds-under-test.ts') -Force
-    Copy-Item -LiteralPath 'testdata/copy-fixture.ts' -Destination (Join-Path $lab 'omp-tabs-folds.ts') -Force
+    Copy-Item -LiteralPath 'extension/omp-tabs-folds.ts' -Destination (Join-Path $lab 'folds-under-test.ts') -Force
+    Copy-Item -LiteralPath 'cmd/omp-tabs/testdata/copy-fixture.ts' -Destination (Join-Path $lab 'omp-tabs-folds.ts') -Force
     $env:OMP_TABS_TEST_OMP = $exe
     $env:OMP_TABS_TEST_EXE = Join-Path $lab 'test-launcher.exe'
     $opts = @()
     if ($Race) { $opts += '-race' }
-    go test @opts -c -o $env:OMP_TABS_TEST_EXE .
+    go test @opts -c -o $env:OMP_TABS_TEST_EXE ./cmd/omp-tabs
     if ($LASTEXITCODE -ne 0) { throw 'Test launcher build failed' }
     $env:OMP_TABS_TEST_CHIMES = '1'
     foreach ($folds in '1', '0') {
         $env:OMP_TABS_TEST_FOLDS = $folds
-        go test @opts -count=1 -timeout 120s -run '^Test(ProjectTabs|ReopenProject)$' .
+        go test @opts -count=1 -timeout 120s -run '^Test(ProjectTabs|ReopenProject)$' ./cmd/omp-tabs
         if ($LASTEXITCODE -ne 0) { throw 'ConPTY integration failed' }
     }
 } finally {

@@ -44,7 +44,7 @@ func TestChimeDelivery(t *testing.T) {
 
 func TestAudioFiles(t *testing.T) {
 	for _, cue := range []string{"complete", "ask", "error"} {
-		wav, err := os.ReadFile(filepath.Join("sounds", cue+".wav"))
+		wav, err := os.ReadFile(filepath.Join("..", "..", "sounds", cue+".wav"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,7 +60,7 @@ func TestSilentWinMM(t *testing.T) {
 	if os.Getenv("OMP_TABS_TEST_WINMM") == "" {
 		t.Skip("set OMP_TABS_TEST_WINMM to check local playback with zeroed PCM")
 	}
-	b, err := os.ReadFile(filepath.Join("sounds", "complete.wav"))
+	b, err := os.ReadFile(filepath.Join("..", "..", "sounds", "complete.wav"))
 	if err != nil {
 		t.Fatal(err)
 	}

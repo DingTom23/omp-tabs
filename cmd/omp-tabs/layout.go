@@ -2,7 +2,7 @@ package main
 
 // Ported from adaptiveSessionTabLayout in OpenCode v2.6.6, by opencode.
 // https://github.com/anomalyco/opencode/blob/v2.6.6/packages/tui/src/context/session-tabs-model.ts
-// Copyright (c) 2025 opencode, MIT; see LICENSE-OpenCode.txt.
+// Copyright (c) 2025 opencode, MIT; see licenses/LICENSE-OpenCode.txt.
 import "strconv"
 
 const (

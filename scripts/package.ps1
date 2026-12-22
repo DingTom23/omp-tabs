@@ -7,26 +7,28 @@ try {
     if (-not $IsWindows -or (go env GOARCH) -ne 'amd64') {
         throw 'Build on 64-bit Windows with the amd64 Go toolchain.'
     }
-    $version = [regex]::Match((Get-Content -Raw -LiteralPath 'main_windows.go'), 'const version = "(\d+\.\d+\.\d+)"').Groups[1].Value
+    $version = [regex]::Match((Get-Content -Raw -LiteralPath 'cmd/omp-tabs/main_windows.go'), 'const version = "(\d+\.\d+\.\d+)"').Groups[1].Value
     if (-not $version) { throw 'Missing version' }
     $dist = Join-Path $root 'dist'
     $null = New-Item -Path $dist -ItemType Directory -Force
     $exe = Join-Path $dist 'omp-tabs.exe'
-    go build -trimpath -buildvcs=false -mod=readonly -ldflags="-s -w" -o $exe .
+    go build -trimpath -buildvcs=false -mod=readonly -ldflags="-s -w" -o $exe ./cmd/omp-tabs
     if ($LASTEXITCODE -ne 0) { throw 'Go build failed' }
     $name = "omp-tabs-v$version-windows-amd64.zip"
     $out = Join-Path $dist $name
     $assets = @(
-        'omp-tabs.yml', 'omp-tabs-host.ts', 'omp-tabs-folds.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts',
+        'extension/omp-tabs.yml', 'extension/omp-tabs-host.ts', 'extension/omp-tabs-folds.ts',
+        'extension/omp-tabs-writes.ts', 'extension/omp-tabs-progress.ts',
         'sounds/complete.wav', 'sounds/ask.wav', 'sounds/error.wav',
-        'README.md', 'README.zh-CN.md', 'LICENSE', 'LICENSE-OpenCode.txt', 'THIRD_PARTY_NOTICES.txt'
+        'README.md', 'README.zh-CN.md', 'LICENSE', 'licenses/LICENSE-OpenCode.txt', 'licenses/THIRD_PARTY_NOTICES.txt'
     )
     $tmp = Join-Path $dist ([Guid]::NewGuid().ToString('N') + '.tmp')
     $zip = [IO.Compression.ZipFile]::Open($tmp, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($asset in @('omp-tabs.exe') + $assets) {
             $src = if ($asset -eq 'omp-tabs.exe') { $exe } else { Join-Path $root $asset }
-            $entry = $zip.CreateEntry($asset)
+            # Preserve the portable layout next to omp-tabs.exe, including sounds/.
+            $entry = $zip.CreateEntry(($asset -replace '^(extension|licenses)/', ''))
             $entry.LastWriteTime = [DateTimeOffset]::new(2026, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
             $stream = [IO.File]::OpenRead($src)
             try {
