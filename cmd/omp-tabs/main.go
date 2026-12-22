@@ -30,6 +30,7 @@ type tab struct {
 	visited            uint64
 	channel            string
 	detailFocus        string
+	foldView           *foldAnchor
 	status             statusLayout
 	statusHistory      int
 	scroll             int
@@ -353,6 +354,7 @@ func (a *app) typeIn(b []byte) {
 }
 func (a *app) scrollBy(delta int) {
 	t := a.active
+	t.foldView = nil
 	t.detailFocus = ""
 	t.scroll = max(0, min(t.vt.ScrollbackLen(), t.scroll+delta))
 	if t.scroll > 0 {
@@ -547,6 +549,7 @@ func (a *app) fit(w, h int) {
 	a.dirty = true
 	a.barDirty = true
 	for _, t := range a.tabs {
+		t.foldView = nil
 		if !t.dormant {
 			t.vt.Resize(a.w, h)
 			_ = t.p.Resize(a.w, h)
@@ -566,9 +569,18 @@ func (a *app) paint() {
 		return
 	}
 	t := a.active
+	var lines []string
 	if t.vt.IsAltScreen() {
 		t.bottom()
 	} else {
+		if a.dirty && t.foldView != nil {
+			lines = strings.Split(t.vt.Render(), "\n")
+			if !t.alignFold(lines, time.Now()) {
+				// The replay hasn't reached this row yet. Keep the previous
+				// frame and its hit targets until the next paint tick.
+				return
+			}
+		}
 		t.scroll = min(t.scroll, t.vt.ScrollbackLen())
 		if t.scroll == 0 && t.watch != "" {
 			t.bottom()
@@ -619,7 +631,9 @@ func (a *app) paint() {
 		return
 	}
 	if a.dirty {
-		lines := strings.Split(t.vt.Render(), "\n")
+		if lines == nil {
+			lines = strings.Split(t.vt.Render(), "\n")
+		}
 		t.status = statusLayout{}
 		t.statusHistory = 0
 		if t.busy && !t.waiting && t.scroll == 0 && !t.vt.IsAltScreen() {
@@ -671,7 +685,7 @@ func (a *app) paint() {
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
 }
 
-const version = "1.7.1"
+const version = "1.7.2"
 
 // Prefer a pinned OMP installation. Never pick up omp from the project
 // being worked on through a relative PATH component.
@@ -790,7 +804,7 @@ func run() error {
 				if _, err := e.t.vt.Write(e.data); err != nil {
 					return err
 				}
-				if e.t.scroll > 0 {
+				if e.t.scroll > 0 && e.t.foldView == nil {
 					e.t.scroll += max(0, e.t.vt.ScrollbackLen()-oldHistory)
 				}
 				e.t.painted = true

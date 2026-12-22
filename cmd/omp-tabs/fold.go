@@ -4,6 +4,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -20,6 +21,119 @@ var detailFooter = regexp.MustCompile(`^\s*╰─ #` + detailRef + `\s+`)
 // Only page the last detail the user interacted with. An open detail in a
 // different tab, off screen, or with a single page must not eat PgUp/PgDn.
 var detailPages = regexp.MustCompile("[0-9]+–[0-9]+/[0-9]+")
+
+// Updating a retired block can clear and replay the entire transcript. Byte
+// chunks are not frames: the history length can pass through zero, or a full
+// ring can discard old rows without its length changing at all.
+type foldAnchor struct {
+	ref          string
+	row, index   int // painted pane row and absolute row in history + live screen
+	footer       bool
+	missingSince time.Time
+	lastChange   time.Time
+	lastHeight   int
+}
+
+func foldHeading(line string) string {
+	if m := commandItem.FindStringSubmatch(line); m != nil {
+		return m[1]
+	}
+	if m := commandFold.FindStringSubmatch(line); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func (a *app) pinFold(t *tab, ref string) {
+	if t != a.active || t.scroll == 0 || t.vt.IsAltScreen() {
+		return // At the live edge, continue following output.
+	}
+	top := max(0, t.vt.ScrollbackLen()-t.scroll)
+	if p := t.foldView; p != nil {
+		// A second click may land while the old frame is still on screen.
+		top = max(0, p.index-p.row)
+	}
+	for row, frame := range a.frames {
+		line := ansi.Strip(frame)
+		if foldHeading(line) == ref {
+			t.foldView = &foldAnchor{ref: ref, row: row, index: top + row}
+			return
+		}
+		// PgUp/PgDn can target a detail whose header is above the viewport.
+		if m := detailFooter.FindStringSubmatch(line); m != nil && m[1] == ref {
+			t.foldView = &foldAnchor{ref: ref, row: row, index: top + row, footer: true}
+			return
+		}
+	}
+}
+
+func (t *tab) alignFold(live []string, now time.Time) bool {
+	p := t.foldView
+	n := t.vt.ScrollbackLen()
+	matches := func(i int) bool {
+		var line string
+		switch {
+		case i < 0 || i >= n+len(live):
+			return false
+		case i < n:
+			line = t.vt.Scrollback().Line(i).String()
+		default:
+			line = ansi.Strip(live[i-n])
+		}
+		if p.footer {
+			m := detailFooter.FindStringSubmatch(line)
+			if m != nil {
+				return m[1] == p.ref
+			}
+			// Closing from a visible footer removes it along with the
+			// off-screen heading. Follow the collapsed replacement.
+			return strings.Contains(line, "▸") && foldHeading(line) == p.ref
+		}
+		return foldHeading(line) == p.ref
+	}
+	// Most folds only change rows below the header. Check that one row
+	// first, and avoid searching a half-replayed buffer on every read.
+	if p.index-p.row >= n || !matches(p.index) {
+		if p.missingSince.IsZero() {
+			p.missingSince = now
+			p.lastChange = now
+		}
+		if n != p.lastHeight {
+			p.lastHeight, p.lastChange = n, now
+		}
+		// A replay can take several frames. Wait for progress to stop, but
+		// don't stall on a vanished item or a continuously streaming tab.
+		filling := n < t.vt.Scrollback().MaxLines() && now.Sub(p.lastChange) < 120*time.Millisecond
+		if filling && now.Sub(p.missingSince) < 2*time.Second {
+			return false
+		}
+		// A full ring usually shifts by just one or two rows. Search outward
+		// from the previous index instead of walking the entire history.
+		found := -1
+		for d := 0; p.index-d >= 0 || p.index+d < n+len(live); d++ {
+			if matches(p.index - d) {
+				found = p.index - d
+				break
+			}
+			if d > 0 && matches(p.index+d) {
+				found = p.index + d
+				break
+			}
+		}
+		if found >= 0 {
+			p.index = found
+		} else {
+			// The folded row was removed or aged out of scrollback.
+			t.foldView = nil
+		}
+	}
+	p.missingSince = time.Time{}
+	t.scroll = min(n, max(0, n-p.index+p.row))
+	if t.scroll == 0 {
+		t.bottom()
+	}
+	return true
+}
 
 func (a *app) pageDetail(action string) bool {
 	t := a.active
@@ -74,6 +188,8 @@ func (a *app) sendFold(t *tab, id string) {
 	}
 	if err != nil {
 		a.alert(local("无法切换命令详情，可按 Ctrl+O 查看", "Can't toggle this command. Try Ctrl+O."))
+	} else {
+		a.pinFold(t, ref)
 	}
 }
 
@@ -130,9 +246,6 @@ func (a *app) foldedAt(p pointer) string {
 	if p.x < 1 || p.x > ansi.StringWidth(line)+1 {
 		return ""
 	}
-	if m := commandItem.FindStringSubmatch(line); m != nil {
-		return m[1]
-	}
 	if m := detailFooter.FindStringSubmatch(line); m != nil {
 		for _, b := range []struct{ label, op string }{
 			{"‹ 上页", ":prev"}, {"下页 ›", ":next"}, {"‹ Prev", ":prev"}, {"Next ›", ":next"},
@@ -150,10 +263,7 @@ func (a *app) foldedAt(p pointer) string {
 		}
 		return m[1]
 	}
-	if m := commandFold.FindStringSubmatch(line); m != nil {
-		return m[1]
-	}
-	return ""
+	return foldHeading(line)
 }
 func (a *app) handleFold(p pointer) bool {
 	if a.active != nil && p.y >= 2 && !p.release && p.code == 0 {

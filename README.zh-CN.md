@@ -20,6 +20,8 @@
 
 先点 **命令组** 看列表，再点 **某一行** 单独查看命令、输出、耗时和执行状态。再次点击该行即可收起。单条命令可直接点开。长输出可以在详情框中滚动，也可以点击底部的 **上页 / 下页**。在详情框外滚动仍然翻看整个对话。按 **Ctrl+O** 切换 OMP 原生详情。
 
+上翻查看历史时，展开或收起命令组会尽量让标题停在屏幕原位。在底部操作时，视图仍会跟随新输出。
+
 **PgUp / PgDn** 会翻动最后点开的多页详情。也可以点击已展开的正文，选择要翻的那一张。收起详情或点击详情外的正文，按键就恢复为翻看对话。侧边栏获得键盘焦点时，这两个键会翻动会话列表。
 
 **read** 先显示当时读到的文件片段，有行号时保留原始行号。**edit** 优先显示已记录的差异，删除行为红色，新增行为绿色。没有差异记录时尝试用修改前后的快照对照。参数排在后面。摘要、截断或非文本结果以当时保存的内容为准，不会重新打开文件。
@@ -48,7 +50,7 @@
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.7.1-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.7.2-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -130,7 +132,7 @@ Linux 和 macOS 使用以下命令打包并测试刚生成的压缩包。
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.1-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.2-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 Windows 使用 PowerShell 7。可选加 `-Race` 开启竞态检测。

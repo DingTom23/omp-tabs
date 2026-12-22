@@ -128,6 +128,15 @@ func TestProjectTabs(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
+			if bytes.Contains(body, []byte("scroll-anchor-request")) {
+				var filler strings.Builder
+				for i := range 44 {
+					fmt.Fprintf(&filler, "Following paragraph %02d\n\n", i)
+				}
+				filler.WriteString("End of scroll fixture.")
+				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-scroll\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":%q},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", filler.String())
+				return
+			}
 			more := bytes.Contains(body, []byte("mixed-detail-request"))
 			fileView := bytes.Contains(body, []byte("file-detail-request"))
 			overwrite := bytes.Contains(body, []byte("overwrite-detail-request"))
@@ -766,6 +775,47 @@ func TestProjectTabs(t *testing.T) {
 			})
 			t.Log("copied a range larger than one screen")
 		}
+		// Keep both the target and the rows below it in scrollback. Changing
+		// a retired block makes OMP replay history across multiple PTY reads.
+		const viewport = 30
+		if err := pt.Resize(w, viewport); err != nil {
+			t.Fatal(err)
+		}
+		screen.Resize(w, viewport)
+		time.Sleep(600 * time.Millisecond)
+		send("scroll-anchor-request\r")
+		has("End of scroll fixture.")
+		time.Sleep(350 * time.Millisecond)
+		heading := func() int {
+			for i, line := range strings.Split(view(), "\n") {
+				if strings.Contains(line, "#8  ") && strings.Contains(line, "项操作") {
+					return i + 1
+				}
+			}
+			return -1
+		}
+		for i := 0; i < 55 && heading() < 8; i++ {
+			send("\x1b[<64;8;29M")
+			time.Sleep(85 * time.Millisecond)
+		}
+		y := heading()
+		if y < 8 || y > viewport-6 {
+			t.Fatalf("could not position old heading: %d\n%s", y, view())
+		}
+		top := strings.Split(view(), "\n")[1]
+		for _, open := range []bool{true, false, true, false} {
+			send(fmt.Sprintf("\x1b[<0;8;%dM\x1b[<0;8;%dm", y, y))
+			wait("scrollback fold redraw", func() bool {
+				return heading() > 0 && strings.Contains(view(), "#8.2") == open
+			})
+			time.Sleep(150 * time.Millisecond)
+			if got := heading(); got != y || strings.Contains(view(), "#8.2") != open || strings.Split(view(), "\n")[1] != top {
+				t.Fatalf("fold moved on open=%v: row %d -> %d\n%s", open, y, got, view())
+			}
+		}
+		send("\x1b[1;5F")
+		has("End of scroll fixture.")
+		t.Logf("scrollback heading held at row %d through four toggles", y)
 		click(31)
 		select {
 		case err := <-ended:
