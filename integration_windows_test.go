@@ -688,14 +688,38 @@ func TestProjectTabs(t *testing.T) {
 	startFirst := time.Now()
 	send("tab-one-123\r")
 	wait("first active", func() bool { return requests.Load() > 0 })
-	wait("one live status row", func() bool {
+	joinedStatus := func() bool {
 		for _, line := range strings.Split(view(), "\n") {
 			if strings.Contains(line, "Thinking") && strings.Contains(line, "Reviewing fixture files") {
 				return true
 			}
 		}
 		return false
-	})
+	}
+	wait("one live status row", joinedStatus)
+	queued := []string{"第一条消息", "second note", "第三条消息"}
+	for i, msg := range queued {
+		send(msg + "\r")
+		has(fmt.Sprintf("Steering · %d", i+1))
+		wait("joined while adding messages", joinedStatus)
+	}
+	has("to edit")
+	for i, msg := range queued {
+		has(fmt.Sprintf("%d. %s", i+1, msg))
+	}
+	t.Log("queued messages\n" + view())
+	wait("one live status row with queued messages", joinedStatus)
+	for i := len(queued) - 1; i >= 0; i-- {
+		send("\x1b[1;3A")
+		wait("edit queued message", func() bool {
+			v := view()
+			return strings.Contains(v, queued[i]) && !strings.Contains(v, fmt.Sprintf("Steering · %d", i+1))
+		})
+		wait("joined with a restored draft", joinedStatus)
+		send("\x15")
+		wait("clear draft", func() bool { return !strings.Contains(view(), queued[i]) })
+	}
+	wait("one live status after draining queue", joinedStatus)
 	if strings.Contains(view(), "HIDDEN-SYNTHETIC-TEST") {
 		t.Fatal("exposed hidden block")
 	}

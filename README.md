@@ -35,7 +35,7 @@ Questions and approvals remain separate. Opening a detail reads recorded results
 
 ## Quick start
 
-Tested on Windows x64 with Windows Terminal, PowerShell 7 and standalone **Oh My Pi 19.8.6**. OMP's extension API may change between releases. This is an independent launcher.
+Tested on Windows x64 with Windows Terminal, PowerShell 7 and standalone **Oh My Pi 19.8.6 / 19.8.9**. OMP's extension API may change between releases. This is an independent launcher.
 
 1. Install and configure the standalone `omp.exe` from [Oh My Pi releases](https://github.com/can1357/oh-my-pi/releases). Verify that it works by itself.
 2. Download the [OMP Tabs release zip](https://github.com/DingTom23/omp-tabs/releases/latest) and extract the **entire folder**. Keep all TypeScript files, YAML and sounds together with the launcher. OMP loads the extensions directly.
@@ -88,7 +88,7 @@ Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format ve
 ## Preferences
 
 - Sent messages have a thin accent line on the left. Short messages occupy one row. Longer messages retain paragraph breaks and the background fits the longest line. Set `$env:OMP_TABS_MESSAGES = 'classic'` before launch to use OMP's original full-width style.
-- When OMP hides detailed thinking, the live `Thinking` pulse and the following working label share one row even across a tall gap of blank rows. Intervening text keeps them separate. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted. This only changes the launcher display.
+- When OMP hides detailed thinking, `Thinking` and live progress share one row. The `Steering` and `After yield` queues appear directly below it with the original item order and edit hint. **Alt+↑** restores the last queued message. Intervening replies or tool output keep the two status rows separate. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted.
 - Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the Windows UI language. This does not set the model's language.
 - [omp-tabs.yml](omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.

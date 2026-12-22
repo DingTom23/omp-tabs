@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
@@ -12,20 +13,65 @@ import (
 // completed thoughts, or text in a command card.
 var pulseLine = regexp.MustCompile(`^([ \t]*[✻✼❉❊✺✹✸✶✳] Thinking)(?: · [0-9.,kKmMbB]+(?: · [0-9.]+)? toks/s)?$`)
 var workLine = regexp.MustCompile(`^[ \t]*(?:⎋|esc|Esc|ESC)[ \t]+`)
+var queueHeading = regexp.MustCompile(`^(?:Steering|After yield)\s*[·•⋅.]\s*([1-9][0-9]*)$`)
 
-type statusLayout struct{ at, removed int }
+// Pending messages and their edit notice stay below the joined status.
+// Only the surrounding blank rows and the original work line disappear.
+type statusLayout struct {
+	at, removed            int
+	pendingAt, pendingRows int
+}
 
 func (s statusLayout) visibleY(y int) int {
-	if s.removed > 0 && y > s.at {
-		return max(s.at, y-s.removed)
+	if s.removed == 0 || y <= s.at {
+		return y
 	}
-	return y
+	if y <= s.at+s.pendingRows+s.removed {
+		return s.at + min(s.pendingRows, max(0, y-s.pendingAt+1))
+	}
+	return y - s.removed
 }
 func (s statusLayout) sourceY(y int) int {
-	if s.removed > 0 && y > s.at {
-		return y + s.removed
+	if s.removed == 0 || y <= s.at {
+		return y
 	}
-	return y
+	if y <= s.at+s.pendingRows {
+		return s.pendingAt + y - s.at - 1
+	}
+	return y + s.removed
+}
+
+// OMP's dock renders one or two queue headings, the declared number
+// of single-line previews under each, then one edit hint. Never scan
+// through arbitrary transcript text in search of a status line.
+func pendingEnd(lines []string, start int) int {
+	y := start
+	for y < len(lines) {
+		line := strings.TrimSpace(ansi.Strip(lines[y]))
+		if y == start && line == "Restored last queued message to editor" {
+			return y + 1
+		}
+		m := queueHeading.FindStringSubmatch(line)
+		if m == nil {
+			if y > start && (strings.HasSuffix(line, " to edit") || (strings.HasPrefix(line, "└ ") && strings.HasSuffix(line, "…"))) {
+				return y + 1
+			}
+			return start
+		}
+		count, err := strconv.Atoi(m[1])
+		y++
+		if err != nil || count > len(lines)-y {
+			return start
+		}
+		for n := 1; n <= count; n++ {
+			number, _, ok := strings.Cut(strings.TrimSpace(ansi.Strip(lines[y])), ".")
+			if !ok || number != strconv.Itoa(n) {
+				return start
+			}
+			y++
+		}
+	}
+	return start
 }
 
 func packStatus(lines []string, width int) statusLayout {
@@ -38,8 +84,7 @@ func packStatus(lines []string, width int) statusLayout {
 		if m == nil {
 			continue
 		}
-		// The dock can stay at the bottom of a tall terminal. Only cross
-		// blank rows, regardless of how far it is from the transcript.
+		layout := statusLayout{at: i}
 		for j := i + 1; j < len(lines); j++ {
 			work := strings.TrimRight(ansi.Strip(lines[j]), " \r\t")
 			if strings.TrimSpace(work) == "" {
@@ -47,7 +92,16 @@ func packStatus(lines []string, width int) statusLayout {
 			}
 			prefix := workLine.FindString(work)
 			if prefix == "" || len(work) == len(prefix) {
-				break
+				end := pendingEnd(lines, j)
+				if end == j {
+					break
+				}
+				if layout.pendingRows == 0 {
+					layout.pendingAt = j
+				}
+				layout.pendingRows = end - layout.pendingAt
+				j = end - 1
+				continue
 			}
 			message := work[len(prefix):]
 			full := ansi.Cut(lines[i], 0, ansi.StringWidth(head)) + reset
@@ -69,9 +123,11 @@ func packStatus(lines []string, width int) statusLayout {
 				}
 			}
 			lines[i] = cut(full, width) + reset
-			copy(lines[i+1:], lines[j+1:])
-			clear(lines[len(lines)-(j-i):])
-			return statusLayout{at: i, removed: j - i}
+			copy(lines[i+1:], lines[layout.pendingAt:layout.pendingAt+layout.pendingRows])
+			copy(lines[i+1+layout.pendingRows:], lines[j+1:])
+			layout.removed = j - i - layout.pendingRows
+			clear(lines[len(lines)-layout.removed:])
+			return layout
 		}
 	}
 	return statusLayout{}
