@@ -111,6 +111,7 @@ func TestProjectTabs(t *testing.T) {
 	}
 	trace := os.Getenv("OMP_TABS_TEST_CHIMES") == "1"
 	gate := make(chan struct{})
+	dockStream := make(chan struct{}, 2)
 	stream := make(chan int, 4)
 	var release sync.Once
 	unlock := func() { release.Do(func() { close(gate) }) }
@@ -194,6 +195,12 @@ func TestProjectTabs(t *testing.T) {
 			} else if !bytes.Contains(body, []byte("call_fc")) {
 				call(0, "bash", "call_fc", map[string]string{"command": "echo SOUND-PROBE"})
 			} else {
+				// Hold a tool result on screen across an inline replay, then
+				// switch to the thinking pulse without changing the transcript.
+				<-dockStream
+				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Example\"},\"finish_reason\":null}]}\n\n")
+				w.(http.Flusher).Flush()
+				<-dockStream
 				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Next command pair.\"},\"finish_reason\":null}]}\n\n")
 				call(0, "bash", "call_fd", map[string]string{"command": "echo SECOND-PROBE"})
 				call(1, "bash", "call_fe", map[string]string{"command": "exit 1"})
@@ -279,6 +286,7 @@ func TestProjectTabs(t *testing.T) {
 	}))
 	defer server.Close()
 	defer unlock()
+	defer close(dockStream)
 	config := "setupVersion: 3\ncomposer:\n  shape: box\nupdate:\n  auto: false\nmodelRoles:\n  default: local-fixture/probe\nmodels:\n  offline: true\n  noJudge: true\n  noSpotlight: true\nretry:\n  enabled: false\n"
 	models, _ := json.Marshal(map[string]any{"providers": map[string]any{"local-fixture": map[string]any{"api": "openai-completions", "apiKey": "test-dummy", "baseUrl": server.URL + "/v1", "models": []any{map[string]any{"name": "Local Probe", "id": "probe", "input": []string{"text"}, "contextWindow": 200000, "maxTokens": 4096}, map[string]any{"name": "Other Choice", "id": "other-choice", "input": []string{"text"}, "contextWindow": 200000, "maxTokens": 4096}}}}})
 	config += "hideThinkingBlock: true\nthinkingProgressUpdates: true\npersonality: none\nedit:\n  mode: sloppy\n"
@@ -317,8 +325,8 @@ func TestProjectTabs(t *testing.T) {
 	defer pt.Close()
 	w, h := 112, 29
 	if folds {
-		h = 48
-	} // leave space for both full cards during Ctrl+O
+		h = 38 // opening two paged details takes the dock to the bottom
+	}
 	if e = pt.Resize(w, h); e != nil {
 		t.Fatal(e)
 	}
@@ -440,11 +448,6 @@ func TestProjectTabs(t *testing.T) {
 			}
 			t.Fatal("missing prompt", view())
 		}
-		send(prompt + "\r")
-		has("Group test finished.")
-		time.Sleep(500 * time.Millisecond)
-		checkPrompt()
-		t.Log("folded\n" + view())
 		toggle := func(match string) {
 			for i, line := range strings.Split(view(), "\n") {
 				if strings.Contains(line, match) {
@@ -454,6 +457,47 @@ func TestProjectTabs(t *testing.T) {
 			}
 			t.Fatal("No group in transcript", view())
 		}
+		send(prompt + "\r")
+		has("3 条命令")
+		toggle("3 条命令")
+		has("berry.txt")
+		toggle("apple.txt")
+		has("╰─ #1.1")
+		toggle("berry.txt")
+		has("╰─ #1.2")
+		toggle("3 条命令")
+		wait("collapsed tools", func() bool { return !strings.Contains(view(), "berry.txt") })
+		rowOf := func(needle string) int {
+			for y, line := range strings.Split(view(), "\n") {
+				if strings.Contains(line, needle) {
+					return y
+				}
+			}
+			return -1
+		}
+		wait("inline progress after collapse", func() bool {
+			y := rowOf("3 条命令")
+			return y > 0 && rowOf("⎋") == y+2
+		})
+		meter, editor := rowOf("⎋"), rowOf("Local Probe")
+		send("\x1b[<65;15;20M")
+		wait("manual dock spacing", func() bool { return rowOf("⎋") == meter+3 && rowOf("Local Probe") == editor+3 })
+		send("\x1b[<64;15;20M")
+		wait("restore compact spacing", func() bool { return rowOf("⎋") == meter })
+		dockStream <- struct{}{}
+		has("Thinking")
+		wait("no jump into thinking", func() bool { return rowOf("Thinking") == meter && rowOf("Local Probe") == editor })
+		t.Logf("inline dock held at %d and composer at %d", meter+1, editor+1)
+		dockStream <- struct{}{}
+		has("Group test finished.")
+		h = 48 // leave space for both full cards during Ctrl+O
+		if err := pt.Resize(w, h); err != nil {
+			t.Fatal(err)
+		}
+		screen.Resize(w, h)
+		time.Sleep(500 * time.Millisecond)
+		checkPrompt()
+		t.Log("folded\n" + view())
 		if strings.Contains(view(), "apple.txt") || strings.Contains(view(), "SOUND-PROBE") {
 			t.Fatal("exposed details")
 		}
@@ -461,6 +505,12 @@ func TestProjectTabs(t *testing.T) {
 		has("apple.txt")
 		has("berry.txt")
 		has("SOUND-PROBE")
+		// Reopening the group restores the two expanded read cards.
+		has("╰─ #1.1")
+		toggle("apple.txt")
+		wait("collapse first read", func() bool { return !strings.Contains(view(), "╰─ #1.1") })
+		toggle("berry.txt")
+		wait("collapse second read", func() bool { return !strings.Contains(view(), "╰─ #1.2") })
 		if trace {
 			for i, line := range strings.Split(view(), "\n") {
 				start, _, found := strings.Cut(line, "echo SOUND-PROBE")

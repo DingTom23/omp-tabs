@@ -33,12 +33,11 @@ func (a *app) pinSelection() {
 	s.pinned = true
 	n := t.vt.ScrollbackLen()
 	below := min(t.scroll, n)
-	top := max(0, n-below-t.statusHistory)
+	top := n - below
 	if top == 0 && below == 0 {
 		return
 	}
-	// The visible frame already accounts for a compact live status line.
-	// Do not add the raw rows it displaced a second time.
+	// Keep the on-screen part exactly as painted, including the live dock.
 	firstBelow := top + len(s.lines)
 	rows := make([]string, firstBelow+below)
 	copy(rows[top:], s.lines)
@@ -50,6 +49,7 @@ func (a *app) pinSelection() {
 	}
 	if below > 0 {
 		screen := strings.Split(t.vt.Render(), "\n")
+		t.layoutDock(screen, a.w)
 		for i := max(n, firstBelow); i < len(rows) && i-n < len(screen); i++ {
 			rows[i] = strings.TrimSuffix(screen[i-n], "\r")
 		}

@@ -23,7 +23,7 @@ var pulseLine = regexp.MustCompile(`^([ \t]*[✻✼❉❊✺✹✸✶✳] Thinki
 var workLine = regexp.MustCompile(`^[ \t]*(?:⎋|esc|Esc|ESC)[ \t]+`)
 var queueHeading = regexp.MustCompile(`^(?:Steering|After yield)\s*[·•⋅.]\s*([1-9][0-9]*)$`)
 
-// Pending messages and their edit notice stay below the joined status.
+// Pending messages and other dock panels stay below the joined status.
 // Only the surrounding blank rows and the original work line disappear.
 type statusLayout struct {
 	at, removed            int
@@ -100,7 +100,7 @@ func packStatus(lines []string, width int) statusLayout {
 			}
 			prefix := workLine.FindString(work)
 			if prefix == "" || len(work) == len(prefix) {
-				end := pendingEnd(lines, j)
+				end := panelEnd(lines, j)
 				if end == j {
 					break
 				}

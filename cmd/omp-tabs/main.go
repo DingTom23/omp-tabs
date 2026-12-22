@@ -31,8 +31,8 @@ type tab struct {
 	channel            string
 	detailFocus        string
 	foldView           *foldAnchor
-	status             statusLayout
-	statusHistory      int
+	dock               dockLayout
+	dockGap            int
 	scroll             int
 	watch              string
 	fresh              bool
@@ -205,6 +205,9 @@ func (a *app) startTab(t *tab) error {
 				t.name = name
 				t.busy = busy
 				t.waiting = wait
+				if !busy {
+					t.dockGap = 0
+				}
 				a.barDirty = true
 			}
 		},
@@ -354,6 +357,7 @@ func (a *app) typeIn(b []byte) {
 }
 func (a *app) scrollBy(delta int) {
 	t := a.active
+	t.dockGap = 0
 	t.foldView = nil
 	t.detailFocus = ""
 	t.scroll = max(0, min(t.vt.ScrollbackLen(), t.scroll+delta))
@@ -464,19 +468,19 @@ func (a *app) pointer(p pointer) {
 	}
 	t := a.active
 	if t.modes[1000] || t.modes[1002] || t.modes[1003] {
-		if t.status.removed > 0 {
-			row := p.y - 2 - t.statusHistory
-			if row < 0 {
+		if t.dock.removed > 0 || t.dock.shift != 0 {
+			row := t.dock.sourceY(p.y - 2 - t.scroll)
+			if row < 0 || row >= a.h {
 				return
 			}
-			p.y = t.status.sourceY(row) + 2
+			p.y = row + 2
 		}
 		t.send(p.sequence())
 	} else if !t.vt.IsAltScreen() && !p.release {
 		if p.code == 64 {
-			a.scrollBy(3)
+			a.wheel(3)
 		} else if p.code == 65 {
-			a.scrollBy(-3)
+			a.wheel(-3)
 		}
 	}
 }
@@ -550,6 +554,8 @@ func (a *app) fit(w, h int) {
 	a.barDirty = true
 	for _, t := range a.tabs {
 		t.foldView = nil
+		t.dock = dockLayout{}
+		t.dockGap = 0
 		if !t.dormant {
 			t.vt.Resize(a.w, h)
 			_ = t.p.Resize(a.w, h)
@@ -634,14 +640,8 @@ func (a *app) paint() {
 		if lines == nil {
 			lines = strings.Split(t.vt.Render(), "\n")
 		}
-		t.status = statusLayout{}
-		t.statusHistory = 0
-		if t.busy && !t.waiting && t.scroll == 0 && !t.vt.IsAltScreen() {
-			t.status = packStatus(lines, a.w)
-			// In a filled terminal, use the reclaimed rows for older output.
-			t.statusHistory = min(t.status.removed, t.vt.ScrollbackLen())
-		}
-		visibleHistory := t.scroll + t.statusHistory
+		t.dock = t.layoutDock(lines, a.w)
+		visibleHistory := t.scroll
 		if a.frames == nil {
 			a.frames = make([]string, a.h)
 			for i := range a.frames {
@@ -677,7 +677,7 @@ func (a *app) paint() {
 		a.dirty = false
 	}
 	pos := t.vt.CursorPosition()
-	pos.Y = t.status.visibleY(pos.Y) + t.statusHistory
+	pos.Y = t.dock.visibleY(pos.Y)
 	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
 	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus {
 		out.WriteString("\x1b[?25h")
@@ -685,7 +685,7 @@ func (a *app) paint() {
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
 }
 
-const version = "1.7.2"
+const version = "1.7.3"
 
 // Prefer a pinned OMP installation. Never pick up omp from the project
 // being worked on through a relative PATH component.

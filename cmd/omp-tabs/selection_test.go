@@ -190,12 +190,11 @@ func TestSelectionAutoscrollDelayAndStop(t *testing.T) {
 
 func TestSelectionPinnedWithMergedStatus(t *testing.T) {
 	a, _ := selectionViewport(t, 0)
-	a.active.statusHistory = 2
-	a.frames = []string{"row 09", "row 10", "row 11", "✳ Thinking · Testing", "prompt"}
-	a.pointer(pointer{0, 6, 6, false})
+	a.frames = []string{"row 11", "✳ Thinking · Testing", "prompt", "", ""}
+	a.pointer(pointer{0, 6, 4, false})
 	a.pointer(pointer{32, 1, 2, false})
 	a.typeIn([]byte("\x1b[5~"))
-	if a.sel.top != 5 || a.sel.start.y != 12 || strings.Count(a.sel.text(40), "row 09") != 1 || strings.Contains(a.sel.text(40), "row 12") {
+	if a.sel.top != 7 || a.sel.start.y != 12 || !strings.Contains(a.sel.text(40), "row 10\r\nrow 11\r\n✳ Thinking · Testing\r\nprompt") || strings.Contains(a.sel.text(40), "row 12") {
 		t.Fatal(a.sel)
 	}
 }

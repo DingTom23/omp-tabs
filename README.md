@@ -22,6 +22,8 @@ Click a group to list its commands, then click an individual row to show its inp
 
 While reading earlier output, expanding or collapsing a group keeps its heading on the same screen row. At the bottom, the pane continues following new output.
 
+During a task, progress, background jobs and the composer follow the latest output. At the bottom of the transcript, scroll down to add up to three rows of space per wheel step. Scroll up to remove that space before browsing history. Details and the sidebar still scroll independently.
+
 **PgUp / PgDn** page through the last selected multi-page detail. Click inside another open card to target it. Collapse the card or click outside it to page the transcript again. The sidebar takes these keys while it has keyboard focus.
 
 **read** starts with the recorded text and any available source line numbers. **edit** leads with the saved diff, or compares before/after snapshots when available. Parameters follow the result. Historical reads never load a newer copy from disk. OMP may retain a summary or truncated result only.
@@ -50,7 +52,7 @@ Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and 
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.7.2-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.7.3-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -130,7 +132,7 @@ On Linux or macOS, build and test the packaged launcher.
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.2-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.3-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 On Windows, use PowerShell 7. Add `-Race` to the integration command for race detection.
