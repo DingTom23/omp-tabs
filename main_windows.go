@@ -35,6 +35,8 @@ type tab struct {
 	status             statusLayout
 	statusHistory      int
 	scroll             int
+	watch              string
+	fresh              bool
 	closeSent, confirm time.Time
 	label
 	p       pty.Pty
@@ -54,6 +56,7 @@ type app struct {
 	side                      sidebar
 	total                     int
 	sel                       *selection
+	activity                  activityBar
 	clipboard                 func(string) error
 	copiedUntil               time.Time
 	controlDir                string
@@ -235,6 +238,7 @@ func (a *app) selectTab(i int) {
 		a.focus(false)
 	}
 	a.active = a.tabs[i]
+	a.activity = activityBar{}
 	a.current = i
 	a.hits = nil
 	a.active.unread = false
@@ -319,6 +323,13 @@ func (a *app) typeIn(b []byte) {
 	}
 	t := a.active
 	if !t.vt.IsAltScreen() {
+		if t.scroll > 0 {
+			switch string(b) {
+			case "\x1b", "\x1b[27u", "\x1b[1;5F", "\x1b[4;5~", "\x1b[8;5~":
+				a.backToBottom()
+				return
+			}
+		}
 		switch string(b) {
 		case "\x1b[5~", "\x1b[5;1~":
 			if a.pageDetail(":prev") {
@@ -334,8 +345,7 @@ func (a *app) typeIn(b []byte) {
 			return
 		}
 		if t.scroll != 0 {
-			t.scroll = 0
-			a.dirty = true
+			a.backToBottom()
 		}
 	}
 	t.send(b)
@@ -344,6 +354,11 @@ func (a *app) scrollBy(delta int) {
 	t := a.active
 	t.detailFocus = ""
 	t.scroll = max(0, min(t.vt.ScrollbackLen(), t.scroll+delta))
+	if t.scroll > 0 {
+		t.watchHistory()
+	} else {
+		t.bottom()
+	}
 	a.dirty = true
 }
 func (a *app) pasteMode(on bool) {
@@ -365,14 +380,17 @@ func (a *app) focus(on bool) {
 	}
 	if a.active != nil && a.active.modes[1004] {
 		if on {
-			a.typeIn([]byte("\x1b[I"))
+			a.active.send([]byte("\x1b[I"))
 		} else {
-			a.typeIn([]byte("\x1b[O"))
+			a.active.send([]byte("\x1b[O"))
 		}
 	}
 }
 func (a *app) pointer(p pointer) {
 	if a.panelMouse(&p) {
+		return
+	}
+	if a.activityMouse(p) {
 		return
 	}
 	if a.selectionMouse(p) {
@@ -521,6 +539,7 @@ func (a *app) resize() {
 }
 func (a *app) fit(w, h int) {
 	a.deselect()
+	a.activity = activityBar{}
 	a.total = w
 	a.side.width = panelWidth(a.side.open, w)
 	a.w = w - a.panelOffset()
@@ -552,9 +571,12 @@ func (a *app) paint() {
 	}
 	t := a.active
 	if t.vt.IsAltScreen() {
-		t.scroll = 0
+		t.bottom()
 	} else {
 		t.scroll = min(t.scroll, t.vt.ScrollbackLen())
+		if t.scroll == 0 && t.watch != "" {
+			t.bottom()
+		}
 	}
 	var out strings.Builder
 	drawPanel := a.barDirty || a.side.frames == nil
@@ -630,6 +652,9 @@ func (a *app) paint() {
 			if a.sel.visible() {
 				line = a.sel.line(a.sel.top+y, a.w, true)
 			}
+			if y == a.h-1 {
+				line = a.activityRow(line)
+			}
 			if a.frames[y] != line {
 				if offset == 0 {
 					fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", y+2, line, reset)
@@ -678,7 +703,7 @@ func readConsole(in chan<- event) {
 	}
 }
 
-const version = "1.6.7"
+const version = "1.6.8"
 
 // Prefer a pinned OMP installation. Never pick up omp.exe from the project
 // being worked on through a relative PATH component.
@@ -717,7 +742,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}

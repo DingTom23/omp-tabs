@@ -229,5 +229,8 @@ func (a *app) selectionMouse(p pointer) bool {
 		return false
 	}
 	a.sel = &selection{lines: slices.Clone(a.frames), start: at, end: at, dragging: true}
+	if a.activity.tab == t {
+		a.sel.lines[a.h-1] = a.activity.underneath
+	}
 	return false // a plain click can still toggle a command group
 }

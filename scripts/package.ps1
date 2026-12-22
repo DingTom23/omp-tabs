@@ -17,7 +17,7 @@ try {
     $name = "omp-tabs-v$version-windows-amd64.zip"
     $out = Join-Path $dist $name
     $assets = @(
-        'omp-tabs.yml', 'omp-tabs-host.ts', 'omp-tabs-folds.ts', 'omp-tabs-writes.ts',
+        'omp-tabs.yml', 'omp-tabs-host.ts', 'omp-tabs-folds.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts',
         'sounds/complete.wav', 'sounds/ask.wav', 'sounds/error.wav',
         'README.md', 'README.zh-CN.md', 'LICENSE', 'LICENSE-OpenCode.txt', 'THIRD_PARTY_NOTICES.txt'
     )

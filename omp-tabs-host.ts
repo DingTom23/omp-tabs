@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve, normalize } from "node:path";
 import { installFolds } from "./omp-tabs-folds.ts";
+import { installProgress } from "./omp-tabs-progress.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
 // wrapping have been painted. Keep the transcript and editor untouched.
@@ -234,6 +235,7 @@ function attachWorkspace(pi, channel) {
 export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
+  const progress = installProgress(pi, channel);
   if (process.env.OMP_TABS_MESSAGES !== "classic") installCompactUserMessages(pi);
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
@@ -259,6 +261,7 @@ export default function tabHost(pi) {
     confirmUntil = 0;
     if (timer) return;
     timer = setInterval(() => {
+      progress();
       workspace?.();
       toggle?.resize();
       if (toggle && existsSync(foldPath)) {

@@ -1,0 +1,307 @@
+// Live status for one foreground agent. No content is copied to the
+// launcher. The small, transient tokenization batch is discarded on flush.
+import { existsSync, readFileSync, renameSync } from "node:fs";
+
+const number = new Intl.NumberFormat("en-US");
+const seconds = (ms) => Math.max(0, Math.floor(ms / 1000));
+function duration(ms) {
+  const s = seconds(ms);
+  return s < 60 ? s + "s" : Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+}
+
+export function createMeter(now = () => performance.now()) {
+  let started, lastData, phase, reported, estimated, pending, counter;
+  let settled, provisional, highWater;
+  function reset() {
+    phase = "off";
+    started = lastData = undefined;
+    reported = estimated = 0;
+    settled = highWater = 0;
+    provisional = false;
+    pending = "";
+    counter = undefined;
+  }
+  reset();
+  function begin(count) {
+    reset();
+    request(count);
+  }
+  // One user turn may span many model requests separated by tool use.
+  // Usage snapshots are cumulative within a request, never across requests.
+  function request(count) {
+    counter = count;
+    started ??= now();
+    lastData = now();
+    reported = estimated = 0;
+    pending = "";
+    phase = "waiting";
+  }
+  function flush() {
+    if (!pending) return;
+    const batch = pending;
+    pending = "";
+    let n;
+    try {
+      n = counter?.(batch);
+    } catch {
+      /* unknown encoding */
+    }
+    estimated += Number.isFinite(n) && n > 0 ? n : Math.ceil(Buffer.byteLength(batch, "utf8") / 4);
+  }
+  function report(usage) {
+    const value = usage?.output || usage?.reasoningTokens;
+    if (Number.isSafeInteger(value) && value > reported) {
+      reported = value;
+      lastData = now();
+      pending = "";
+    }
+  }
+  function update(event, usage) {
+    if (!event || !/^(thinking|text|toolcall)_(start|delta)$/.test(event.type)) return;
+    if (phase === "off") begin();
+    phase = event.type.startsWith("thinking_") ? "thinking" : "streaming";
+    report(usage);
+    if (event.type.endsWith("_delta") && typeof event.delta === "string" && event.delta.length) {
+      lastData = now();
+      if (!reported) {
+        pending += event.delta;
+        if (pending.length >= 4096) flush();
+      }
+    }
+  }
+  function finish(usage) {
+    if (phase === "off" || phase === "tools") return;
+    report(usage);
+    flush();
+    settled += reported || estimated;
+    if (!reported && estimated) provisional = true;
+    reported = estimated = 0;
+    counter = undefined;
+    phase = "tools";
+  }
+  function sample() {
+    if (phase === "off") return;
+    flush();
+    const time = now();
+    const total = settled + (reported || estimated);
+    // A provider can reconcile a slightly high estimate at message end.
+    // Keep the visible counter monotonic, marked approximate until caught up.
+    highWater = Math.max(highWater, total);
+    return {
+      phase,
+      elapsed: duration(time - started),
+      count: highWater,
+      approx: provisional || (!reported && estimated > 0) || total < highWater,
+      quiet:
+        phase !== "tools" && lastData != null && time - lastData >= 8000 ? duration(time - lastData) : "",
+    };
+  }
+  return { begin, request, finish, reset, update, sample };
+}
+
+export function meterLabel(state, en, room) {
+  if (!state || room < 2 || (!state.count && state.phase === "tools")) return "";
+  const count = state.count > 0 ? (state.approx ? "≈" : "") + number.format(state.count) + " tokens" : "";
+  const quiet = state.quiet ? (en ? "idle " + state.quiet : state.quiet + " 无新数据") : "";
+  const waiting = (en ? "Waiting " : "等待响应 ") + state.elapsed;
+  const candidates = count
+    ? [[count, state.elapsed, quiet].filter(Boolean).join(" · "), count + " · " + state.elapsed, count]
+    : [waiting];
+  return (
+    candidates.find((s) => Bun.stringWidth(s) <= room) ?? (state.elapsed.length <= room ? state.elapsed : "")
+  );
+}
+
+async function loadCounter() {
+  try {
+    const { countTokens, Encoding } = await import("@oh-my-pi/pi-natives");
+    const { tokenizerEncodingForModel } = await import("@oh-my-pi/pi-agent-core");
+    return (model) => {
+      const encoding = tokenizerEncodingForModel(model) ?? Encoding.O200kBase;
+      return (text) => countTokens(text, encoding);
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+// Attach to the two live UI roles only. The assistant owns the pulse and
+// the dock owns the initial wait, text streams and tool calls.
+async function decorate(en) {
+  const { painterFor, defineRolePainter, rolePainterRegistrations } = await import(
+    "@oh-my-pi/pi-tui/term/paint"
+  );
+  const { stripEscapes } = await import("@oh-my-pi/pi-tui/text/ansi");
+  const { sliceColumns, visibleWidth, truncate } = await import("@oh-my-pi/pi-tui/text/width");
+  const { signal } = await import("@oh-my-pi/pi-tui");
+  const reading = signal(undefined);
+  const restore = [];
+  function wrap(kind, role, apply) {
+    const spec = { kind, props: () => ({ role }) };
+    if (rolePainterRegistrations().get(kind + "|" + role) !== 1) return;
+    const original = painterFor(spec);
+    if (!original) return;
+    const paint = (node, cx) => {
+      const block = original(node, cx);
+      try {
+        return apply(block, node.props().term, cx) ?? block;
+      } catch {
+        return block;
+      }
+    };
+    defineRolePainter(kind, role, paint);
+    restore.push(() => {
+      if (painterFor(spec) === paint) defineRolePainter(kind, role, original);
+    });
+  }
+  wrap("col", "omp.assistant", (block, term, cx) => {
+    if (!term?.thinkingDots) return;
+    const state = reading();
+    if (state?.phase !== "thinking") return;
+    for (let i = block.rows.length - 1; i >= 0; i--) {
+      const line = block.rows[i];
+      const stem = stripEscapes(line).match(/^\s*[✻✼❉❊✺✹✸✶✳] Thinking(?= · |$)/u)?.[0];
+      if (!stem) continue;
+      const w = visibleWidth(stem);
+      const label = meterLabel(state, en, cx.width - w - 3);
+      if (!label) return;
+      const rows = block.rows.slice();
+      rows[i] =
+        sliceColumns(line, 0, w) +
+        cx.theme.fg("muted", " · ") +
+        cx.theme.fg(state.quiet ? "warning" : "accent", label);
+      return { ...block, rows };
+    }
+  });
+  wrap("row", "omp.working", (block, term, cx) => {
+    if (term?.look !== "working") return;
+    const state = reading();
+    if (!state || state.phase === "thinking") return;
+    const line = block.rows.at(-1);
+    const plain = stripEscapes(line);
+    const key = plain.match(/^\s*(?:⎋|esc)\s+/i)?.[0];
+    if (!key) return;
+    const w = visibleWidth(key);
+    const label = meterLabel(state, en, cx.width - w);
+    if (!label) return;
+    const tail = /^Working(?:…|\.\.\.)?\s*$/.test(plain.slice(key.length))
+      ? ""
+      : " · " + sliceColumns(line, w, cx.width);
+    const rows = block.rows.slice();
+    rows[rows.length - 1] = truncate(
+      sliceColumns(line, 0, w) + cx.theme.fg(state.quiet ? "warning" : "muted", label) + tail,
+      cx.width
+    );
+    return { ...block, rows };
+  });
+  return { set: (value) => reading.set(value), dispose: () => restore.forEach((fn) => fn()) };
+}
+
+export function installProgress(pi, channel) {
+  const meter = createMeter();
+  let ui,
+    counter,
+    last,
+    activityAt = 0,
+    active = false;
+  const on = (name, fn) =>
+    pi.on(name, (ev, ctx) => {
+      if (ctx.mode === "tui" && ctx.agent.kind === "main") return fn(ev, ctx);
+    });
+  function refresh() {
+    const next = meter.sample();
+    if (
+      next?.phase === last?.phase &&
+      next?.count === last?.count &&
+      next?.approx === last?.approx &&
+      next?.elapsed === last?.elapsed &&
+      next?.quiet === last?.quiet
+    )
+      return;
+    last = next;
+    ui?.set(next);
+  }
+  function reset() {
+    meter.reset();
+    refresh();
+  }
+  function activity() {
+    activityAt = Date.now();
+  }
+  on("session_start", async () => {
+    if (ui) return;
+    try {
+      ui = await decorate(process.env.OMP_TABS_LANG === "en");
+    } catch {
+      /* native UI on other versions */
+    }
+    counter = await loadCounter();
+  });
+  on("agent_start", (_, ctx) => {
+    active = true;
+    meter.begin(counter?.(ctx.model));
+    refresh();
+  });
+  on("turn_start", (_, ctx) => {
+    active = true;
+    meter.request(counter?.(ctx.model));
+    refresh();
+  });
+  on("message_start", (ev, ctx) => {
+    if (ev.message?.role !== "assistant") return;
+    active = true;
+    if (!last || last.phase === "tools") meter.request(counter?.(ctx.model));
+  });
+  on("message_update", (ev) => {
+    if (!active || ev.message?.role !== "assistant") return;
+    const delta = ev.assistantMessageEvent;
+    if (delta?.delta?.length) activity();
+    meter.update(delta, ev.message.usage);
+  });
+  on("message_end", (ev) => {
+    if (ev.message?.role === "assistant") {
+      activity();
+      meter.finish(ev.message.usage);
+      refresh();
+    }
+  });
+  for (const event of ["tool_execution_start", "tool_execution_end"]) on(event, activity);
+  on("agent_end", () => {
+    activity();
+    active = false;
+    reset();
+  });
+  for (const event of [
+    "session_switch",
+    "session_clear",
+    "session_branch",
+    "session_tree",
+    "session_compact",
+    "auto_retry_start",
+  ])
+    on(event, () => {
+      active = false;
+      reset();
+    });
+  on("session_shutdown", () => {
+    active = false;
+    reset();
+    ui?.dispose();
+    ui = undefined;
+  });
+  return () => {
+    refresh();
+    if (!activityAt) return;
+    const stamp = activityAt;
+    activityAt = 0;
+    // While reading history the launcher leaves a timestamp. Signal only
+    // once, without sending any text or writing on each animation frame.
+    try {
+      const watch = channel + ".watch";
+      if (existsSync(watch) && Number(readFileSync(watch, "utf8")) <= stamp)
+        renameSync(watch, channel + ".activity");
+    } catch {
+      /* already returned to the bottom */
+    }
+  };
+}

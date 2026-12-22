@@ -96,7 +96,7 @@ func (a *app) pollPanel() {
 	}
 	for _, entry := range entries {
 		suffix := filepath.Ext(entry.Name())
-		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" {
+		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" {
 			continue
 		}
 		path := filepath.Join(a.controlDir, entry.Name())
@@ -115,6 +115,13 @@ func (a *app) pollPanel() {
 			continue
 		}
 		switch suffix {
+		case ".activity":
+			if t.scroll > 0 && t.watch != "" && string(b) == t.watch {
+				t.fresh = true
+				if t == a.active {
+					a.dirty = true
+				}
+			}
 		case ".id":
 			id := string(b)
 			if sessionUUID.MatchString(id) && id != t.id {

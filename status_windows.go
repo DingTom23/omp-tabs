@@ -11,7 +11,15 @@ import (
 // OMP 19.8 renders the live hidden-thinking pulse in the transcript and
 // the working label in the dock. Recognize only that pair, not headings,
 // completed thoughts, or text in a command card.
-var pulseLine = regexp.MustCompile(`^([ \t]*[✻✼❉❊✺✹✸✶✳] Thinking)(?: · [0-9.,kKmMbB]+(?: · [0-9.]+)? toks/s)?$`)
+const (
+	pulseTime  = `(?:[0-9]+m)?[0-9]+s`
+	pulseRate  = `[0-9.,kKmMbB]+(?: · [0-9.]+)? toks/s`
+	pulseWait  = `(?:等待响应 |Waiting )?` + pulseTime
+	pulseQuiet = `(?:idle ` + pulseTime + `|` + pulseTime + ` 无新数据)`
+	pulseCount = `≈?[0-9,]+ tokens(?: · ` + pulseTime + `)?(?: · ` + pulseQuiet + `)?`
+)
+
+var pulseLine = regexp.MustCompile(`^([ \t]*[✻✼❉❊✺✹✸✶✳] Thinking)(?: · (?:` + pulseRate + "|" + pulseWait + "|" + pulseCount + `))?$`)
 var workLine = regexp.MustCompile(`^[ \t]*(?:⎋|esc|Esc|ESC)[ \t]+`)
 var queueHeading = regexp.MustCompile(`^(?:Steering|After yield)\s*[·•⋅.]\s*([1-9][0-9]*)$`)
 
@@ -106,9 +114,9 @@ func packStatus(lines []string, width int) statusLayout {
 			message := work[len(prefix):]
 			full := ansi.Cut(lines[i], 0, ansi.StringWidth(head)) + reset
 			if message != "Working…" && message != "Working..." && message != "Working" {
-				// Preserve the original per-character shimmer and token rate if
-				// there is room. Give the actual progress text priority on narrow TTYs.
-				if ansi.StringWidth(head)+3+ansi.StringWidth(message) > width {
+				// Keep the count visible on narrow terminals. The older native
+				// rate-only badge can yield its room to the progress text.
+				if strings.HasSuffix(head, "toks/s") && ansi.StringWidth(head)+3+ansi.StringWidth(message) > width {
 					full = ansi.Cut(lines[i], 0, ansi.StringWidth(m[1])) + reset
 				}
 				separator := " · "

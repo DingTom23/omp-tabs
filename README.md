@@ -69,6 +69,7 @@ No admin access, extra runtime or profile change is required. To uninstall, fini
 | **PgUp / PgDn** with a selection | Move the selection endpoint by a page. Reverse direction to shrink it |
 | **Copy all** in a paged detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
 | **Esc** with a selection | Clear the selection and resume the live display |
+| Click **New activity · ↓ Back to bottom**, press **Esc** or **Ctrl+End** | Return from scrollback to the latest output. At the bottom, Esc still goes to OMP |
 | **PgUp / PgDn** | Page the focused detail, sidebar or transcript |
 | Mouse wheel | Scroll the detail, sidebar or transcript under the pointer |
 | **/exit** | Exit the active OMP. Closing the last tab returns to the shell |
@@ -86,6 +87,9 @@ Click **+** for a fresh conversation or **↕** to sort history by title. The wh
 Layout files under `%LOCALAPPDATA%\omp-tabs\workspaces` store only the format version, ordered session IDs, active ID and panel visibility. Live windows use separate locked slots. Session transcripts stay in OMP. OMP Tabs uses `--session-id` to open a saved conversation, never `--restore` to resume unfinished work. Missing or still-empty sessions may reopen as blank tabs. The first launch cannot infer which tabs were open in an older launcher.
 
 ## Preferences
+
+- The main session shows elapsed time and output tokens for this turn, including streamed reasoning, text and tool arguments across requests. Prompts, history, tool results and other agents are excluded. **≈** marks local estimates. Provider usage takes precedence when available. Counts reset on a new turn, compaction or retry.
+- While waiting for the first output, only elapsed time is shown. After output starts, eight seconds of silence adds an idle indicator, except during tool execution. While reading scrollback, new output or a tool status change shows a jump button. Animations and elapsed time alone do not trigger it.
 
 - Sent messages have a thin accent line on the left. Short messages occupy one row. Longer messages retain paragraph breaks and the background fits the longest line. Set `$env:OMP_TABS_MESSAGES = 'classic'` before launch to use OMP's original full-width style.
 - When OMP hides detailed thinking, `Thinking` and live progress share one row. The `Steering` and `After yield` queues appear directly below it with the original item order and edit hint. **Alt+↑** restores the last queued message. Intervening replies or tool output keep the two status rows separate. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted.

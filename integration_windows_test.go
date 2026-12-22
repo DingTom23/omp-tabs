@@ -111,6 +111,7 @@ func TestProjectTabs(t *testing.T) {
 	}
 	trace := os.Getenv("OMP_TABS_TEST_CHIMES") == "1"
 	gate := make(chan struct{})
+	stream := make(chan int, 4)
 	var release sync.Once
 	unlock := func() { release.Do(func() { close(gate) }) }
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -198,19 +199,60 @@ func TestProjectTabs(t *testing.T) {
 			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
 			return
 		}
+		if bytes.Contains(body, []byte("prefill-messages")) && !bytes.Contains(body, []byte("tab-one-123")) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for i := 1; i <= 84; i += 4 {
+				var history strings.Builder
+				for j := i; j < i+4; j++ {
+					fmt.Fprintf(&history, "History line %02d\n\n", j)
+				}
+				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-setup\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":%q},\"finish_reason\":null}]}\n\n", history.String())
+				w.(http.Flusher).Flush()
+				time.Sleep(110 * time.Millisecond)
+			}
+			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-setup\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
 		if !bytes.Contains(body, []byte("tab-one-123")) && !bytes.Contains(body, []byte("tab-two-456")) {
 			http.Error(w, "not a test question", 400)
 			return
+		}
+		first := bytes.Contains(body, []byte("tab-one-123"))
+		if first {
+			var req struct{ Tools []json.RawMessage }
+			_ = json.Unmarshal(body, &req)
+			if len(req.Tools) == 0 {
+				http.Error(w, "no auxiliary model", 400)
+				return
+			}
+			requests.Add(1)
+			select {
+			case <-stream:
+			case <-gate:
+				return
+			case <-r.Context().Done():
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"HIDDEN-SYNTHETIC-TEST\"},\"finish_reason\":null}]}\n\n")
 		w.(http.Flusher).Flush()
 		reply := "Tab two received."
-		if bytes.Contains(body, []byte("tab-one-123")) {
-			requests.Add(1)
-			select {
-			case <-gate:
-			case <-time.After(25 * time.Second):
+		if first {
+		live:
+			for {
+				select {
+				case <-gate:
+					break live
+				case n := <-stream:
+					fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":%q},\"finish_reason\":null}]}\n\n", " Sample start: "+strings.Repeat(" sample", n)+".\n")
+					w.(http.Flusher).Flush()
+					time.Sleep(140 * time.Millisecond)
+				case <-r.Context().Done():
+					return
+				case <-time.After(25 * time.Second):
+					break live
+				}
 			}
 			reply = "Background job finished."
 		}
@@ -685,9 +727,14 @@ func TestProjectTabs(t *testing.T) {
 		}
 		return
 	}
+	send("prefill-messages\r")
+	has("History line 84")
+	time.Sleep(400 * time.Millisecond)
 	startFirst := time.Now()
 	send("tab-one-123\r")
 	wait("first active", func() bool { return requests.Load() > 0 })
+	has("等待响应 1s")
+	stream <- 1
 	joinedStatus := func() bool {
 		for _, line := range strings.Split(view(), "\n") {
 			if strings.Contains(line, "Thinking") && strings.Contains(line, "Reviewing fixture files") {
@@ -697,6 +744,38 @@ func TestProjectTabs(t *testing.T) {
 		return false
 	}
 	wait("one live status row", joinedStatus)
+	has(" tokens")
+	t.Log("meter verified", strings.Join(strings.Fields(view()), " "))
+	send("\x1b[5~")
+	wait("scroll up", func() bool {
+		return !strings.Contains(view(), "Reviewing fixture files") && strings.Contains(view(), "History line ")
+	})
+	time.Sleep(340 * time.Millisecond)
+	if strings.Contains(view(), "回到底部") {
+		t.Fatal("spinner triggered new activity")
+	}
+	stream <- 240
+	stream <- 6
+	has("有新动态")
+	has("回到底部")
+	for y, line := range strings.Split(view(), "\n") {
+		if before, _, ok := strings.Cut(line, "回到底部"); ok {
+			x := ansi.StringWidth(before) + 1
+			send(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", x, y+1, x, y+1))
+			break
+		}
+	}
+	wait("click returns to live status", joinedStatus)
+	has(" tokens")
+	send("\x1b[5~")
+	time.Sleep(300 * time.Millisecond)
+	stream <- 1000
+	stream <- 8
+	has("有新动态")
+	send("\x1b")
+	wait("Esc returns without aborting", joinedStatus)
+	has("≈1,")
+	t.Log("activity verified", strings.Join(strings.Fields(view()), " "))
 	queued := []string{"第一条消息", "second note", "第三条消息"}
 	for i, msg := range queued {
 		send(msg + "\r")

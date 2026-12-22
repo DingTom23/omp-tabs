@@ -1,0 +1,80 @@
+import { expect, test } from "bun:test";
+import { createMeter, meterLabel } from "./omp-tabs-progress.ts";
+
+test("Waiting, estimated increments, silence and recovery are separate states", () => {
+  let clock = 0;
+  const meter = createMeter(() => clock);
+  meter.begin((s) => s.length);
+  clock = 3100;
+  expect(meterLabel(meter.sample(), false, 72)).toBe("等待响应 3s");
+  meter.update({ type: "thinking_start" });
+  expect(meter.sample().count).toBe(0);
+  meter.update({ type: "thinking_delta", delta: "a".repeat(1000) });
+  meter.update({ type: "thinking_delta", delta: "中文" });
+  expect(meterLabel(meter.sample(), true, 60)).toBe("≈1,002 tokens · 3s");
+  clock += 8050;
+  expect(meterLabel(meter.sample(), false, 80)).toBe("≈1,002 tokens · 11s · 8s 无新数据");
+  meter.update({ type: "thinking_delta", delta: "abcd" });
+  expect(meterLabel(meter.sample(), true, 80)).toBe("≈1,006 tokens · 11s");
+  meter.update({ type: "text_start" });
+  expect(meter.sample().phase).toBe("streaming");
+  expect(meter.sample().count).toBe(1006);
+});
+test("Cumulative provider usage is never added twice or mixed with input", () => {
+  let clock = 0;
+  const meter = createMeter(() => clock);
+  meter.begin(() => 7);
+  meter.update({ type: "thinking_delta", delta: "synthetic" }, { input: 55000, output: 0 });
+  expect(meter.sample().count).toBe(7);
+  for (const n of [25, 35, 35, 12])
+    meter.update(
+      { type: "thinking_delta", delta: "synthetic" },
+      { input: 55555, output: n, reasoningTokens: 1 }
+    );
+  clock = 62000;
+  expect(meterLabel(meter.sample(), true, 64)).toBe("35 tokens · 1m02s · idle 1m02s");
+  meter.reset();
+  meter.begin();
+  expect(meter.sample().count).toBe(0);
+  meter.update({ type: "thinking_delta", delta: "synthetic" }, { output: 72 });
+  expect(meterLabel(meter.sample(), true, 12)).toBe("72 tokens");
+  meter.update({ type: "toolcall_start" });
+  expect(meter.sample().phase).toBe("streaming");
+});
+test("turn count survives tools and reconciles partial output only once", () => {
+  const m = createMeter(() => 0);
+  m.begin((t) => t.length);
+  for (const type of ["thinking_delta", "text_delta", "toolcall_delta"]) m.update({ type, delta: "test" });
+  expect(m.sample().count).toBe(12);
+  m.finish({ input: 81000, output: 16, reasoningTokens: 4 });
+  m.finish({ output: 16 });
+  expect(m.sample().count).toBe(16);
+  m.request((s) => s.length);
+  m.update({ type: "thinking_delta", delta: "test" });
+  expect(m.sample().count).toBe(20);
+  m.finish({ output: 3 });
+  expect(m.sample().count).toBe(20);
+  expect(m.sample().approx).toBe(true);
+  m.request();
+  m.update({ type: "text_delta", delta: "ok" }, { output: 5 });
+  expect(m.sample().count).toBe(24);
+  expect(m.sample().approx).toBe(false);
+  m.begin();
+  expect(m.sample().count).toBe(0);
+});
+test("Only deltas count, bounded labels and no stale estimate after reset", () => {
+  const m = createMeter(() => 0);
+  m.begin(() => {
+    throw Error("not available");
+  });
+  m.update({ type: "thinking_delta", delta: "abcdefghijkl" });
+  m.update({ type: "thinking_delta", delta: "" });
+  m.update({ type: "thinking_end", content: "not another delta" });
+  const s = m.sample();
+  expect(s.count).toBe(3);
+  for (const width of [1, 3, 9, 22, 44])
+    expect(Bun.stringWidth(meterLabel(s, false, width))).toBeLessThanOrEqual(width);
+  m.update({ type: "thinking_delta", delta: "buffered" });
+  m.reset();
+  expect(m.sample()).toBeUndefined();
+});
