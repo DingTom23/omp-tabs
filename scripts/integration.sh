@@ -1,6 +1,10 @@
 #!/bin/sh
 # Run the packaged launcher with standalone OMP and a local model fixture.
 set -eu
+if [ "$#" -ne 2 ]; then
+  echo "Usage: $0 /path/to/omp archive.tar.gz" >&2
+  exit 1
+fi
 omp=$(command -v "$1")
 case "$omp" in
   /*) test -x "$omp" ;;

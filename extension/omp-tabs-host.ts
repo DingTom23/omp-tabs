@@ -1,5 +1,5 @@
 // Loaded only by omp-tabs. Signalling never types into the user's composer.
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve, normalize } from "node:path";
 import { installFolds } from "./omp-tabs-folds.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
@@ -163,6 +163,18 @@ export function installChimes(pi, emit, now = () => performance.now()) {
   return reset;
 }
 
+// On macOS /var and /private/var can refer to the same project. Compare the
+// physical directory without folding distinct names on case-sensitive volumes.
+export function projectKey(p) {
+  const path = normalize(resolve(p));
+  try {
+    const physical = realpathSync.native(path);
+    return process.platform === "win32" ? physical.toLowerCase() : physical;
+  } catch {
+    return process.platform === "win32" ? path.toLowerCase() : path;
+  }
+}
+
 // The launcher stores opaque IDs only. History comes from the same
 // directory-scoped picker as OMP, and only when the panel asks for it.
 function attachWorkspace(pi, channel) {
@@ -190,24 +202,26 @@ function attachWorkspace(pi, channel) {
       if (ctx.mode === "tui" && ctx.agent.kind === "main") publish(".toggle", "toggle");
     },
   });
-  const pathKey = (p) => {
-    const path = normalize(resolve(p));
-    return process.platform === "win32" ? path.toLowerCase() : path;
-  };
-  const project = pathKey(process.cwd());
+  const project = projectKey(process.cwd());
   const list = async () => {
     listing = true;
     try {
       const sm = current.sessionManager;
-      if (pathKey(sm.getCwd()) !== project) throw Error("Directory changed");
+      const cwd = sm.getCwd();
+      if (projectKey(cwd) !== project) throw Error("Directory changed");
       const listing = await pi.pi.SessionManager.listForPicker(
-        sm.getCwd(),
+        cwd,
         sm.getSessionDir(),
         undefined,
         "directory"
       );
+      const matches = new Map([[cwd, true]]);
       const rows = (await listing.complete)
-        .filter((s) => s.id && s.path && s.cwd && pathKey(s.cwd) === project)
+        .filter((s) => {
+          if (!s.id || !s.path || !s.cwd) return false;
+          if (!matches.has(s.cwd)) matches.set(s.cwd, projectKey(s.cwd) === project);
+          return matches.get(s.cwd);
+        })
         .map((s) => ({
           id: s.id,
           // Match OMP's picker for untitled conversations. Do not put
@@ -218,7 +232,9 @@ function attachWorkspace(pi, channel) {
           modified: Number(s.modified) || 0,
         }));
       publish(".history", JSON.stringify(rows));
-    } catch {
+    } catch (error) {
+      if (process.env.OMP_TABS_RECORD_TEST === "1")
+        current.ui.notify("History lookup: " + String(error).slice(0, 180), "error");
       publish(".history", "null");
     } finally {
       listing = false;

@@ -12,7 +12,7 @@ version=$(sed -n 's/^const version = "\([0-9.]*\)"$/\1/p' cmd/omp-tabs/main.go)
 test -n "$version"
 name="omp-tabs-v$version-$os-$arch.tar.gz"
 mkdir -p dist
-stage=$(mktemp -d dist/package.XXXXXXXX)
+stage=$(mktemp -d "$PWD/dist/package.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 out="$stage/omp-tabs"
 mkdir -p "$out/sounds"

@@ -147,7 +147,11 @@ func TestReopenProject(t *testing.T) {
 		for _, k := range strings.Fields("SYSTEMROOT WINDIR SYSTEMDRIVE PROGRAMFILES PROGRAMDATA COMSPEC PATH PATHEXT USERNAME TEMP TMP NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE") {
 			cmd.Env = append(cmd.Env, k+"="+os.Getenv(k))
 		}
-		cmd.Env = append(cmd.Env, "LANG=en_US.UTF-8", "XDG_STATE_HOME="+localDir, "OMP_TABS_LANG=zh", "OMP_TABS_RECORD_TEST=1", "OMP_TABS_SOUND=off", "USERPROFILE="+home, "HOME="+home, "LOCALAPPDATA="+localDir, "APPDATA="+filepath.Join(home, "roaming"), "PI_CODING_AGENT_DIR="+agent, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "OMP_OFFLINE=1", "TERM=xterm-256color")
+		cmd.Env = append(cmd.Env, "LANG=en_US.UTF-8", "XDG_STATE_HOME="+localDir,
+			"OMP_TABS_LANG=zh", "OMP_TABS_RECORD_TEST=1", "OMP_TABS_SOUND=off",
+			"USERPROFILE="+home, "HOME="+home, "LOCALAPPDATA="+localDir, "APPDATA="+filepath.Join(home, "roaming"),
+			"PI_CODING_AGENT_DIR="+agent, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1",
+			"NO_PROXY=127.0.0.1,localhost", "OMP_OFFLINE=1", "TERM=xterm-256color")
 		if exe := os.Getenv("OMP_TABS_TEST_OMP"); exe != "" {
 			cmd.Env = append(cmd.Env, "OMP_TABS_OMP="+exe)
 		}

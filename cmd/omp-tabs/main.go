@@ -708,6 +708,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if physical, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = physical
+	}
 	exe, err := resolveOMP(dir)
 	if err != nil {
 		return err
