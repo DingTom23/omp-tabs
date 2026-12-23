@@ -52,7 +52,7 @@
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.7.3-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.8.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -162,7 +162,7 @@ Linux 和 macOS 使用以下命令打包并测试刚生成的压缩包。
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.7.3-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.8.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 Windows 使用 PowerShell 7。可选加 `-Race` 开启竞态检测。
