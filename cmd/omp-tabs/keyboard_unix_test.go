@@ -94,7 +94,7 @@ func TestKeyboardProtocols(t *testing.T) {
 	if err := os.WriteFile(bin, self, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"omp-tabs.yml", "omp-tabs-host.ts", "omp-tabs-folds.ts", "omp-tabs-writes.ts", "omp-tabs-progress.ts"} {
+	for _, name := range []string{"omp-tabs.yml", "omp-tabs-host.ts", "omp-tabs-folds.ts", "omp-tabs-writes.ts", "omp-tabs-progress.ts", "omp-tabs-admin.ts"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
 			t.Fatal(err)
 		}

@@ -2,7 +2,7 @@
 
 [English](configuration.md) · [返回 README](../README.zh-CN.md)
 
-快捷键和终端转发可以用一个可选的文件调整。不建这个文件，一切按默认值运行。
+快捷键、终端转发和管理员工具都可以用一个可选的文件调整。不建这个文件，一切按默认值运行。
 
 | 系统 | 位置 |
 | --- | --- |
@@ -36,6 +36,9 @@ forward:
   progress: off
   clipboard: off
   cursor: off
+
+admin:
+  mode: off
 ```
 
 ## 快捷键
@@ -77,6 +80,22 @@ OMP Tabs 自己绘制画面，OMP 发给终端的控制信息默认不会传出�
 | `cursor` | `on` `off` | 使用 OMP 设置的光标形状，例如 Vim 模式 |
 
 实际效果取决于终端是否支持。`notify` 会和 OMP Tabs 自带的提示音同时响，不需要提示音时可设置 `OMP_TABS_SOUND=off`。图片协议不能转发，因为图片固定在屏幕某个位置，滚动或切换标签后会错位。
+
+## 管理员命令
+
+给每个对话配上 [README](../README.zh-CN.md) 里介绍的 Windows 管理员工具，默认关闭。
+
+| `mode` | 效果 |
+| --- | --- |
+| `off` | 不提供管理员工具 |
+| `ask` | 每个需要管理员权限的请求都弹出对话框，等你选择允许、本次对话全部允许或拒绝 |
+| `bypass` | 不询问直接运行。只剩对话第一次提权时 Windows 自己的 UAC 提示 |
+
+改动在重启启动器后生效。重复的管理员设置或配置错误会让 OMP Tabs 关闭管理员工具，其他有效快捷键仍会保留。
+
+`/admin` 打开状态菜单，`/admin status` 只查看状态，`/admin revoke` 撤销本对话授权、关闭其管理员终端，并恢复询问。撤销不修改文件，不影响其他标签页。新对话按启动时的配置运行。
+
+在 OMP Tabs 之外用 `omp-tabs admin-mcp` 启动的服务也会从这个文件读取 `bypass`，其他值一律询问。`admin-mcp` 后面的 `--mode=ask` 或 `--mode=bypass` 优先于文件。
 
 ## 键盘支持
 

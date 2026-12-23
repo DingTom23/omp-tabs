@@ -1,0 +1,235 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+func sampleScreen(t *testing.T) *session {
+	t.Helper()
+	s := &session{id: "test", log: newScreenLog(64, 8), last: time.Now().Add(-5 * time.Second), wake: make(chan struct{}, 1), exited: make(chan struct{})}
+	t.Cleanup(func() { s.log.vt.Close() })
+	if _, err := s.log.vt.Write([]byte("sample user-visible result\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestAdminCancelledRead(t *testing.T) {
+	s := sampleScreen(t)
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	previous := s.log.delta(false)
+	note := s.collect(ctx, waitPlan{timeout: time.Second, idle: time.Second}, time.Now())
+	after := s.log.delta(false)
+	t.Logf("cancelled read note=%t, pending chars before=%d after=%d", strings.Contains(note, "[cancelled]"), len(previous), len(after))
+	if previous != after {
+		t.Errorf("a discarded read committed unseen output")
+	}
+}
+
+func TestAdminQuietRead(t *testing.T) {
+	s := sampleScreen(t)
+	start := time.Now()
+	reply := s.collect(context.Background(), waitPlan{timeout: 350 * time.Millisecond, idle: 100 * time.Millisecond}, start)
+	t.Logf("buffer already quiet for 5s, elapsed=%s", time.Since(start))
+	if strings.Contains(reply, "still running after") {
+		t.Errorf("unread output already present, idle wait did not finish before deadline")
+	}
+}
+
+func TestAdminInvalidRequest(t *testing.T) {
+	var calls atomic.Int32
+	srv := mcpServer{out: io.Discard, call: func(context.Context, adminRequest) adminReply { calls.Add(1); return adminReply{} }}
+	srv.client.Store("fixture")
+	input := map[string]any{"jsonrpc": "2.0", "method": "tools/call", "params": map[string]any{"name": "admin_shell_read", "arguments": map[string]any{"id": "fixture"}}}
+	raw, _ := json.Marshal(input)
+	srv.handle(raw)
+	srv.wg.Wait()
+	if calls.Load() != 0 {
+		t.Errorf("mock calls without request id: %d", calls.Load())
+	}
+}
+
+func TestAdminUTF8Output(t *testing.T) {
+	c := &capture{}
+	inline := strings.Repeat("界", 24000)
+	c.Write([]byte(inline))
+	text := c.text()
+	text = strings.SplitN(text, "\n", 2)[0]
+	if strings.Trim(text, "界") != "" {
+		t.Error("long UTF-8 output head contains a broken character or wrong code page")
+	}
+}
+
+func TestAdminCancelledConsent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b := &broker{private: true}
+	b.granted.Store(true)
+	decision, err := b.approve(ctx, adminRequest{}, "", "")
+	if err == nil {
+		t.Errorf("already cancelled request received decision %q", decision)
+	}
+}
+
+func TestAdminStatusNeverStartsHelper(t *testing.T) {
+	c := &brokerClient{}
+	out := c.call(context.Background(), adminRequest{Op: "status"})
+	if out.Status == nil || out.Status.Active || c.proc != 0 {
+		t.Fatalf("unexpected status: %+v", out)
+	}
+	b := &broker{private: true, sessions: map[string]*session{"test": {}}}
+	b.granted.Store(true)
+	if st := b.dispatch(adminRequest{Op: "status"}).Status; st == nil || !st.Granted || !st.Active || st.Terminals != 1 {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+}
+
+func TestAdminAuditMetadata(t *testing.T) {
+	var data bytes.Buffer
+	b := &broker{private: true, auditSink: func(line []byte) error { _, err := data.Write(line); return err }}
+	const secret = "sample-user-content"
+	r := adminRequest{ID: "test-id", Op: "send", Input: secret, Command: secret, Cwd: secret, Session: secret, Client: secret, CtrlC: true}
+	if err := b.record(r, "denied"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(data.String(), secret) || !strings.Contains(data.String(), "interrupt") || !strings.Contains(data.String(), "test-id") {
+		t.Fatal(data.String())
+	}
+	b.auditSink = func([]byte) error { return errors.New("storage offline") }
+	if err := b.authorize(context.Background(), adminRequest{Op: "read"}, "", ""); err == nil || !strings.Contains(refusal(err).Text, "audit") {
+		t.Fatalf("missing log failure: %v", err)
+	}
+}
+
+func TestAdminEarlyCancel(t *testing.T) {
+	b := &broker{private: true, sessions: map[string]*session{}}
+	b.dispatch(adminRequest{ID: "early", Op: "cancel"})
+	out := b.dispatch(adminRequest{ID: "early", Op: "read", Session: "fixture"})
+	if !out.Error || !strings.Contains(out.Text, "cancelled before dispatch") {
+		t.Fatalf("early cancellation lost: %+v", out)
+	}
+}
+
+func TestAdminIdleAndMatchAreAlternatives(t *testing.T) {
+	s := sampleScreen(t)
+	result := s.collect(context.Background(), waitPlan{timeout: time.Second, idle: 100 * time.Millisecond, match: func(string) bool { return false }}, time.Now())
+	if !strings.Contains(result, "sample") || strings.Contains(result, "still running") {
+		t.Fatal(result)
+	}
+}
+
+func TestAdminOversizeApproval(t *testing.T) {
+	b := &broker{}
+	if decision, err := b.approve(context.Background(), adminRequest{}, "", strings.Repeat("x", 30001)); err == nil || decision != "unreviewable" {
+		t.Fatal(decision, err)
+	}
+}
+
+// Only the test binary runs here. No elevation, UAC or real audit location.
+func TestJobFixture(t *testing.T) {
+	role := os.Getenv("OMP_TABS_TEST_JOB_ROLE")
+	if role == "" {
+		return
+	}
+	if role == "parent" {
+		t.Setenv("OMP_TABS_TEST_JOB_ROLE", "child")
+		c := exec.Command(os.Args[0], "-test.run=^TestJobFixture$")
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Wait()
+		return
+	}
+	time.Sleep(15 * time.Second)
+}
+
+func TestAdminJobTree(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OMP_TABS_TEST_JOB_ROLE", "parent")
+	rd, wr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	defer wr.Close()
+	line := windows.ComposeCommandLine([]string{self, "-test.run=^TestJobFixture$"})
+	p, err := startManaged(context.Background(), self, line, t.TempDir(), wr, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if p.job != 0 {
+			stopJob(p.job)
+		}
+	}()
+	for deadline := time.Now().Add(7 * time.Second); ; {
+		n, e := activeInJob(p.job)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected root and child, active=%d", n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	err = stopJob(p.job)
+	p.job = 0
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("root did not exit")
+	}
+}
+
+func TestAdminLocalProcessLifecycle(t *testing.T) {
+	// Exercise job cleanup and ConPTY on harmless, local test commands without
+	// asking Windows for administrator access. The broker is never launched.
+	b := &broker{private: true, sessions: map[string]*session{}, auditSink: func([]byte) error { return nil }}
+	b.granted.Store(true)
+	defer b.closeAll()
+	d := t.TempDir()
+	out := b.dispatch(adminRequest{Op: "run", Shell: "cmd", ID: "one", Cwd: d, Command: "echo probe-ok"})
+	if out.Error || !strings.Contains(out.Text, "probe-ok") {
+		t.Fatalf("one shot: %+v", out)
+	}
+	out = b.dispatch(adminRequest{Op: "open", Shell: "cmd", ID: "two", Cwd: d, Timeout: 5})
+	if out.Error || len(b.sessions) != 1 {
+		t.Fatalf("terminal: %+v", out)
+	}
+	var id string
+	for k := range b.sessions {
+		id = k
+	}
+	out = b.dispatch(adminRequest{Op: "send", ID: "three", Session: id, Input: "echo terminal-ok", Enter: true, Timeout: 5})
+	if out.Error || !strings.Contains(out.Text, "terminal-ok") {
+		t.Fatalf("output: %+v", out)
+	}
+	out = b.dispatch(adminRequest{Op: "close", ID: "four", Session: id})
+	if out.Error || len(b.sessions) != 0 {
+		t.Fatalf("close: %+v", out)
+	}
+}

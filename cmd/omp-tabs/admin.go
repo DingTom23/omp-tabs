@@ -1,0 +1,670 @@
+package main
+
+// The admin channel lets an agent run commands as Administrator without
+// elevating the terminal it lives in. "omp-tabs admin-mcp" is a stdio MCP
+// server. Inside OMP Tabs the extension starts a private one per
+// conversation (--private); elsewhere an MCP client starts it, and OMP may
+// share that process between sessions. On first use it elevates "omp-tabs
+// admin-broker", which owns the elevated processes and asks the user in a
+// separate application dialog. Windows controls the UAC elevation prompt.
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"charm.land/cvt"
+	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
+)
+
+// adminRequest travels from the MCP server to the broker, one per pipe connection.
+type adminRequest struct {
+	ID      string `json:"id"`
+	Op      string `json:"op"` // run, open, send, read, close, cancel
+	Client  string `json:"client,omitempty"`
+	Command string `json:"command,omitempty"`
+	Shell   string `json:"shell,omitempty"`
+	Cwd     string `json:"cwd,omitempty"`
+	Timeout int    `json:"timeout,omitempty"` // seconds
+	Session string `json:"session,omitempty"`
+	Input   string `json:"input,omitempty"`
+	Enter   bool   `json:"enter,omitempty"`
+	CtrlC   bool   `json:"ctrl_c,omitempty"`
+	WaitFor string `json:"wait_for,omitempty"`
+	IdleMs  int    `json:"idle_ms,omitempty"`
+}
+
+// Control data is returned only to the private extension, outside the transcript.
+type adminStatus struct {
+	Active    bool `json:"active"`
+	Granted   bool `json:"granted"`
+	Terminals int  `json:"terminals"`
+	Starting  bool `json:"starting,omitempty"`
+}
+
+type adminReply struct {
+	Status *adminStatus `json:"status,omitempty"`
+	Text   string       `json:"text"`
+	Error  bool         `json:"error,omitempty"`
+}
+
+// terminalID names an Administrator terminal. A random name keeps an agent
+// that shares a server with others from reaching their terminals by counting.
+func terminalID() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func failed(format string, args ...any) adminReply {
+	return adminReply{Text: fmt.Sprintf(format, args...), Error: true}
+}
+
+const (
+	runTimeout     = 120
+	maxRunTimeout  = 3600
+	shellTimeout   = 30
+	maxShellWait   = 600
+	shellIdle      = 3000
+	keepHead       = 16 << 10
+	keepTail       = 48 << 10
+	maxSessions    = 16
+	sessionColumns = 200
+	sessionRows    = 50
+)
+
+var adminTools = []map[string]any{
+	{
+		"name": "admin_run",
+		"description": "Run one command as Administrator and return its exit code and output, with stdout and stderr merged. " +
+			"Standard input is closed. Any remaining child processes stop when the command ends. Use this instead of Start-Process -Verb RunAs, runas, sudo or gsudo, " +
+			"which open a separate window whose output you cannot read. Requests may require user approval in an OMP Tabs dialog. " +
+			"A denial is the user's decision: do not repeat the same request. Use admin_shell_open for interactive or long-running programs.",
+		"inputSchema": object(map[string]any{
+			"command":     prop("string", "The command to run elevated."),
+			"shell":       shellProp,
+			"cwd":         prop("string", "Working directory. Defaults to the agent's working directory."),
+			"timeout_sec": limit(prop("integer", "Seconds before the whole process tree is killed. Default 120."), 1, maxRunTimeout),
+		}, "command"),
+	},
+	{
+		"name": "admin_shell_open",
+		"description": "Open an interactive terminal session as Administrator, either a shell or a program such as cdb, kd or python. " +
+			"Returns a session id and the first screen of output. Send input with admin_shell_send. It ends with admin_shell_close, or earlier when the Administrator helper serving you stops. " +
+			"Opening a terminal and sending input may require user approval.",
+		"inputSchema": object(map[string]any{
+			"shell":       shellProp,
+			"command":     prop("string", "A program command line to run in the terminal instead of a shell, for example: cdb.exe -p 1234"),
+			"cwd":         prop("string", "Working directory. Defaults to the agent's working directory."),
+			"timeout_sec": limit(prop("integer", "Longest wait for the first output. Default 30."), 1, maxShellWait),
+		}),
+	},
+	{
+		"name": "admin_shell_send",
+		"description": "Type into an Administrator session and return the output that follows. " +
+			"It returns when the program waits at a prompt, when wait_for matches, when output has been quiet for idle_ms, when the program exits or at timeout_sec. " +
+			"Call admin_shell_read for output that arrives later.",
+		"inputSchema": object(map[string]any{
+			"id":          prop("string", "Session id from admin_shell_open."),
+			"input":       prop("string", "Text to type."),
+			"enter":       prop("boolean", "Press Enter after the text. Default true."),
+			"ctrl_c":      prop("boolean", "Send Ctrl+C instead of text."),
+			"wait_for":    prop("string", "Regular expression (Go syntax) to wait for in the new output."),
+			"timeout_sec": limit(prop("integer", "Longest wait. Default 30."), 1, maxShellWait),
+			"idle_ms":     limit(prop("integer", "Quiet time that ends the wait. Default 3000."), 100, 600000),
+		}, "id"),
+	},
+	{
+		"name":        "admin_shell_read",
+		"description": "Return new output from an Administrator session without typing. It waits the same way as admin_shell_send.",
+		"inputSchema": object(map[string]any{
+			"id":          prop("string", "Session id from admin_shell_open."),
+			"wait_for":    prop("string", "Regular expression (Go syntax) to wait for in the new output."),
+			"timeout_sec": limit(prop("integer", "Longest wait. Default 30."), 1, maxShellWait),
+			"idle_ms":     limit(prop("integer", "Quiet time that ends the wait. Default 3000."), 100, 600000),
+		}, "id"),
+	},
+	{
+		"name":        "admin_shell_close",
+		"description": "End an Administrator session and every process it started.",
+		"inputSchema": object(map[string]any{"id": prop("string", "Session id from admin_shell_open.")}, "id"),
+	},
+}
+
+var shellProp = map[string]any{"type": "string", "enum": []string{"pwsh", "powershell", "cmd"},
+	"description": "pwsh (default, falls back to Windows PowerShell), powershell for Windows PowerShell 5.1, or cmd."}
+
+func prop(kind, description string) map[string]any {
+	return map[string]any{"type": kind, "description": description}
+}
+
+func limit(p map[string]any, lo, hi int) map[string]any {
+	p["minimum"], p["maximum"] = lo, hi
+	return p
+}
+
+func object(props map[string]any, required ...string) map[string]any {
+	o := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
+	if len(required) > 0 {
+		o["required"] = required
+	}
+	return o
+}
+
+// toolRequest checks the agent's arguments before anything is elevated.
+func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
+	var a struct {
+		Command    string  `json:"command"`
+		Shell      string  `json:"shell"`
+		Cwd        string  `json:"cwd"`
+		TimeoutSec int     `json:"timeout_sec"`
+		ID         string  `json:"id"`
+		Input      *string `json:"input"`
+		Enter      *bool   `json:"enter"`
+		CtrlC      bool    `json:"ctrl_c"`
+		WaitFor    string  `json:"wait_for"`
+		IdleMs     int     `json:"idle_ms"`
+	}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return adminRequest{}, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+	switch a.Shell {
+	case "", "pwsh", "powershell", "cmd":
+	default:
+		return adminRequest{}, fmt.Errorf("shell must be pwsh, powershell or cmd")
+	}
+	if strings.ContainsAny(a.Command+a.Cwd, "\x00") || a.Input != nil && strings.ContainsRune(*a.Input, 0) {
+		return adminRequest{}, errors.New("NUL is not allowed in a command, directory or input")
+	}
+	if a.IdleMs > 600000 {
+		return adminRequest{}, errors.New("idle_ms exceeds 600000")
+	}
+	if a.TimeoutSec < 0 || a.IdleMs < 0 {
+		return adminRequest{}, errors.New("timeout_sec and idle_ms cannot be negative")
+	}
+	r := adminRequest{Command: a.Command, Shell: a.Shell, Cwd: a.Cwd, Timeout: a.TimeoutSec, Session: a.ID, WaitFor: a.WaitFor, IdleMs: a.IdleMs}
+	needID := func() error {
+		if strings.TrimSpace(a.ID) == "" {
+			return errors.New("id is required")
+		}
+		return nil
+	}
+	switch name {
+	case "admin_run":
+		r.Op = "run"
+		if strings.TrimSpace(a.Command) == "" {
+			return r, errors.New("command is required")
+		}
+		r.Timeout = clampSeconds(a.TimeoutSec, runTimeout, maxRunTimeout)
+	case "admin_shell_open":
+		r.Op = "open"
+		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
+	case "admin_shell_send":
+		r.Op = "send"
+		if a.Input != nil {
+			r.Input = *a.Input
+		}
+		r.Enter = a.Enter == nil || *a.Enter
+		r.CtrlC = a.CtrlC
+		if r.CtrlC && (r.Input != "" || a.Enter != nil && *a.Enter) {
+			return r, errors.New("ctrl_c cannot be combined with input or enter")
+		}
+		if r.CtrlC {
+			r.Enter = false
+		}
+		if r.Input == "" && !r.Enter && !r.CtrlC {
+			return r, errors.New("nothing to send: give input, enter or ctrl_c")
+		}
+		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
+		return r, needID()
+	case "admin_shell_read":
+		r.Op = "read"
+		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
+		return r, needID()
+	case "admin_shell_close":
+		r.Op = "close"
+		return r, needID()
+	default:
+		return r, fmt.Errorf("unknown tool %q", name)
+	}
+	return r, nil
+}
+
+func clampSeconds(v, fallback, most int) int {
+	if v <= 0 {
+		return fallback
+	}
+	return min(v, most)
+}
+
+// adminCaller reaches the broker. Cancelling ctx withdraws the request.
+type adminCaller func(ctx context.Context, r adminRequest) adminReply
+
+type liveRequest struct{ cancel context.CancelFunc }
+
+type mcpServer struct {
+	private bool
+	call    adminCaller
+	cwd     string
+	client  atomic.Value // string
+	mu      sync.Mutex
+	out     io.Writer
+	seq     atomic.Int64
+	live    sync.Map // canonical JSON-RPC id -> *liveRequest
+	wg      sync.WaitGroup
+}
+
+type rpcMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+var mcpVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+
+// serve reads newline-delimited JSON-RPC until the client closes stdin.
+func (s *mcpServer) serve(in io.Reader) error {
+	s.client.Store("")
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		if line[0] == '[' { // batches from protocol 2025-03-26
+			var batch []json.RawMessage
+			if err := json.Unmarshal([]byte(line), &batch); err != nil {
+				s.reply(nil, nil, &rpcError{-32700, "parse error"})
+				continue
+			}
+			for _, m := range batch {
+				s.handle(m)
+			}
+			continue
+		}
+		s.handle(json.RawMessage(line))
+	}
+	s.live.Range(func(_, v any) bool { v.(*liveRequest).cancel(); return true })
+	s.wg.Wait()
+	return sc.Err()
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (s *mcpServer) reply(id json.RawMessage, result any, e *rpcError) {
+	if id == nil && e == nil {
+		return
+	}
+	msg := map[string]any{"jsonrpc": "2.0", "id": id}
+	if id == nil {
+		msg["id"] = nil
+	}
+	if e != nil {
+		msg["error"] = e
+	} else {
+		msg["result"] = result
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.out.Write(append(b, '\n'))
+}
+
+// MCP request IDs are strings or integers. Keep "1" and 1 distinct, but
+// match different JSON escapes of the same string for cancellation.
+func requestKey(id json.RawMessage) (string, bool) {
+	if len(id) == 0 {
+		return "", false
+	}
+	if id[0] == '"' {
+		var key string
+		if json.Unmarshal(id, &key) != nil {
+			return "", false
+		}
+		return "s:" + key, true
+	}
+	if (id[0] == '-' || id[0] >= '0' && id[0] <= '9') && !strings.ContainsAny(string(id), ".eE") {
+		if string(id) == "-0" {
+			return "0", true
+		}
+		return string(id), true
+	}
+	return "", false
+}
+
+func (s *mcpServer) handle(raw json.RawMessage) {
+	var m rpcMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		s.reply(nil, nil, &rpcError{-32700, "parse error"})
+		return
+	}
+	if m.Method == "" {
+		return // a response to something we never send
+	}
+	key, valid := requestKey(m.ID)
+	if m.JSONRPC != "2.0" || m.ID != nil && !valid {
+		s.reply(nil, nil, &rpcError{-32600, "invalid request"})
+		return
+	}
+	if !valid && !strings.HasPrefix(m.Method, "notifications/") {
+		return
+	}
+	switch m.Method {
+	case "omp-tabs/status":
+		// Private control message. This never starts a helper or runs a command.
+		if !s.private {
+			s.reply(m.ID, nil, &rpcError{-32601, "method not found"})
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			out := s.call(context.Background(), adminRequest{Op: "status"})
+			if out.Status == nil {
+				s.reply(m.ID, nil, &rpcError{-32603, "status unavailable"})
+				return
+			}
+			s.reply(m.ID, out.Status, nil)
+		}()
+	case "initialize":
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"clientInfo"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		s.client.Store(strings.TrimSpace(p.ClientInfo.Name + " " + p.ClientInfo.Version))
+		chosen := mcpVersions[0]
+		for _, v := range mcpVersions {
+			if v == p.ProtocolVersion {
+				chosen = v
+			}
+		}
+		s.reply(m.ID, map[string]any{
+			"protocolVersion": chosen,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "omp-tabs-admin", "version": version},
+			"instructions": "Run Windows commands as Administrator through admin_run and admin_shell_*. " +
+				"Never elevate with Start-Process -Verb RunAs, runas, sudo or gsudo: their output never comes back.",
+		}, nil)
+	case "ping":
+		s.reply(m.ID, map[string]any{}, nil)
+	case "tools/list":
+		s.reply(m.ID, map[string]any{"tools": adminTools}, nil)
+	case "tools/call":
+		var p struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+			Meta      struct {
+				Client string `json:"omp-tabs/client"` // the conversation asking, as the extension names it
+			} `json:"_meta"`
+		}
+		if err := json.Unmarshal(m.Params, &p); err != nil {
+			s.reply(m.ID, nil, &rpcError{-32602, "invalid params"})
+			return
+		}
+		r, err := toolRequest(p.Name, p.Arguments)
+		if err != nil {
+			s.reply(m.ID, toolResult(failed("%v", err)), nil)
+			return
+		}
+		if r.Cwd == "" && r.Op != "send" && r.Op != "read" && r.Op != "close" {
+			r.Cwd = s.cwd
+		}
+		r.ID = fmt.Sprintf("%d-%d", os.Getpid(), s.seq.Add(1))
+		r.Client, _ = s.client.Load().(string)
+		r.Client = shorten(strings.ReplaceAll(r.Client, "\x00", ""), 120)
+		if c := strings.TrimSpace(p.Meta.Client); c != "" {
+			r.Client = shorten(strings.ReplaceAll(c, "\x00", ""), 120)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		pending := &liveRequest{cancel}
+		if _, exists := s.live.LoadOrStore(key, pending); exists {
+			cancel()
+			s.reply(m.ID, nil, &rpcError{-32600, "duplicate pending request ID"})
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer cancel()
+			out := s.call(ctx, r)
+			if s.live.CompareAndDelete(key, pending) && ctx.Err() == nil {
+				s.reply(m.ID, toolResult(out), nil)
+			}
+		}()
+	case "notifications/cancelled":
+		var p struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(m.Params, &p) == nil {
+			cancelKey, ok := requestKey(p.RequestID)
+			if !ok {
+				return
+			}
+			if v, ok := s.live.LoadAndDelete(cancelKey); ok {
+				v.(*liveRequest).cancel()
+			}
+		}
+	default:
+		if m.ID != nil {
+			s.reply(m.ID, nil, &rpcError{-32601, "method not found: " + m.Method})
+		}
+	}
+}
+
+func toolResult(r adminReply) map[string]any {
+	text := r.Text
+	if text == "" {
+		text = "(no output)"
+	}
+	return map[string]any{"content": []map[string]any{{"type": "text", "text": text}}, "isError": r.Error}
+}
+
+func shorten(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:n]) + "…"
+}
+
+// clip keeps the start and the end of long output, where errors usually are.
+func clip(b []byte) string {
+	if len(b) <= keepHead+keepTail {
+		return string(b)
+	}
+	// Never split a character: step at most three bytes to a rune start.
+	cut, from := keepHead, len(b)-keepTail
+	for i := 0; i < 3 && !utf8.RuneStart(b[cut]); i++ {
+		cut--
+	}
+	for i := 0; i < 3 && !utf8.RuneStart(b[from]); i++ {
+		from++
+	}
+	head, tail := b[:cut], b[from:]
+	return fmt.Sprintf("%s\n… %d bytes omitted …\n%s", head, len(b)-len(head)-len(tail), tail)
+}
+
+// screenLog turns a terminal into text for the agent: lines scrolled off the
+// top since the last read, followed by the visible screen. Each read returns
+// only lines that changed, starting from the first line that differs.
+type screenLog struct {
+	vt      *cvt.Emulator
+	pending []string // scrolled off since the last read
+	dropped int
+	shown   []string // the screen at the last read
+}
+
+const pendingLimit = 5000
+
+func newScreenLog(w, h int) *screenLog {
+	s := &screenLog{vt: cvt.NewEmulator(w, h)}
+	s.vt.SetScrollbackSize(1)
+	s.vt.Scrollback().SetSink(func(l uv.Line) {
+		s.pending = append(s.pending, strings.TrimRight(l.String(), " "))
+		if len(s.pending) > pendingLimit {
+			cut := len(s.pending) - pendingLimit
+			s.pending = append(s.pending[:0], s.pending[cut:]...)
+			s.dropped += cut
+		}
+	})
+	return s
+}
+
+func (s *screenLog) screen() []string {
+	w, h := s.vt.Width(), s.vt.Height()
+	rows := make([]string, h)
+	line := make(uv.Line, w)
+	for y := range h {
+		for x := range w {
+			if c := s.vt.CellAt(x, y); c != nil {
+				line[x] = *c
+			} else {
+				line[x] = uv.Cell{}
+			}
+		}
+		rows[y] = strings.TrimRight(line.String(), " ")
+	}
+	last := len(rows)
+	for last > 0 && rows[last-1] == "" {
+		last--
+	}
+	if cur := s.vt.CursorPosition().Y + 1; cur > last && cur <= len(rows) {
+		last = cur
+	}
+	return rows[:last]
+}
+
+// delta returns what changed since the last committed read.
+func (s *screenLog) delta(commit bool) string {
+	cur := s.screen()
+	all := append(append([]string(nil), s.pending...), cur...)
+	k := 0
+	if s.dropped == 0 {
+		for k < len(all) && k < len(s.shown) && all[k] == s.shown[k] {
+			k++
+		}
+	}
+	out := all[k:]
+	for len(out) > 0 && out[len(out)-1] == "" {
+		out = out[:len(out)-1]
+	}
+	text := strings.Join(out, "\n")
+	if s.dropped > 0 {
+		text = fmt.Sprintf("… %d earlier lines dropped …\n%s", s.dropped, text)
+	}
+	if commit {
+		s.pending, s.dropped, s.shown = s.pending[:0], 0, cur
+	}
+	return text
+}
+
+// waiting reports whether the program sits at a prompt: the cursor rests at
+// the end of the last line and that line ends like a prompt.
+func (s *screenLog) waiting() bool {
+	rows := s.screen()
+	pos := s.vt.CursorPosition()
+	if len(rows) == 0 || pos.Y != len(rows)-1 || s.vt.IsAltScreen() {
+		return false
+	}
+	line := rows[pos.Y]
+	trimmed := strings.TrimRight(line, " ")
+	if trimmed == "" {
+		return false
+	}
+	if w := ansi.StringWidth(trimmed); pos.X < w || pos.X > w+1 {
+		return false
+	}
+	// Shells end with > $ #, questions with : ? or a choice like (y/n) or [Y/n].
+	return strings.ContainsAny(trimmed[len(trimmed)-1:], ">$#:?)]")
+}
+
+// waitPlan describes when a session read is complete.
+type waitPlan struct {
+	fresh   bool // a send must wait for its own output, even if the previous read left text
+	timeout time.Duration
+	idle    time.Duration
+	match   func(string) bool
+}
+
+func planFor(r adminRequest, compile func(string) (func(string) bool, error)) (waitPlan, error) {
+	p := waitPlan{fresh: r.Op == "send" || r.Op == "open", timeout: time.Duration(clampSeconds(r.Timeout, shellTimeout, maxShellWait)) * time.Second, idle: shellIdle * time.Millisecond}
+	if r.IdleMs > 0 {
+		p.idle = time.Duration(r.IdleMs) * time.Millisecond
+	}
+	if r.WaitFor != "" {
+		m, err := compile(r.WaitFor)
+		if err != nil {
+			return p, fmt.Errorf("wait_for: %w", err)
+		}
+		p.match = m
+	}
+	return p, nil
+}
+
+// adminMain runs the admin subcommands. It reports whether args named one.
+func adminMain(args []string) (bool, error) {
+	if len(args) == 0 {
+		return false, nil
+	}
+	switch args[0] {
+	case "admin-mcp":
+		bypass, private := false, false
+		s, problems := loadSettings(settingsPath())
+		if len(problems) == 0 {
+			bypass = s.admin == "bypass"
+		} else {
+			fmt.Fprintln(os.Stderr, "omp-tabs.yml:", problems[0])
+		}
+		for _, a := range args[1:] {
+			switch a {
+			case "--mode=bypass":
+				bypass = true
+			case "--mode=ask":
+				bypass = false
+			case "--private":
+				// Only the OMP Tabs extension passes this: the server then serves
+				// one conversation, so its dialog may offer to allow the rest of it.
+				private = true
+			default:
+				return true, fmt.Errorf("unknown option %q; use --mode=ask or --mode=bypass", a)
+			}
+		}
+		cwd, _ := os.Getwd()
+		call, stop := adminClient(bypass, private)
+		defer stop()
+		srv := &mcpServer{call: call, private: private, cwd: cwd, out: os.Stdout}
+		return true, srv.serve(os.Stdin)
+	case "admin-broker":
+		return true, adminBroker(args[1:])
+	case "admin-tools":
+		// The OMP Tabs extension registers the same tools from this list.
+		return true, json.NewEncoder(os.Stdout).Encode(map[string]any{"tools": adminTools})
+	}
+	return false, nil
+}

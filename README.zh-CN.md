@@ -107,7 +107,7 @@ Windows 默认保存在 `%LOCALAPPDATA%\omp-tabs\workspaces`，Linux 默认在 `
 
 ## 设置
 
-- 快捷键和终端转发写在 `~/.omp/agent/omp-tabs.yml`。全部选项和默认值见[设置文档](docs/configuration.zh-CN.md)。
+- 快捷键、终端转发和管理员模式写在 `~/.omp/agent/omp-tabs.yml`。全部选项和默认值见[设置文档](docs/configuration.zh-CN.md)。
 - 主会话的实时计数显示本轮耗时和输出 token 数。思考、正文和工具调用参数跨请求累积，不计入提示词、历史、工具返回值和其他代理。数字优先采用模型回报的用量，**≈** 表示本地估算，费用以服务商为准。开始新一轮、压缩上下文或重试时重新计数。
 - 首次收到输出前只显示等待时间。收到输出后，连续 8 秒没有新数据会显示等待时长，工具执行期间除外。上翻历史时，若有模型输出或工具状态变化，底部会显示返回提示。动画和计时变化不会触发提示。
 
@@ -116,6 +116,30 @@ Windows 默认保存在 `%LOCALAPPDATA%\omp-tabs\workspaces`，Linux 默认在 `
 - 运行前设置 `$env:OMP_TABS_SOUND = 'off'` 可静音。也支持 `PI_NOTIFICATIONS=off`。完成、等待输入和失败各有一段 [WAV 音效](sounds)。短于五秒的任务保持安静，手动中断不响完成音。
 - `$env:OMP_TABS_LANG = 'zh'` 或 `'en'` 控制命令组和启动器提示的语言，默认跟随 系统语言。模型语言不受影响。
 - [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) 只在多标签会话内生效。默认使用行内布局，开启 OMP 的对话显示扩展。启动器不写入人格、模型或 PowerShell 配置。
+
+## 管理员命令（Windows）
+
+agent 没法给自己所在的终端提权，用 `Start-Process -Verb RunAs` 又会另开一个窗口，输出它看不到。OMP Tabs 可以给每个对话配一套自己的管理员工具，在[设置](docs/configuration.zh-CN.md)里打开：
+
+```yaml
+admin:
+  mode: ask      # 或 bypass；默认 off
+```
+
+输入 `/admin` 查看当前对话的授权状态、连接和终端数。有连接或可撤销的授权时，菜单还提供撤销选项，默认选中「返回」。
+
+- `/admin status` 只查看状态，不启动辅助进程，也不请求提权。
+- `/admin revoke` 断开本对话的通道，关闭它的管理员终端，保留聊天记录。即使配置为 `bypass`，本次对话下次也会询问。其他标签页和配置文件保持原样。已经完成的系统操作无法撤销。
+
+`admin_run` 运行一条命令并返回退出码和输出。标准输入关闭，默认超时 120 秒，最多一小时。命令结束、超时或取消时清理同一 Windows Job 中的子进程。无法建立 Job 时拒绝启动，清理结果无法确认时报告错误。需要保留进程时使用 `admin_shell_open`、`admin_shell_send`、`admin_shell_read` 和 `admin_shell_close` 操作交互式终端。
+
+对话首次使用工具时启动自己的辅助进程，Windows 根据系统设置显示 UAC 提示。在 `ask` 模式下，OMP Tabs 还会为执行命令、打开终端和输入（包括 Ctrl+C）显示确认框，可选「允许」「本次对话全部允许」或「拒绝」。默认焦点是「拒绝」。没有响应时 10 分钟后拒绝，无法完整展示审批内容时也会拒绝。应用确认框和 Windows 的 UAC 提示各自独立。
+
+切换标签页保留连接。关闭标签、`/new`、`/resume`、`/fork`、回退和 `/clear` 都会丢弃旧连接和临时授权。子代理结束时关闭自己的通道。新对话按启动时的配置运行，`bypass` 会省去应用确认框。
+
+辅助进程将时间、请求编号、操作类型、授权决定和结果写到 `%ProgramData%\omp-tabs\admin-audit.log`。日志不记录命令、输入正文、对话标题、终端编号或工作目录。授权记录写入失败时拒绝操作，结果写入失败时返回警告。
+
+其他客户端可以单独使用 `omp-tabs admin-mcp`。共享服务无法区分各个对话，因此没有会话级授权，`ask` 模式下读取和关闭终端也需要确认。OMP Tabs 已经内置这些工具，无需在 `mcp.json` 重复注册。
 
 ## 使用边界
 

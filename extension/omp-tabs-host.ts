@@ -1,6 +1,7 @@
 // Loaded only by omp-tabs. Signalling never types into the user's composer.
 import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve, normalize } from "node:path";
+import { installAdmin } from "./omp-tabs-admin.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
 
@@ -284,6 +285,8 @@ export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
   const progress = installProgress(pi, channel);
+  if (process.platform === "win32")
+    installAdmin(pi, { exe: process.env.OMP_TABS_EXE, mode: process.env.OMP_TABS_ADMIN ?? "off" });
   if (process.env.OMP_TABS_MESSAGES !== "classic") installCompactMessages(pi);
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;

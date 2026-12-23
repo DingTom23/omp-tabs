@@ -9,7 +9,7 @@ $previous = $env:OMP_TABS_TEST_OMP, $env:OMP_TABS_TEST_EXE, $env:OMP_TABS_TEST_C
 try {
     $lab = Join-Path $root 'dist/integration'
     $null = New-Item -Path $lab -ItemType Directory -Force
-    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts', 'omp-tabs.yml') {
+    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts', 'omp-tabs-admin.ts', 'omp-tabs.yml') {
         Copy-Item -LiteralPath (Join-Path 'extension' $asset) -Destination $lab -Force
     }
     Copy-Item -LiteralPath 'extension/omp-tabs-folds.ts' -Destination (Join-Path $lab 'folds-under-test.ts') -Force

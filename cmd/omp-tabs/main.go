@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -72,6 +73,7 @@ type app struct {
 	foldDown                  *tab
 	foldID                    string
 	exe, cwd, folder, config  string
+	self, admin               string // this launcher, and admin.mode for the tabs
 	tabs                      []*tab
 	keys                      *keymap
 	held                      map[int]*tab // where each key now down was sent
@@ -187,9 +189,17 @@ func (a *app) startTab(t *tab) error {
 	channel := filepath.Join(a.controlDir, fmt.Sprintf("%d.close", a.serial))
 	cmd := p.Command(a.exe, "--session-id="+t.id, "--config", a.config, "--extension", filepath.Join(filepath.Dir(a.config), "omp-tabs-host.ts"))
 	cmd.Dir = a.cwd
-	cmd.Env = append(os.Environ(), "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
+	env := slices.DeleteFunc(os.Environ(), func(pair string) bool {
+		name, _, _ := strings.Cut(pair, "=")
+		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE")
+	})
+	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
 	if a.chimes != nil {
 		cmd.Env = append(cmd.Env, "OMP_TABS_CHIMES=1")
+	}
+	// The extension gives each conversation its own Administrator channel.
+	if runtime.GOOS == "windows" && (a.admin == "ask" || a.admin == "bypass") {
+		cmd.Env = append(cmd.Env, "OMP_TABS_ADMIN="+a.admin, "OMP_TABS_EXE="+a.self)
 	}
 	if err = cmd.Start(); err != nil {
 		p.Close()
@@ -871,7 +881,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}
@@ -892,7 +902,7 @@ func run() error {
 	}
 	defer restoreTerminal()
 	preferences, problems := loadSettings(settingsPath())
-	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, w: w, h: h - 1, events: make(chan event, 128)}
+	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, self: self, admin: preferences.admin, w: w, h: h - 1, events: make(chan event, 128)}
 	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h" + askKeys + askColor)
 	defer func() {
 		fmt.Print(a.outer.restore() + "\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l")
@@ -983,6 +993,13 @@ func run() error {
 }
 
 func main() {
+	if handled, err := adminMain(os.Args[1:]); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "OMP Tabs:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 {
 		fmt.Println("OMP Tabs " + version + " | Ctrl+Q switch, Alt+B sidebar, Alt+T new, Alt+W close, Ctrl+O details")
 		if os.Args[1] != "--version" {

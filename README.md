@@ -105,7 +105,7 @@ Layout files store only the format version, ordered session IDs, active ID and p
 
 ## Preferences
 
-- Shortcuts and terminal forwarding live in `~/.omp/agent/omp-tabs.yml`. See [settings](docs/configuration.md) for every option and its default.
+- Shortcuts, terminal forwarding and the Administrator mode live in `~/.omp/agent/omp-tabs.yml`. See [settings](docs/configuration.md) for every option and its default.
 - The main session shows elapsed time and output tokens for this turn, including streamed reasoning, text and tool arguments across requests. Prompts, history, tool results and other agents are excluded. **≈** marks local estimates. Provider usage takes precedence when available. Counts reset on a new turn, compaction or retry.
 - While waiting for the first output, only elapsed time is shown. After output starts, eight seconds of silence adds an idle indicator, except during tool execution. While reading scrollback, new output or a tool status change shows a jump button. Animations and elapsed time alone do not trigger it.
 
@@ -114,6 +114,30 @@ Layout files store only the format version, ordered session IDs, active ID and p
 - Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the system language. This does not set the model's language.
 - [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.
+
+## Administrator commands (Windows)
+
+An agent can't elevate the terminal it runs in, and `Start-Process -Verb RunAs` opens a window whose output it never sees. OMP Tabs can give each conversation its own Administrator tools instead. Turn them on in the [settings](docs/configuration.md#administrator-commands):
+
+```yaml
+admin:
+  mode: ask      # or bypass; off by default
+```
+
+Use `/admin` to check the mode, connection and terminal count for this conversation. When a connection or grant is present, the menu offers revocation and defaults to **Back**.
+
+- `/admin status` checks the current state without starting a helper or requesting elevation.
+- `/admin revoke` disconnects this conversation and closes its Administrator terminals. The next request here asks for confirmation even if the configuration says `bypass`. Your chat history, settings and other tabs stay intact. Completed actions cannot be undone.
+
+`admin_run` runs one command with closed stdin and returns its exit code and output. The default timeout is 120 seconds, with a one-hour maximum. On completion, cancellation or timeout, the helper stops descendants in the same Windows job. Failed job setup prevents launch. Unconfirmed cleanup is reported as an error. To keep a process alive, use the interactive terminal tools `admin_shell_open`, `admin_shell_send`, `admin_shell_read` and `admin_shell_close`.
+
+The first request in each conversation starts a dedicated helper. Windows may show a UAC prompt. In `ask` mode, OMP Tabs separately prompts for commands, new terminals and input including Ctrl+C. Choose **Allow**, **Allow for this conversation** or **Deny**. Deny has initial focus. Unanswered dialogs time out after ten minutes. Requests that cannot be fully displayed for approval are refused.
+
+Switching tabs preserves the connection. Closing the tab, `/new`, `/resume`, `/fork`, rewind and `/clear` discard the old channel and temporary grant. Subagents close their own channels at the end of each run. New conversations use the launch configuration. In `bypass` mode the application skips its own confirmation dialogs.
+
+The helper logs the time, request ID, operation, decision and outcome to `%ProgramData%\omp-tabs\admin-audit.log`. Commands, input text, conversation titles, terminal IDs and working directories are omitted. A failed decision log prevents the action. If the outcome cannot be logged, the result includes a warning.
+
+Other clients can run `omp-tabs admin-mcp` separately. A shared server cannot tell conversations apart, so it offers no standing conversation grant. In `ask` mode it also confirms reads and terminal closures. Avoid registering a second copy in `mcp.json` inside OMP Tabs.
 
 ## Boundaries
 

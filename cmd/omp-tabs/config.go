@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,6 +83,7 @@ type forwarding struct {
 type settings struct {
 	keys    *keymap
 	forward forwarding
+	admin   string // admin.mode: "off", "ask" or "bypass"
 }
 
 // parseSettings keeps every valid line. A typo never costs the other keys.
@@ -184,17 +187,52 @@ func parseSettings(data []byte) (settings, []error) {
 		}
 		unknown(name)
 	}
+	var adminSection, adminMode bool
+	admin := func(name, value *yaml.Node) {
+		if !strings.EqualFold(name.Value, "mode") {
+			unknown(name)
+			return
+		}
+		if adminMode {
+			fail(name, errors.New(local("admin.mode 重复", "duplicate admin.mode")))
+			return
+		}
+		adminMode = true
+		if value.Kind != yaml.ScalarNode {
+			fail(value, errors.New(local("mode 必须是单个值", "mode must be a scalar")))
+			return
+		}
+		switch mode := strings.ToLower(strings.TrimSpace(value.Value)); mode {
+		case "", "off":
+			result.admin = "off"
+		case "ask", "bypass":
+			result.admin = mode
+		default:
+			fail(value, errors.New(local("mode 只能是 off、ask 或 bypass", "mode is off, ask or bypass")))
+		}
+	}
 
 	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&doc); err != nil && err != io.EOF {
 		problems = append(problems, err)
 	} else if len(doc.Content) > 0 {
+		if err := dec.Decode(&yaml.Node{}); err != io.EOF {
+			problems = append(problems, errors.New(local("设置文件只能有一个 YAML 文档", "settings must contain a single YAML document")))
+		}
 		section(doc.Content[0], func(name, value *yaml.Node) {
 			switch strings.ToLower(name.Value) {
 			case "keys":
 				section(value, keys)
 			case "forward":
 				section(value, forward)
+			case "admin":
+				if adminSection {
+					fail(name, errors.New(local("admin 重复", "duplicate admin section")))
+					return
+				}
+				adminSection = true
+				section(value, admin)
 			default:
 				unknown(name)
 			}
@@ -227,6 +265,10 @@ func parseSettings(data []byte) (settings, []error) {
 				_ = m.bind(k.action, []chord{c})
 			}
 		}
+	}
+	// Keep valid shortcuts, but never take privileged settings from a broken file.
+	if len(problems) > 0 {
+		result.admin = ""
 	}
 	result.keys = m
 	return result, problems

@@ -2,7 +2,7 @@
 
 [简体中文](configuration.zh-CN.md) · [Back to README](../README.md)
 
-An optional file changes the shortcuts and what reaches your terminal. Without it, everything runs on the defaults.
+An optional file changes the shortcuts, what reaches your terminal and the Administrator tools. Without it, everything runs on the defaults.
 
 | System | Location |
 | --- | --- |
@@ -36,6 +36,9 @@ forward:
   progress: off
   clipboard: off
   cursor: off
+
+admin:
+  mode: off
 ```
 
 ## Shortcuts
@@ -77,6 +80,22 @@ OMP Tabs draws the screen itself, so by default nothing OMP tells the terminal g
 | `cursor` | `on` `off` | Uses the cursor shape OMP sets, as in Vim mode |
 
 The result depends on what your terminal supports. `notify` sounds alongside the chimes built into OMP Tabs. Set `OMP_TABS_SOUND=off` to silence those. Image protocols can't be forwarded: an image is tied to a place on the screen and would drift as you scroll or switch tabs.
+
+## Administrator commands
+
+Gives each conversation the Windows Administrator tools described in the [README](../README.md#administrator-commands-windows). Off by default.
+
+| `mode` | What happens |
+| --- | --- |
+| `off` | No Administrator tools |
+| `ask` | Each elevated request waits for Allow, Allow for this conversation or Deny in a dialog |
+| `bypass` | Each elevated request runs without asking. Only Windows' UAC prompt remains, when a conversation first elevates |
+
+Restart the launcher after changing the file. Configuration errors, including duplicate Administrator settings, disable the tools in OMP Tabs. Valid shortcuts are preserved.
+
+Use `/admin` for the menu, `/admin status` to inspect this conversation and `/admin revoke` to close its Administrator terminals and require confirmation again. Revocation leaves the file and other tabs untouched. New conversations follow the launch configuration.
+
+A server started outside OMP Tabs with `omp-tabs admin-mcp` reads `bypass` from this file too, and asks otherwise. `--mode=ask` or `--mode=bypass` after `admin-mcp` overrides the file.
 
 ## Keyboard support
 
