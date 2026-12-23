@@ -15,12 +15,13 @@ mkdir -p dist
 stage=$(mktemp -d "$PWD/dist/package.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 out="$stage/omp-tabs"
-mkdir -p "$out/sounds"
+mkdir -p "$out/sounds" "$out/docs"
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -mod=readonly -ldflags="-s -w" -o "$out/omp-tabs" ./cmd/omp-tabs
-chmod 755 "$out" "$out/omp-tabs" "$out/sounds"
+chmod 755 "$out" "$out/omp-tabs" "$out/sounds" "$out/docs"
 install -m 644 extension/omp-tabs.yml extension/omp-tabs-host.ts extension/omp-tabs-folds.ts \
   extension/omp-tabs-progress.ts extension/omp-tabs-writes.ts \
   README.md README.zh-CN.md LICENSE licenses/LICENSE-OpenCode.txt licenses/THIRD_PARTY_NOTICES.txt "$out/"
+install -m 644 docs/configuration.md docs/configuration.zh-CN.md "$out/docs/"
 install -m 644 sounds/ask.wav sounds/complete.wav sounds/error.wav "$out/sounds/"
 COPYFILE_DISABLE=1 tar -czf "$stage/$name" -C "$stage" omp-tabs
 mv "$stage/$name" "dist/$name"

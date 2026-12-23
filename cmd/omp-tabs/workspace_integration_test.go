@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -74,19 +75,82 @@ func (w *testWindow) stop() {
 	time.Sleep(650 * time.Millisecond)
 }
 
-func TestReopenProject(t *testing.T) {
-	bin := os.Getenv("OMP_TABS_TEST_EXE")
-	if bin == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
-		t.Skip("run the PTY workspace pass")
-	}
+// testProject is a private home whose OMP talks only to a local model fixture.
+type testProject struct {
+	t                                *testing.T
+	bin, home, cwd, agent, localData string
+}
+
+func newTestProject(t *testing.T, name, server string) *testProject {
+	t.Helper()
 	home := t.TempDir()
-	cwd := filepath.Join(home, "演示 project")
-	agent := filepath.Join(home, ".omp", "agent")
-	localDir := filepath.Join(home, "local")
-	for _, d := range []string{agent, cwd, localDir, filepath.Join(home, "roaming")} {
+	p := &testProject{t: t, bin: os.Getenv("OMP_TABS_TEST_EXE"), home: home, cwd: filepath.Join(home, name),
+		agent: filepath.Join(home, ".omp", "agent"), localData: filepath.Join(home, "local")}
+	for _, d := range []string{p.agent, p.cwd, p.localData, filepath.Join(home, "roaming")} {
 		if e := os.MkdirAll(d, 0700); e != nil {
 			t.Fatal(e)
 		}
+	}
+	settings := "setupVersion: 3\ncomposer:\n  predictions: false\nupdate:\n  auto: false\nmodels:\n  offline: true\n  noJudge: true\n  noSpotlight: true\nmodelRoles:\n  default: local-fixture/probe\npersonality: none\nretry:\n  enabled: false\n"
+	models := fmt.Sprintf("{\"providers\":{\"local-fixture\":{\"api\":\"openai-completions\",\"baseUrl\":%q,\"apiKey\":\"dummy\",\"models\":[{\"id\":\"probe\",\"name\":\"Local Probe\",\"contextWindow\":200000,\"maxTokens\":4096,\"input\":[\"text\"]}]}}}", server+"/v1")
+	for file, data := range map[string]string{"config.yml": settings, "models.yml": models, "last-changelog-version": "19.8.6"} {
+		if e := os.WriteFile(filepath.Join(p.agent, file), []byte(data), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	return p
+}
+
+func (p *testProject) start(width, height int) *testWindow {
+	t := p.t
+	t.Helper()
+	pt, err := pty.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = pt.Resize(width, height); err != nil {
+		t.Fatal(err)
+	}
+	cmd := pt.Command(p.bin)
+	cmd.Dir = p.cwd
+	for _, k := range strings.Fields("SYSTEMROOT WINDIR SYSTEMDRIVE PROGRAMFILES PROGRAMDATA COMSPEC PATH PATHEXT USERNAME TEMP TMP NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE") {
+		cmd.Env = append(cmd.Env, k+"="+os.Getenv(k))
+	}
+	cmd.Env = append(cmd.Env, "LANG=en_US.UTF-8", "XDG_STATE_HOME="+p.localData,
+		"OMP_TABS_LANG=zh", "OMP_TABS_RECORD_TEST=1", "OMP_TABS_SOUND=off",
+		"USERPROFILE="+p.home, "HOME="+p.home, "LOCALAPPDATA="+p.localData, "APPDATA="+filepath.Join(p.home, "roaming"),
+		"PI_CODING_AGENT_DIR="+p.agent, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1",
+		"NO_PROXY=127.0.0.1,localhost", "OMP_OFFLINE=1", "TERM=xterm-256color")
+	if exe := os.Getenv("OMP_TABS_TEST_OMP"); exe != "" {
+		cmd.Env = append(cmd.Env, "OMP_TABS_OMP="+exe)
+	}
+	screen := cvt.NewSafeEmulator(width, height)
+	if os.Getenv("OMP_TABS_TEST_PLAIN") == "" {
+		// Answer like a terminal with the kitty keyboard protocol.
+		screen.RegisterCsiHandler(ansi.Command('?', 0, 'u'), func(ansi.Params) bool {
+			screen.Emulator.SendText("\x1b[?0u")
+			return true
+		})
+	}
+	w := &testWindow{t: t, p: pt, vt: screen, done: make(chan error, 1)}
+	t.Cleanup(w.stop)
+	w.stopChild = startTestWindow(t, cmd)
+	go func() { w.done <- cmd.Wait() }()
+	go io.Copy(screen, pt)
+	go io.Copy(pt, screen)
+	w.has("Local Probe")
+	time.Sleep(300 * time.Millisecond)
+	return w
+}
+
+func fixtureReply(w http.ResponseWriter, reply string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":%q},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", reply)
+}
+
+func TestReopenProject(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY workspace pass")
 	}
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,58 +178,18 @@ func TestReopenProject(t *testing.T) {
 			return
 		}
 		requests.Add(1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":%q},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", reply)
+		fixtureReply(w, reply)
 	}))
 	defer server.Close()
-	settings := "setupVersion: 3\ncomposer:\n  predictions: false\nupdate:\n  auto: false\nmodels:\n  offline: true\n  noJudge: true\n  noSpotlight: true\nmodelRoles:\n  default: local-fixture/probe\npersonality: none\nretry:\n  enabled: false\n"
-	models := fmt.Sprintf("{\"providers\":{\"local-fixture\":{\"api\":\"openai-completions\",\"baseUrl\":%q,\"apiKey\":\"dummy\",\"models\":[{\"id\":\"probe\",\"name\":\"Local Probe\",\"contextWindow\":200000,\"maxTokens\":4096,\"input\":[\"text\"]}]}}}", server.URL+"/v1")
-	for file, data := range map[string]string{"config.yml": settings, "models.yml": models, "last-changelog-version": "19.8.6"} {
-		if e := os.WriteFile(filepath.Join(agent, file), []byte(data), 0600); e != nil {
-			t.Fatal(e)
-		}
-	}
-	t.Setenv("LOCALAPPDATA", localDir)
-	t.Setenv("XDG_STATE_HOME", localDir)
-	t.Setenv("PI_CODING_AGENT_DIR", agent)
+	project := newTestProject(t, "演示 project", server.URL)
+	t.Setenv("LOCALAPPDATA", project.localData)
+	t.Setenv("XDG_STATE_HOME", project.localData)
+	t.Setenv("PI_CODING_AGENT_DIR", project.agent)
 	t.Setenv("PI_PROFILE", "")
 	t.Setenv("OMP_PROFILE", "")
-	dir, _ := workspaceDir(cwd)
+	dir, _ := workspaceDir(project.cwd)
 	stateFile := filepath.Join(dir, "window-1.json")
-	start := func() *testWindow {
-		t.Helper()
-		const width, height = 121, 29
-		pt, err := pty.New()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = pt.Resize(width, height); err != nil {
-			t.Fatal(err)
-		}
-		cmd := pt.Command(bin)
-		cmd.Dir = cwd
-		for _, k := range strings.Fields("SYSTEMROOT WINDIR SYSTEMDRIVE PROGRAMFILES PROGRAMDATA COMSPEC PATH PATHEXT USERNAME TEMP TMP NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE") {
-			cmd.Env = append(cmd.Env, k+"="+os.Getenv(k))
-		}
-		cmd.Env = append(cmd.Env, "LANG=en_US.UTF-8", "XDG_STATE_HOME="+localDir,
-			"OMP_TABS_LANG=zh", "OMP_TABS_RECORD_TEST=1", "OMP_TABS_SOUND=off",
-			"USERPROFILE="+home, "HOME="+home, "LOCALAPPDATA="+localDir, "APPDATA="+filepath.Join(home, "roaming"),
-			"PI_CODING_AGENT_DIR="+agent, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1",
-			"NO_PROXY=127.0.0.1,localhost", "OMP_OFFLINE=1", "TERM=xterm-256color")
-		if exe := os.Getenv("OMP_TABS_TEST_OMP"); exe != "" {
-			cmd.Env = append(cmd.Env, "OMP_TABS_OMP="+exe)
-		}
-		screen := cvt.NewSafeEmulator(width, height)
-		w := &testWindow{t: t, p: pt, vt: screen, done: make(chan error, 1)}
-		t.Cleanup(w.stop)
-		w.stopChild = startTestWindow(t, cmd)
-		go func() { w.done <- cmd.Wait() }()
-		go io.Copy(screen, pt)
-		go io.Copy(pt, screen)
-		w.has("Local Probe")
-		time.Sleep(300 * time.Millisecond)
-		return w
-	}
+	start := func() *testWindow { t.Helper(); return project.start(121, 29) }
 	w := start()
 	w.send("alpha-request\r")
 	w.has("alpha-completed")
@@ -234,4 +258,124 @@ func TestReopenProject(t *testing.T) {
 		t.Fatal("opening history replayed a turn")
 	}
 	w.stop()
+}
+
+func TestNativeKeys(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY workspace pass")
+	}
+	project := newTestProject(t, "project", "http://127.0.0.1:9")
+	settings := "keys:\n  sidebar: f2\n  recent: \"\"\n  colour: red\nforward:\n  title: on\n"
+	if err := os.WriteFile(filepath.Join(project.agent, "omp-tabs.yml"), []byte(settings), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := project.start(100, 28)
+	w.has("omp-tabs.yml: 第 4 行")
+	// The composer shows each line of a draft on its own row. A sent message
+	// gets a rail instead, and only one line would be left in the composer.
+	w.send("first line" + shiftEnter)
+	time.Sleep(200 * time.Millisecond)
+	w.send("第二行" + ctrlJ)
+	time.Sleep(200 * time.Millisecond)
+	w.send("third line")
+	draft := regexp.MustCompile(`╰─ first line *\n +第二行 *\n +third line *\n`)
+	w.wait("three-line draft", func(v string) bool {
+		return draft.MatchString(strings.ReplaceAll(v, "\r", "")+"\n") && !strings.Contains(v, "▎")
+	})
+	// F2 opens the sidebar. Alt+B is OMP's again and moves back one word.
+	w.send("\x1bbXX")
+	w.has("third XXline")
+	w.send("\x1bOQ")
+	w.wait("remapped sidebar", func(v string) bool { return strings.Contains(v, "全部") && strings.Contains(v, "[F2]") })
+}
+
+func TestDoubleEscRewind(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY workspace pass")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools    []json.RawMessage
+			Messages []map[string]any
+		}
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Tools) == 0 {
+			http.Error(w, "no auxiliary calls", 400)
+			return
+		}
+		reply := ""
+		for _, m := range req.Messages {
+			if text := fmt.Sprint(m["content"]); m["role"] != "user" {
+				continue
+			} else if strings.Contains(text, "second-request") {
+				reply = "second-completed"
+			} else if strings.Contains(text, "first-request") {
+				for i := 1; i <= 45; i++ {
+					reply += fmt.Sprintf("Line %02d of a long reply.\n\n", i)
+				}
+				reply += "first-completed"
+			}
+		}
+		fixtureReply(w, reply)
+	}))
+	defer server.Close()
+	w := newTestProject(t, "project", server.URL).start(100, 28)
+	w.send("first-request\r")
+	w.has("first-completed")
+	w.send("second-request\r")
+	w.has("second-completed")
+
+	atBottom := func(v string) bool {
+		return !strings.Contains(v, "Rewind") && strings.Contains(v, "second-completed")
+	}
+	scrollUp := func() {
+		t.Helper()
+		// OMP writes a finished turn to scrollback a few seconds later.
+		// Until then there is nothing for PgUp to show.
+		for until := time.Now().Add(15 * time.Second); time.Now().Before(until); {
+			w.send("\x1b[5~")
+			time.Sleep(250 * time.Millisecond)
+			if v := w.view(); strings.Contains(v, "Line ") && !strings.Contains(v, "second-completed") {
+				return
+			}
+		}
+		t.Fatalf("could not scroll up\n%s", w.compact())
+	}
+	// OMP pairs presses within 500 ms and ignores Esc for as long after
+	// opening Rewind.
+	const settle = 700 * time.Millisecond
+
+	scrollUp()
+	w.send("\x1b")
+	w.wait("one Esc returns to the bottom", atBottom)
+	time.Sleep(settle)
+	if !atBottom(w.view()) {
+		t.Fatalf("one Esc opened Rewind\n%s", w.compact())
+	}
+	for _, scrolled := range []bool{false, true} {
+		for _, gap := range []time.Duration{0, 30 * time.Millisecond, 180 * time.Millisecond} {
+			t.Logf("scrolled=%v gap=%v", scrolled, gap)
+			if scrolled {
+				scrollUp()
+			}
+			w.send("\x1b")
+			time.Sleep(gap)
+			w.send("\x1b")
+			w.has("Rewind")
+			time.Sleep(settle)
+			w.send("\x1b")
+			w.wait("Rewind canceled", atBottom)
+			time.Sleep(settle)
+		}
+	}
+	scrollUp()
+	w.send("\x1b")
+	time.Sleep(100 * time.Millisecond)
+	w.send("\x1b")
+	w.has("Rewind")
+	w.send("\x1b[A")
+	time.Sleep(150 * time.Millisecond)
+	w.send("\r")
+	w.wait("second request back in the composer", func(v string) bool {
+		return !strings.Contains(v, "Rewind") && !strings.Contains(v, "second-completed") && strings.Contains(v, "second-request")
+	})
 }

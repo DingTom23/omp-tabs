@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -117,5 +118,59 @@ func TestActivityIsTabLocal(t *testing.T) {
 	first.removeChannel()
 	if _, err := os.Stat(first.channel + ".watch"); !os.IsNotExist(err) {
 		t.Fatal(err)
+	}
+}
+
+func TestScrolledDoubleEscRewind(t *testing.T) {
+	drain := func(ch chan []byte) []string {
+		var out []string
+		for len(ch) > 0 {
+			out = append(out, string(<-ch))
+		}
+		return out
+	}
+	// The fake tab never asked for the CSI u form, so it must see a bare Esc.
+	for _, seq := range []string{"\x1b", "\x1b[27u"} {
+		a := historyApp(t)
+		front := a.active
+		front.out = make(chan []byte, 4)
+		a.typeIn([]byte(seq))
+		if front.scroll != 0 || len(front.out) != 0 {
+			t.Fatalf("%q first Esc leaked: scroll=%d out=%v", seq, front.scroll, drain(front.out))
+		}
+		a.typeIn([]byte(seq))
+		if got := drain(front.out); len(got) != 2 || got[0] != "\x1b" || got[1] != "\x1b" {
+			t.Fatalf("%q idle double Esc got %q", seq, got)
+		}
+		// Expired window forwards only one Esc.
+		a.scrollBy(3)
+		a.typeIn([]byte(seq))
+		front.scrollEsc = time.Now().Add(-doubleEscWindow - 50*time.Millisecond)
+		a.typeIn([]byte(seq))
+		if got := drain(front.out); len(got) != 1 || got[0] != "\x1b" {
+			t.Fatalf("%q expired double Esc got %q", seq, got)
+		}
+		// Intervening input disarms the pending double-Esc.
+		a.scrollBy(3)
+		a.typeIn([]byte(seq))
+		a.typeIn([]byte("a"))
+		a.typeIn([]byte(seq))
+		if got := drain(front.out); len(got) != 2 || got[0] != "a" || got[1] != "\x1b" {
+			t.Fatalf("%q interrupted double Esc got %q", seq, got)
+		}
+		// Busy or waiting tabs never amplify Esc.
+		for _, state := range []struct{ busy, waiting bool }{{true, false}, {false, true}} {
+			a.scrollBy(3)
+			front.busy, front.waiting = state.busy, state.waiting
+			a.typeIn([]byte(seq))
+			if front.scroll != 0 || len(front.out) != 0 {
+				t.Fatalf("%q active tab leaked first Esc", seq)
+			}
+			a.typeIn([]byte(seq))
+			if got := drain(front.out); len(got) != 1 || got[0] != "\x1b" {
+				t.Fatalf("%q active tab amplified Esc: %q", seq, got)
+			}
+			front.busy, front.waiting = false, false
+		}
 	}
 }

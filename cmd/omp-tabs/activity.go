@@ -23,6 +23,7 @@ func (t *tab) watchHistory() {
 
 func (t *tab) bottom() {
 	t.foldView = nil
+	t.scrollEsc = time.Time{}
 	if t.watch != "" && t.channel != "" {
 		_ = os.Remove(t.channel + ".watch")
 		_ = os.Remove(t.channel + ".activity")

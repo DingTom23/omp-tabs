@@ -83,10 +83,13 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | **PgUp / PgDn** with a selection | Move the selection endpoint by a page. Reverse direction to shrink it |
 | **Copy all** in a paged detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
 | **Esc** with a selection | Clear the selection and resume the live display |
-| Click **New activity · ↓ Back to bottom**, press **Esc** or **Ctrl+End** | Return from scrollback to the latest output. At the bottom, Esc still goes to OMP |
+| Click **New activity · ↓ Back to bottom**, press **Esc** or **Ctrl+End** | Return from scrollback to the latest output. When idle, pressing Esc twice also opens OMP rewind; at the bottom, Esc goes straight to OMP |
 | **PgUp / PgDn** | Page the focused detail, sidebar or transcript |
 | Mouse wheel | Scroll the detail, sidebar or transcript under the pointer |
+| **Shift+Enter** or **Ctrl+J** | Start a new line in the composer |
 | **/exit** | Exit the active OMP. Closing the last tab returns to the shell |
+
+Every tab shortcut above can be changed or given back to OMP. See [settings](docs/configuration.md). On full-screen pages such as `/model` and `/tree`, Alt+Left / Right and Alt+B belong to OMP.
 
 **◉** working · **!** waiting · **●** unread activity. Dragging pins the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
 
@@ -102,6 +105,7 @@ Layout files store only the format version, ordered session IDs, active ID and p
 
 ## Preferences
 
+- Shortcuts and terminal forwarding live in `~/.omp/agent/omp-tabs.yml`. See [settings](docs/configuration.md) for every option and its default.
 - The main session shows elapsed time and output tokens for this turn, including streamed reasoning, text and tool arguments across requests. Prompts, history, tool results and other agents are excluded. **≈** marks local estimates. Provider usage takes precedence when available. Counts reset on a new turn, compaction or retry.
 - While waiting for the first output, only elapsed time is shown. After output starts, eight seconds of silence adds an idle indicator, except during tool execution. While reading scrollback, new output or a tool status change shows a jump button. Animations and elapsed time alone do not trigger it.
 
@@ -115,7 +119,7 @@ Layout files store only the format version, ordered session IDs, active ID and p
 
 Tabs share project files, provider accounts and OMP's normal user configuration. Avoid overlapping edits. A tab is a live pseudo-terminal with a 4,096-line display buffer. Closing the entire terminal ends the group and bypasses individual close confirmations. Unsaved drafts and running processes do not survive exit.
 
-Command folding groups consecutive shell, read, search, edit, write, evaluation and MCP calls in the main view. Group counts include the individual file changes shown under a shell or evaluation call. The launcher does not forward all graphics, OSC 52 clipboard writes or enhanced keyboard protocols. For raw terminal features or other CLI flags, run `omp` (`omp.exe` on Windows) directly.
+Command folding groups consecutive shell, read, search, edit, write, evaluation and MCP calls in the main view. Group counts include the individual file changes shown under a shell or evaluation call. The window title, notifications, progress, OSC 52 clipboard writes and cursor shape stay inside the launcher unless you switch them on in the [settings](docs/configuration.md). Image protocols can't be forwarded. For raw terminal features or other CLI flags, run `omp` (`omp.exe` on Windows) directly.
 
 ## Build and test
 

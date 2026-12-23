@@ -14,6 +14,14 @@ import (
 
 const ompName = "omp"
 
+// Ask whether the terminal speaks the kitty keyboard protocol. Every terminal
+// answers the second query, so its reply means the first got none.
+const (
+	keyRecords = false
+	askKeys    = "\x1b[?u\x1b[c"
+	dropKeys   = ""
+)
+
 var exitSignals = []os.Signal{unix.SIGHUP, unix.SIGINT, unix.SIGTERM, unix.SIGQUIT, unix.SIGPIPE}
 
 func executable(path string) bool {

@@ -181,6 +181,29 @@ func (a *app) sortHistory() {
 		return strings.Compare(p.ID, q.ID)
 	})
 }
+
+// Hints name the keys actually in effect.
+func (a *app) panelButton() string {
+	key := a.shortcuts().labels[toggleSidebar]
+	if key == "" {
+		key = local("侧边栏", "Sidebar")
+	}
+	return "  [" + key + "] "
+}
+func (a *app) panelHint() string {
+	var parts []string
+	if key := a.shortcuts().labels[recentTab]; key != "" {
+		parts = append(parts, key+local(" 切换", " swap"))
+	}
+	if key := a.shortcuts().labels[toggleSidebar]; key != "" {
+		parts = append(parts, key)
+	}
+	if len(parts) == 0 {
+		return local("点此刷新", "Refresh")
+	}
+	return strings.Join(parts, "  ·  ")
+}
+
 func (a *app) panelRows() []panelItem {
 	var rows []panelItem
 	seen := make(map[string]bool, len(a.tabs))
@@ -309,7 +332,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 		case y == 1:
 			line = a.panelCounts()
 		case y == a.h-1 && a.h >= 4:
-			hint := local("Ctrl+Q 切换  ·  Alt+B", "Ctrl+Q swap  ·  Alt+B")
+			hint := a.panelHint()
 			if s.loading {
 				hint = local("读取历史中…", "Reading history…")
 			}
@@ -397,6 +420,14 @@ func (a *app) panelKey(key string) bool {
 	s := &a.side
 	if !s.focus && s.width != a.total {
 		return false
+	}
+	switch scroll := a.scrollKey([]byte(key)); {
+	case isEsc([]byte(key)):
+		key = "\x1b"
+	case scroll == pageUp:
+		key = "\x1b[5~"
+	case scroll == pageDown:
+		key = "\x1b[6~"
 	}
 	switch key {
 	case "\x1b":

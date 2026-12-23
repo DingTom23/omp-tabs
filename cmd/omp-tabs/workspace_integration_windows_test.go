@@ -8,6 +8,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// Windows Terminal sends key records whenever a console host asks.
+const (
+	shiftEnter = "\x1b[13;28;13;1;16;1_\x1b[13;28;13;0;16;1_"
+	ctrlJ      = "\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_"
+)
+
 func startTestWindow(t *testing.T, cmd *pty.Cmd) func() {
 	t.Helper()
 	job, err := windows.CreateJobObject(nil, nil)

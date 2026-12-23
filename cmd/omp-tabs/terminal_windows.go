@@ -13,6 +13,13 @@ import (
 
 const ompName = "omp.exe"
 
+// Ask the console for whole key records, as OMP does when it runs alone.
+const (
+	keyRecords = true
+	askKeys    = "\x1b[?9001h"
+	dropKeys   = "\x1b[?9001l"
+)
+
 var exitSignals = []os.Signal{os.Interrupt}
 
 func executable(path string) bool {

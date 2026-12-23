@@ -23,7 +23,7 @@ try {
     $env:OMP_TABS_TEST_CHIMES = '1'
     foreach ($folds in '1', '0') {
         $env:OMP_TABS_TEST_FOLDS = $folds
-        go test @opts -count=1 -timeout 120s -run '^Test(ProjectTabs|ReopenProject)$' ./cmd/omp-tabs
+        go test @opts -count=1 -timeout 180s -run '^Test(ProjectTabs|ReopenProject|DoubleEscRewind|NativeKeys)$' ./cmd/omp-tabs
         if ($LASTEXITCODE -ne 0) { throw 'ConPTY integration failed' }
     }
 } finally {

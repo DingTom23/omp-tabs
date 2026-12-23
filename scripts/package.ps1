@@ -20,7 +20,7 @@ try {
         'extension/omp-tabs.yml', 'extension/omp-tabs-host.ts', 'extension/omp-tabs-folds.ts',
         'extension/omp-tabs-writes.ts', 'extension/omp-tabs-progress.ts',
         'sounds/complete.wav', 'sounds/ask.wav', 'sounds/error.wav',
-        'README.md', 'README.zh-CN.md', 'LICENSE', 'licenses/LICENSE-OpenCode.txt', 'licenses/THIRD_PARTY_NOTICES.txt'
+        'README.md', 'README.zh-CN.md', 'docs/configuration.md', 'docs/configuration.zh-CN.md', 'LICENSE', 'licenses/LICENSE-OpenCode.txt', 'licenses/THIRD_PARTY_NOTICES.txt'
     )
     $tmp = Join-Path $dist ([Guid]::NewGuid().ToString('N') + '.tmp')
     $zip = [IO.Compression.ZipFile]::Open($tmp, [IO.Compression.ZipArchiveMode]::Create)

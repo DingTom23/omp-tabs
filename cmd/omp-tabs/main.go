@@ -34,6 +34,7 @@ type tab struct {
 	dock               dockLayout
 	dockGap            int
 	scroll             int
+	scrollEsc          time.Time
 	watch              string
 	fresh              bool
 	closeSent, confirm time.Time
@@ -42,6 +43,12 @@ type tab struct {
 	p       pty.Pty
 	vt      *cvt.Emulator
 	modes   map[int]bool
+	// Keyboard forms the program inside asked for (kitty flags, xterm level).
+	keyFlags  []int
+	otherKeys int
+	// Last values OMP set. The active tab's reach the terminal if configured.
+	windowTitle, progress, cursor string
+
 	out     chan []byte
 	done    chan struct{}
 	started time.Time
@@ -66,6 +73,10 @@ type app struct {
 	foldID                    string
 	exe, cwd, folder, config  string
 	tabs                      []*tab
+	keys                      *keymap
+	held                      map[int]*tab // where each key now down was sent
+	forward                   forwarding
+	outer                     outerTerminal
 	hits                      []hit
 	current, w, h, first      int
 	frames                    []string
@@ -189,6 +200,8 @@ func (a *app) startTab(t *tab) error {
 	t.p = p
 	t.vt = cvt.NewEmulator(a.w, a.h)
 	t.modes = map[int]bool{}
+	t.keyFlags, t.otherKeys = nil, 0
+	t.windowTitle, t.progress, t.cursor = "", "", ""
 	t.out = make(chan []byte, 128)
 	t.done = make(chan struct{})
 	t.started = time.Now()
@@ -196,32 +209,39 @@ func (a *app) startTab(t *tab) error {
 	t.channel = channel
 	t.vt.SetScrollbackSize(4096)
 	t.vt.SetCallbacks(cvt.Callbacks{
-		Title: func(raw string) {
-			name, busy, wait := title(raw, a.folder)
-			if t.name != name || t.busy != busy || t.waiting != wait {
-				if a.active != t && ((t.busy && !busy) || wait) {
-					t.unread = true
-				}
-				t.name = name
-				t.busy = busy
-				t.waiting = wait
-				if !busy {
-					t.dockGap = 0
-				}
-				a.barDirty = true
-			}
-		},
 		Bell: func() {
 			if t != a.active {
 				t.unread = true
 				a.barDirty = true
 			}
+			a.notify(t, "\x07")
 		},
 		EnableMode:  func(m ansi.Mode) { t.modes[m.Mode()] = true },
 		DisableMode: func(m ansi.Mode) { delete(t.modes, m.Mode()) },
 	})
+	a.listen(t)
 	t.pump(cmd, a.events)
 	return nil
+}
+
+// retitle reads the run state and name OMP keeps in its window title.
+func (a *app) retitle(t *tab, raw string) {
+	name, busy, wait := title(raw, a.folder)
+	t.windowTitle = clean(raw)
+	if t.name == name && t.busy == busy && t.waiting == wait {
+		return
+	}
+	if a.active != t && ((t.busy && !busy) || wait) {
+		t.unread = true
+	}
+	t.name, t.busy, t.waiting = name, busy, wait
+	if !busy {
+		t.dockGap = 0
+	}
+	if busy || wait {
+		t.scrollEsc = time.Time{}
+	}
+	a.barDirty = true
 }
 
 func (a *app) selectTab(i int) {
@@ -239,10 +259,14 @@ func (a *app) selectTab(i int) {
 		}
 	}
 	a.deselect()
+	if a.active != nil {
+		a.active.scrollEsc = time.Time{}
+	}
 	if a.active != nil && a.active != a.tabs[i] {
 		a.focus(false)
 	}
 	a.active = a.tabs[i]
+	a.active.scrollEsc = time.Time{}
 	a.activity = activityBar{}
 	a.current = i
 	a.hits = nil
@@ -295,24 +319,58 @@ func (a *app) alert(s string) {
 	a.until = time.Now().Add(4 * time.Second)
 	a.barDirty = true
 }
-func (a *app) typeIn(b []byte) {
-	if a.side.open && a.panelKey(string(b)) {
+func (a *app) shortcuts() *keymap {
+	if a.keys != nil {
+		return a.keys
+	}
+	return defaultKeys
+}
+
+// scrollKey resolves the shortcuts whose effect depends on the focus.
+func (a *app) scrollKey(seq []byte) int {
+	if _, action, bound := a.shortcuts().lookup(seq); bound && scrolls(action) {
+		return action
+	}
+	return 0
+}
+
+// OMP's full-screen pages use these for their own navigation: the model
+// picker switches kinds with Alt+Left/Right, /tree its graph with Alt+B.
+func (a *app) owns(c chord) bool {
+	if a.active == nil || a.active.vt == nil || !a.active.vt.IsAltScreen() || a.side.focus || a.side.open && a.side.width == a.total {
+		return false
+	}
+	return c.mods == altMod && (c.key == keyLeft || c.key == keyRight || c.key == 'b')
+}
+
+func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
+
+func (a *app) typeKey(k press) {
+	if a.side.open && a.panelKey(string(k.seq)) {
 		return
 	}
+	scroll := a.scrollKey(k.seq)
 	if s := a.sel; s != nil && (s.dragging || s.showing()) {
-		switch string(b) {
+		step := 0
+		switch string(k.seq) {
 		case "\x1b[5~", "\x1b[5;1~":
-			s.edge = 0
-			a.panSelection(-max(1, a.h-2))
-			return
+			step = -1
 		case "\x1b[6~", "\x1b[6;1~":
+			step = 1
+		}
+		if scroll == pageUp {
+			step = -1
+		} else if scroll == pageDown {
+			step = 1
+		}
+		if step != 0 {
 			s.edge = 0
-			a.panSelection(max(1, a.h-2))
+			a.panSelection(step * max(1, a.h-2))
 			return
 		}
 	}
 	if a.sel.visible() {
-		if string(b) == "\x03" || string(b) == "\x1b[99;5u" || string(b) == "\x1b[99;6u" {
+		if c, _ := readChord(k.seq); c.key == 'c' && c.mods&^shiftMod == ctrlMod {
 			a.sel.dragging = false
 			if !a.sel.showing() {
 				a.deselect()
@@ -322,44 +380,120 @@ func (a *app) typeIn(b []byte) {
 			return
 		}
 		a.deselect()
-		if string(b) == "\x1b" {
+		if isEsc(k.seq) {
+			if a.active != nil {
+				a.active.scrollEsc = time.Time{}
+			}
 			return
 		}
 	}
 	t := a.active
-	if !t.vt.IsAltScreen() {
-		if t.scroll > 0 {
-			switch string(b) {
-			case "\x1b", "\x1b[27u", "\x1b[1;5F", "\x1b[4;5~", "\x1b[8;5~":
-				a.backToBottom()
-				return
-			}
-		}
-		switch string(b) {
-		case "\x1b[5~", "\x1b[5;1~":
-			if a.pageDetail(":prev") {
-				return
-			}
-			a.scrollBy(max(1, a.h-2))
-			return
-		case "\x1b[6~", "\x1b[6;1~":
-			if a.pageDetail(":next") {
-				return
-			}
-			a.scrollBy(-max(1, a.h-2))
-			return
-		}
-		if t.scroll != 0 {
+	if t.vt.IsAltScreen() {
+		t.scrollEsc = time.Time{}
+		a.deliver(t, k)
+		return
+	}
+	if t.scroll > 0 {
+		if isEsc(k.seq) {
+			arm := !t.busy && !t.waiting && !t.fresh && !t.modes[1000] && !t.modes[1002] && !t.modes[1003]
 			a.backToBottom()
+			if arm {
+				t.scrollEsc = time.Now()
+			}
+			return
+		}
+		if scroll == toBottom {
+			a.backToBottom()
+			return
 		}
 	}
-	t.send(b)
+	switch scroll {
+	case pageUp:
+		t.scrollEsc = time.Time{}
+		if a.pageDetail(":prev") {
+			return
+		}
+		a.scrollBy(max(1, a.h-2))
+		return
+	case pageDown:
+		t.scrollEsc = time.Time{}
+		if a.pageDetail(":next") {
+			return
+		}
+		a.scrollBy(-max(1, a.h-2))
+		return
+	}
+	if t.scroll != 0 {
+		a.backToBottom()
+	}
+	if isEsc(k.seq) && !t.scrollEsc.IsZero() {
+		elapsed := time.Since(t.scrollEsc)
+		t.scrollEsc = time.Time{}
+		if elapsed <= doubleEscWindow && !t.busy && !t.waiting && !t.modes[1000] && !t.modes[1002] && !t.modes[1003] {
+			a.deliver(t, k)
+		}
+	} else {
+		t.scrollEsc = time.Time{}
+	}
+	a.deliver(t, k)
+}
+
+// deliver hands a key to the program in the tab. A Windows console host asks
+// for key records at startup and translates them for whatever runs inside,
+// so an editor opened from OMP still sees ordinary keys.
+func (a *app) deliver(t *tab, k press) {
+	if k.record == nil || !t.modes[9001] {
+		t.send(t.spell(k.seq))
+		return
+	}
+	if a.held == nil {
+		a.held = map[int]*tab{}
+	}
+	a.held[k.vk] = t
+	t.send(k.record)
+}
+
+// A release goes only where its press went. OMP needs it to end
+// push-to-talk. Releases never move the view or clear a selection.
+func (a *app) keyUp(vk int, record []byte) {
+	if t := a.held[vk]; t != nil {
+		delete(a.held, vk)
+		t.send(record)
+	}
+}
+
+// spell rewrites a key for a program that did not ask for its extended form.
+func (t *tab) spell(seq []byte) []byte {
+	c, ok := readChord(seq)
+	if t.kitty() != 0 {
+		if ok && (extended(seq) || c == chord{keyEsc, 0}) && c.key > 0 {
+			if c.mods == 0 {
+				return fmt.Appendf(nil, "\x1b[%du", c.key)
+			}
+			return fmt.Appendf(nil, "\x1b[%d;%du", c.key, c.mods+1)
+		}
+		return seq
+	}
+	if !ok || !extended(seq) {
+		return seq
+	}
+	if t.otherKeys > 0 && c.mods != 0 && c.key > 0 {
+		return fmt.Appendf(nil, "\x1b[27;%d;%d~", c.mods+1, c.key)
+	}
+	return c.legacy()
+}
+func (t *tab) kitty() int {
+	if len(t.keyFlags) == 0 {
+		return 0
+	}
+	return t.keyFlags[len(t.keyFlags)-1] & 1
 }
 func (a *app) scrollBy(delta int) {
 	t := a.active
 	t.dockGap = 0
 	t.foldView = nil
 	t.detailFocus = ""
+	t.scrollEsc = time.Time{}
 	t.scroll = max(0, min(t.vt.ScrollbackLen(), t.scroll+delta))
 	if t.scroll > 0 {
 		t.watchHistory()
@@ -369,6 +503,9 @@ func (a *app) scrollBy(delta int) {
 	a.dirty = true
 }
 func (a *app) pasteMode(on bool) {
+	if a.active != nil {
+		a.active.scrollEsc = time.Time{}
+	}
 	if a.active.modes[2004] {
 		if on {
 			a.typeIn([]byte("\x1b[200~"))
@@ -394,6 +531,9 @@ func (a *app) focus(on bool) {
 	}
 }
 func (a *app) pointer(p pointer) {
+	if a.active != nil && !p.release {
+		a.active.scrollEsc = time.Time{}
+	}
 	if a.panelMouse(&p) {
 		return
 	}
@@ -603,8 +743,9 @@ func (a *app) paint() {
 			}
 		}
 		bw := a.total
+		button := a.panelButton()
 		if bw >= 52 {
-			bw -= 10
+			bw -= ansi.StringWidth(button)
 		}
 		line, hits, first := bar(labels, a.current, bw, a.first)
 		if !a.copiedUntil.IsZero() && len(hits) > 0 && bw-hits[len(hits)-1].to >= 10 {
@@ -615,7 +756,7 @@ func (a *app) paint() {
 			if a.side.open {
 				style = highlight + accent
 			}
-			line += bg + style + "  [Alt+B] " + reset
+			line += bg + style + button + reset
 			hits = append(hits, hit{bw, a.total, toggleSidebar})
 		}
 		a.first = first
@@ -750,9 +891,16 @@ func run() error {
 		return err
 	}
 	defer restoreTerminal()
-	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h")
-	defer fmt.Print("\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l")
-	a := &app{exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, w: w, h: h - 1, events: make(chan event, 128)}
+	preferences, problems := loadSettings(settingsPath())
+	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, w: w, h: h - 1, events: make(chan event, 128)}
+	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h" + askKeys + askColor)
+	defer func() {
+		fmt.Print(a.outer.restore() + "\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l")
+	}()
+	if len(problems) > 0 {
+		a.alert("omp-tabs.yml: " + problems[0].Error())
+		a.until = time.Now().Add(12 * time.Second)
+	}
 	a.clipboard = writeSelectedText
 	a.controlDir, err = os.MkdirTemp("", "omp-tabs-ctrl-")
 	if err != nil {
@@ -770,17 +918,22 @@ func run() error {
 	}
 	a.side.open = saved.Sidebar
 	a.fit(w, h-1)
+	go readConsole(a.events)
+	early := awaitReplies(a.events, 300*time.Millisecond)
 	if err = a.restore(saved); err != nil {
 		return err
 	}
 	if a.side.open || len(a.tabs) > 1 {
 		a.requestHistory()
 	}
-	go readConsole(a.events)
 	timer := time.NewTicker(25 * time.Millisecond)
 	defer timer.Stop()
-	var keys parser
+	keys := parser{keys: a.keys, records: keyRecords}
 	last := time.Now()
+	if early.ended {
+		return early.err
+	}
+	keys.feed(a, early.data)
 	for len(a.tabs) > 0 {
 		select {
 		case <-quit:
@@ -823,6 +976,7 @@ func run() error {
 				last = now
 			}
 			a.paint()
+			a.relay()
 		}
 	}
 	return nil

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/cvt"
 	"github.com/charmbracelet/x/ansi"
@@ -94,17 +95,46 @@ func TestTitles(t *testing.T) {
 }
 
 type recorder struct {
-	events []int
-	input  strings.Builder
-	mice   []pointer
-	pastes []bool
+	events           []int
+	input            strings.Builder
+	chunks           []string
+	records, replies []string
+	ups              []int
+	owned            chord
+	mice             []pointer
+	pastes           []bool
 }
 
-func (r *recorder) typeIn(b []byte)   { r.input.Write(b) }
-func (r *recorder) pointer(p pointer) { r.mice = append(r.mice, p) }
-func (r *recorder) action(i int)      { r.events = append(r.events, i) }
-func (r *recorder) pasteMode(x bool)  { r.pastes = append(r.pastes, x) }
-func (r *recorder) focus(x bool)      {}
+func (r *recorder) typeKey(k press) {
+	r.input.Write(k.seq)
+	r.chunks = append(r.chunks, string(k.seq))
+	r.records = append(r.records, string(k.record))
+}
+func (r *recorder) keyUp(vk int, _ []byte) { r.ups = append(r.ups, vk) }
+func (r *recorder) owns(c chord) bool      { return c == r.owned }
+func (r *recorder) reply(s string)         { r.replies = append(r.replies, s) }
+func (r *recorder) pointer(p pointer)      { r.mice = append(r.mice, p) }
+func (r *recorder) action(i int)           { r.events = append(r.events, i) }
+func (r *recorder) pasteMode(x bool)       { r.pastes = append(r.pastes, x) }
+func (r *recorder) focus(x bool)           {}
+func TestDoubleEscParser(t *testing.T) {
+	s := "\x1b\x1b\x1b[A\x1b\x1bt\x1b"
+	for step := 1; step <= len(s); step++ {
+		var k parser
+		var r recorder
+		for i := 0; i < len(s); i += step {
+			k.feed(&r, []byte(s[i:min(i+step, len(s))]))
+		}
+		if len(k.pending) > 0 {
+			k.since = time.Now().Add(-time.Second)
+			k.flush(&r)
+		}
+		want := []string{"\x1b", "\x1b", "\x1b[A", "\x1b", "\x1b"}
+		if fmt.Sprint(r.chunks) != fmt.Sprint(want) || fmt.Sprint(r.events) != fmt.Sprint([]int{addTab}) {
+			t.Fatalf("step=%d chunks=%q events=%v", step, r.chunks, r.events)
+		}
+	}
+}
 func TestInputAndPaste(t *testing.T) {
 	s := "中文\x1bt\x1b2\x1b[<0;6;4M\x1b[<0;6;4m\x1b[200~\x1bt\x1b[<0;5;1M字\x1b[201~\x1b[A"
 	for step := 1; step <= len(s); step++ {
