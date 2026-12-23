@@ -324,8 +324,11 @@ func TestDoubleEscRewind(t *testing.T) {
 	w.send("second-request\r")
 	w.has("second-completed")
 
+	// The status line can show the test directory, TestDoubleEscRewind123/…
+	// Match the picker's title as a separate word on both open and close.
+	rewindOpen := regexp.MustCompile(`\bRewind\b`).MatchString
 	atBottom := func(v string) bool {
-		return !strings.Contains(v, "Rewind") && strings.Contains(v, "second-completed")
+		return !rewindOpen(v) && strings.Contains(v, "second-completed")
 	}
 	scrollUp := func() {
 		t.Helper()
@@ -360,7 +363,7 @@ func TestDoubleEscRewind(t *testing.T) {
 			w.send("\x1b")
 			time.Sleep(gap)
 			w.send("\x1b")
-			w.has("Rewind")
+			w.wait("Rewind opened", rewindOpen)
 			time.Sleep(settle)
 			w.send("\x1b")
 			w.wait("Rewind canceled", atBottom)
@@ -371,11 +374,11 @@ func TestDoubleEscRewind(t *testing.T) {
 	w.send("\x1b")
 	time.Sleep(100 * time.Millisecond)
 	w.send("\x1b")
-	w.has("Rewind")
+	w.wait("Rewind opened", rewindOpen)
 	w.send("\x1b[A")
 	time.Sleep(150 * time.Millisecond)
 	w.send("\r")
 	w.wait("second request back in the composer", func(v string) bool {
-		return !strings.Contains(v, "Rewind") && !strings.Contains(v, "second-completed") && strings.Contains(v, "second-request")
+		return !rewindOpen(v) && !strings.Contains(v, "second-completed") && strings.Contains(v, "second-request")
 	})
 }
