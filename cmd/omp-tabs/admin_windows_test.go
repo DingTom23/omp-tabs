@@ -205,6 +205,43 @@ func TestAdminJobTree(t *testing.T) {
 	}
 }
 
+// Packaged apps such as pwsh from the Microsoft Store refuse
+// PROC_THREAD_ATTRIBUTE_JOB_LIST, yet must still start inside the job, for a
+// one-shot command and in a terminal alike. Runs where pwsh is such an app.
+func TestAdminStartsStoreApp(t *testing.T) {
+	exe, used, err := shellPath("")
+	if err != nil || used != "pwsh" || !strings.Contains(strings.ToLower(exe), `\microsoft\windowsapps\`) {
+		t.Skip("pwsh here is not a Microsoft Store app alias")
+	}
+	rd, wr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	line := windows.ComposeCommandLine([]string{exe, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 5"})
+	p, err := startManaged(context.Background(), exe, line, t.TempDir(), wr, 0)
+	wr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := activeInJob(p.job); err != nil || n < 1 {
+		t.Fatalf("pwsh is not in its job: active=%d %v", n, err)
+	}
+	if err = stopJob(p.job); err != nil {
+		t.Fatal(err)
+	}
+	b := &broker{private: true, sessions: map[string]*session{}, auditSink: func([]byte) error { return nil }}
+	b.granted.Store(true)
+	defer b.closeAll()
+	d := t.TempDir()
+	if out := b.dispatch(adminRequest{Op: "run", ID: "one", Cwd: d, Command: "$PSVersionTable.PSEdition"}); out.Error || !strings.Contains(out.Text, "Core") {
+		t.Fatalf("one shot: %+v", out)
+	}
+	if out := b.dispatch(adminRequest{Op: "open", ID: "two", Cwd: d, Timeout: 10}); out.Error || len(b.sessions) != 1 {
+		t.Fatalf("terminal: %+v", out)
+	}
+}
+
 func TestAdminLocalProcessLifecycle(t *testing.T) {
 	// Exercise job cleanup and ConPTY on harmless, local test commands without
 	// asking Windows for administrator access. The broker is never launched.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 	"unsafe"
@@ -14,10 +15,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Bind the process to a non-inheritable job at creation. Starting it first and
-// assigning it later leaves a window where short-lived launchers can escape
-// accounting. There is deliberately no fallback to running outside the job.
-const procThreadAttributeJobList = 0x0002000d
+// Bind the process to a non-inheritable job before it runs any code: create it
+// suspended, assign it, then resume. Assigning a running process leaves a window
+// where short-lived launchers can escape accounting; a suspended one can't start
+// anything. PROC_THREAD_ATTRIBUTE_JOB_LIST would do the same in one call, but
+// Windows refuses it with "Access is denied" for packaged apps, such as pwsh
+// from the Microsoft Store, whether started through its alias or its real path.
+// There is deliberately no fallback to running outside the job.
 
 var updateConsoleAttribute = kernel32.NewProc("UpdateProcThreadAttribute")
 
@@ -65,7 +69,7 @@ func startManaged(ctx context.Context, exe, line, dir string, output *os.File, c
 			return nil, err
 		}
 	}
-	attrs, err := windows.NewProcThreadAttributeList(2)
+	attrs, err := windows.NewProcThreadAttributeList(1)
 	if err != nil {
 		return nil, err
 	}
@@ -79,16 +83,13 @@ func startManaged(ctx context.Context, exe, line, dir string, output *os.File, c
 			windows.CloseHandle(job)
 		}
 	}()
-	if err = attrs.Update(procThreadAttributeJobList, unsafe.Pointer(&job), unsafe.Sizeof(job)); err != nil {
-		return nil, fmt.Errorf("bind process job: %w", err)
-	}
 	si := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
 	si.Cb = uint32(unsafe.Sizeof(si))
 	// Do not inherit the parent console streams when the parent itself has a console.
 	si.Flags = windows.STARTF_USESTDHANDLES
-	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT)
+	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_SUSPENDED)
 	if console != 0 {
-		// Unlike JOB_LIST the pseudo console attribute takes the handle itself.
+		// The pseudo console attribute takes the handle itself, not a pointer to it.
 		if ok, _, e := updateConsoleAttribute.Call(uintptr(unsafe.Pointer(attrs.List())), 0, windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, console, unsafe.Sizeof(console), 0, 0); ok == 0 {
 			return nil, fmt.Errorf("attach console: %w", e)
 		}
@@ -119,9 +120,21 @@ func startManaged(ctx context.Context, exe, line, dir string, output *os.File, c
 	err = windows.CreateProcess(app, cmdline, nil, nil, output != nil, flags, nil, cwd, &si.StartupInfo, &pi)
 	runtime.KeepAlive(attrs)
 	if err != nil {
-		return nil, fmt.Errorf("start in process job: %w", err)
+		return nil, fmt.Errorf("start %s: %w", filepath.Base(exe), err)
 	}
+	if err = windows.AssignProcessToJobObject(job, pi.Process); err != nil {
+		windows.TerminateProcess(pi.Process, 1)
+		windows.CloseHandle(pi.Thread)
+		windows.CloseHandle(pi.Process)
+		return nil, fmt.Errorf("assign process job: %w", err)
+	}
+	// From here closing the job ends the process, should resuming fail.
+	_, err = windows.ResumeThread(pi.Thread)
 	windows.CloseHandle(pi.Thread)
+	if err != nil {
+		windows.CloseHandle(pi.Process)
+		return nil, fmt.Errorf("resume process: %w", err)
+	}
 	p := &managedProcess{job: job, done: make(chan struct{})}
 	job = 0 // p owns the job, its waiter owns the process handle
 	go func() {
