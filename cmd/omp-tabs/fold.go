@@ -53,12 +53,11 @@ func foldClosed(line string) bool {
 	return closed >= 0 && (open < 0 || closed < open)
 }
 
-// While reading history, a toggled row keeps its place on screen. At the
-// live edge, closing a group or paging a detail keeps following the bottom.
-// Opening a row of the last transcript item (a group, or a command in it)
-// lets the transcript rise like new output until that row reaches the top.
-// Opening anything earlier keeps the row in place and expands downward,
-// scrolling only as far as needed to show what opened.
+// While reading history, a toggled row keeps its place and opens downward,
+// scrolling only as far as needed to show what opened. At the live edge the
+// composer keeps the bottom row: opening any group or command lifts the rows
+// above it like new output, until the clicked row reaches the top. Closing
+// a group or paging a detail there keeps following the bottom.
 func (a *app) pinFold(t *tab, ref string) {
 	if t != a.active || t.vt.IsAltScreen() {
 		return
@@ -79,9 +78,9 @@ func (a *app) pinFold(t *tab, ref string) {
 		}
 		p := &foldAnchor{ref: ref, row: row, index: top + row, footer: footer, live: t.scroll == 0}
 		if heading && foldClosed(line) {
-			p.opening, p.reveal = time.Now().Add(3*time.Second), true
-			if t.scroll == 0 && a.lastItem(t, row) {
-				p.row, p.reveal = 0, false
+			p.opening, p.reveal = time.Now().Add(3*time.Second), t.scroll > 0
+			if t.scroll == 0 {
+				p.row = 0
 			}
 		} else if t.scroll == 0 {
 			return
@@ -89,18 +88,6 @@ func (a *app) pinFold(t *tab, ref string) {
 		t.foldView = p
 		return
 	}
-}
-
-// Only blank rows and rows indented under a group lie between this row and
-// OMP's dock. Items and details are indented, transcript text is not.
-func (a *app) lastItem(t *tab, row int) bool {
-	end := t.dockTop(a.frames)
-	for y := row + 1; y < end; y++ {
-		if y >= len(a.frames) || !strings.HasPrefix(ansi.Strip(a.frames[y]), "  ") && !blankRow(a.frames[y]) {
-			return false
-		}
-	}
-	return end > row
 }
 
 func indent(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }

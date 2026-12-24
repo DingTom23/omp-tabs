@@ -448,27 +448,12 @@ func TestProjectTabs(t *testing.T) {
 			}
 			t.Fatal("missing prompt", view())
 		}
-		// Opening a row above the last item keeps it in place and shows only
-		// what opened, so later rows can sit below the pane. Wheel down to
-		// them over a row that is not an open detail, as a reader would.
 		toggle := func(match string) {
-			t.Helper()
-			for range 16 {
-				rows := strings.Split(view(), "\n")
-				for i, line := range rows {
-					if strings.Contains(line, match) {
-						send(fmt.Sprintf("\x1b[<0;8;%dM\x1b[<0;8;%dm", i+1, i+1))
-						return
-					}
+			for i, line := range strings.Split(view(), "\n") {
+				if strings.Contains(line, match) {
+					send(fmt.Sprintf("\x1b[<0;8;%dM\x1b[<0;8;%dm", i+1, i+1))
+					return
 				}
-				for i, line := range rows {
-					text := strings.TrimSpace(line)
-					if i > 0 && text != "" && !strings.HasPrefix(text, "│") && !strings.HasPrefix(text, "╭─") && !strings.HasPrefix(text, "╰─") {
-						send(fmt.Sprintf("\x1b[<65;8;%dM", i+1))
-						break
-					}
-				}
-				time.Sleep(120 * time.Millisecond)
 			}
 			t.Fatal("No group in transcript", view())
 		}

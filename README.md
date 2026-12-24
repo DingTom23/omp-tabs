@@ -20,7 +20,7 @@ Keep several [Oh My Pi](https://github.com/can1357/oh-my-pi) conversations in on
 
 Click a group to list its commands, then click an individual row to show its input, output, duration when available and final status. Each row toggles independently. A single command opens directly. Scroll over a detail to browse long output, or click **Prev / Next** in its footer. **Ctrl+O** toggles OMP's native tool cards.
 
-Expanding a group or command keeps its row in place and opens downward. If what opens would run past the bottom, the pane scrolls just enough to show it. At the bottom, opening the last item instead lifts the transcript like new output, stopping when the clicked row reaches the top. Collapsing at the bottom lowers the transcript again.
+At the bottom, expanding any group or command lifts the transcript above it like new output, stopping when the clicked row reaches the top. Collapsing there lowers the transcript again. While reading earlier output, the clicked row keeps its place and opens downward. If what opens would run past the bottom, the pane scrolls just enough to show it.
 
 At the bottom, the composer stays on the last row with progress and background jobs right above it. When OMP leaves blank rows after a collapse, earlier output fills the space above. The wheel stops at the latest output. Details and the sidebar still scroll independently.
 

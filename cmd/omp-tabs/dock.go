@@ -131,16 +131,3 @@ func (t *tab) layoutDock(lines []string, width int) dockLayout {
 	}
 	return packDock(lines, width)
 }
-
-// The painted row where OMP's dock begins: the joined progress line while
-// working, otherwise the block that holds the cursor (status and composer).
-func (t *tab) dockTop(frames []string) int {
-	if t.dock.start > 0 {
-		return t.dock.start + t.dock.shift + t.fill
-	}
-	y := min(t.dock.visibleY(t.vt.CursorPosition().Y)+t.fill, len(frames))
-	for y > 0 && !blankRow(frames[y-1]) {
-		y--
-	}
-	return y
-}

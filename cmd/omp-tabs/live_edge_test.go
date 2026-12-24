@@ -139,29 +139,39 @@ func rerender(tab *tab, row int, body string, cursor int) {
 	tab.vt.Write([]byte(fmt.Sprintf("\x1b[%d;1H\x1b[J%s\x1b[%d;3H", row+1, body, cursor+1)))
 }
 
-func TestOpeningEarlierGroupKeepsHeading(t *testing.T) {
+func TestOpeningEarlierGroupLiftsAtBottom(t *testing.T) {
 	a := groupPane(t)
 	tab := a.active
 	a.sendFold(tab, "1")
-	if tab.foldView == nil || tab.foldView.row != 3 {
-		t.Fatal("did not pin the heading", tab.foldView)
-	}
-	if rows := a.repaint(t); tab.scroll != 0 || rows[3] != "• ▸ 2 commands  #1  Read 2" {
-		t.Fatal("moved before OMP answered", rows)
+	if tab.foldView == nil || tab.foldView.row != 0 {
+		t.Fatal("did not follow the bottom", tab.foldView)
 	}
 	rerender(tab, 3, "• ▾ 2 commands  #1  Read 2\r\n  ▸ #1.1  ✓ read  a.txt\r\n  ▸ #1.2  ✓ read  b.txt\r\n\r\nReply text.\r\n\r\n• ▸ 3 commands  #2  Shell 3\r\n\r\n╭─ status\r\n│ draft\r\n╰─", 10)
 	rows := a.repaint(t)
-	if rows[3] != "• ▾ 2 commands  #1  Read 2" || rows[4] != "  ▸ #1.1  ✓ read  a.txt" || tab.scroll != 2 || tab.watch == "" {
-		t.Fatalf("heading moved (scroll %d):\n%s", tab.scroll, strings.Join(rows, "\n"))
+	if tab.scroll != 0 || tab.foldView != nil || rows[1] != "• ▾ 2 commands  #1  Read 2" || rows[2] != "  ▸ #1.1  ✓ read  a.txt" || rows[11] != "╰─" {
+		t.Fatalf("rows above the group did not rise (scroll %d):\n%s", tab.scroll, strings.Join(rows, "\n"))
 	}
-	if strings.Contains(strings.Join(rows, "\n"), "draft") {
-		t.Fatal("the details should push the composer down")
-	}
-	// Closing again returns to the live edge, where the dock is anchored.
+	// Closing it lowers the transcript again, filled from history.
 	a.sendFold(tab, "1")
 	rerender(tab, 1, "• ▸ 2 commands  #1  Read 2\r\n\r\nReply text.\r\n\r\n• ▸ 3 commands  #2  Shell 3\r\n\r\n╭─ status\r\n│ draft\r\n╰─", 8)
-	if rows := a.repaint(t); tab.scroll != 0 || rows[11] != "╰─" || tab.foldView != nil {
+	if rows := a.repaint(t); tab.scroll != 0 || tab.foldView != nil || rows[3] != "• ▸ 2 commands  #1  Read 2" || rows[11] != "╰─" {
 		t.Fatalf("collapse did not settle at the bottom (scroll %d):\n%s", tab.scroll, strings.Join(rows, "\n"))
+	}
+}
+
+func TestOpeningInHistoryKeepsHeading(t *testing.T) {
+	a := groupPane(t)
+	tab := a.active
+	a.scrollBy(2)
+	a.repaint(t)
+	a.sendFold(tab, "1")
+	if tab.foldView == nil || tab.foldView.row != 5 {
+		t.Fatal("did not pin the heading", tab.foldView)
+	}
+	rerender(tab, 3, "• ▾ 2 commands  #1  Read 2\r\n  ▸ #1.1  ✓ read  a.txt\r\n  ▸ #1.2  ✓ read  b.txt\r\n\r\nReply text.\r\n\r\n• ▸ 3 commands  #2  Shell 3\r\n\r\n╭─ status\r\n│ draft\r\n╰─", 10)
+	rows := a.repaint(t)
+	if rows[5] != "• ▾ 2 commands  #1  Read 2" || rows[6] != "  ▸ #1.1  ✓ read  a.txt" || tab.scroll != 4 {
+		t.Fatalf("heading moved (scroll %d):\n%s", tab.scroll, strings.Join(rows, "\n"))
 	}
 }
 
@@ -223,21 +233,29 @@ func TestOpeningCommandInsideGroup(t *testing.T) {
 	if rows := a.repaint(t); rows[1] != "    ▸ #1.1  ✓ read  a.txt" || rows[7] != "    ▸ #2.1  ✓ bash  a" {
 		t.Fatal("unexpected fixture", rows)
 	}
-	// A command in the last group belongs to the end of the transcript.
-	a.sendFold(tab, "2.1")
-	if tab.foldView == nil || tab.foldView.row != 0 {
-		t.Fatal("command in the last group should follow the bottom", tab.foldView)
+	// At the bottom, a command in any group lifts the rows above it.
+	for _, ref := range []string{"2.1", "1.1"} {
+		a.sendFold(tab, ref)
+		if tab.foldView == nil || tab.foldView.row != 0 || tab.foldView.reveal {
+			t.Fatal("command should follow the bottom", ref, tab.foldView)
+		}
 	}
-	// One in an earlier group stays put while its detail opens below it.
+	// In history it stays on its row while the detail opens below it.
+	a.scrollBy(1)
+	a.repaint(t)
 	a.sendFold(tab, "1.1")
-	if tab.foldView == nil || tab.foldView.row != 1 {
-		t.Fatal("command in an earlier group should keep its row", tab.foldView)
+	if tab.foldView == nil || tab.foldView.row != 2 || !tab.foldView.reveal {
+		t.Fatal("command in history should keep its row", tab.foldView)
 	}
 }
 
-func TestOpeningEarlierGroupShowsWhatOpened(t *testing.T) {
+func TestOpeningInHistoryShowsWhatOpened(t *testing.T) {
 	a := groupPane(t)
 	tab := a.active
+	a.scrollBy(2)
+	if rows := a.repaint(t); rows[5] != "• ▸ 2 commands  #1  Read 2" {
+		t.Fatal("unexpected history view", rows)
+	}
 	a.sendFold(tab, "1")
 	var body strings.Builder
 	body.WriteString("• ▾ 2 commands  #1  Read 2\r\n")
@@ -246,7 +264,7 @@ func TestOpeningEarlierGroupShowsWhatOpened(t *testing.T) {
 	}
 	body.WriteString("\r\nReply text.\r\n\r\n• ▸ 3 commands  #2  Shell 3\r\n\r\n╭─ status\r\n│ draft\r\n╰─")
 	rerender(tab, 3, body.String(), 10)
-	// The heading moves up one row so the last command is on the bottom row.
+	// The heading rises three rows so the last command is on the bottom row.
 	rows := a.repaint(t)
 	if rows[2] != "• ▾ 2 commands  #1  Read 2" || rows[11] != "  ▸ #1.9  ✓ read  file 9" {
 		t.Fatalf("opened rows hidden below the pane (scroll %d):\n%s", tab.scroll, strings.Join(rows, "\n"))
