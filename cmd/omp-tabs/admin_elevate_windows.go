@@ -53,6 +53,12 @@ type elevateHeader struct {
 // ---- Unelevated side.
 
 func adminElevate(mode string, command []string) error {
+	// Hold this program's file from the start, so that what gets elevated is
+	// the program that is running now.
+	self, err := lockSelf()
+	if err != nil {
+		return fmt.Errorf("%v, so nothing was elevated", err)
+	}
 	exe, err := exec.LookPath(command[0])
 	if err != nil {
 		return err
@@ -61,10 +67,6 @@ func adminElevate(mode string, command []string) error {
 		return err
 	}
 	cwd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	self, err := os.Executable()
 	if err != nil {
 		return err
 	}

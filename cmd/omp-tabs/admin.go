@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"charm.land/cvt"
@@ -58,7 +59,7 @@ type adminStatus struct {
 
 type adminReply struct {
 	Status  *adminStatus `json:"status,omitempty"`
-	Session string       `json:"session,omitempty"` // the terminal an open created
+	Session string       `json:"session,omitempty"` // the terminal an open created or a close found gone
 	Text    string       `json:"text"`
 	Error   bool         `json:"error,omitempty"`
 }
@@ -511,8 +512,10 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 			switch {
 			case r.Op == "open" && out.Session != "" && !out.Error:
 				s.owners.Store(out.Session, side)
-			case r.Op == "close":
-				s.owners.Delete(terminalKey(r.Session))
+			case r.Op == "close" && out.Session != "" && out.Session == terminalKey(r.Session):
+				// Forget a terminal only once its side no longer has it. After a
+				// denied, cancelled or failed close it still runs and stays reachable.
+				s.owners.CompareAndDelete(out.Session, side)
 			}
 			if s.live.CompareAndDelete(key, pending) && ctx.Err() == nil {
 				s.reply(m.ID, toolResult(out), nil)
@@ -706,10 +709,14 @@ type waitPlan struct {
 	timeout time.Duration
 	idle    time.Duration
 	match   func(string) bool
+	typed   string // what a send typed: its echo never satisfies match
 }
 
 func planFor(r adminRequest, compile func(string) (func(string) bool, error)) (waitPlan, error) {
 	p := waitPlan{fresh: r.Op == "send" || r.Op == "open", timeout: time.Duration(clampSeconds(r.Timeout, shellTimeout, maxShellWait)) * time.Second, idle: shellIdle * time.Millisecond}
+	if r.Op == "send" && !r.CtrlC {
+		p.typed = r.Input
+	}
 	if r.IdleMs > 0 {
 		p.idle = time.Duration(r.IdleMs) * time.Millisecond
 	}
@@ -721,6 +728,58 @@ func planFor(r adminRequest, compile func(string) (func(string) bool, error)) (w
 		p.match = m
 	}
 	return p, nil
+}
+
+// matches tests wait_for against the new output without the terminal's echo
+// of what was just typed, so "build; echo DONE" waits for DONE from the build
+// rather than finding it in the command line.
+func (p waitPlan) matches(text string) bool {
+	return p.match != nil && p.match(withoutEcho(text, p.typed))
+}
+
+// withoutEcho removes the echo of typed from text: each typed line at its
+// first place after the previous one, even where the screen wrapped it or
+// dropped its trailing spaces, and the start of a line whose echo is still
+// arriving at the end of text. Lines that never appear leave text as it is.
+func withoutEcho(text, typed string) string {
+	pos := 0
+	for _, line := range strings.FieldsFunc(typed, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		want, _ := squeezed(line)
+		if want == "" {
+			continue
+		}
+		hay, at := squeezed(text[pos:])
+		if i := strings.Index(hay, want); i >= 0 {
+			start, end := pos+at[i], pos+at[i+len(want)-1]+1
+			text, pos = text[:start]+text[end:], start
+			continue
+		}
+		for n := len(want) - 1; n > 0; n-- {
+			if utf8.RuneStart(want[n]) && strings.HasSuffix(hay, want[:n]) {
+				text = text[:pos+at[len(hay)-n]]
+				break
+			}
+		}
+		break
+	}
+	return text
+}
+
+// squeezed returns s without white space, and for each byte kept its offset in s.
+func squeezed(s string) (string, []int) {
+	var b strings.Builder
+	at := make([]int, 0, len(s))
+	for i, r := range s {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		_, n := utf8.DecodeRuneInString(s[i:])
+		b.WriteString(s[i : i+n])
+		for k := range n {
+			at = append(at, i+k)
+		}
+	}
+	return b.String(), at
 }
 
 // adminMain runs the admin subcommands. It reports whether args named one.

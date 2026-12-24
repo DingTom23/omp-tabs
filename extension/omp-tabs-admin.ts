@@ -18,6 +18,18 @@ const closedText = zh ? "这个对话的终端通道已关闭" : "this conversat
 
 const catalogs = new Map();
 
+// Subagents run in the main conversation's process, so a revoke there reaches
+// them through this state, keyed by the main session id: running subagents
+// lose their elevated side and later ones start asking. Replacing the main
+// conversation drops its entry.
+const conversations = new Map();
+let mainId;
+function conversation(id) {
+  let entry = conversations.get(id);
+  if (!entry) conversations.set(id, (entry = { id, revoked: false, subagents: new Set() }));
+  return entry;
+}
+
 // The tool definitions come from the binary, so they never drift from the server.
 export function toolCatalog(exe, admin) {
   if (catalogs.has(admin)) return catalogs.get(admin);
@@ -175,20 +187,38 @@ function label(ctx) {
 export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => startServer(exe, mode === "ask" || mode === "bypass", policy, cwd) }) {
   const enabled = mode === "ask" || mode === "bypass";
   tools ??= exe ? toolCatalog(exe, enabled) : null;
-  let channel, owner;
+  let channel, owner, shared;
   let policy = mode;
   let generation = 0;
-  const close = () => {
+  const subagent = (ctx) => ctx?.agent?.kind === "sub";
+  // The main conversation this session belongs to. A subagent joins the one
+  // that is current when it first needs it.
+  const group = (ctx) => {
+    if (subagent(ctx)) return (shared ??= conversation(mainId));
+    mainId = ctx?.sessionManager?.getSessionId?.();
+    if (shared?.id !== mainId) {
+      if (shared) conversations.delete(shared.id);
+      shared = conversation(mainId);
+    }
+    return shared;
+  };
+  function close() {
     generation++;
     channel?.close();
     channel = undefined;
     owner = undefined;
-  };
+    shared?.subagents.delete(revokeHelper);
+  }
   // A manual revoke also overrides configured bypass until the next conversation.
   // Rewinding the tree or clearing context in place must not undo that choice.
-  const reset = () => {
+  const reset = (_event, ctx) => {
     close();
     policy = mode;
+    if (subagent(ctx)) return;
+    // The main conversation was replaced or ended, and its revoke with it.
+    if (shared) conversations.delete(shared.id);
+    shared = undefined;
+    mainId = ctx?.sessionManager?.getSessionId?.();
   };
   const syncOwner = (ctx) => {
     const id = ctx.sessionManager?.getSessionId?.();
@@ -196,9 +226,9 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
     return id;
   };
   // Revoking ends the elevated helper with its terminals and grant. The
-  // conversation's own terminals stay open; if the server can't be asked, it
-  // is closed with everything in it.
-  const revoke = async (ctx) => {
+  // session's own terminals stay open; if the server can't be asked, it is
+  // closed with everything in it.
+  async function revokeHelper() {
     policy = "ask";
     const current = channel;
     if (current && !current.closed) {
@@ -208,6 +238,12 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
         if (current === channel) close();
       }
     }
+  }
+  // The main conversation's revoke also reaches its subagents.
+  const revoke = async (ctx) => {
+    const entry = group(ctx);
+    entry.revoked = true;
+    await Promise.all([revokeHelper(), ...[...entry.subagents].map((helper) => helper())]);
     ctx.ui.notify(zh ? "已撤销本次对话的授权，并关闭了管理员终端，普通终端不受影响。下次管理员请求需要确认。" :
       "Grant revoked and Administrator terminals closed; other terminals stay open. The next Administrator request will ask.", "info");
   };
@@ -249,11 +285,15 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
     },
   });
   if (!tools?.length) return;
+  pi.on("session_start", (_event, ctx) => {
+    if (!subagent(ctx)) group(ctx);
+  });
   for (const event of ["session_switch", "session_branch", "session_shutdown"]) pi.on(event, reset);
   for (const event of ["session_tree", "session_clear"]) pi.on(event, close);
-  // OMP parks a finished subagent instead of ending its session.
-  pi.on("agent_end", (_event, ctx) => {
-    if (ctx?.agent?.kind === "sub") reset();
+  // OMP parks a finished subagent instead of ending its session. A loop that
+  // pauses while the run goes on (willContinue) keeps its terminals.
+  pi.on("agent_end", (event, ctx) => {
+    if (subagent(ctx) && !event?.willContinue) reset(event, ctx);
   });
   for (const tool of tools) {
     pi.registerTool({
@@ -269,9 +309,11 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
         // A helper that crashed is replaced; the new one asks again.
         if (signal?.aborted) throw signal.reason ?? new Error("aborted");
         const id = syncOwner(ctx);
+        const entry = group(ctx);
         if (!channel || channel.closed) {
           owner = id;
-          channel = connect(start(ctx.cwd, policy), label(ctx));
+          channel = connect(start(ctx.cwd, entry.revoked ? "ask" : policy), label(ctx));
+          if (subagent(ctx)) entry.subagents.add(revokeHelper);
         }
         const result = await channel.call(tool.name, args, label(ctx), signal);
         const text = (result?.content ?? []).map((c) => c.text ?? "").join("\n") || "(no output)";

@@ -13,11 +13,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
 )
@@ -175,7 +178,7 @@ func TestAdminJobTree(t *testing.T) {
 	defer rd.Close()
 	defer wr.Close()
 	line := windows.ComposeCommandLine([]string{self, "-test.run=^TestJobFixture$"})
-	p, err := startManaged(context.Background(), self, line, t.TempDir(), wr, 0)
+	p, err := startManaged(context.Background(), self, line, t.TempDir(), nil, wr, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,37 +214,55 @@ func TestAdminJobTree(t *testing.T) {
 
 // Packaged apps such as pwsh from the Microsoft Store refuse
 // PROC_THREAD_ATTRIBUTE_JOB_LIST, yet must still start inside the job, for a
-// one-shot command and in a terminal alike. Runs where pwsh is such an app.
+// one-shot command and in a terminal alike. The elevated helper starts the
+// program the Store alias points to, inside Program Files\WindowsApps; local
+// terminals start the alias found on PATH. Runs where pwsh is such an app.
 func TestAdminStartsStoreApp(t *testing.T) {
-	exe, used, err := shellPath("")
-	if err != nil || used != "pwsh" || !strings.Contains(strings.ToLower(exe), `\microsoft\windowsapps\`) {
-		t.Skip("pwsh here is not a Microsoft Store app alias")
-	}
-	rd, wr, err := os.Pipe()
+	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rd.Close()
-	line := windows.ComposeCommandLine([]string{exe, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 5"})
-	p, err := startManaged(context.Background(), exe, line, t.TempDir(), wr, 0)
-	wr.Close()
+	target, err := storePwsh(programFiles)
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("no Microsoft Store pwsh here: %v", err)
 	}
-	if n, err := activeInJob(p.job); err != nil || n < 1 {
-		t.Fatalf("pwsh is not in its job: active=%d %v", n, err)
+	inJob := func(exe string) {
+		t.Helper()
+		rd, wr, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rd.Close()
+		line := windows.ComposeCommandLine([]string{exe, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 5"})
+		p, err := startManaged(context.Background(), exe, line, t.TempDir(), nil, wr, 0)
+		wr.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", exe, err)
+		}
+		if n, err := activeInJob(p.job); err != nil || n < 1 {
+			t.Fatalf("%s is not in its job: active=%d %v", exe, n, err)
+		}
+		if err = stopJob(p.job); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err = stopJob(p.job); err != nil {
-		t.Fatal(err)
+	inJob(target)
+	if alias, used, _ := shellPath("", false); used == "pwsh" && strings.Contains(strings.ToLower(alias), `\microsoft\windowsapps\`) {
+		inJob(alias)
+	}
+	if _, installed := installedPwsh(programFiles); !installed {
+		if exe, used, _ := shellPath("", true); exe != target || used != "pwsh" {
+			t.Fatalf("elevated pwsh: %s (%s), want %s", exe, used, target)
+		}
 	}
 	b := &broker{private: true, sessions: map[string]*session{}, auditSink: func([]byte) error { return nil }}
 	b.granted.Store(true)
 	defer b.closeAll()
 	d := t.TempDir()
-	if out := b.dispatch(adminRequest{Op: "run", ID: "one", Cwd: d, Command: "$PSVersionTable.PSEdition"}); out.Error || !strings.Contains(out.Text, "Core") {
+	if out := b.dispatch(adminRequest{Op: "run", ID: "one", Cwd: d, Command: "$PSVersionTable.PSEdition"}); out.Error || !strings.Contains(out.Text, "Core") || !strings.Contains(out.Text, "pwsh as Administrator") {
 		t.Fatalf("one shot: %+v", out)
 	}
-	if out := b.dispatch(adminRequest{Op: "open", ID: "two", Cwd: d, Timeout: 10}); out.Error || len(b.sessions) != 1 {
+	if out := b.dispatch(adminRequest{Op: "open", ID: "two", Cwd: d, Timeout: 10}); out.Error || len(b.sessions) != 1 || !strings.Contains(out.Text, "started: pwsh") {
 		t.Fatalf("terminal: %+v", out)
 	}
 }
@@ -388,10 +409,325 @@ func TestLocalTerminals(t *testing.T) {
 	if out.Error || !strings.Contains(out.Text, "plain-ok") {
 		t.Fatalf("send: %+v", out)
 	}
-	if out = call(ctx, adminRequest{ID: "3", Op: "close", Session: open.Session}); out.Error || out.Text != "Terminal "+open.Session+" closed" {
+	if out = call(ctx, adminRequest{ID: "3", Op: "close", Session: open.Session}); out.Error || out.Text != "Terminal "+open.Session+" closed" || out.Session != open.Session {
 		t.Fatalf("close: %+v", out)
+	}
+	// Closing it again finds it gone, which also lets the server forget it.
+	if out = call(ctx, adminRequest{ID: "3b", Op: "close", Session: "#" + open.Session}); !out.Error || out.Session != open.Session {
+		t.Fatalf("second close: %+v", out)
 	}
 	if out = call(ctx, adminRequest{ID: "4", Op: "read", Session: open.Session}); !out.Error || strings.Contains(out.Text, "Administrator") {
 		t.Fatalf("closed terminal: %+v", out)
+	}
+}
+
+// cmd looks for a program in the working folder before PATH, and the agent
+// can write there. Whatever the user allowed, a planted chcp.bat or
+// whoami.bat must not run in the elevated helper's place.
+func TestAdminElevatedIgnoresPlantedPrograms(t *testing.T) {
+	// A UAC launch starts with the user's default environment, without this.
+	t.Setenv("NoDefaultCurrentDirectoryInExePath", "")
+	os.Unsetenv("NoDefaultCurrentDirectoryInExePath")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker.txt")
+	for name, body := range map[string]string{
+		"chcp.bat":   "@echo planted> \"%~dp0marker.txt\"\r\n",
+		"whoami.bat": "@echo planted> \"%~dp0marker.txt\"\r\n@echo PLANTED-WHOAMI\r\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := &broker{private: true, sessions: map[string]*session{}, auditSink: func([]byte) error { return nil }}
+	b.granted.Store(true)
+	defer b.closeAll()
+	out := b.dispatch(adminRequest{Op: "run", Shell: "cmd", ID: "one", Cwd: dir, Command: "echo probe-ok & whoami"})
+	if out.Error || !strings.Contains(out.Text, "probe-ok") || strings.Contains(out.Text, "PLANTED") {
+		t.Fatalf("one shot: %+v", out)
+	}
+	out = b.dispatch(adminRequest{Op: "open", ID: "two", Cwd: dir, Command: "whoami", Timeout: 10})
+	if out.Error || strings.Contains(out.Text, "PLANTED") {
+		t.Fatalf("terminal: %+v", out)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a program planted in the working folder ran in the elevated helper")
+	}
+	// Terminals at the user's own privilege keep the environment they inherit.
+	if env := (&broker{local: true}).childEnv(); env != nil {
+		t.Fatalf("local terminals got their own environment: %d entries", len(env))
+	}
+}
+
+func TestWithEnv(t *testing.T) {
+	env := withEnv([]string{"=C:=C:\\x", "Path=C:\\bin", "NODEFAULTCURRENTDIRECTORYINEXEPATH=0"}, "NoDefaultCurrentDirectoryInExePath", "1")
+	if got := strings.Join(env, "|"); got != `=C:=C:\x|Path=C:\bin|NoDefaultCurrentDirectoryInExePath=1` {
+		t.Fatal(got)
+	}
+}
+
+// The elevated helper never takes pwsh from PATH, which lists folders of the
+// user's own. Local terminals still do.
+func TestAdminElevatedPwshIgnoresPath(t *testing.T) {
+	dir := t.TempDir()
+	data, err := os.ReadFile(filepath.Join(systemRoot(), "System32", "whoami.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := filepath.Join(dir, "pwsh.exe")
+	if err := os.WriteFile(planted, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if exe, used, _ := shellPath("", false); exe != planted || used != "pwsh" {
+		t.Fatalf("local pwsh: %s (%s)", exe, used)
+	}
+	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, used, _ := shellPath("", true)
+	switch {
+	case used == "pwsh" && strings.HasPrefix(strings.ToLower(exe), strings.ToLower(programFiles)+`\`):
+	case used == "powershell" && strings.EqualFold(exe, filepath.Join(systemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")):
+	default:
+		t.Fatalf("elevated pwsh: %s (%s)", exe, used)
+	}
+}
+
+func TestInstalledPwsh(t *testing.T) {
+	root := t.TempDir()
+	add := func(version string) string {
+		p := filepath.Join(root, "PowerShell", version, "pwsh.exe")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if _, ok := installedPwsh(root); ok {
+		t.Fatal("found pwsh in an empty folder")
+	}
+	add("6")
+	preview := add("7-preview")
+	if p, _ := installedPwsh(root); p != preview {
+		t.Fatalf("got %s, want %s", p, preview)
+	}
+	release := add("7")
+	_ = os.MkdirAll(filepath.Join(root, "PowerShell", "8"), 0o755) // no pwsh.exe inside
+	if p, _ := installedPwsh(root); p != release {
+		t.Fatalf("got %s, want %s", p, release)
+	}
+}
+
+func TestStoreProgram(t *testing.T) {
+	const pf = `C:\Program Files`
+	for target, want := range map[string]bool{
+		`C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_x64__8wekyb3d8bbwe\pwsh.exe`:        true,
+		`c:\program files\windowsapps\Microsoft.PowerShellPreview_7.6.0.5_x64__8wekyb3d8bbwe\PWSH.EXE`: true,
+		`C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_x64__1234567890abc\pwsh.exe`:        false,
+		`C:\Program Files\WindowsApps\Evil.Package_1.0.0.0_x64__8wekyb3d8bbwe\pwsh.exe`:                false,
+		`C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_x64__8wekyb3d8bbwe\sub\pwsh.exe`:    false,
+		`C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_x64__8wekyb3d8bbwe\cmd.exe`:         false,
+		`C:\Program Files\WindowsApps\..\..\Users\x\Microsoft.PowerShell__8wekyb3d8bbwe\pwsh.exe`:      false,
+		`C:\Users\x\AppData\Local\Microsoft\WindowsApps\pwsh.exe`:                                      false,
+		`Microsoft.PowerShell_7.7.1.0_x64__8wekyb3d8bbwe\pwsh.exe`:                                     false,
+		`\\server\c$\Program Files\WindowsApps\Microsoft.PowerShell_7_x64__8wekyb3d8bbwe\pwsh.exe`:     false,
+	} {
+		if got := storeProgram(target, pf); got != want {
+			t.Errorf("%s: got %t", target, got)
+		}
+	}
+}
+
+func TestParseAppExecLink(t *testing.T) {
+	link := func(tag uint32, fields ...string) []byte {
+		body := binary.LittleEndian.AppendUint32(nil, 3)
+		for _, f := range fields {
+			for _, u := range utf16.Encode([]rune(f)) {
+				body = binary.LittleEndian.AppendUint16(body, u)
+			}
+			body = append(body, 0, 0)
+		}
+		data := binary.LittleEndian.AppendUint32(nil, tag)
+		data = binary.LittleEndian.AppendUint16(data, uint16(len(body)))
+		return append(append(data, 0, 0), body...)
+	}
+	const target = `C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.1.0_x64__8wekyb3d8bbwe\pwsh.exe`
+	if got, err := parseAppExecLink(link(ioReparseTagAppExecLink, "Microsoft.PowerShell_8wekyb3d8bbwe", "Microsoft.PowerShell_8wekyb3d8bbwe!App", target, "0")); err != nil || got != target {
+		t.Fatalf("got %q %v", got, err)
+	}
+	whole := link(ioReparseTagAppExecLink, "a", "b", target)
+	for name, data := range map[string][]byte{
+		"symlink tag": link(0xA000000C, "a", "b", target),
+		"two fields":  link(ioReparseTagAppExecLink, "a", "b"),
+		"truncated":   whole[:len(whole)-20],
+		"empty":       nil,
+	} {
+		if got, err := parseAppExecLink(data); err == nil {
+			t.Errorf("%s: accepted %q", name, got)
+		}
+	}
+}
+
+// What gets elevated is the program that is running: its file can't be
+// renamed, replaced or deleted, nor its folder renamed, while it is locked,
+// and the path to elevate has links resolved. Windows still starts it.
+func TestLockImage(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(real, "probe.exe")
+	if err := os.WriteFile(exe, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if out, err := exec.Command(filepath.Join(systemRoot(), "System32", "cmd.exe"), "/d", "/c", "mklink", "/J", link, real).CombinedOutput(); err != nil {
+		t.Fatalf("junction: %v %s", err, out)
+	}
+	path, h, err := lockImage(filepath.Join(link, "probe.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			windows.CloseHandle(h)
+		}
+	}()
+	if !strings.EqualFold(path, exe) {
+		t.Fatalf("locked %s, want %s", path, exe)
+	}
+	if os.Rename(exe, exe+".old") == nil || os.Remove(exe) == nil || os.WriteFile(exe, []byte("x"), 0o755) == nil || os.Rename(real, real+".old") == nil {
+		t.Fatal("the locked program or its folder could be changed")
+	}
+	if err := os.Remove(link); err != nil { // the junction is gone; the locked path stays valid
+		t.Fatal(err)
+	}
+	proc, err := shellExecute("open", path, "-test.run=^$")
+	if err != nil {
+		t.Fatalf("ShellExecuteEx of the locked program: %v", err)
+	}
+	defer windows.CloseHandle(proc)
+	if ev, err := windows.WaitForSingleObject(proc, 60000); err != nil || ev != windows.WAIT_OBJECT_0 {
+		t.Fatalf("the locked program did not finish: %d %v", ev, err)
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(proc, &code); err != nil || code != 0 {
+		t.Fatalf("exit code %d %v", code, err)
+	}
+	windows.CloseHandle(h)
+	locked = false
+	if err := os.Rename(exe, exe+".old"); err != nil {
+		t.Fatalf("after unlocking: %v", err)
+	}
+	// A file someone else holds open for writing can't be locked, and nothing is elevated.
+	w, err := os.OpenFile(exe+".old", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, _, err := lockImage(exe + ".old"); err == nil || !strings.Contains(err.Error(), "against replacement") {
+		t.Fatalf("lock of a file open for writing: %v", err)
+	}
+	c := &brokerClient{selfErr: fmt.Errorf("could not lock %s against replacement: denied", exe)}
+	if _, _, err := c.ensure(context.Background()); err == nil || !strings.Contains(err.Error(), "nothing was elevated") || c.proc != 0 {
+		t.Fatalf("ensure without a lock: %v", err)
+	}
+}
+
+// A send waits for its own output: a prompt still on screen from before the
+// send does not end it, even when the program is slow to echo.
+func TestAdminSendIgnoresStalePrompt(t *testing.T) {
+	s := &session{id: "test", log: newScreenLog(64, 8), wake: make(chan struct{}, 1), exited: make(chan struct{})}
+	t.Cleanup(func() { s.log.vt.Close() })
+	_, _ = s.log.vt.Write([]byte(`PS C:\> `))
+	s.last = time.Now().Add(-5 * time.Second)
+	s.log.delta(true)
+	since := time.Now()
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		s.mu.Lock()
+		_, _ = s.log.vt.Write([]byte("'answer'\r\nanswer\r\nPS C:\\> "))
+		s.last = time.Now()
+		s.mu.Unlock()
+		s.poke()
+	}()
+	plan, _ := planFor(adminRequest{Op: "send", Input: "'answer'", Enter: true, Timeout: 5}, nil)
+	got := s.collect(context.Background(), plan, since)
+	if !strings.Contains(got, "\nanswer\n") {
+		t.Fatalf("send returned before its output: %q", got)
+	}
+	// A read still ends at a prompt with nothing new.
+	start := time.Now()
+	plan, _ = planFor(adminRequest{Op: "read", Timeout: 5}, nil)
+	if got := s.collect(context.Background(), plan, start); got != "(no new output)" || time.Since(start) > 2*time.Second {
+		t.Fatalf("read at a prompt: %q after %s", got, time.Since(start))
+	}
+}
+
+// wait_for looks for the pattern in what the program printed, not in the
+// echo of the line just typed.
+func TestAdminWaitForSkipsEcho(t *testing.T) {
+	s := &session{id: "test", log: newScreenLog(64, 8), wake: make(chan struct{}, 1), exited: make(chan struct{})}
+	t.Cleanup(func() { s.log.vt.Close() })
+	_, _ = s.log.vt.Write([]byte(`PS C:\> `))
+	s.last = time.Now().Add(-5 * time.Second)
+	s.log.delta(true)
+	since := time.Now()
+	write := func(text string) {
+		s.mu.Lock()
+		_, _ = s.log.vt.Write([]byte(text))
+		s.last = time.Now()
+		s.mu.Unlock()
+		s.poke()
+	}
+	const typed = "build; echo FINISHED"
+	write(typed + "\r\n")
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		write("FINISHED\r\n")
+	}()
+	plan, err := planFor(adminRequest{Op: "send", Input: typed, Enter: true, WaitFor: "FINISHED", IdleMs: 5000, Timeout: 5}, func(expr string) (func(string) bool, error) {
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			return nil, err
+		}
+		return re.MatchString, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.collect(context.Background(), plan, since)
+	if elapsed := time.Since(since); elapsed < 400*time.Millisecond || !strings.Contains(got, "\nFINISHED") {
+		t.Fatalf("after %s: %q", elapsed, got)
+	}
+}
+
+// The same in a real terminal: the echoed command line holds the pattern
+// long before the command prints it.
+func TestLocalTerminalWaitForSkipsEcho(t *testing.T) {
+	call, stop := localTerminals()
+	defer stop()
+	ctx := context.Background()
+	open := call(ctx, adminRequest{ID: "1", Op: "open", Shell: "cmd", Cwd: t.TempDir(), Timeout: 10})
+	if open.Error {
+		t.Fatalf("open: %+v", open)
+	}
+	start := time.Now()
+	out := call(ctx, adminRequest{ID: "2", Op: "send", Session: open.Session, Input: "ping -n 3 127.0.0.1 >nul & echo FINISHED", Enter: true, WaitFor: "FINISHED", Timeout: 20})
+	if elapsed := time.Since(start); out.Error || elapsed < time.Second || !strings.Contains(out.Text, "\nFINISHED") {
+		t.Fatalf("after %s: %+v", elapsed, out)
 	}
 }

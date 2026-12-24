@@ -58,6 +58,7 @@ function fakeServer(log) {
   return child;
 }
 
+let sessions = 0;
 function session(log, agent = { kind: "main", id: "Main" }, mode = "ask", list = tools) {
   const commands = new Map(), notices = [];
   const handlers = new Map(),
@@ -69,7 +70,7 @@ function session(log, agent = { kind: "main", id: "Main" }, mode = "ask", list =
     typebox: { Type: { Unsafe: (schema) => ({ unsafe: schema }) } },
   };
   installAdmin(pi, { exe: "omp-tabs.exe", mode, tools: list, start: (cwd, rule) => (log.modes.push(rule), log.cwds.push(cwd), fakeServer(log)) });
-  let id = "11111111-aaaa",
+  let id = "11111111-" + ++sessions,
     name = "Fix the printer";
   const ctx = () => ({
     cwd: "D:\\project",
@@ -82,7 +83,7 @@ function session(log, agent = { kind: "main", id: "Main" }, mode = "ask", list =
     command: (args, select) => commands.get("admin").handler(args, {
       ...ctx(), mode: "tui", ui: { notify: (s) => notices.push(s), select },
     }),
-    fire: (event) => (handlers.get(event) ?? []).forEach((fn) => fn({}, ctx())),
+    fire: (event, data = {}) => (handlers.get(event) ?? []).forEach((fn) => fn(data, ctx())),
     rename: (next) => (name = next),
     call: async (tool, args = {}, signal) => {
       const r = await registered.get(tool).execute("call", args, signal, undefined, ctx());
@@ -146,6 +147,12 @@ test("a subagent's channel ends with its run, the main conversation's does not",
     sub = session(log, { kind: "sub", id: "0-Task" });
   await main.call("admin_run", { command: "x" });
   await sub.call("admin_run", { command: "x" });
+  // A loop that pauses while the run goes on (a reminder, a retry, background
+  // work) keeps the subagent's terminals.
+  sub.fire("agent_end", { willContinue: true });
+  await Bun.sleep(5);
+  expect(log.ended).toEqual([]);
+  expect((await sub.call("admin_run", { command: "x" })).text).toBe("server 2 call 2");
   main.fire("agent_end");
   sub.fire("agent_end");
   await Bun.sleep(5);
@@ -187,6 +194,41 @@ test("/admin revoke ends only this conversation's Administrator side and asks ag
   a.fire("session_switch");
   await a.call("admin_run");
   expect(log.modes).toEqual(["bypass", "ask", "ask", "bypass"]);
+});
+
+test("a revoke in the main conversation reaches its subagents until the conversation is replaced", async () => {
+  const log = newLog();
+  const main = session(log, undefined, "bypass");
+  const subagent = (n) => session(log, { kind: "sub", id: n + "-Task" }, "bypass");
+  main.fire("session_start");
+  const running = subagent(0);
+  await running.call("admin_run");
+  const pending = running.call("shell_read", { hang: true });
+  await Bun.sleep(5);
+  await main.command("revoke");
+  // The running subagent loses its elevated side and keeps its terminals.
+  expect(revokes(log)).toEqual([1]);
+  expect(await pending).toEqual({ text: "helper stopped", isError: true });
+  expect(log.ended).toEqual([]);
+  expect((await running.call("admin_run")).text).toBe("server 1 call 2");
+  // Later subagents, and a parked one that runs again, ask.
+  await subagent(1).call("admin_run");
+  running.fire("agent_end");
+  await running.call("admin_run");
+  // Rewinding the tree in place keeps the revoke.
+  main.fire("session_tree");
+  await subagent(2).call("admin_run");
+  // A replaced main conversation follows the settings again.
+  main.changeId("22222222-new");
+  main.fire("session_switch");
+  await subagent(3).call("admin_run");
+  expect(log.modes).toEqual(["bypass", "ask", "ask", "ask", "bypass"]);
+  // Another conversation's revoke never reaches these subagents.
+  const other = session(log, undefined, "bypass");
+  await other.command("revoke");
+  main.fire("session_start");
+  await subagent(4).call("admin_run");
+  expect(log.modes.at(-1)).toBe("bypass");
 });
 
 test("a revoke the server can't answer closes the whole channel", async () => {

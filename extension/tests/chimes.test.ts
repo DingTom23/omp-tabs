@@ -59,6 +59,30 @@ test("Retry only announces the settled result", () => {
   end();
   expect(cues).toEqual(["complete"]);
 });
+test("A run that pauses and goes on rings once, when it settles", () => {
+  const { fire, end, cues, wait } = run();
+  // Waiting on background work, then a reminder or a compaction continuation.
+  fire("agent_start");
+  wait(6000);
+  fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }], willContinue: true, awaitingAsyncWork: true });
+  wait(60000);
+  fire("agent_start");
+  wait(1000);
+  fire("agent_end", { messages: [{ role: "assistant", stopReason: "error" }], willContinue: true });
+  fire("agent_start");
+  wait(500);
+  expect(cues).toEqual([]);
+  end();
+  expect(cues).toEqual(["complete"]);
+  // The five-second rule covers the whole run, not its last loop.
+  fire("agent_start");
+  wait(3000);
+  fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }], willContinue: true });
+  fire("agent_start");
+  wait(2500);
+  end();
+  expect(cues).toEqual(["complete", "complete"]);
+});
 test("Prompts, approvals and review that were already answered stay quiet", async () => {
   const { fire, cues, wait } = run();
   fire("agent_start");

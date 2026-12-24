@@ -47,20 +47,33 @@ func newJob() (windows.Handle, error) {
 	return job, nil
 }
 
-// Exactly one of the output pipe and the ConPTY handle must be provided.
-func startManaged(ctx context.Context, exe, line, dir string, output *os.File, console uintptr) (*managedProcess, error) {
+// Exactly one of the output pipe and the ConPTY handle must be provided. A nil
+// env inherits this process's environment.
+func startManaged(ctx context.Context, exe, line, dir string, env []string, output *os.File, console uintptr) (*managedProcess, error) {
 	if (output == nil) == (console == 0) {
 		return nil, errors.New("invalid terminal handles")
 	}
 	if console != 0 {
-		return startInJob(ctx, exe, line, dir, nil, nil, console)
+		return startInJob(ctx, exe, line, dir, env, nil, console)
 	}
 	nul, err := os.Open(os.DevNull)
 	if err != nil {
 		return nil, err
 	}
 	defer nul.Close()
-	return startInJob(ctx, exe, line, dir, nil, &[3]*os.File{nul, output, output}, 0)
+	return startInJob(ctx, exe, line, dir, env, &[3]*os.File{nul, output, output}, 0)
+}
+
+// withEnv returns env with name set to value, replacing any spelling of it.
+func withEnv(env []string, name, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, name) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, name+"="+value)
 }
 
 // startInJob starts exe inside a new job, wired to either stdin, stdout and

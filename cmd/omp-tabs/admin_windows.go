@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
 
@@ -50,6 +52,8 @@ type brokerClient struct {
 	mu      sync.Mutex
 	bypass  bool
 	private bool
+	self    string // this program, locked against replacement
+	selfErr error
 	pipe    string
 	proc    windows.Handle
 	pid     uint32
@@ -57,6 +61,7 @@ type brokerClient struct {
 
 func adminClient(bypass, private bool) (adminCaller, func()) {
 	c := &brokerClient{bypass: bypass, private: private}
+	c.self, c.selfErr = lockSelf()
 	return c.call, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -157,12 +162,11 @@ func (c *brokerClient) ensure(ctx context.Context) (string, uint32, error) {
 		_ = windows.CloseHandle(c.proc)
 		c.proc = 0
 	}
-	self, err := os.Executable()
-	if err != nil {
-		return "", 0, err
+	if c.selfErr != nil {
+		return "", 0, fmt.Errorf("%v, so nothing was elevated", c.selfErr)
 	}
 	nonce := make([]byte, 16)
-	if _, err = rand.Read(nonce); err != nil {
+	if _, err := rand.Read(nonce); err != nil {
 		return "", 0, err
 	}
 	pipe := fmt.Sprintf(`\\.\pipe\omp-tabs-admin-%d-%s`, os.Getpid(), hex.EncodeToString(nonce))
@@ -173,7 +177,7 @@ func (c *brokerClient) ensure(ctx context.Context) (string, uint32, error) {
 	if c.private {
 		args = append(args, "--private")
 	}
-	proc, err := elevate(self, windows.ComposeCommandLine(args))
+	proc, err := elevate(c.self, windows.ComposeCommandLine(args))
 	if err != nil {
 		return "", 0, err
 	}
@@ -224,27 +228,80 @@ type shellExecuteInfo struct {
 // elevate runs file through the "runas" verb, which shows the real UAC
 // prompt when Windows is set to ask. The new console stays hidden.
 func elevate(file, params string) (windows.Handle, error) {
+	proc, err := shellExecute("runas", file, params)
+	if errors.Is(err, windows.ERROR_CANCELLED) {
+		return 0, errors.New("the user declined the Windows UAC prompt, so nothing ran as Administrator")
+	}
+	if err != nil {
+		return 0, fmt.Errorf("could not start the elevated helper: %w", err)
+	}
+	return proc, nil
+}
+
+func shellExecute(verb, file, params string) (windows.Handle, error) {
 	const (
 		maskNoCloseProcess = 0x40
 		maskNoAsync        = 0x100
 		maskFlagNoUI       = 0x400
 	)
-	verb, _ := windows.UTF16PtrFromString("runas")
+	v, _ := windows.UTF16PtrFromString(verb)
 	f, _ := windows.UTF16PtrFromString(file)
 	p, _ := windows.UTF16PtrFromString(params)
 	dir, _ := windows.UTF16PtrFromString(filepath.Dir(file))
-	info := shellExecuteInfo{mask: maskNoCloseProcess | maskNoAsync | maskFlagNoUI, verb: verb, file: f, params: p, dir: dir, show: windows.SW_HIDE}
+	info := shellExecuteInfo{mask: maskNoCloseProcess | maskNoAsync | maskFlagNoUI, verb: v, file: f, params: p, dir: dir, show: windows.SW_HIDE}
 	info.size = uint32(unsafe.Sizeof(info))
 	if ok, _, err := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info))); ok == 0 {
-		if errors.Is(err, windows.ERROR_CANCELLED) {
-			return 0, errors.New("the user declined the Windows UAC prompt, so nothing ran as Administrator")
-		}
-		return 0, fmt.Errorf("could not start the elevated helper: %w", err)
+		return 0, err
 	}
 	if info.process == 0 {
-		return 0, errors.New("could not start the elevated helper")
+		return 0, errors.New("no process was started")
 	}
 	return info.process, nil
+}
+
+// lockSelf keeps this program's own file open for the life of the process,
+// without FILE_SHARE_WRITE or FILE_SHARE_DELETE. Windows lets anyone who may
+// write the folder rename a running executable and put another file under
+// its name, and the folder OMP Tabs is extracted to belongs to the user, so
+// an agent could otherwise have its own program elevated in place of the
+// helper. It returns the locked file's path, with links resolved, to elevate.
+func lockSelf() (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("could not find this program to lock it against replacement: %w", err)
+	}
+	path, _, err := lockImage(self) // never closed: the lock lasts as long as the process
+	return path, err
+}
+
+// lockImage opens path so that it can't be written, renamed or deleted, nor
+// its folders renamed, while the handle stays open. Windows can still run it.
+func lockImage(path string) (string, windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", 0, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return "", 0, fmt.Errorf("could not lock %s against replacement: %w", path, err)
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+	if err == nil && (n == 0 || int(n) >= len(buf)) {
+		err = errors.New("path too long")
+	}
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		return "", 0, fmt.Errorf("could not lock %s against replacement: %w", path, err)
+	}
+	final := windows.UTF16ToString(buf[:n])
+	switch {
+	case strings.HasPrefix(final, `\\?\UNC\`):
+		final = `\\` + final[len(`\\?\UNC\`):]
+	case strings.HasPrefix(final, `\\?\`):
+		final = final[len(`\\?\`):]
+	}
+	return final, h, nil
 }
 
 // exchange sends one request and reads one reply. It refuses a pipe served
@@ -297,6 +354,18 @@ type broker struct {
 	sessions  map[string]*session
 	audit     sync.Mutex
 	auditSink func([]byte) error // tests use an isolated sink
+}
+
+// childEnv is the environment of the programs the broker starts. Elevated,
+// cmd must not look for programs in the working folder before PATH: an agent
+// can write there, and a chcp.bat or python.bat of its own would run in place
+// of the command the user allowed. Terminals at the user's own privilege
+// inherit the environment unchanged.
+func (b *broker) childEnv() []string {
+	if b.local {
+		return nil
+	}
+	return withEnv(os.Environ(), "NoDefaultCurrentDirectoryInExePath", "1")
 }
 
 func adminBroker(args []string) error {
@@ -658,21 +727,185 @@ func (b *broker) record(r adminRequest, decision string) error {
 
 // ---- One-shot commands.
 
-func shellPath(shell string) (string, string, error) {
-	root := os.Getenv("SystemRoot")
-	if root == "" {
-		root = `C:\Windows`
+// systemRoot is the Windows folder, as the system reports it rather than as
+// an environment variable says.
+func systemRoot() string {
+	if root, err := windows.GetSystemWindowsDirectory(); err == nil && root != "" {
+		return root
 	}
+	if root := os.Getenv("SystemRoot"); root != "" {
+		return root
+	}
+	return `C:\Windows`
+}
+
+// shellPath finds a shell. The elevated helper takes pwsh only from where
+// changing it needs Administrator rights: PATH also lists folders of the
+// user's own, where an agent could put a pwsh.exe of its choosing. Terminals
+// at the user's own privilege find it on PATH, like the agent's shell does.
+func shellPath(shell string, elevated bool) (string, string, error) {
+	root := systemRoot()
 	switch shell {
 	case "cmd":
 		return filepath.Join(root, "System32", "cmd.exe"), "cmd", nil
 	case "powershell":
 		return filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "powershell", nil
 	}
-	if p, err := exec.LookPath("pwsh.exe"); err == nil {
+	if elevated {
+		if p, ok := protectedPwsh(); ok {
+			return p, "pwsh", nil
+		}
+	} else if p, err := exec.LookPath("pwsh.exe"); err == nil {
 		return p, "pwsh", nil
 	}
 	return filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "powershell", nil
+}
+
+// protectedPwsh finds PowerShell 7 installed under Program Files, or from the
+// Microsoft Store. The Store's pwsh.exe on PATH is an App Execution Alias in a
+// folder the user can write; only the program it points to, inside the
+// Administrator-owned Program Files\WindowsApps, is used, and it runs directly.
+func protectedPwsh() (string, bool) {
+	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	if err != nil {
+		return "", false
+	}
+	if p, ok := installedPwsh(programFiles); ok {
+		return p, true
+	}
+	if p, err := storePwsh(programFiles); err == nil {
+		return p, true
+	}
+	return "", false
+}
+
+// installedPwsh picks Program Files\PowerShell\<version>\pwsh.exe, the
+// highest major version first and a release before a preview.
+func installedPwsh(programFiles string) (string, bool) {
+	entries, err := os.ReadDir(filepath.Join(programFiles, "PowerShell"))
+	if err != nil {
+		return "", false
+	}
+	best, bestMajor, bestRelease := "", -1, false
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		p := filepath.Join(programFiles, "PowerShell", e.Name(), "pwsh.exe")
+		if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		digits := len(e.Name()) - len(strings.TrimLeft(e.Name(), "0123456789"))
+		major, err := strconv.Atoi(e.Name()[:digits])
+		if err != nil {
+			major = 0
+		}
+		release := digits == len(e.Name())
+		if major > bestMajor || major == bestMajor && release && !bestRelease {
+			best, bestMajor, bestRelease = p, major, release
+		}
+	}
+	return best, best != ""
+}
+
+// storePwsh resolves the Microsoft Store's pwsh alias to its program.
+func storePwsh(programFiles string) (string, error) {
+	local, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+	if err != nil {
+		return "", err
+	}
+	err = errors.New("no Microsoft Store pwsh")
+	for _, alias := range []string{
+		filepath.Join(local, "Microsoft", "WindowsApps", "pwsh.exe"),
+		filepath.Join(local, "Microsoft", "WindowsApps", "Microsoft.PowerShell_8wekyb3d8bbwe", "pwsh.exe"),
+	} {
+		var target string
+		if target, err = appExecLinkTarget(alias); err != nil {
+			continue
+		}
+		if !storeProgram(target, programFiles) {
+			err = fmt.Errorf("alias %s points outside the Microsoft PowerShell package: %s", alias, target)
+			continue
+		}
+		if st, e := os.Stat(target); e != nil || !st.Mode().IsRegular() {
+			err = fmt.Errorf("alias %s points to a missing program: %s", alias, target)
+			continue
+		}
+		return target, nil
+	}
+	return "", err
+}
+
+// storeProgram accepts only pwsh.exe at the top of a Microsoft PowerShell
+// package in Program Files\WindowsApps. Microsoft's publisher ID ends the
+// folder name, which Windows sets from the package signature.
+func storeProgram(target, programFiles string) bool {
+	if !filepath.IsAbs(target) || strings.HasPrefix(target, `\\`) {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Join(programFiles, "WindowsApps"), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(rel, `\`)
+	if len(parts) != 2 || !strings.EqualFold(parts[1], "pwsh.exe") {
+		return false
+	}
+	pkg := strings.ToLower(parts[0])
+	return strings.HasPrefix(pkg, "microsoft.powershell") && strings.HasSuffix(pkg, "__8wekyb3d8bbwe")
+}
+
+const ioReparseTagAppExecLink = 0x8000001B
+
+// appExecLinkTarget reads the program an App Execution Alias starts.
+func appExecLinkTarget(alias string) (string, error) {
+	name, err := windows.UTF16PtrFromString(alias)
+	if err != nil {
+		return "", err
+	}
+	h, err := windows.CreateFile(name, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]byte, windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
+	var n uint32
+	if err = windows.DeviceIoControl(h, windows.FSCTL_GET_REPARSE_POINT, nil, 0, &buf[0], uint32(len(buf)), &n, nil); err != nil {
+		return "", err
+	}
+	return parseAppExecLink(buf[:n])
+}
+
+// parseAppExecLink reads a REPARSE_DATA_BUFFER of an App Execution Alias:
+// tag, size, reserved, a version, then NUL-terminated UTF-16 strings for the
+// package, the application ID and the program.
+func parseAppExecLink(data []byte) (string, error) {
+	if len(data) < 12 || binary.LittleEndian.Uint32(data) != ioReparseTagAppExecLink {
+		return "", errors.New("not an App Execution Alias")
+	}
+	size := int(binary.LittleEndian.Uint16(data[4:]))
+	if size < 4 || 8+size > len(data) {
+		return "", errors.New("truncated App Execution Alias")
+	}
+	body := data[12 : 8+size]
+	var fields []string
+	for len(body) >= 2 && len(fields) < 3 {
+		var u []uint16
+		for len(body) >= 2 {
+			c := binary.LittleEndian.Uint16(body)
+			body = body[2:]
+			if c == 0 {
+				break
+			}
+			u = append(u, c)
+		}
+		fields = append(fields, string(utf16.Decode(u)))
+	}
+	if len(fields) < 3 || fields[2] == "" {
+		return "", errors.New("App Execution Alias without a program")
+	}
+	return fields[2], nil
 }
 
 // psScript wraps a command so every stream reaches stdout as UTF-8 text and
@@ -696,14 +929,16 @@ func encodePS(script string) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
-func commandLine(shell, command string) (exe, line, used string, err error) {
-	exe, used, err = shellPath(shell)
+func commandLine(shell, command string, elevated bool) (exe, line, used string, err error) {
+	exe, used, err = shellPath(shell, elevated)
 	if err != nil {
 		return
 	}
 	if used == "cmd" {
-		// /s strips the outer quotes and keeps the command as written.
-		line = windows.EscapeArg(exe) + ` /d /s /c "chcp 65001 >nul & ` + command + `"`
+		// /s strips the outer quotes and keeps the command as written. chcp
+		// goes by its full path: cmd looks in the working folder first.
+		chcp := windows.EscapeArg(filepath.Join(systemRoot(), "System32", "chcp.com"))
+		line = windows.EscapeArg(exe) + ` /d /s /c "` + chcp + ` 65001 >nul & ` + command + `"`
 		return
 	}
 	line = windows.ComposeCommandLine([]string{exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodePS(psScript(command))})
@@ -782,7 +1017,7 @@ func cleanOutput(b []byte) string {
 }
 
 func (b *broker) run(ctx context.Context, r adminRequest) adminReply {
-	exe, line, used, err := commandLine(r.Shell, r.Command)
+	exe, line, used, err := commandLine(r.Shell, r.Command, !b.local)
 	if err != nil {
 		return failed("%v", err)
 	}
@@ -801,7 +1036,7 @@ func (b *broker) run(ctx context.Context, r adminRequest) adminReply {
 	}
 	defer rd.Close()
 	start := time.Now()
-	cmd, err := startManaged(ctx, exe, line, r.Cwd, wr, 0)
+	cmd, err := startManaged(ctx, exe, line, r.Cwd, b.childEnv(), wr, 0)
 	_ = wr.Close()
 	if err != nil {
 		return failed("could not start %s: %v", used, err)
@@ -878,14 +1113,14 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 	if full {
 		return failed("too many %ss; close one with shell_close", b.noun())
 	}
-	exe, used, err := shellPath(r.Shell)
+	exe, used, err := shellPath(r.Shell, !b.local)
 	if err != nil {
 		return failed("%v", err)
 	}
 	var line, title string
 	switch {
 	case strings.TrimSpace(r.Command) != "":
-		exe, _, _ = shellPath("cmd")
+		exe, _, _ = shellPath("cmd", !b.local)
 		line = windows.EscapeArg(exe) + ` /d /s /c "` + r.Command + `"`
 		title = r.Command
 	case used == "cmd":
@@ -913,7 +1148,7 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 		return failed("pseudo console: %v", err)
 	}
 	start := time.Now()
-	c, err := startManaged(ctx, exe, line, r.Cwd, nil, p.Fd())
+	c, err := startManaged(ctx, exe, line, r.Cwd, b.childEnv(), nil, p.Fd())
 	if err != nil {
 		_ = p.Close()
 		return failed("could not start terminal: %v", err)
@@ -995,7 +1230,7 @@ func capital(s string) string { return strings.ToUpper(s[:1]) + s[1:] }
 func (b *broker) find(id string) *session {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.sessions[strings.TrimPrefix(strings.TrimSpace(id), "#")]
+	return b.sessions[terminalKey(id)]
 }
 
 func (b *broker) talk(ctx context.Context, r adminRequest) adminReply {
@@ -1083,9 +1318,11 @@ func (s *session) collect(ctx context.Context, plan waitPlan, since time.Time) s
 		switch {
 		case exited:
 			done, note = true, fmt.Sprintf("[session %s exited with code %d]", s.id, s.code)
-		case plan.match != nil && plan.match(text):
+		case plan.matches(text):
 			done = true
-		case prompt && quiet >= 250*time.Millisecond:
+		case prompt && quiet >= 250*time.Millisecond && (!plan.fresh || last.After(since)):
+			// After a send, a prompt counts once the program has answered: the
+			// one still on screen may be the old one, before any echo arrived.
 			done = true
 		case (last.After(since) || !plan.fresh && text != "") && quiet >= plan.idle:
 			done = true
@@ -1132,18 +1369,23 @@ func (s *session) stop() error {
 	return s.stopErr
 }
 
+// closeSession ends a terminal. Session in the reply names a terminal this
+// broker no longer has: closed now, even when ending its processes was not
+// confirmed, or already gone. Only then does the caller stop routing to it.
 func (b *broker) closeSession(id string) adminReply {
 	s := b.find(id)
 	if s == nil {
-		return failed("no %s %q", b.noun(), id)
+		out := failed("no %s %q", b.noun(), id)
+		out.Session = terminalKey(id)
+		return out
 	}
 	b.mu.Lock()
 	delete(b.sessions, s.id)
 	b.mu.Unlock()
 	if err := s.stop(); err != nil {
-		return failed("terminal cleanup not confirmed: %v", err)
+		return adminReply{Session: s.id, Text: fmt.Sprintf("terminal cleanup not confirmed: %v", err), Error: true}
 	}
-	return adminReply{Text: fmt.Sprintf("%s %s closed", capital(b.noun()), s.id)}
+	return adminReply{Session: s.id, Text: fmt.Sprintf("%s %s closed", capital(b.noun()), s.id)}
 }
 
 func (b *broker) closeAll() {

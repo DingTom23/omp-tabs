@@ -329,7 +329,11 @@ func TestTerminalRouting(t *testing.T) {
 				id := fmt.Sprintf("%s%d", name, n)
 				return adminReply{Session: id, Text: "started " + id}
 			}
-			return adminReply{Text: name + " " + r.Op + " " + r.Session}
+			out := adminReply{Text: name + " " + r.Op + " " + r.Session}
+			if r.Op == "close" {
+				out.Session = terminalKey(r.Session)
+			}
+			return out
 		}
 	}
 	call := func(s *mcpServer, id int, tool string, args string) (string, bool) {
@@ -396,5 +400,104 @@ func TestTerminalRouting(t *testing.T) {
 	}
 	if text, isErr := call(plain, 2, "shell_open", `{"admin":true}`); !isErr || !strings.Contains(text, "not enabled") {
 		t.Fatalf("admin terminal without admin: %s", text)
+	}
+}
+
+// A terminal is forgotten only once its side no longer has it. One whose
+// close was denied, cancelled or refused keeps running, so it must stay
+// reachable; one closed without confirmed cleanup is gone all the same.
+func TestTerminalCloseKeepsLiveTerminals(t *testing.T) {
+	var closes []adminReply
+	side := func(_ context.Context, r adminRequest) adminReply {
+		switch r.Op {
+		case "open":
+			return adminReply{Session: "a1", Text: "started a1"}
+		case "close":
+			out := closes[0]
+			closes = closes[1:]
+			return out
+		}
+		return adminReply{Text: r.Op + " " + r.Session}
+	}
+	s := &mcpServer{admin: side, local: side, private: true}
+	s.client.Store("")
+	call := func(id int, tool, args string) (string, bool) {
+		var out bytes.Buffer
+		s.out = &out
+		s.handle(json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, id, tool, args)))
+		s.wg.Wait()
+		var m struct {
+			Result struct {
+				Content []struct{ Text string } `json:"content"`
+				IsError bool                    `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &m); err != nil {
+			t.Fatalf("%s: %v %q", tool, err, out.String())
+		}
+		return m.Result.Content[0].Text, m.Result.IsError
+	}
+	call(1, "shell_open", `{"admin":true}`)
+	closes = []adminReply{
+		failed("The user denied this request in the Administrator dialog."),
+		failed("cancelled"),
+		{Session: "a1", Text: "terminal cleanup not confirmed: 1 processes still active", Error: true},
+	}
+	for i, want := range []string{"denied", "cancelled"} {
+		if text, isErr := call(2+2*i, "shell_close", `{"id":"#a1"}`); !isErr || !strings.Contains(text, want) {
+			t.Fatalf("close: %s", text)
+		}
+		if text, isErr := call(3+2*i, "shell_read", `{"id":"a1"}`); isErr || text != "read a1" {
+			t.Fatalf("terminal lost after a %s close: %s", want, text)
+		}
+	}
+	if _, isErr := call(6, "shell_close", `{"id":"a1"}`); !isErr {
+		t.Fatal("unconfirmed cleanup reported as success")
+	}
+	if text, isErr := call(7, "shell_read", `{"id":"a1"}`); !isErr || !strings.Contains(text, "no terminal") {
+		t.Fatalf("a closed terminal is still routed: %s", text)
+	}
+}
+
+func TestWithoutEcho(t *testing.T) {
+	for _, c := range []struct{ text, typed, want string }{
+		{`PS C:\> make & echo FINISHED`, "make & echo FINISHED", `PS C:\> `},
+		{"PS C:\\> make & echo FINISHED\nFINISHED\nPS C:\\>", "make & echo FINISHED", "PS C:\\> \nFINISHED\nPS C:\\>"},
+		// wrapped at the screen edge, the space at the wrap trimmed
+		{"> echo aaaaa\nbbbbb DONE", "echo aaaaa bbbbb DONE  ", "> "},
+		// each typed line, between continuation prompts
+		{"PS> if ($x) {\n>> 'DONE'\n>> }\nDONE\nPS>", "if ($x) {\n'DONE'\n}", "PS> \n>> \n>> \nDONE\nPS>"},
+		// an echo still arriving
+		{"PS> make & echo FIN", "make & echo FINISHED", "PS> "},
+		// nothing echoed, as at a password prompt
+		{"Password:\nWelcome", "hunter2", "Password:\nWelcome"},
+		{"anything", "", "anything"},
+		{"PS> 你好 DONE", "你好 DONE", "PS> "},
+	} {
+		if got := withoutEcho(c.text, c.typed); got != c.want {
+			t.Errorf("withoutEcho(%q, %q) = %q, want %q", c.text, c.typed, got, c.want)
+		}
+	}
+	plan := func(r adminRequest) waitPlan {
+		p, err := planFor(r, func(expr string) (func(string) bool, error) {
+			return func(s string) bool { return strings.Contains(s, expr) }, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	echoed := "PS> echo DONE"
+	if plan(adminRequest{Op: "send", Input: "echo DONE", WaitFor: "DONE"}).matches(echoed) {
+		t.Fatal("a send matched its own echo")
+	}
+	if !plan(adminRequest{Op: "send", Input: "echo DONE", WaitFor: "DONE"}).matches(echoed + "\nDONE") {
+		t.Fatal("a send missed its output")
+	}
+	if !plan(adminRequest{Op: "read", WaitFor: "DONE"}).matches(echoed) {
+		t.Fatal("a read no longer matches all new output")
+	}
+	if !plan(adminRequest{Op: "send", CtrlC: true, WaitFor: "DONE"}).matches(echoed) {
+		t.Fatal("Ctrl+C has no echo to skip")
 	}
 }

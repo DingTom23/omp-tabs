@@ -176,7 +176,9 @@ export function installChimes(pi, emit, now = () => performance.now()) {
   on("plan_review_requested", (ev) => request("plan-" + ev.reviewId));
   on("plan_review_resolved", (ev) => resolve("plan-" + ev.reviewId));
   on("agent_end", (ev) => {
-    if (retrying || started === undefined) return;
+    // A loop that pauses while the run goes on (a reminder, a compaction
+    // continuation, background work) has not settled. The run's end decides.
+    if (ev.willContinue || retrying || started === undefined) return;
     const elapsed = now() - started;
     const last = ev.messages?.findLast((m) => m.role === "assistant");
     started = undefined;
@@ -345,9 +347,12 @@ export default function tabHost(pi) {
         }
         writeFileSync(channel, "closing");
         resetChimes?.();
-        clearInterval(timer);
-        if (!active.isIdle()) active.abort();
+        // A run paused on background work is idle but still open, and OMP
+        // defers shutdown until it ends. Interrupting it ends the run too.
+        if (running) active.abort();
         active.shutdown();
+        // Keep polling until session_shutdown. A deferred exit still needs
+        // progress, history and folds, and a later close request.
       } catch {
         // A missing channel can mean the terminal was closed during the read.
         // No partial or malformed message is ever sufficient to exit.
