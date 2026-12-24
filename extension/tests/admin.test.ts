@@ -1,13 +1,14 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { installAdmin } from "../omp-tabs-admin.ts";
+import { installAdmin, serverArgs } from "../omp-tabs-admin.ts";
 
-const tools = [
-  { name: "admin_run", description: "run", inputSchema: { type: "object" } },
-  { name: "admin_shell_read", description: "read", inputSchema: { type: "object" } },
-  { name: "admin_shell_send", description: "send", inputSchema: { type: "object" } },
+const shellTools = [
+  { name: "shell_open", description: "open", inputSchema: { type: "object" } },
+  { name: "shell_read", description: "read", inputSchema: { type: "object" } },
+  { name: "shell_send", description: "send", inputSchema: { type: "object" } },
 ];
+const tools = [{ name: "admin_run", description: "run", inputSchema: { type: "object" } }, ...shellTools];
 
 // A fake private server: it answers MCP over two pipes and counts calls, so
 // a shared or a fresh server shows in the replies.
@@ -20,6 +21,7 @@ function fakeServer(log) {
   log.started.push(child);
   let calls = 0,
     buffer = "";
+  const hung = [];
   const reply = (id, result) => child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
   child.stdin.on("data", (chunk) => {
     buffer += chunk;
@@ -29,8 +31,20 @@ function fakeServer(log) {
       log.messages.push({ server: child.id, ...m });
       if (m.method === "initialize") reply(m.id, { protocolVersion: "2025-06-18" });
       if (m.method === "omp-tabs/status") reply(m.id, { active: true, terminals: 2, granted: true });
+      if (m.method === "omp-tabs/revoke") {
+        if (log.revokeFails) {
+          child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32603, message: "no" } }) + "\n");
+          continue;
+        }
+        // The elevated helper quits: what it was doing fails, the server stays.
+        for (const id of hung.splice(0)) reply(id, { content: [{ type: "text", text: "helper stopped" }], isError: true });
+        reply(m.id, { revoked: true });
+      }
       if (m.method === "tools/call") {
-        if (m.params.arguments.hang) continue;
+        if (m.params.arguments.hang) {
+          hung.push(m.id);
+          continue;
+        }
         calls++;
         const text = `server ${child.id} call ${calls}`;
         reply(m.id, { content: [{ type: "text", text }], isError: m.params.arguments.fail === true });
@@ -44,7 +58,7 @@ function fakeServer(log) {
   return child;
 }
 
-function session(log, agent = { kind: "main", id: "Main" }, mode = "ask") {
+function session(log, agent = { kind: "main", id: "Main" }, mode = "ask", list = tools) {
   const commands = new Map(), notices = [];
   const handlers = new Map(),
     registered = new Map();
@@ -54,7 +68,7 @@ function session(log, agent = { kind: "main", id: "Main" }, mode = "ask") {
     registerCommand: (key, value) => commands.set(key, value),
     typebox: { Type: { Unsafe: (schema) => ({ unsafe: schema }) } },
   };
-  installAdmin(pi, { exe: "omp-tabs.exe", mode, tools, start: (cwd, rule) => (log.modes.push(rule), log.cwds.push(cwd), fakeServer(log)) });
+  installAdmin(pi, { exe: "omp-tabs.exe", mode, tools: list, start: (cwd, rule) => (log.modes.push(rule), log.cwds.push(cwd), fakeServer(log)) });
   let id = "11111111-aaaa",
     name = "Fix the printer";
   const ctx = () => ({
@@ -79,16 +93,32 @@ function session(log, agent = { kind: "main", id: "Main" }, mode = "ask") {
 
 const newLog = () => ({ started: [], ended: [], messages: [], cwds: [], modes: [] });
 const calls = (log) => log.messages.filter((m) => m.method === "tools/call");
+const revokes = (log) => log.messages.filter((m) => m.method === "omp-tabs/revoke").map((m) => m.server);
 
 test("tools come from the binary's catalog and stay top-level", () => {
   const s = session(newLog());
-  expect([...s.registered.keys()]).toEqual(["admin_run", "admin_shell_read", "admin_shell_send"]);
+  expect([...s.registered.keys()]).toEqual(["admin_run", "shell_open", "shell_read", "shell_send"]);
   const run = s.registered.get("admin_run");
   expect(run.loadMode).toBe("essential");
   expect(run.approval).toBe("exec");
   expect(run.label).toBe("Admin run");
   expect(run.parameters).toEqual({ unsafe: { type: "object" } });
-  expect(s.registered.get("admin_shell_read").approval).toBe("read");
+  expect(s.registered.get("shell_open").label).toBe("Shell open");
+  expect(s.registered.get("shell_open").approval).toBe("exec");
+  expect(s.registered.get("shell_read").approval).toBe("read");
+});
+
+test("terminals need no admin.mode, and the server matches the mode", async () => {
+  expect(serverArgs(false, "off")).toEqual(["shell-mcp", "--private"]);
+  expect(serverArgs(true, "bypass")).toEqual(["admin-mcp", "--private", "--mode=bypass"]);
+  const log = newLog();
+  const off = session(log, undefined, "off", shellTools);
+  expect([...off.registered.keys()]).toEqual(["shell_open", "shell_read", "shell_send"]);
+  expect((await off.call("shell_open", {})).text).toBe("server 1 call 1");
+  expect(log.modes).toEqual(["off"]);
+  expect(calls(log)[0].params.arguments.cwd).toBe("D:\\project");
+  await off.command("status");
+  expect(off.notices.at(-1)).toContain("off");
 });
 
 test("one conversation keeps one server until it is replaced", async () => {
@@ -124,12 +154,8 @@ test("a subagent's channel ends with its run, the main conversation's does not",
   expect((await sub.call("admin_run", { command: "x" })).text).toBe("server 3 call 1");
 });
 
-test("/admin status never starts a process and off mode registers no tools", async () => {
+test("/admin status never starts a process", async () => {
   const log = newLog();
-  const off = session(log, undefined, "off");
-  expect(off.registered.size).toBe(0);
-  await off.command("status");
-  expect(off.notices[0]).toContain("off");
   const s = session(log);
   await s.command("status");
   await s.command("revoke");
@@ -140,25 +166,38 @@ test("/admin status never starts a process and off mode registers no tools", asy
   expect(calls(log)).toHaveLength(1);
 });
 
-test("/admin revoke detaches only this conversation and asks again, including in bypass", async () => {
+test("/admin revoke ends only this conversation's Administrator side and asks again, including in bypass", async () => {
   const log = newLog();
   const a = session(log, undefined, "bypass"), b = session(log);
   await a.call("admin_run");
   await b.call("admin_run");
-  const pending = a.call("admin_shell_read", { hang: true });
+  const pending = a.call("shell_read", { hang: true });
   await Bun.sleep(5);
-  const check = pending.catch((e) => e);
   await a.command("revoke");
-  expect(await check).toBeInstanceOf(Error);
+  // The helper's pending request fails; the channel and its terminals stay.
+  expect(await pending).toEqual({ text: "helper stopped", isError: true });
   await Bun.sleep(5);
-  expect(log.ended).toEqual([1]);
+  expect(revokes(log)).toEqual([1]);
+  expect(log.ended).toEqual([]);
   expect((await b.call("admin_run")).text).toBe("server 2 call 2");
-  await a.call("admin_run");
+  expect((await a.call("admin_run")).text).toBe("server 1 call 2");
+  // A server started again in this conversation asks as well; a new conversation follows the settings.
   a.fire("session_tree");
   await a.call("admin_run");
   a.fire("session_switch");
   await a.call("admin_run");
-  expect(log.modes).toEqual(["bypass", "ask", "ask", "ask", "bypass"]);
+  expect(log.modes).toEqual(["bypass", "ask", "ask", "bypass"]);
+});
+
+test("a revoke the server can't answer closes the whole channel", async () => {
+  const log = { ...newLog(), revokeFails: true };
+  const s = session(log, undefined, "bypass");
+  await s.call("admin_run");
+  await s.command("revoke");
+  await Bun.sleep(5);
+  expect(log.ended).toEqual([1]);
+  expect((await s.call("admin_run")).text).toBe("server 2 call 1");
+  expect(log.modes).toEqual(["bypass", "ask"]);
 });
 
 test("menu cancellation keeps the channel, a stale menu cannot revoke another conversation", async () => {
@@ -166,16 +205,20 @@ test("menu cancellation keeps the channel, a stale menu cannot revoke another co
   await s.call("admin_run");
   await s.command("", async (_title, items) => items[0]);
   expect((await s.call("admin_run")).text).toBe("server 1 call 2");
+  expect(revokes(log)).toEqual([]);
   await s.command("", async (_title, items) => {
     s.fire("session_switch");
     await s.call("admin_run");
     return items[1];
   });
+  // The menu belonged to the replaced conversation, so nothing was revoked.
+  expect(revokes(log)).toEqual([]);
   expect((await s.call("admin_run")).text).toBe("server 2 call 2");
   await s.command("", async (_title, items) => items[1]);
-  expect((await s.call("admin_run")).text).toBe("server 3 call 1");
+  expect(revokes(log)).toEqual([2]);
+  expect((await s.call("admin_run")).text).toBe("server 2 call 3");
   s.changeId("different");
-  expect((await s.call("admin_run")).text).toBe("server 4 call 1");
+  expect((await s.call("admin_run")).text).toBe("server 3 call 1");
 });
 
 test("other conversations and subagents never share a server", async () => {
@@ -198,7 +241,7 @@ test("the dialog names the conversation, and the working folder is filled in", a
   await s.call("admin_run", { command: "x" });
   s.rename("Second title");
   await s.call("admin_run", { command: "x", cwd: "C:\\other" });
-  await s.call("admin_shell_send", { id: "ab12cd34", input: "y" });
+  await s.call("shell_send", { id: "ab12cd34", input: "y" });
   await sub.call("admin_run", { command: "x" });
   const sent = calls(log);
   expect(sent.map((m) => m.params._meta["omp-tabs/client"])).toEqual([
@@ -235,7 +278,7 @@ test("a request in flight fails when the conversation changes, and a crashed ser
   const pending = s.call("admin_run", { command: "x", hang: true });
   await Bun.sleep(10);
   s.fire("session_switch");
-  expect(pending).rejects.toThrow("Administrator channel closed");
+  expect(pending).rejects.toThrow("terminal channel closed");
   await s.call("admin_run", { command: "x" });
   log.started.at(-1).emit("exit", 3);
   expect((await s.call("admin_run", { command: "x" })).text).toBe("server 3 call 1");

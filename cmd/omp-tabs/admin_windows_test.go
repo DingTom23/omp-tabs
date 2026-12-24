@@ -57,9 +57,9 @@ func TestAdminQuietRead(t *testing.T) {
 
 func TestAdminInvalidRequest(t *testing.T) {
 	var calls atomic.Int32
-	srv := mcpServer{out: io.Discard, call: func(context.Context, adminRequest) adminReply { calls.Add(1); return adminReply{} }}
+	srv := mcpServer{out: io.Discard, admin: func(context.Context, adminRequest) adminReply { calls.Add(1); return adminReply{} }}
 	srv.client.Store("fixture")
-	input := map[string]any{"jsonrpc": "2.0", "method": "tools/call", "params": map[string]any{"name": "admin_shell_read", "arguments": map[string]any{"id": "fixture"}}}
+	input := map[string]any{"jsonrpc": "2.0", "method": "tools/call", "params": map[string]any{"name": "shell_read", "arguments": map[string]any{"id": "fixture"}}}
 	raw, _ := json.Marshal(input)
 	srv.handle(raw)
 	srv.wg.Wait()
@@ -371,5 +371,27 @@ func TestElevateHeader(t *testing.T) {
 	}
 	if _, err := envBlock([]string{"A=1", "BROKEN"}); err == nil {
 		t.Fatal("an entry without = was accepted")
+	}
+}
+
+// Terminals at the user's own privilege: no dialog, no audit, and replies
+// that don't claim Administrator.
+func TestLocalTerminals(t *testing.T) {
+	call, stop := localTerminals()
+	defer stop()
+	ctx := context.Background()
+	open := call(ctx, adminRequest{ID: "1", Op: "open", Shell: "cmd", Cwd: t.TempDir(), Timeout: 10})
+	if open.Error || open.Session == "" || !strings.HasPrefix(open.Text, "Terminal "+open.Session+" started") {
+		t.Fatalf("open: %+v", open)
+	}
+	out := call(ctx, adminRequest{ID: "2", Op: "send", Session: open.Session, Input: "echo plain-ok", Enter: true, Timeout: 10})
+	if out.Error || !strings.Contains(out.Text, "plain-ok") {
+		t.Fatalf("send: %+v", out)
+	}
+	if out = call(ctx, adminRequest{ID: "3", Op: "close", Session: open.Session}); out.Error || out.Text != "Terminal "+open.Session+" closed" {
+		t.Fatalf("close: %+v", out)
+	}
+	if out = call(ctx, adminRequest{ID: "4", Op: "read", Session: open.Session}); !out.Error || strings.Contains(out.Text, "Administrator") {
+		t.Fatalf("closed terminal: %+v", out)
 	}
 }

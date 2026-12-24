@@ -2,10 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -71,27 +74,27 @@ func TestToolRequest(t *testing.T) {
 	if err != nil || r.Op != "run" || r.Timeout != maxRunTimeout {
 		t.Fatalf("run: %+v %v", r, err)
 	}
-	r, err = toolRequest("admin_shell_send", json.RawMessage(`{"id":"1","input":"g"}`))
+	r, err = toolRequest("shell_send", json.RawMessage(`{"id":"1","input":"g"}`))
 	if err != nil || !r.Enter || r.Input != "g" || r.Timeout != shellTimeout {
 		t.Fatalf("send: %+v %v", r, err)
 	}
-	r, err = toolRequest("admin_shell_send", json.RawMessage(`{"id":"1","ctrl_c":true}`))
+	r, err = toolRequest("shell_send", json.RawMessage(`{"id":"1","ctrl_c":true}`))
 	if err != nil || r.Enter || !r.CtrlC {
 		t.Fatalf("ctrl_c: %+v %v", r, err)
 	}
 	for name, args := range map[string]string{
-		"admin_run":         `{"command":"  "}`,
-		"admin_shell_send":  `{"id":"1","ctrl_c":true,"input":"x"}`,
-		"admin_shell_read":  `{}`,
-		"admin_shell_close": `{"id":""}`,
-		"admin_shell_open":  `{"shell":"bash"}`,
-		"admin_nothing":     `{}`,
+		"admin_run":     `{"command":"  "}`,
+		"shell_send":    `{"id":"1","ctrl_c":true,"input":"x"}`,
+		"shell_read":    `{}`,
+		"shell_close":   `{"id":""}`,
+		"shell_open":    `{"shell":"bash"}`,
+		"admin_nothing": `{}`,
 	} {
 		if _, err := toolRequest(name, json.RawMessage(args)); err == nil {
 			t.Fatalf("%s %s: want an error", name, args)
 		}
 	}
-	if _, err := toolRequest("admin_shell_send", json.RawMessage(`{"id":"1","enter":false}`)); err == nil {
+	if _, err := toolRequest("shell_send", json.RawMessage(`{"id":"1","enter":false}`)); err == nil {
 		t.Fatal("sending nothing must fail")
 	}
 }
@@ -113,7 +116,7 @@ func TestMCPRoundTrip(t *testing.T) {
 	}
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	srv := &mcpServer{call: call, cwd: `D:\project`, out: outW}
+	srv := &mcpServer{admin: call, cwd: `D:\project`, out: outW}
 	done := make(chan error, 1)
 	go func() { done <- srv.serve(inR); outW.Close() }()
 	lines := bufio.NewScanner(outR)
@@ -139,7 +142,7 @@ func TestMCPRoundTrip(t *testing.T) {
 	}
 	send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	send(`{"jsonrpc":"2.0","id":"t","method":"tools/list"}`)
-	if tools := next()["result"].(map[string]any)["tools"].([]any); len(tools) != len(adminTools) {
+	if tools := next()["result"].(map[string]any)["tools"].([]any); len(tools) != len(toolCatalog(true)) {
 		t.Fatalf("tools/list: %d tools", len(tools))
 	}
 	send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"admin_run","arguments":{"command":"whoami"}}}`)
@@ -267,5 +270,131 @@ func TestElevateArgs(t *testing.T) {
 		if err != nil || mode != c.mode || strings.Join(command, " ") != c.command {
 			t.Fatalf("%q: got %q %q %v", c.args, mode, command, err)
 		}
+	}
+}
+
+func TestToolCatalog(t *testing.T) {
+	names := func(tools []map[string]any) (out []string) {
+		for _, tool := range tools {
+			out = append(out, tool["name"].(string))
+		}
+		return out
+	}
+	openProps := func(tools []map[string]any) map[string]any {
+		for _, tool := range tools {
+			if tool["name"] == "shell_open" {
+				return tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			}
+		}
+		t.Fatal("no shell_open")
+		return nil
+	}
+	plain, admin := toolCatalog(false), toolCatalog(true)
+	if got := strings.Join(names(plain), " "); got != "shell_open shell_send shell_read shell_close" {
+		t.Fatalf("terminals only: %s", got)
+	}
+	if got := strings.Join(names(admin), " "); got != "admin_run shell_open shell_send shell_read shell_close" {
+		t.Fatalf("with admin: %s", got)
+	}
+	if _, ok := openProps(plain)["admin"]; ok {
+		t.Fatal("shell_open offers admin without Administrator tools")
+	}
+	if _, ok := openProps(admin)["admin"]; !ok {
+		t.Fatal("shell_open lacks admin with Administrator tools")
+	}
+	for _, tool := range append(plain, admin...) {
+		if strings.Contains(tool["description"].(string), "admin_shell") {
+			t.Fatalf("%s still names the old tools", tool["name"])
+		}
+	}
+	r, err := toolRequest("shell_open", json.RawMessage(`{"admin":true,"command":"python"}`))
+	if err != nil || r.Op != "open" || !r.Admin || r.Command != "python" {
+		t.Fatalf("shell_open: %+v %v", r, err)
+	}
+}
+
+// Terminals are served by the side that opened them; admin_run and
+// Administrator terminals only by the elevated helper.
+func TestTerminalRouting(t *testing.T) {
+	var mu sync.Mutex
+	var log []string
+	side := func(name string) adminCaller {
+		n := 0
+		return func(_ context.Context, r adminRequest) adminReply {
+			mu.Lock()
+			defer mu.Unlock()
+			log = append(log, name+":"+r.Op)
+			if r.Op == "open" {
+				n++
+				id := fmt.Sprintf("%s%d", name, n)
+				return adminReply{Session: id, Text: "started " + id}
+			}
+			return adminReply{Text: name + " " + r.Op + " " + r.Session}
+		}
+	}
+	call := func(s *mcpServer, id int, tool string, args string) (string, bool) {
+		var out bytes.Buffer
+		s.out = &out
+		s.handle(json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, id, tool, args)))
+		s.wg.Wait()
+		var m struct {
+			Result struct {
+				Content []struct{ Text string } `json:"content"`
+				IsError bool                    `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &m); err != nil {
+			t.Fatalf("%s: %v %q", tool, err, out.String())
+		}
+		return m.Result.Content[0].Text, m.Result.IsError
+	}
+	s := &mcpServer{admin: side("admin"), local: side("local"), private: true}
+	s.client.Store("")
+	if text, _ := call(s, 1, "shell_open", `{}`); text != "started local1" {
+		t.Fatalf("plain open: %s", text)
+	}
+	if text, _ := call(s, 2, "shell_open", `{"admin":true}`); text != "started admin1" {
+		t.Fatalf("admin open: %s", text)
+	}
+	if text, _ := call(s, 3, "shell_send", `{"id":"admin1","input":"x"}`); text != "admin send admin1" {
+		t.Fatalf("send to the admin terminal: %s", text)
+	}
+	if text, _ := call(s, 4, "shell_read", `{"id":" #local1"}`); text != "local read  #local1" {
+		t.Fatalf("read from the plain terminal: %s", text)
+	}
+	if text, isErr := call(s, 5, "shell_read", `{"id":"nobody"}`); !isErr || !strings.Contains(text, "no terminal") {
+		t.Fatalf("unknown terminal: %s", text)
+	}
+	// Revoking forgets the Administrator terminals only.
+	var out bytes.Buffer
+	s.out = &out
+	s.handle(json.RawMessage(`{"jsonrpc":"2.0","id":6,"method":"omp-tabs/revoke"}`))
+	s.wg.Wait()
+	if !strings.Contains(out.String(), `"revoked":true`) {
+		t.Fatalf("revoke: %s", out.String())
+	}
+	if _, isErr := call(s, 7, "shell_send", `{"id":"admin1","input":"x"}`); !isErr {
+		t.Fatal("an Administrator terminal survived revoke")
+	}
+	if text, _ := call(s, 8, "shell_close", `{"id":"local1"}`); text != "local close local1" {
+		t.Fatalf("plain terminal after revoke: %s", text)
+	}
+	if _, isErr := call(s, 9, "shell_read", `{"id":"local1"}`); !isErr {
+		t.Fatal("a closed terminal is still routed")
+	}
+	mu.Lock()
+	got := strings.Join(log, " ")
+	mu.Unlock()
+	if got != "local:open admin:open admin:send local:read admin:revoke local:close" {
+		t.Fatalf("calls: %s", got)
+	}
+	// Without Administrator tools neither admin_run nor admin terminals exist.
+	plain := &mcpServer{local: side("local")}
+	plain.client.Store("")
+	if text, isErr := call(plain, 1, "admin_run", `{"command":"whoami"}`); !isErr || !strings.Contains(text, "unknown tool") {
+		t.Fatalf("admin_run without admin: %s", text)
+	}
+	if text, isErr := call(plain, 2, "shell_open", `{"admin":true}`); !isErr || !strings.Contains(text, "not enabled") {
+		t.Fatalf("admin terminal without admin: %s", text)
 	}
 }

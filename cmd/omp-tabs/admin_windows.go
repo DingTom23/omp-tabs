@@ -71,6 +71,9 @@ func (c *brokerClient) call(ctx context.Context, r adminRequest) adminReply {
 	if ctx.Err() != nil {
 		return failed("cancelled")
 	}
+	if r.Op == "revoke" {
+		return c.revoke(r.ID)
+	}
 	if r.Op == "status" {
 		// Never start or restart the helper just to answer /admin.
 		if !c.mu.TryLock() {
@@ -118,6 +121,26 @@ func (c *brokerClient) call(ctx context.Context, r adminRequest) adminReply {
 		_, _ = exchange(pipe, pid, adminRequest{ID: r.ID, Op: "cancel"})
 		return failed("cancelled")
 	}
+}
+
+// revoke ends the elevated helper with its terminals and grant. Later
+// requests start a new helper that asks, whatever the configured mode.
+func (c *brokerClient) revoke(id string) adminReply {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bypass = false
+	if c.proc == 0 {
+		return adminReply{Text: "revoked"}
+	}
+	if ev, err := windows.WaitForSingleObject(c.proc, 0); err == nil && ev == uint32(windows.WAIT_TIMEOUT) {
+		_, _ = exchange(c.pipe, c.pid, adminRequest{ID: id, Op: "quit"})
+		if ev, _ = windows.WaitForSingleObject(c.proc, 5000); ev != windows.WAIT_OBJECT_0 {
+			_ = windows.TerminateProcess(c.proc, 1)
+		}
+	}
+	_ = windows.CloseHandle(c.proc)
+	c.proc = 0
+	return adminReply{Text: "revoked"}
 }
 
 // ensure starts the broker through UAC unless it is still running.
@@ -263,6 +286,7 @@ func exchange(pipe string, pid uint32, r adminRequest) (adminReply, error) {
 // ---- Broker side. It runs elevated and trusts only the MCP server that started it.
 
 type broker struct {
+	local     bool // terminals at the caller's own privilege: no dialogs, no audit
 	bypass    bool // from the settings or the command line
 	private   bool // serves one conversation, so a standing grant cannot leak
 	granted   atomic.Bool
@@ -352,6 +376,12 @@ func (b *broker) serve(h windows.Handle) {
 	if _, err := f.Write(append(data, '\n')); err == nil {
 		_ = windows.FlushFileBuffers(h)
 	}
+	if r.Op == "quit" {
+		// /admin revoke: the terminals and the grant end with this process.
+		_ = b.record(adminRequest{ID: r.ID, Op: "revoke"}, "revoked")
+		b.closeAll()
+		os.Exit(0)
+	}
 }
 
 // A cancellation can arrive on its own pipe before the original request.
@@ -360,6 +390,9 @@ func (b *broker) serve(h windows.Handle) {
 type cancelSlot struct{ cancel context.CancelFunc }
 
 func (b *broker) dispatch(r adminRequest) (reply adminReply) {
+	if r.Op == "quit" {
+		return adminReply{Text: "ok"}
+	}
 	if r.Op == "status" {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -420,6 +453,9 @@ func (b *broker) dispatch(r adminRequest) (reply adminReply) {
 }
 
 func (b *broker) authorize(ctx context.Context, r adminRequest, instruction, detail string) error {
+	if b.local {
+		return ctx.Err()
+	}
 	var err error
 	decision := "private"
 	// A private read or close touches only this conversation's own terminals.
@@ -578,6 +614,9 @@ func adoptDir(name *uint16, sd *windows.SECURITY_DESCRIPTOR) bool {
 // Keep request and outcome linked without logging raw input, directory names,
 // dialog titles, terminal handles or the content of refused requests.
 func (b *broker) record(r adminRequest, decision string) error {
+	if b.local {
+		return nil
+	}
 	op := r.Op
 	if op == "send" && r.CtrlC {
 		op = "interrupt"
@@ -837,7 +876,7 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 	full := len(b.sessions) >= maxSessions
 	b.mu.Unlock()
 	if full {
-		return failed("too many Administrator sessions; close one with admin_shell_close")
+		return failed("too many %ss; close one with shell_close", b.noun())
 	}
 	exe, used, err := shellPath(r.Shell)
 	if err != nil {
@@ -940,8 +979,18 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 		b.closeSession(s.id)
 		return failed("cancelled")
 	}
-	return adminReply{Text: fmt.Sprintf("Administrator session %s started: %s\n%s", s.id, title, text)}
+	return adminReply{Session: s.id, Text: fmt.Sprintf("%s %s started: %s\n%s", capital(b.noun()), s.id, title, text)}
 }
+
+// noun names this broker's terminals in replies to the agent.
+func (b *broker) noun() string {
+	if b.local {
+		return "terminal"
+	}
+	return "Administrator terminal"
+}
+
+func capital(s string) string { return strings.ToUpper(s[:1]) + s[1:] }
 
 func (b *broker) find(id string) *session {
 	b.mu.Lock()
@@ -952,7 +1001,7 @@ func (b *broker) find(id string) *session {
 func (b *broker) talk(ctx context.Context, r adminRequest) adminReply {
 	s := b.find(r.Session)
 	if s == nil {
-		return failed("no Administrator session %q; open one with admin_shell_open", r.Session)
+		return failed("no %s %q; open one with shell_open", b.noun(), r.Session)
 	}
 	plan, err := planFor(r, func(expr string) (func(string) bool, error) {
 		re, err := regexp.Compile(expr)
@@ -978,7 +1027,7 @@ func (b *broker) talk(ctx context.Context, r adminRequest) adminReply {
 	if r.Op == "send" {
 		select {
 		case <-s.exited:
-			return failed("session %s has exited with code %d; close it with admin_shell_close", s.id, s.code)
+			return failed("terminal %s has exited with code %d; close it with shell_close", s.id, s.code)
 		default:
 		}
 		data, shown := "\x03", "Ctrl+C"
@@ -1043,7 +1092,7 @@ func (s *session) collect(ctx context.Context, plan waitPlan, since time.Time) s
 		}
 		if !done && time.Now().After(deadline) {
 			done = true
-			note = fmt.Sprintf("[still running after %s; call admin_shell_read for more output]", plan.timeout)
+			note = fmt.Sprintf("[still running after %s; call shell_read for more output]", plan.timeout)
 		}
 		if done {
 			s.mu.Lock()
@@ -1086,7 +1135,7 @@ func (s *session) stop() error {
 func (b *broker) closeSession(id string) adminReply {
 	s := b.find(id)
 	if s == nil {
-		return failed("no Administrator session %q", id)
+		return failed("no %s %q", b.noun(), id)
 	}
 	b.mu.Lock()
 	delete(b.sessions, s.id)
@@ -1094,7 +1143,7 @@ func (b *broker) closeSession(id string) adminReply {
 	if err := s.stop(); err != nil {
 		return failed("terminal cleanup not confirmed: %v", err)
 	}
-	return adminReply{Text: fmt.Sprintf("Administrator session %s closed", s.id)}
+	return adminReply{Text: fmt.Sprintf("%s %s closed", capital(b.noun()), s.id)}
 }
 
 func (b *broker) closeAll() {
@@ -1329,4 +1378,22 @@ func taskDialogAsk(instruction, detail, footer string, conversation bool) int {
 		}
 	}
 	return choiceDeny
+}
+
+// localTerminals serves interactive terminals at the caller's own privilege,
+// in this process: the same sessions as the elevated helper, without dialogs,
+// audit or UAC.
+func localTerminals() (adminCaller, func()) {
+	b := &broker{local: true, private: true, sessions: map[string]*session{}}
+	return func(ctx context.Context, r adminRequest) adminReply {
+		done := make(chan adminReply, 1)
+		go func() { done <- b.dispatch(r) }()
+		select {
+		case out := <-done:
+			return out
+		case <-ctx.Done():
+			b.dispatch(adminRequest{ID: r.ID, Op: "cancel"})
+			return failed("cancelled")
+		}
+	}, b.closeAll
 }

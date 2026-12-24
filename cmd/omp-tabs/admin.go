@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ type adminRequest struct {
 	CtrlC   bool   `json:"ctrl_c,omitempty"`
 	WaitFor string `json:"wait_for,omitempty"`
 	IdleMs  int    `json:"idle_ms,omitempty"`
+	Admin   bool   `json:"-"` // shell_open as Administrator; decides the side, never sent
 }
 
 // Control data is returned only to the private extension, outside the transcript.
@@ -55,9 +57,10 @@ type adminStatus struct {
 }
 
 type adminReply struct {
-	Status *adminStatus `json:"status,omitempty"`
-	Text   string       `json:"text"`
-	Error  bool         `json:"error,omitempty"`
+	Status  *adminStatus `json:"status,omitempty"`
+	Session string       `json:"session,omitempty"` // the terminal an open created
+	Text    string       `json:"text"`
+	Error   bool         `json:"error,omitempty"`
 }
 
 // terminalID names an Administrator terminal. A random name keeps an agent
@@ -85,62 +88,74 @@ const (
 	sessionRows    = 50
 )
 
-var adminTools = []map[string]any{
-	{
+// toolCatalog lists the tools a server offers: interactive terminals always,
+// and with admin also admin_run and the admin option of shell_open.
+func toolCatalog(admin bool) []map[string]any {
+	idProp := prop("string", "Terminal id from shell_open.")
+	waitProps := func(extra map[string]any) map[string]any {
+		props := map[string]any{
+			"id":          idProp,
+			"wait_for":    prop("string", "Regular expression (Go syntax) to wait for in the new output."),
+			"timeout_sec": limit(prop("integer", "Longest wait. Default 30."), 1, maxShellWait),
+			"idle_ms":     limit(prop("integer", "Quiet time that ends the wait. Default 3000."), 100, 600000),
+		}
+		maps.Copy(props, extra)
+		return props
+	}
+	openProps := map[string]any{
+		"shell":       shellProp,
+		"command":     prop("string", "A program command line to run in the terminal instead of a shell, for example: python, ssh host or cdb.exe -p 1234"),
+		"cwd":         prop("string", "Working directory. Defaults to the agent's working directory."),
+		"timeout_sec": limit(prop("integer", "Longest wait for the first output. Default 30."), 1, maxShellWait),
+	}
+	open := "Open an interactive terminal, either a shell or a program such as python, ssh or cdb, and return its id and first screen. " +
+		"Use it for programs that wait for input or keep running; use your ordinary shell tool for one-off commands. " +
+		"Type into it with shell_send, collect later output with shell_read and end it with shell_close. It also ends when the server serving you stops."
+	if admin {
+		openProps["admin"] = prop("boolean", "Run the terminal as Administrator. Default false.")
+		open += " It runs with your normal privileges unless admin is true. Opening an Administrator terminal and typing into it may require user approval."
+	}
+	tools := []map[string]any{
+		{"name": "shell_open", "description": open, "inputSchema": object(openProps)},
+		{
+			"name": "shell_send",
+			"description": "Type into a terminal and return the output that follows. " +
+				"It returns when the program waits at a prompt, when wait_for matches, when output has been quiet for idle_ms, when the program exits or at timeout_sec. " +
+				"Call shell_read for output that arrives later.",
+			"inputSchema": object(waitProps(map[string]any{
+				"input":  prop("string", "Text to type."),
+				"enter":  prop("boolean", "Press Enter after the text. Default true."),
+				"ctrl_c": prop("boolean", "Send Ctrl+C instead of text."),
+			}), "id"),
+		},
+		{
+			"name":        "shell_read",
+			"description": "Return new output from a terminal without typing. It waits the same way as shell_send.",
+			"inputSchema": object(waitProps(nil), "id"),
+		},
+		{
+			"name":        "shell_close",
+			"description": "End a terminal and every process it started.",
+			"inputSchema": object(map[string]any{"id": idProp}, "id"),
+		},
+	}
+	if !admin {
+		return tools
+	}
+	run := map[string]any{
 		"name": "admin_run",
 		"description": "Run one command as Administrator and return its exit code and output, with stdout and stderr merged. " +
 			"Standard input is closed. Any remaining child processes stop when the command ends. Use this instead of Start-Process -Verb RunAs, runas, sudo or gsudo, " +
 			"which open a separate window whose output you cannot read. Requests may require user approval in an OMP Tabs dialog. " +
-			"A denial is the user's decision: do not repeat the same request. Use admin_shell_open for interactive or long-running programs.",
+			"A denial is the user's decision: do not repeat the same request. For interactive or long-running programs use shell_open with admin set to true.",
 		"inputSchema": object(map[string]any{
 			"command":     prop("string", "The command to run elevated."),
 			"shell":       shellProp,
 			"cwd":         prop("string", "Working directory. Defaults to the agent's working directory."),
 			"timeout_sec": limit(prop("integer", "Seconds before the whole process tree is killed. Default 120."), 1, maxRunTimeout),
 		}, "command"),
-	},
-	{
-		"name": "admin_shell_open",
-		"description": "Open an interactive terminal session as Administrator, either a shell or a program such as cdb, kd or python. " +
-			"Returns a session id and the first screen of output. Send input with admin_shell_send. It ends with admin_shell_close, or earlier when the Administrator helper serving you stops. " +
-			"Opening a terminal and sending input may require user approval.",
-		"inputSchema": object(map[string]any{
-			"shell":       shellProp,
-			"command":     prop("string", "A program command line to run in the terminal instead of a shell, for example: cdb.exe -p 1234"),
-			"cwd":         prop("string", "Working directory. Defaults to the agent's working directory."),
-			"timeout_sec": limit(prop("integer", "Longest wait for the first output. Default 30."), 1, maxShellWait),
-		}),
-	},
-	{
-		"name": "admin_shell_send",
-		"description": "Type into an Administrator session and return the output that follows. " +
-			"It returns when the program waits at a prompt, when wait_for matches, when output has been quiet for idle_ms, when the program exits or at timeout_sec. " +
-			"Call admin_shell_read for output that arrives later.",
-		"inputSchema": object(map[string]any{
-			"id":          prop("string", "Session id from admin_shell_open."),
-			"input":       prop("string", "Text to type."),
-			"enter":       prop("boolean", "Press Enter after the text. Default true."),
-			"ctrl_c":      prop("boolean", "Send Ctrl+C instead of text."),
-			"wait_for":    prop("string", "Regular expression (Go syntax) to wait for in the new output."),
-			"timeout_sec": limit(prop("integer", "Longest wait. Default 30."), 1, maxShellWait),
-			"idle_ms":     limit(prop("integer", "Quiet time that ends the wait. Default 3000."), 100, 600000),
-		}, "id"),
-	},
-	{
-		"name":        "admin_shell_read",
-		"description": "Return new output from an Administrator session without typing. It waits the same way as admin_shell_send.",
-		"inputSchema": object(map[string]any{
-			"id":          prop("string", "Session id from admin_shell_open."),
-			"wait_for":    prop("string", "Regular expression (Go syntax) to wait for in the new output."),
-			"timeout_sec": limit(prop("integer", "Longest wait. Default 30."), 1, maxShellWait),
-			"idle_ms":     limit(prop("integer", "Quiet time that ends the wait. Default 3000."), 100, 600000),
-		}, "id"),
-	},
-	{
-		"name":        "admin_shell_close",
-		"description": "End an Administrator session and every process it started.",
-		"inputSchema": object(map[string]any{"id": prop("string", "Session id from admin_shell_open.")}, "id"),
-	},
+	}
+	return append([]map[string]any{run}, tools...)
 }
 
 var shellProp = map[string]any{"type": "string", "enum": []string{"pwsh", "powershell", "cmd"},
@@ -176,6 +191,7 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 		CtrlC      bool    `json:"ctrl_c"`
 		WaitFor    string  `json:"wait_for"`
 		IdleMs     int     `json:"idle_ms"`
+		Admin      bool    `json:"admin"`
 	}
 	if len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -210,10 +226,11 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 			return r, errors.New("command is required")
 		}
 		r.Timeout = clampSeconds(a.TimeoutSec, runTimeout, maxRunTimeout)
-	case "admin_shell_open":
+	case "shell_open":
 		r.Op = "open"
+		r.Admin = a.Admin
 		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
-	case "admin_shell_send":
+	case "shell_send":
 		r.Op = "send"
 		if a.Input != nil {
 			r.Input = *a.Input
@@ -231,11 +248,11 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 		}
 		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
 		return r, needID()
-	case "admin_shell_read":
+	case "shell_read":
 		r.Op = "read"
 		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
 		return r, needID()
-	case "admin_shell_close":
+	case "shell_close":
 		r.Op = "close"
 		return r, needID()
 	default:
@@ -251,14 +268,17 @@ func clampSeconds(v, fallback, most int) int {
 	return min(v, most)
 }
 
-// adminCaller reaches the broker. Cancelling ctx withdraws the request.
+// adminCaller reaches a broker: the elevated helper, or the terminals served
+// in this process. Cancelling ctx withdraws the request.
 type adminCaller func(ctx context.Context, r adminRequest) adminReply
 
 type liveRequest struct{ cancel context.CancelFunc }
 
 type mcpServer struct {
 	private bool
-	call    adminCaller
+	admin   adminCaller // the elevated helper; nil when Administrator tools are off
+	local   adminCaller // terminals at the caller's own privilege
+	owners  sync.Map    // terminal id -> "admin" or "local"
 	cwd     string
 	client  atomic.Value // string
 	mu      sync.Mutex
@@ -378,15 +398,40 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 			s.reply(m.ID, nil, &rpcError{-32601, "method not found"})
 			return
 		}
+		if s.admin == nil {
+			s.reply(m.ID, adminStatus{}, nil)
+			return
+		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			out := s.call(context.Background(), adminRequest{Op: "status"})
+			out := s.admin(context.Background(), adminRequest{Op: "status"})
 			if out.Status == nil {
 				s.reply(m.ID, nil, &rpcError{-32603, "status unavailable"})
 				return
 			}
 			s.reply(m.ID, out.Status, nil)
+		}()
+	case "omp-tabs/revoke":
+		// Private control message: end the elevated helper with its terminals
+		// and grant. Terminals at the user's own privilege stay open.
+		if !s.private {
+			s.reply(m.ID, nil, &rpcError{-32601, "method not found"})
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			if s.admin != nil {
+				s.admin(context.Background(), adminRequest{ID: fmt.Sprintf("%d-%d", os.Getpid(), s.seq.Add(1)), Op: "revoke"})
+			}
+			s.owners.Range(func(id, side any) bool {
+				if side == "admin" {
+					s.owners.Delete(id)
+				}
+				return true
+			})
+			s.reply(m.ID, map[string]any{"revoked": true}, nil)
 		}()
 	case "initialize":
 		var p struct {
@@ -404,17 +449,22 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 				chosen = v
 			}
 		}
+		name, instructions := "omp-tabs-shell", "Run interactive programs such as REPLs, debuggers and ssh in a terminal: shell_open, shell_send, shell_read and shell_close."
+		if s.admin != nil {
+			name, instructions = "omp-tabs-admin", "Run Windows commands as Administrator with admin_run. "+
+				"For interactive or long-running programs open a terminal with shell_open, with admin set to true to run it as Administrator. "+
+				"Never elevate with Start-Process -Verb RunAs, runas, sudo or gsudo: their output never comes back."
+		}
 		s.reply(m.ID, map[string]any{
 			"protocolVersion": chosen,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "omp-tabs-admin", "version": version},
-			"instructions": "Run Windows commands as Administrator through admin_run and admin_shell_*. " +
-				"Never elevate with Start-Process -Verb RunAs, runas, sudo or gsudo: their output never comes back.",
+			"serverInfo":      map[string]any{"name": name, "version": version},
+			"instructions":    instructions,
 		}, nil)
 	case "ping":
 		s.reply(m.ID, map[string]any{}, nil)
 	case "tools/list":
-		s.reply(m.ID, map[string]any{"tools": adminTools}, nil)
+		s.reply(m.ID, map[string]any{"tools": toolCatalog(s.admin != nil)}, nil)
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -428,6 +478,11 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 			return
 		}
 		r, err := toolRequest(p.Name, p.Arguments)
+		if err != nil {
+			s.reply(m.ID, toolResult(failed("%v", err)), nil)
+			return
+		}
+		target, side, err := s.route(p.Name, r)
 		if err != nil {
 			s.reply(m.ID, toolResult(failed("%v", err)), nil)
 			return
@@ -452,7 +507,13 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 		go func() {
 			defer s.wg.Done()
 			defer cancel()
-			out := s.call(ctx, r)
+			out := target(ctx, r)
+			switch {
+			case r.Op == "open" && out.Session != "" && !out.Error:
+				s.owners.Store(out.Session, side)
+			case r.Op == "close":
+				s.owners.Delete(terminalKey(r.Session))
+			}
 			if s.live.CompareAndDelete(key, pending) && ctx.Err() == nil {
 				s.reply(m.ID, toolResult(out), nil)
 			}
@@ -476,6 +537,41 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 		}
 	}
 }
+
+// route picks the side that serves a request: admin_run and Administrator
+// terminals go to the elevated helper, and later terminal requests to
+// whichever side opened that terminal.
+func (s *mcpServer) route(tool string, r adminRequest) (adminCaller, string, error) {
+	switch r.Op {
+	case "run":
+		if s.admin == nil {
+			return nil, "", fmt.Errorf("unknown tool %q", tool)
+		}
+		return s.admin, "admin", nil
+	case "open":
+		if r.Admin {
+			if s.admin == nil {
+				return nil, "", errors.New("Administrator terminals are not enabled here")
+			}
+			return s.admin, "admin", nil
+		}
+		if s.local == nil {
+			return nil, "", errors.New("terminals are not available here")
+		}
+		return s.local, "local", nil
+	}
+	side, ok := s.owners.Load(terminalKey(r.Session))
+	switch {
+	case ok && side == "admin" && s.admin != nil:
+		return s.admin, "admin", nil
+	case ok && side == "local" && s.local != nil:
+		return s.local, "local", nil
+	}
+	return nil, "", fmt.Errorf("no terminal %q; open one with shell_open", r.Session)
+}
+
+// terminalKey matches how the broker looks up an id the agent typed.
+func terminalKey(id string) string { return strings.TrimPrefix(strings.TrimSpace(id), "#") }
 
 func toolResult(r adminReply) map[string]any {
 	text := r.Text
@@ -658,13 +754,36 @@ func adminMain(args []string) (bool, error) {
 		cwd, _ := os.Getwd()
 		call, stop := adminClient(bypass, private)
 		defer stop()
-		srv := &mcpServer{call: call, private: private, cwd: cwd, out: os.Stdout}
+		local, closeLocal := localTerminals()
+		defer closeLocal()
+		srv := &mcpServer{admin: call, local: local, private: private, cwd: cwd, out: os.Stdout}
+		return true, srv.serve(os.Stdin)
+	case "shell-mcp":
+		// Interactive terminals at the caller's own privilege, nothing elevated.
+		private := false
+		for _, a := range args[1:] {
+			if a != "--private" {
+				return true, fmt.Errorf("unknown option %q", a)
+			}
+			private = true
+		}
+		cwd, _ := os.Getwd()
+		local, closeLocal := localTerminals()
+		defer closeLocal()
+		srv := &mcpServer{local: local, private: private, cwd: cwd, out: os.Stdout}
 		return true, srv.serve(os.Stdin)
 	case "admin-broker":
 		return true, adminBroker(args[1:])
-	case "admin-tools":
+	case "tool-catalog":
 		// The OMP Tabs extension registers the same tools from this list.
-		return true, json.NewEncoder(os.Stdout).Encode(map[string]any{"tools": adminTools})
+		admin := false
+		for _, a := range args[1:] {
+			if a != "--admin" {
+				return true, fmt.Errorf("unknown option %q; use: omp-tabs tool-catalog [--admin]", a)
+			}
+			admin = true
+		}
+		return true, json.NewEncoder(os.Stdout).Encode(map[string]any{"tools": toolCatalog(admin)})
 	case "elevate":
 		configured := ""
 		if s, problems := loadSettings(settingsPath()); len(problems) == 0 {

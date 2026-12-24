@@ -22,3 +22,9 @@ func adminElevate(string, []string) error {
 }
 
 func adminElevateHost([]string) error { return errors.New("elevate-host runs on Windows only") }
+
+func localTerminals() (adminCaller, func()) {
+	return func(context.Context, adminRequest) adminReply {
+		return failed("interactive terminals work on Windows only for now")
+	}, func() {}
+}

@@ -1,34 +1,44 @@
 import { execFileSync, spawn } from "node:child_process";
 
-// Administrator tools with one private channel per conversation.
+// Interactive terminals and Administrator tools, one private channel per
+// conversation.
 //
 // OMP binds extension factories to every session, subagents included, so the
-// state in installAdmin belongs to one conversation. Its first Administrator
-// request starts a private `omp-tabs admin-mcp --private`, which elevates its
-// own helper; "Allow for this conversation" lives in that helper. Replacing or
-// ending the conversation closes the channel, and with it the grant and any
-// Administrator terminals. Nothing here passes through OMP's MCP servers,
-// which OMP shares between sessions.
+// state in installAdmin belongs to one conversation. Its first terminal or
+// Administrator request starts a private `omp-tabs shell-mcp`, or with
+// admin.mode `omp-tabs admin-mcp`. Terminals run in that process at the
+// user's own privilege. Administrator requests go on to an elevated helper of
+// its own, where "Allow for this conversation" lives. Replacing or ending the
+// conversation closes the channel with all its terminals and the grant; /admin
+// revoke ends only the elevated helper. Nothing here passes through OMP's MCP
+// servers, which OMP shares between sessions.
 
 const zh = process.env.OMP_TABS_LANG === "zh";
-const closedText = zh ? "这个对话的管理员通道已关闭" : "this conversation's Administrator channel closed";
+const closedText = zh ? "这个对话的终端通道已关闭" : "this conversation's terminal channel closed";
 
-let catalog;
+const catalogs = new Map();
 
 // The tool definitions come from the binary, so they never drift from the server.
-export function adminCatalog(exe) {
-  if (catalog !== undefined) return catalog;
+export function toolCatalog(exe, admin) {
+  if (catalogs.has(admin)) return catalogs.get(admin);
+  let tools = null;
   try {
-    const out = execFileSync(exe, ["admin-tools"], { encoding: "utf8", windowsHide: true, timeout: 15000 });
-    catalog = JSON.parse(out).tools ?? null;
+    const out = execFileSync(exe, ["tool-catalog", ...(admin ? ["--admin"] : [])], { encoding: "utf8", windowsHide: true, timeout: 15000 });
+    tools = JSON.parse(out).tools ?? null;
   } catch {
-    catalog = null;
+    tools = null;
   }
-  return catalog;
+  catalogs.set(admin, tools);
+  return tools;
 }
 
-function startServer(exe, mode, cwd) {
-  const child = spawn(exe, ["admin-mcp", "--private", "--mode=" + mode], {
+// serverArgs starts terminals only, or with admin.mode also the Administrator side.
+export function serverArgs(admin, policy) {
+  return admin ? ["admin-mcp", "--private", "--mode=" + policy] : ["shell-mcp", "--private"];
+}
+
+function startServer(exe, admin, policy, cwd) {
+  const child = spawn(exe, serverArgs(admin, policy), {
     cwd,
     stdio: ["pipe", "pipe", "ignore"],
     windowsHide: true,
@@ -74,7 +84,7 @@ export function connect(child, client) {
       try {
         message = JSON.parse(line);
       } catch {
-        disconnect(new Error("Invalid Administrator response"));
+        disconnect(new Error("Invalid terminal channel response"));
         return;
       }
       const w = waiting.get(message.id);
@@ -117,7 +127,7 @@ export function connect(child, client) {
     clientInfo: { name: client, version: "" },
   }).then(() => send({ jsonrpc: "2.0", method: "notifications/initialized" }));
   const initTimer = setTimeout(() => {
-    fail(new Error("Administrator channel initialization timed out"));
+    fail(new Error("Terminal channel initialization timed out"));
     child.kill();
   }, 15000);
   initTimer.unref?.();
@@ -134,6 +144,10 @@ export function connect(child, client) {
       const timeout = AbortSignal.timeout(1500);
       await ready;
       return request("omp-tabs/status", {}, timeout);
+    },
+    async revoke() {
+      await ready;
+      return request("omp-tabs/revoke", {}, AbortSignal.timeout(10000));
     },
     async call(name, args, label, signal) {
       await ready;
@@ -158,9 +172,9 @@ function label(ctx) {
   return name;
 }
 
-export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => startServer(exe, policy, cwd) }) {
+export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => startServer(exe, mode === "ask" || mode === "bypass", policy, cwd) }) {
   const enabled = mode === "ask" || mode === "bypass";
-  if (enabled) tools ??= exe ? adminCatalog(exe) : null;
+  tools ??= exe ? toolCatalog(exe, enabled) : null;
   let channel, owner;
   let policy = mode;
   let generation = 0;
@@ -181,11 +195,21 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
     if (channel && id !== owner) close();
     return id;
   };
-  const revoke = (ctx) => {
+  // Revoking ends the elevated helper with its terminals and grant. The
+  // conversation's own terminals stay open; if the server can't be asked, it
+  // is closed with everything in it.
+  const revoke = async (ctx) => {
     policy = "ask";
-    close();
-    ctx.ui.notify(zh ? "已撤销本次对话的授权，正在关闭管理员终端。下次请求需要确认。" :
-      "Grant revoked. Closing this conversation's Administrator terminals. The next request will ask.", "info");
+    const current = channel;
+    if (current && !current.closed) {
+      try {
+        await current.revoke();
+      } catch {
+        if (current === channel) close();
+      }
+    }
+    ctx.ui.notify(zh ? "已撤销本次对话的授权，并关闭了管理员终端，普通终端不受影响。下次管理员请求需要确认。" :
+      "Grant revoked and Administrator terminals closed; other terminals stay open. The next Administrator request will ask.", "info");
   };
   pi.registerCommand("admin", {
     description: zh ? "查看本对话的管理员状态或撤销授权" : "Inspect or revoke this conversation's Administrator access",
@@ -212,7 +236,7 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
         (zh ? "本次对话已允许" : "allowed for this conversation") : "ask";
       const status = !state ? (zh ? "状态未知" : "status unknown") :
         state.starting ? (zh ? "正在连接" : "connecting") :
-        state.active ? (zh ? "已连接 · 终端 " : "connected · terminals ") + state.terminals :
+        state.active ? (zh ? "已连接 · 管理员终端 " : "connected · Administrator terminals ") + state.terminals :
         (zh ? "未连接" : "disconnected");
       const title = (zh ? "管理员 · " : "Admin · ") + rule + " · " + status;
       if (op || ctx.mode !== "tui" || (!channel && policy !== "bypass")) {
@@ -221,10 +245,10 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
       }
       const action = zh ? "撤销授权并关闭本对话的管理员终端" : "Revoke and close this conversation's Administrator terminals";
       const choice = await ctx.ui.select(title, [zh ? "返回" : "Back", action]);
-      if (choice === action && generation === before && current === channel) revoke(ctx);
+      if (choice === action && generation === before && current === channel) await revoke(ctx);
     },
   });
-  if (!enabled || !tools?.length) return;
+  if (!tools?.length) return;
   for (const event of ["session_switch", "session_branch", "session_shutdown"]) pi.on(event, reset);
   for (const event of ["session_tree", "session_clear"]) pi.on(event, close);
   // OMP parks a finished subagent instead of ending its session.
@@ -234,14 +258,14 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
   for (const tool of tools) {
     pi.registerTool({
       name: tool.name,
-      label: tool.name.replace(/^admin_/, "Admin ").replaceAll("_", " "),
+      label: tool.name.replace(/^admin_/, "Admin ").replace(/^shell_/, "Shell ").replaceAll("_", " "),
       description: tool.description,
       parameters: pi.typebox.Type.Unsafe(tool.inputSchema),
       loadMode: "essential",
-      approval: tool.name === "admin_shell_read" ? "read" : "exec",
+      approval: tool.name === "shell_read" ? "read" : "exec",
       async execute(_id, params, signal, _update, ctx) {
         const args = { ...params };
-        if ((tool.name === "admin_run" || tool.name === "admin_shell_open") && !args.cwd) args.cwd = ctx.cwd;
+        if ((tool.name === "admin_run" || tool.name === "shell_open") && !args.cwd) args.cwd = ctx.cwd;
         // A helper that crashed is replaced; the new one asks again.
         if (signal?.aborted) throw signal.reason ?? new Error("aborted");
         const id = syncOwner(ctx);

@@ -197,9 +197,14 @@ func (a *app) startTab(t *tab) error {
 	if a.chimes != nil {
 		cmd.Env = append(cmd.Env, "OMP_TABS_CHIMES=1")
 	}
-	// The extension gives each conversation its own Administrator channel.
-	if runtime.GOOS == "windows" && (a.admin == "ask" || a.admin == "bypass") {
-		cmd.Env = append(cmd.Env, "OMP_TABS_ADMIN="+a.admin, "OMP_TABS_EXE="+a.self)
+	// The extension gives each conversation its own interactive terminals and,
+	// with admin.mode set, its own Administrator channel.
+	if runtime.GOOS == "windows" {
+		mode := a.admin
+		if mode != "ask" && mode != "bypass" {
+			mode = "off"
+		}
+		cmd.Env = append(cmd.Env, "OMP_TABS_ADMIN="+mode, "OMP_TABS_EXE="+a.self)
 	}
 	if err = cmd.Start(); err != nil {
 		p.Close()

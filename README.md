@@ -115,9 +115,11 @@ Layout files store only the format version, ordered session IDs, active ID and p
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the system language. This does not set the model's language.
 - [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.
 
-## Administrator commands (Windows)
+## Interactive terminals and Administrator commands (Windows)
 
-An agent can't elevate the terminal it runs in, and `Start-Process -Verb RunAs` opens a window whose output it never sees. OMP Tabs can give each conversation its own Administrator tools instead. Turn them on in the [settings](docs/configuration.md#administrator-commands):
+Every conversation gets interactive terminals for programs that wait for input or keep running, such as python, ssh, a debugger or a shell. `shell_open` starts one and returns its id and first screen. `shell_send` types into it and returns the output that follows, once the program waits at a prompt, a pattern appears, output goes quiet or the timeout ends. `shell_read` collects later output without typing, and `shell_close` ends the terminal with every process it started. Terminals run with your normal privileges, need no setting and ask nothing, like the agent's own shell commands. They end with the conversation. Outside OMP Tabs, `omp-tabs shell-mcp` offers the same tools to any MCP client.
+
+An agent can't elevate the terminal it runs in, and `Start-Process -Verb RunAs` opens a window whose output it never sees. OMP Tabs can give each conversation its own Administrator tools instead: `admin_run`, and terminals opened with `admin` set to true. Turn them on in the [settings](docs/configuration.md#administrator-commands):
 
 ```yaml
 admin:
@@ -127,17 +129,17 @@ admin:
 Use `/admin` to check the mode, connection and terminal count for this conversation. When a connection or grant is present, the menu offers revocation and defaults to **Back**.
 
 - `/admin status` checks the current state without starting a helper or requesting elevation.
-- `/admin revoke` disconnects this conversation and closes its Administrator terminals. The next request here asks for confirmation even if the configuration says `bypass`. Your chat history, settings and other tabs stay intact. Completed actions cannot be undone.
+- `/admin revoke` ends this conversation's elevated helper and closes its Administrator terminals. Its other terminals stay open. The next Administrator request here asks for confirmation even if the configuration says `bypass`. Your chat history, settings and other tabs stay intact. Completed actions cannot be undone.
 
-`admin_run` runs one command with closed stdin and returns its exit code and output. The default timeout is 120 seconds, with a one-hour maximum. On completion, cancellation or timeout, the helper stops descendants in the same Windows job. Failed job setup prevents launch. Unconfirmed cleanup is reported as an error. To keep a process alive, use the interactive terminal tools `admin_shell_open`, `admin_shell_send`, `admin_shell_read` and `admin_shell_close`.
+`admin_run` runs one command with closed stdin and returns its exit code and output. The default timeout is 120 seconds, with a one-hour maximum. On completion, cancellation or timeout, the helper stops descendants in the same Windows job. Failed job setup prevents launch. Unconfirmed cleanup is reported as an error. To keep a process alive, open a terminal with `shell_open` and `admin` set to true.
 
-The first request in each conversation starts a dedicated helper. Windows may show a UAC prompt. In `ask` mode, OMP Tabs separately prompts for commands, new terminals and input including Ctrl+C. Choose **Allow**, **Allow for this conversation** or **Deny**. Deny has initial focus. Unanswered dialogs time out after ten minutes. Requests that cannot be fully displayed for approval are refused.
+The first Administrator request in each conversation starts a dedicated elevated helper. Windows may show a UAC prompt. In `ask` mode, OMP Tabs separately prompts for commands, new Administrator terminals and input to them including Ctrl+C. Choose **Allow**, **Allow for this conversation** or **Deny**. Deny has initial focus. Unanswered dialogs time out after ten minutes. Requests that cannot be fully displayed for approval are refused.
 
-Switching tabs preserves the connection. Closing the tab, `/new`, `/resume`, `/fork`, rewind and `/clear` discard the old channel and temporary grant. Subagents close their own channels at the end of each run. New conversations use the launch configuration. In `bypass` mode the application skips its own confirmation dialogs.
+Switching tabs preserves the connection. Closing the tab, `/new`, `/resume`, `/fork`, rewind and `/clear` discard the old channel with all its terminals and the temporary grant. Subagents close their own channels at the end of each run. New conversations use the launch configuration. In `bypass` mode the application skips its own confirmation dialogs.
 
 The helper logs the time, request ID, operation, decision and outcome to `%ProgramData%\omp-tabs\admin-audit.log`. Commands, input text, conversation titles, terminal IDs and working directories are omitted. A failed decision log prevents the action. If the outcome cannot be logged, the result includes a warning.
 
-Other clients can run `omp-tabs admin-mcp` separately. A shared server cannot tell conversations apart, so it offers no standing conversation grant. In `ask` mode it also confirms reads and terminal closures. Avoid registering a second copy in `mcp.json` inside OMP Tabs.
+Other clients can run `omp-tabs admin-mcp` separately, which adds `admin_run` and Administrator terminals to the terminal tools. A shared server cannot tell conversations apart, so it offers no standing conversation grant. In `ask` mode it also confirms reads and terminal closures. Avoid registering a second copy in `mcp.json` inside OMP Tabs.
 
 A desktop automation server running normally can see an Administrator window but can't operate it: Windows hides the window's controls from it and drops its input. `omp-tabs elevate -- program [args...]` runs such a stdio program as Administrator and relays its input and output, so it can be registered in `mcp.json` as is:
 
