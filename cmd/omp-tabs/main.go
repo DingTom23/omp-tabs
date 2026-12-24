@@ -35,6 +35,8 @@ type tab struct {
 	dock               dockLayout
 	fill               int // scrollback rows shown above the live screen at the bottom
 	scroll             int
+	rebuild            []markRow // end of the history OMP cleared to replay while the user reads
+	rebuildUntil       time.Time
 	scrollEsc          time.Time
 	watch              string
 	fresh              bool
@@ -505,6 +507,8 @@ func (a *app) scrollBy(delta int) {
 	t.foldView = nil
 	t.detailFocus = ""
 	t.scrollEsc = time.Time{}
+	// Scrolling moves to rows that exist now. Later replay rows add to them.
+	t.rebuild = nil
 	t.scroll = max(0, min(t.vt.ScrollbackLen()-t.fill, t.scroll+delta))
 	if t.scroll > 0 {
 		t.watchHistory()
@@ -619,7 +623,8 @@ func (a *app) pointer(p pointer) {
 	}
 	t := a.active
 	if t.modes[1000] || t.modes[1002] || t.modes[1003] {
-		if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 {
+		// Rows painted from history have no place on OMP's screen.
+		if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 || t.scroll > 0 {
 			row := t.dock.sourceY(p.y - 2 - t.scroll - t.fill)
 			if row < 0 || row >= a.h {
 				return
@@ -751,7 +756,11 @@ func (a *app) paint() {
 	if t.vt.IsAltScreen() {
 		t.bottom()
 	} else {
-		t.scroll = min(t.scroll, max(0, t.vt.ScrollbackLen()-t.fill))
+		// Until a replay brings back the rows being read, the shorter
+		// history must not pull the reading position down for good.
+		if !t.rebuilding(time.Now()) {
+			t.scroll = min(t.scroll, max(0, t.vt.ScrollbackLen()-t.fill))
+		}
 		if t.scroll == 0 && t.watch != "" {
 			t.bottom()
 		}
@@ -801,8 +810,11 @@ func (a *app) paint() {
 		fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
 		return
 	}
-	if a.dirty {
-		visibleHistory := t.scroll + t.fill
+	visibleHistory := t.scroll + t.fill
+	// Until a replay reaches the rows being read, keep the previous frame
+	// and its targets. Only a rebuild leaves the view above the history.
+	waiting := a.frames != nil && visibleHistory > t.vt.ScrollbackLen()
+	if a.dirty && !waiting {
 		if a.frames == nil {
 			a.frames = make([]string, a.h)
 			for i := range a.frames {
@@ -973,12 +985,8 @@ func run() error {
 					return errors.New("could not start another OMP session")
 				}
 			} else if slices.Contains(a.tabs, e.t) {
-				oldHistory := e.t.vt.ScrollbackLen()
-				if _, err := e.t.vt.Write(e.data); err != nil {
+				if err := e.t.output(e.data, time.Now()); err != nil {
 					return err
-				}
-				if e.t.scroll > 0 && e.t.foldView == nil {
-					e.t.scroll += max(0, e.t.vt.ScrollbackLen()-oldHistory)
 				}
 				e.t.painted = true
 				if e.t == a.active {

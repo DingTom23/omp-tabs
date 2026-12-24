@@ -159,6 +159,49 @@ func TestSelectionFromHistoryToBottomAndBack(t *testing.T) {
 	}
 }
 
+// pannedSelection leaves a released selection moved up into history, so
+// the pane shows rows 05-09 while the live view is at rows 11-15.
+func pannedSelection(t *testing.T) (*app, *string, *parser, []string) {
+	t.Helper()
+	a, copied := selectionViewport(t, 0)
+	a.total = a.w
+	a.active.painted = true
+	p := &parser{}
+	p.feed(a, []byte("\x1b[<0;6;6M\x1b[<32;1;2M\x1b[<64;1;2M\x1b[5~\x1b[<0;1;2m"))
+	rows := a.repaint(t)
+	if !a.sel.showing() || rows[0] != "row 05" || rows[4] != "row 09" {
+		t.Fatal("unexpected panned view", rows)
+	}
+	return a, copied, p, rows
+}
+
+func TestNewDragStartsOnPannedRows(t *testing.T) {
+	a, copied, p, panned := pannedSelection(t)
+	// Press on row 06. The pane stays on the rows that were pressed.
+	p.feed(a, []byte("\x1b[<0;1;3M"))
+	if rows := a.repaint(t); strings.Join(rows, "\n") != strings.Join(panned, "\n") {
+		t.Fatal("pane left the pressed rows", rows)
+	}
+	// Drag to the top row and let it scroll one row further.
+	p.feed(a, []byte("\x1b[<32;3;2M"))
+	a.selectionTick(a.sel.next)
+	p.feed(a, []byte("\x1b[<0;3;2m\x1b[<2;1;2M\x1b[<2;1;2m"))
+	if *copied != "w 04\r\nrow 05\r\nr" {
+		t.Fatalf("copied %q", *copied)
+	}
+}
+
+func TestClickOnPannedRowsReachesFold(t *testing.T) {
+	a, _, p, _ := pannedSelection(t)
+	a.active.channel = filepath.Join(t.TempDir(), "1")
+	a.sel.lines[5] = "• ▸ 3 commands  #6  Shell 3"
+	a.repaint(t)
+	p.feed(a, []byte("\x1b[<0;4;3M\x1b[<0;4;3m"))
+	if b, err := os.ReadFile(a.active.channel + ".fold"); err != nil || string(b) != "6" || a.sel != nil {
+		t.Fatal("click on a panned fold", string(b), err, a.sel)
+	}
+}
+
 func TestSelectionAutoscrollDelayAndStop(t *testing.T) {
 	a, _ := selectionViewport(t, 3)
 	a.pointer(pointer{0, 1, 3, false})

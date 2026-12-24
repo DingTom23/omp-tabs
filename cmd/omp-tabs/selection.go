@@ -16,6 +16,7 @@ type selection struct {
 	dragging   bool
 	top        int
 	pinned     bool
+	kept       bool // rows taken over from the selection this press replaced
 	edge       int
 	next       time.Time
 }
@@ -169,6 +170,7 @@ func (a *app) selectionMouse(p pointer) bool {
 		return false
 	}
 	at := location{max(0, min(a.w-1, p.x-1)), max(0, min(a.h-1, p.y-2))}
+	var panned *selection
 	if s := a.sel; s != nil {
 		if p.code == 2 && !p.release && s.showing() {
 			s.dragging = false
@@ -186,9 +188,13 @@ func (a *app) selectionMouse(p pointer) bool {
 			return true
 		}
 		if s.dragging && (p.code == 32 || (p.code == 0 && p.release)) {
-			was := s.visible()
+			// Kept rows alone don't make this a drag. A click still reaches folds.
+			was := s.visible() && !s.kept
 			at.y += s.top
 			s.end = at
+			if s.showing() {
+				s.kept = false
+			}
 			s.dragging = !p.release
 			if !p.release && (s.showing() || was) {
 				a.pinSelection()
@@ -217,6 +223,9 @@ func (a *app) selectionMouse(p pointer) bool {
 			return false
 		}
 		if !p.release && (p.code == 0 || p.code == 64 || p.code == 65) {
+			if p.code == 0 && s.pinned {
+				panned = s
+			}
 			a.deselect()
 		}
 	}
@@ -226,6 +235,13 @@ func (a *app) selectionMouse(p pointer) bool {
 	t := a.active
 	// Give interactive menus (/chats, model picker, etc.) their own mouse.
 	if t.modes[1000] || t.modes[1002] || t.modes[1003] || t.vt.IsAltScreen() {
+		return false
+	}
+	if panned != nil {
+		// The pane shows the rows the previous selection was moved to, not
+		// the live view. Start on those rows and keep the pane where it is.
+		at.y += panned.top
+		a.sel = &selection{lines: panned.lines, top: panned.top, pinned: true, kept: true, start: at, end: at, dragging: true}
 		return false
 	}
 	a.sel = &selection{lines: slices.Clone(a.frames), start: at, end: at, dragging: true}

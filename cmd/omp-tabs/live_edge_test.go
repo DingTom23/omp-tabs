@@ -108,6 +108,121 @@ func TestReadingPositionSurvivesLiveRows(t *testing.T) {
 	}
 }
 
+// Output reaches a tab the way the main loop delivers it.
+func feed(t *testing.T, tab *tab, chunks ...string) {
+	t.Helper()
+	for _, chunk := range chunks {
+		if err := tab.output([]byte(chunk), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestReadingPositionSurvivesFullRing(t *testing.T) {
+	// The 200-row ring is full, so each new row evicts an old one and the
+	// history length never changes.
+	a := livePane(t, 40, 6, countedRows("line", 1, 300))
+	tab := a.active
+	a.repaint(t)
+	a.scrollBy(50)
+	before := a.repaint(t)
+	for _, chunk := range []string{countedRows("more", 1, 10), "\r\n\r\n\r\n", countedRows("more", 11, 40)} {
+		feed(t, tab, chunk)
+		if after := a.repaint(t); strings.Join(after, "\n") != strings.Join(before, "\n") {
+			t.Fatalf("view moved while reading:\n%s\n--\n%s", strings.Join(before, "\n"), strings.Join(after, "\n"))
+		}
+	}
+}
+
+// OMP replays its transcript by clearing the screen and the history, then
+// printing every row again. A long replay takes several reads.
+const replay = "\x1b[H\x1b[2J\x1b[3J"
+
+func TestReadingPositionSurvivesReplay(t *testing.T) {
+	for _, rows := range []int{150, 300} { // the transcript fits the ring, or overflows it
+		a := livePane(t, 40, 6, countedRows("line", 1, rows)+"prompt")
+		tab := a.active
+		a.repaint(t)
+		a.scrollBy(20)
+		before := a.repaint(t)
+		check := func(when string) {
+			t.Helper()
+			if after := a.repaint(t); strings.Join(after, "\n") != strings.Join(before, "\n") {
+				t.Fatalf("%d rows, %s:\n%s\n--\n%s", rows, when, strings.Join(before, "\n"), strings.Join(after, "\n"))
+			}
+		}
+		// The first read brings back fewer rows than the user scrolled
+		// through. The pane waits for the rest.
+		feed(t, tab, replay+countedRows("line", 1, 10))
+		check("after the first read")
+		feed(t, tab, countedRows("line", 11, rows/2))
+		a.repaint(t)
+		feed(t, tab, countedRows("line", rows/2+1, rows)+"prompt")
+		check("after the replay")
+		if tab.rebuild != nil || tab.scroll != 20 {
+			t.Fatal("replay still holds the view", tab.scroll)
+		}
+		feed(t, tab, "\r\n"+countedRows("new", 1, 5)+"prompt")
+		check("after new output")
+	}
+}
+
+func TestReplayMovesViewOnlyByNewRows(t *testing.T) {
+	a := livePane(t, 40, 6, countedRows("line", 1, 150)+"prompt")
+	tab := a.active
+	tab.scroll = 20
+	// In one read, the transcript comes back with three more rows.
+	feed(t, tab, replay+countedRows("line", 1, 150)+countedRows("new", 1, 3)+"prompt")
+	if tab.scroll != 23 || tab.rebuild != nil {
+		t.Fatal("whole replay", tab.scroll)
+	}
+	// Rewrapped for another width, the old rows never come back. The view
+	// keeps its distance from the bottom, then follows output again.
+	now := time.Now()
+	if err := tab.output([]byte(replay+countedRows("wide", 1, 100)+"prompt"), now); err != nil {
+		t.Fatal(err)
+	}
+	if tab.scroll != 23 || tab.rebuild == nil {
+		t.Fatal("rewrapped replay", tab.scroll)
+	}
+	if err := tab.output([]byte("\r\n"+countedRows("new", 4, 8)+"prompt"), now.Add(rebuildWait+time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if tab.scroll != 29 || tab.rebuild != nil {
+		t.Fatal("output after an unmatched replay", tab.scroll)
+	}
+}
+
+func TestMouseReportsFollowScrolledRows(t *testing.T) {
+	// OMP's click-to-focus setting reports the mouse below the transcript.
+	a := livePane(t, 40, 6, countedRows("hist", 1, 20)+"menu A\r\nmenu B\r\nmenu C\r\nmenu D\r\nmenu E\r\nmenu F")
+	tab := a.active
+	tab.modes[1000] = true
+	a.repaint(t)
+	a.typeIn([]byte("\x1b[5~"))
+	if rows := a.repaint(t); tab.scroll != 4 || rows[3] != "hist 20" || rows[4] != "menu A" {
+		t.Fatal("unexpected view", tab.scroll, rows)
+	}
+	sent := func() string {
+		var b strings.Builder
+		for len(tab.out) > 0 {
+			b.Write(<-tab.out)
+		}
+		return b.String()
+	}
+	a.pointer(pointer{0, 3, 6, false})
+	a.pointer(pointer{0, 3, 6, true})
+	if got := sent(); got != "\x1b[<0;3;1M\x1b[<0;3;1m" {
+		t.Fatalf("click on menu A reached OMP as %q", got)
+	}
+	// A row painted from history has no place on OMP's screen.
+	a.pointer(pointer{0, 3, 3, false})
+	a.pointer(pointer{0, 3, 3, true})
+	if got := sent(); got != "" {
+		t.Fatalf("click on history reached OMP as %q", got)
+	}
+}
+
 func TestSelectionAcrossFilledRows(t *testing.T) {
 	a := livePane(t, 40, 10, countedRows("hist", 1, 20)+"\x1b[H\x1b[J"+"hist 21\r\n\r\n╭ status\r\n╰ draft\x1b[4;3H")
 	frames := a.repaint(t)

@@ -31,6 +31,7 @@ func (t *tab) bottom() {
 	t.watch = ""
 	t.fresh = false
 	t.scroll = 0
+	t.rebuild = nil
 }
 
 func (a *app) backToBottom() {
