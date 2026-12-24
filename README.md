@@ -32,7 +32,7 @@ At the bottom, the composer stays on the last row with progress and background j
 
 **MCP** shows the server, tool and argument count. Open a call to see the recorded inputs by name, indented objects, indexed arrays and a separate result or error. If the original names are unavailable the card keeps the registered identifier. Expanded arguments can contain sensitive values.
 
-Actions follow invocation order. File changes reported by **bash** and **eval** appear immediately after the command that produced them. Open the corresponding **write** or **edit** row for details. Once a group ends with a completed file change, the next command starts a fresh group. Parallel calls in one batch keep their original order regardless of completion time.
+Actions follow invocation order. File changes reported by **bash** and **eval** appear immediately after the command that produced them. Open the corresponding **write** or **edit** row for details. Once a group ends with a completed file change, the next command starts a fresh group. So does a reply that OMP marks as retried, slow to its first token or silent mid-stream, so that OMP's divider stays between the commands before and after it. Parallel calls in one batch keep their original order regardless of completion time.
 
 Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Only changes OMP recorded are displayed. Truncated writes are marked as previews. Detail rendering stops at about one million characters or 30,000 lines per item.
 

@@ -1,9 +1,10 @@
 import { test, expect } from "bun:test";
 import { EOL } from "node:os";
-import { duplicateTodoWarning, installFolds } from "../omp-tabs-folds.ts";
+import { duplicateTodoWarning, installFolds, requestNoted } from "../omp-tabs-folds.ts";
 
 function setup(lang = "zh", session = {}, tools = [], copyText?) {
   const events = new Map();
+  const refreshed = [];
   let draw;
   const toggle = installFolds(
     {
@@ -20,7 +21,7 @@ function setup(lang = "zh", session = {}, tools = [], copyText?) {
     mode: "tui",
     agent: { kind: "main" },
     sessionManager: { getBranch: () => [], ...session },
-    ui: { refreshTranscript() {} },
+    ui: { refreshTranscript: (ids) => refreshed.push(...ids) },
   };
   const fire = (name, ev = {}) => events.get(name)(ev, ctx);
   fire("session_start");
@@ -28,6 +29,7 @@ function setup(lang = "zh", session = {}, tools = [], copyText?) {
     fire,
     toggle,
     draw,
+    refreshed,
     call: (toolName, id) =>
       fire("tool_execution_start", { toolName, toolCallId: id, args: { command: "echo " + id } }),
     show: (toolName, id, extra = {}) => draw({ type: "toolCall", toolName, id, ...extra }),
@@ -597,4 +599,215 @@ test("write prefers saved diff and never turns failed or unverified requests int
     fire("agent_end");
   }
   fire("session_shutdown");
+});
+
+// A reply that waited a minute for its first token carries OMP's divider above
+// its first block. Its commands must not join the run before that divider.
+test("a reply with a request note starts a new group, in either event order and in history", () => {
+  const reply = (ids, extra = {}) => ({
+    role: "assistant",
+    content: ids.map((id) => ({ type: "toolCall", id, name: "bash", arguments: { command: "echo " + id } })),
+    ...extra,
+  });
+  const heads = (show) => ["a", "b", "c", "d", "e", "f", "g"].map((id) => {
+    const r = show("bash", id);
+    return r === "hidden" ? "-" : r.compact.label.slice(0, 2).map((x) => x.t).join("").replace(/\s+/g, " ").trim();
+  });
+  // Reply first, then its tools (the usual order).
+  let s = setup();
+  s.fire("message_end", { message: reply(["a", "b", "c"]) });
+  s.fire("message_end", { message: reply(["d", "e", "f", "g"], { ttft: 75_000 }) });
+  expect(heads(s.show)).toEqual(["▸ 3 条命令 #1", "-", "-", "▸ 4 条命令 #2", "-", "-", "-"]);
+  // Tools started while the reply streamed: they move out of the earlier run.
+  s = setup();
+  s.fire("message_end", { message: reply(["a", "b", "c"]) });
+  for (const id of ["d", "e", "f", "g"]) s.call("bash", id);
+  expect(heads(s.show)[0]).toBe("▸ 7 条命令 #1");
+  s.fire("message_end", { message: reply(["d", "e", "f", "g"], { providerRetries: [{}] }) });
+  expect(heads(s.show)).toEqual(["▸ 3 条命令 #1", "-", "-", "▸ 4 条命令 #2", "-", "-", "-"]);
+  // A quiet request keeps one run; history rebuilds the same split.
+  s = setup();
+  s.fire("message_end", { message: reply(["a", "b", "c"]) });
+  s.fire("message_end", { message: reply(["d", "e", "f", "g"], { ttft: 59_000, longestSilenceMs: 2_000 }) });
+  expect(heads(s.show)[0]).toBe("▸ 7 条命令 #1");
+  const history = [reply(["a", "b", "c"]), reply(["d", "e", "f", "g"], { longestSilenceMs: 61_000 })];
+  s = setup("zh", { getBranch: () => history.map((message) => ({ type: "message", message })) });
+  expect(heads(s.show)).toEqual(["▸ 3 条命令 #1", "-", "-", "▸ 4 条命令 #2", "-", "-", "-"]);
+  expect([requestNoted({ ttft: 60_000 }), requestNoted({ providerRetries: [] }), requestNoted(undefined)]).toEqual([true, false, false]);
+});
+
+const run = (ids, extra = {}) => ({
+  role: "assistant",
+  content: ids.map((id) => ({ type: "toolCall", id, name: "bash", arguments: { command: "echo " + id } })),
+  ...extra,
+});
+const ran = (id, extra = {}) => ({
+  role: "toolResult",
+  toolCallId: id,
+  toolName: "bash",
+  content: [{ type: "text", text: "out " + id }],
+  ...extra,
+});
+const heads = (show, ids) =>
+  ids.map((id) => {
+    const r = show("bash", id);
+    if (typeof r !== "object") return r === "hidden" ? "-" : String(r);
+    return r.compact.label.slice(0, 2).map((x) => x.t).join("").replace(/\s+/g, " ").trim();
+  });
+const restore = (messages) =>
+  setup("en", {
+    getBranch: () =>
+      messages.map((m) =>
+        m.role === "custom" ? { type: "custom_message", ...m } : { type: "message", message: m }
+      ),
+  });
+
+// OMP draws nothing for a hidden custom message (a mid-run todo nudge, an
+// injected rule), so the commands around it stay one run, live and restored.
+test("a hidden custom message never splits a run, live or restored, while a visible one does", () => {
+  for (const display of [false, true]) {
+    const note = { role: "custom", customType: "todo-mid-run-nudge", content: "check todos", display, timestamp: 5 };
+    const messages = [run(["a", "b"]), ran("a"), ran("b"), note, run(["c"])];
+    const live = setup("en");
+    for (const message of messages) live.fire("message_end", { message });
+    const restored = restore(messages);
+    const expected = display ? ["▸ 2 commands #1", "-", "▸ #2.1 ·"] : ["▸ 3 commands #1", "-", "-"];
+    expect(heads(live.show, ["a", "b", "c"])).toEqual(expected);
+    expect(heads(restored.show, ["a", "b", "c"])).toEqual(expected);
+  }
+});
+
+// /retry runs a failed batch again under the same ids and OMP draws a new card
+// at the bottom. The call shows its new attempt there, earlier runs keep their
+// numbers, and the old attempt's output, status and duration are gone.
+test("a replayed call leaves its old run and shows only its new attempt", async () => {
+  const { fire, show, toggle } = setup("en");
+  const start = (id) => fire("tool_execution_start", { toolCallId: id, toolName: "bash", args: { command: "echo " + id } });
+  const end = (id, isError, text, details = {}) =>
+    fire("tool_execution_end", { toolCallId: id, isError, result: { content: [{ type: "text", text }], details } });
+  fire("agent_start");
+  fire("message_end", { message: run(["x"]) });
+  start("x");
+  end("x", false, "fine");
+  fire("message_end", { message: run(["a1", "a2"]) });
+  for (const id of ["a1", "a2"]) {
+    start(id);
+    end(id, true, "aborted " + id, { changes: [creation(id + ".txt")] });
+  }
+  fire("agent_end");
+  expect(labelText(show("bash", "x"))).toContain("5 actions  #1  2 failed");
+  toggle(1);
+  toggle("1.2");
+  fire("agent_start");
+  start("a1");
+  start("a2");
+  // a1's detail was open, so its new run opens with it.
+  expect(heads(show, ["x", "a1", "a2"])).toEqual(["▸ #1.1 ✓", "▾ 2 commands #2", "-"]);
+  const view = () => bodyText(show("bash", "a1"));
+  expect(labelText(show("bash", "a1"))).toContain("2 running");
+  expect(view()).toContain("▾ #2.1  · bash  echo a1");
+  expect(view()).toContain("Running…");
+  expect(view()).not.toContain("aborted");
+  expect(view()).not.toContain("a1.txt");
+  await Bun.sleep(60);
+  end("a1", false, "done a1");
+  end("a2", false, "done a2", { changes: [creation("a2.txt")] });
+  expect(labelText(show("bash", "a1"))).toContain("3 actions  #2");
+  expect(labelText(show("bash", "a1"))).not.toContain("failed");
+  expect(view()).toContain("done a1");
+  expect(Number(/Shell  ·  (\d+) ms/.exec(view())[1])).toBeGreaterThanOrEqual(40);
+  // A replay that already starts the newest run stays where it is.
+  fire("agent_end");
+  fire("agent_start");
+  start("a1");
+  expect(heads(show, ["x", "a1", "a2"])).toEqual(["▸ #1.1 ✓", "▾ 3 actions #2", "-"]);
+  expect(labelText(show("bash", "a1"))).toContain("1 running");
+  fire("session_shutdown");
+});
+
+// OMP rebuilds custom messages as new objects after a compaction or a
+// settings change. A rewind or fork keeps earlier rows without asking again.
+test("notice numbers and open state survive rebuilds, rewinds and forks without reuse", () => {
+  const { draw, fire, toggle } = setup("en");
+  const skill = (name, timestamp) => () => ({
+    role: "custom",
+    customType: "skill-prompt",
+    content: "instructions for " + name,
+    details: { name },
+    display: true,
+    timestamp,
+  });
+  const first = skill("first", 1),
+    second = skill("second", 2);
+  const view = (message) => draw({ type: "message", id: String(message().timestamp), message: message() });
+  expect(labelText(view(first))).toContain("▸ #N1");
+  toggle("N1");
+  expect(labelText(view(first))).toContain("▾ #N1");
+  expect(bodyText(view(first))).toContain("instructions for first");
+  for (const event of ["session_tree", "session_branch"]) {
+    fire(event);
+    expect(labelText(view(first))).toContain("▾ #N1");
+  }
+  expect(labelText(view(second))).toContain("▸ #N2");
+  toggle("N1");
+  expect(view(first).compact.rows).toBeUndefined();
+  expect(view(second).compact.rows).toBeUndefined();
+  // Same id and type, different content: still separate notices.
+  const twin = () => ({ ...second(), content: "other" });
+  expect(labelText(view(twin))).toContain("▸ #N3");
+  fire("session_shutdown");
+});
+
+test("a switch asks again for rows that showed notices it forgets", async () => {
+  const { draw, fire, refreshed } = setup("en");
+  const message = { role: "custom", customType: "skill-prompt", content: "body", details: { name: "s" }, display: true, timestamp: 9 };
+  draw({ type: "message", id: "9", message });
+  await Bun.sleep(30);
+  refreshed.length = 0;
+  fire("session_switch");
+  await Bun.sleep(30);
+  expect(refreshed).toContain("9");
+  fire("session_shutdown");
+});
+
+// Calls can start while their reply still streams. Its text and a file change
+// that settled before it must still separate them as the restored view does.
+test("calls started before their reply ended follow its boundaries, as restored", () => {
+  const text = (value) => ({ type: "text", text: value });
+  const write = { type: "toolCall", id: "w", name: "write", arguments: { path: "w.txt", content: "w" } };
+  const cases = [
+    // Text between two calls that both started early.
+    [
+      [run(["a"]), ran("a"), { role: "assistant", content: [run(["b"]).content[0], text("Next."), run(["c"]).content[0]] }],
+      ["b", "c"],
+      ["▸ 2 commands #1", "compact", "-", "▸ #2.1 ·"],
+    ],
+    // Text before the reply's calls.
+    [
+      [run(["a"]), ran("a"), { role: "assistant", content: [text("Now."), ...run(["b", "c"]).content] }],
+      ["b", "c"],
+      ["▸ #1.1 ✓", "compact", "▸ 2 commands #2", "-"],
+    ],
+    // A write that settled after the next reply's call started.
+    [
+      [{ role: "assistant", content: [write] }, { ...ran("w"), toolName: "write" }, run(["b", "c"])],
+      ["b", "c"],
+      ["compact", "▸ #1.1 ✓", "▸ 2 commands #2", "-"],
+    ],
+  ];
+  for (const [messages, started, expected] of cases) {
+    const live = setup("en");
+    for (const message of messages) {
+      if (message === messages.at(-1)) for (const id of started) live.call("bash", id);
+      if (message.role === "toolResult" && message.toolCallId === "w") {
+        live.fire("tool_execution_start", { toolCallId: "w", toolName: "write", args: write.arguments });
+        live.call("bash", started[0]);
+        live.fire("tool_execution_end", { toolCallId: "w", result: { content: [text("saved")] } });
+      }
+      live.fire("message_end", { message });
+    }
+    const ids = ["a", "w", "b", "c"];
+    expect(heads(live.show, ids)).toEqual(expected);
+    expect(heads(restore(messages).show, ids)).toEqual(expected);
+  }
 });

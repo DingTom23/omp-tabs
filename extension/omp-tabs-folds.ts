@@ -94,6 +94,15 @@ function hasText(s) {
   return typeof s === "string" && s.length > 0;
 }
 
+// OMP draws a divider above the first block of a reply whose request was
+// retried, waited a minute for its first token or went silent for a minute
+// (requestNote in OMP's request-line.tsx). The reply's commands start a new
+// run, so the divider stays between the commands before and after it.
+const NOTE_MS = 60_000;
+export function requestNoted(m) {
+  return !!(m?.providerRetries?.length || m?.ttft >= NOTE_MS || m?.longestSilenceMs >= NOTE_MS);
+}
+
 function readDisplay(result) {
   const content = result?.details?.displayContent;
   return typeof content === "string" ? { text: content } : content;
@@ -738,12 +747,19 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     records = new Map(),
     todoErrors = new Set(),
     groups = new Map(),
-    fileCards = new Set();
+    notices = new Map(),
+    fileCards = new Set(),
+    // Calls that started before their reply's message_end confirmed them.
+    early = new Set(),
+    noticeKeys = new WeakMap();
   let last,
     serial = 0,
+    noticeSerial = 0,
+    run = 0,
     owner,
     timer;
   const dirty = new Set();
+  const owns = (group) => (typeof group.seq === "number" ? groups : notices).get(group.seq) === group;
   let pending = new Set(),
     claimed = new Set(),
     writeTimer,
@@ -774,7 +790,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
           claimed
         );
         for (const entry of batch) {
-          if (calls.get(entry.id) !== entry || entry.error || entry.writeDiff) continue;
+          // A replay may have reset the call while this lookup was running.
+          if (calls.get(entry.id) !== entry || !entry.done || entry.error || entry.writeDiff) continue;
           if (found.has(entry)) {
             entry.writeDiff = found.get(entry);
             entry.cache = undefined;
@@ -807,17 +824,18 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (ids.length) owner?.ui.refreshTranscript(ids);
     }, 20);
   }
-  function add(id, name, args) {
+  // End a run at a settled file change. Calls already issued together keep
+  // their original slots even if they finish out of order.
+  function endsRun(tail) {
+    return !!tail?.done && (tail.name === "write" || tail.name === "edit" || !!tail.result?.details?.changesOmitted);
+  }
+  function add(id, name, args, started = false) {
     if (!id || !supported(name)) {
       last = undefined;
       return;
     }
     if (calls.has(id)) return;
-    // End a run at a settled file change. Calls already issued together
-    // keep their original slots even if they finish out of order.
-    const tail = last?.items.at(-1);
-    if (tail?.done && (tail.name === "write" || tail.name === "edit" || tail.result?.details?.changesOmitted))
-      last = undefined;
+    if (endsRun(last?.items.at(-1))) last = undefined;
     if (!last) {
       last = { seq: ++serial, items: [], open: false };
       groups.set(last.seq, last);
@@ -845,6 +863,61 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (last.items.length === 1 && last.items[0].open) last.open = true;
     last.items.push(item);
     calls.set(id, item);
+    if (started) early.add(item);
+    refresh(last);
+  }
+
+  // Move an item, and everything after it in its run, into a new run. Only
+  // the newest run may be split, so no group number ever changes.
+  function splitAt(item) {
+    const group = item.group,
+      at = group.items.indexOf(item);
+    if (at <= 0 || group.seq !== serial) return;
+    const moved = group.items.splice(at);
+    last = { seq: ++serial, items: moved, open: false };
+    groups.set(last.seq, last);
+    for (const entry of moved) entry.group = last;
+    refresh(group);
+    refresh(last);
+  }
+
+  // /retry and --restore run a failed batch again under the same call ids.
+  // OMP replaces the old card with a new one at the bottom, so the call
+  // leaves its old run unless it already starts the newest one.
+  function replay(item) {
+    const old = item.group;
+    if (item.hasFileCards) {
+      old.items.splice(old.items.indexOf(item) + 1, old.items.filter((x) => x.owner === item).length);
+      item.hasFileCards = false;
+    }
+    pending.delete(item);
+    Object.assign(item, {
+      done: false,
+      error: false,
+      result: undefined,
+      ms: undefined,
+      at: undefined,
+      retries: 0,
+      writeDiff: undefined,
+      cache: undefined,
+      offset: 0,
+      copyStatus: undefined,
+    });
+    if (last === old || (!last && old.seq === serial && old.items[0] === item)) {
+      last = old;
+      refresh(old);
+      return;
+    }
+    old.items.splice(old.items.indexOf(item), 1);
+    refresh(old);
+    if (last?.seq === serial) {
+      if (last.items.length === 1 && last.items[0].open) last.open = true;
+      last.items.push(item);
+    } else {
+      last = { seq: ++serial, items: [item], open: false };
+      groups.set(last.seq, last);
+    }
+    item.group = last;
     refresh(last);
   }
 
@@ -862,6 +935,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       const id = item.id + ":change:" + index;
       const card = {
         id,
+        owner: item,
         name,
         args,
         en,
@@ -908,6 +982,17 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     item.cache = undefined;
     refresh(item.group);
   }
+  // Start a run at this reply. Tools that started before the reply ended may
+  // already have joined the previous run; move them out while that run is
+  // still the newest, so no group number changes.
+  function startRun(m) {
+    const first = m.content.find((part) => part.type === "toolCall" && calls.has(part.id));
+    if (!first) {
+      last = undefined;
+      return;
+    }
+    splitAt(calls.get(first.id));
+  }
   function message(m) {
     if (!m) return;
     if (m.role === "toolResult") {
@@ -915,32 +1000,61 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       return;
     }
     if (m.role !== "assistant" || !Array.isArray(m.content)) {
+      // OMP draws nothing for a hidden custom message (a mid-run reminder,
+      // an injected rule), live or restored, so it never separates commands.
+      if ((m.role === "custom" || m.role === "hookMessage") && !m.display) return;
       last = undefined;
       return;
     }
+    if (requestNoted(m)) startRun(m);
+    // Calls that started while this reply streamed were placed before its
+    // text was known. Apply the boundaries the restored transcript applies.
+    let split = false;
     for (const part of m.content) {
-      if (part.type === "text" && part.text?.trim()) last = undefined;
-      if (part.type === "toolCall") add(part.id, part.name, part.arguments);
+      if (part.type === "text" && part.text?.trim()) {
+        last = undefined;
+        split = true;
+      }
+      if (part.type !== "toolCall") continue;
+      const placed = calls.get(part.id);
+      if (placed && early.has(placed)) {
+        const items = placed.group.items,
+          prev = items[items.indexOf(placed) - 1];
+        if (split || (prev && !early.has(prev.owner ?? prev) && endsRun(prev))) splitAt(placed);
+        last = placed.group;
+        split = false;
+      } else {
+        add(part.id, part.name, part.arguments);
+        split = !last;
+      }
     }
+    early.clear();
   }
-  function clear() {
+  function clearCommands() {
     clearTimeout(writeTimer);
     pending.clear();
     claimed = new Set();
     tools = writeTimer = undefined;
-    clearTimeout(timer);
-    timer = undefined;
-    dirty.clear();
+    for (const g of dirty) if (typeof g.seq === "number") dirty.delete(g);
     calls.clear();
-    records.clear();
-    todoErrors.clear();
+    early.clear();
     fileCards.clear();
     groups.clear();
     serial = 0;
-    last = owner = undefined;
+    last = undefined;
   }
-  function load(_ev, ctx) {
-    clear();
+  function clearNotices() {
+    const shown = [...records.values()];
+    for (const item of shown) dirty.delete(item.group);
+    records.clear();
+    notices.clear();
+    todoErrors.clear();
+    noticeSerial = 0;
+    return shown;
+  }
+  function load(ctx, keepNotices = false) {
+    clearCommands();
+    const shown = keepNotices ? [] : clearNotices();
     owner = ctx;
     // Rebuild on /resume and /chats, including old sessions made before
     // this extension. No session files or model-visible messages are edited.
@@ -949,33 +1063,49 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       else if (entry.type === "custom_message" && entry.display) last = undefined;
     }
     last = undefined;
+    // Ask again for any row still showing a forgotten notice, so its number
+    // never names a different notice.
+    refresh({ items: shown });
   }
   function on(name, fn) {
     pi.on(name, (ev, ctx) => {
       if (ctx.mode === "tui" && ctx.agent.kind === "main") fn(ev, ctx);
     });
   }
-  for (const event of ["session_switch", "session_tree", "session_branch", "session_clear"])
-    on(event, load);
+  // /resume, /new and /clear draw the transcript again. A rewind or fork
+  // can keep earlier rows on screen without asking for them again, so their
+  // notices keep their numbers and state.
+  for (const event of ["session_switch", "session_clear"]) on(event, (_ev, ctx) => load(ctx));
+  for (const event of ["session_tree", "session_branch"]) on(event, (_ev, ctx) => load(ctx, true));
   let restoreWarnings;
-  on("session_start", async (ev, ctx) => {
-    load(ev, ctx);
+  on("session_start", async (_ev, ctx) => {
+    load(ctx);
     restoreWarnings ??= await foldTodoWarnings(todoErrors);
   });
   on("session_shutdown", () => {
     restoreWarnings?.();
     restoreWarnings = undefined;
-    clear();
+    clearCommands();
+    clearNotices();
+    clearTimeout(timer);
+    timer = undefined;
+    dirty.clear();
+    owner = undefined;
   });
   on("agent_start", () => {
+    run++;
     last = undefined;
+    early.clear();
   });
   on("message_end", (ev) => message(ev.message));
   on("tool_execution_start", (ev) => {
-    add(ev.toolCallId, ev.toolName, ev.args);
+    const known = calls.get(ev.toolCallId);
+    if (known?.done && known.run !== run) replay(known);
+    add(ev.toolCallId, ev.toolName, ev.args, true);
     const entry = calls.get(ev.toolCallId);
     if (entry) {
       entry.start = performance.now();
+      entry.run = run;
       if (isMcp(entry.name) && ev.args) {
         entry.args = ev.args;
         entry.cache = undefined;
@@ -986,24 +1116,44 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   on("tool_execution_end", (ev) => finish(ev.toolCallId, ev.result, ev.isError));
   on("agent_end", () => {
     last = undefined;
+    early.clear();
   });
   for (const event of ["ttsr_triggered", "todo_reminder"]) on(event, () => { last = undefined; });
+
+  // Message ids are millisecond timestamps and can collide, and OMP rebuilds
+  // custom messages as new objects (after a compaction or a settings change).
+  // Key a message by its id, type and content so a rebuilt row keeps its
+  // number and state. refreshTranscript still needs the native id.
+  function noticeKey(block) {
+    if (block.type !== "message") return block.type + ":" + block.id;
+    const m = block.message;
+    let key = noticeKeys.get(m);
+    if (key === undefined) {
+      let body;
+      try {
+        body = JSON.stringify([m.content, m.details]);
+      } catch {
+        body = textParts(m).join("\n");
+      }
+      key = ["message", block.id, m.customType, Bun.hash(body ?? "").toString(36)].join(":");
+      noticeKeys.set(m, key);
+    }
+    return key;
+  }
 
   pi.registerTranscriptPresenter((block) => {
     const card = recordCard(block, en);
     if (card && block.id) {
       if (card.todoError) todoErrors.add(card.todoError);
-      // Message ids are millisecond timestamps and can collide. The object
-      // identifies the row, while refreshTranscript still needs the native id.
-      const key = block.type === "message" ? block.message : block.type + ":" + block.id;
+      const key = noticeKey(block);
       let item = records.get(key);
       if (!item) {
         // Notices can arrive before their triggering command settles. They
         // must not renumber commands in the live or restored transcript.
-        const group = { seq: "N" + (records.size + 1), items: [], open: false };
+        const group = { seq: "N" + ++noticeSerial, items: [], open: false };
         item = { id: block.id, group, offset: 0, open: false };
         group.items.push(item);
-        groups.set(group.seq, group);
+        notices.set(group.seq, group);
         records.set(key, item);
       }
       // OMP can merge later rule hits into an already displayed notice.
@@ -1091,11 +1241,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       entry.copyStatus = en ? "Retry copy" : "复制失败";
       entry.copyFailed = true;
     }
-    if (groups.get(entry.group.seq) !== entry.group) return;
+    if (!owns(entry.group)) return;
     refresh(entry.group);
     setTimeout(() => {
       entry.copyStatus = undefined;
-      if (groups.get(entry.group.seq) === entry.group && entry.open) refresh(entry.group);
+      if (owns(entry.group) && entry.open) refresh(entry.group);
     }, 1300).unref?.();
   };
   const toggle = (code) => {
@@ -1103,7 +1253,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (!match) return;
     const notice = match[1].startsWith("N");
     if (notice && match[2]) return;
-    const group = groups.get(notice ? match[1] : Number(match[1]));
+    const group = notice ? notices.get(match[1]) : groups.get(Number(match[1]));
     if (!group) return;
     if (!notice && !match[2]) {
       if (match[3]) return;
@@ -1134,7 +1284,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const next = process.stdout.columns + "x" + process.stdout.rows;
     if (size === next) return;
     size = next;
-    for (const g of groups.values())
+    for (const g of [...groups.values(), ...notices.values()])
       if ((g.open || g.items.length === 1) && g.items.some((x) => x.open)) refresh(g);
   };
   return toggle;
