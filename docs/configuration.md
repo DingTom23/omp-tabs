@@ -97,6 +97,8 @@ Use `/admin` for the menu, `/admin status` to inspect this conversation and `/ad
 
 A server started outside OMP Tabs with `omp-tabs admin-mcp` reads `bypass` from this file too, and asks otherwise. `--mode=ask` or `--mode=bypass` after `admin-mcp` overrides the file.
 
+`omp-tabs elevate`, which runs an MCP server such as a desktop automation driver as Administrator, follows the same setting: it refuses to start with `off`, and asks once before starting with `ask`.
+
 ## Keyboard support
 
 On Windows, every key reaches OMP in full. Shift+Enter and Ctrl+J both start a new line.

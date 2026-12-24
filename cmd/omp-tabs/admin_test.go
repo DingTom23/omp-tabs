@@ -238,3 +238,34 @@ func TestClip(t *testing.T) {
 		t.Fatalf("clipped output splits a character or loses an end")
 	}
 }
+
+func TestElevateArgs(t *testing.T) {
+	for _, c := range []struct {
+		args       []string
+		configured string
+		mode       string
+		command    string
+		fails      string
+	}{
+		{[]string{"--", "cua-driver.exe", "mcp"}, "bypass", "bypass", "cua-driver.exe mcp", ""},
+		{[]string{"--", "x.exe", "--mode=ask"}, "ask", "ask", "x.exe --mode=ask", ""}, // after -- it belongs to the program
+		{[]string{"--mode=ask", "--", "x.exe"}, "bypass", "ask", "x.exe", ""},
+		{[]string{"--mode=bypass", "--", "x.exe"}, "", "bypass", "x.exe", ""},
+		{[]string{"--", "x.exe"}, "", "", "", "admin.mode"},
+		{[]string{"--", "x.exe"}, "off", "", "", "admin.mode"},
+		{[]string{"--"}, "bypass", "", "", "nothing to run"},
+		{[]string{"x.exe"}, "bypass", "", "", "unknown option"},
+		{nil, "bypass", "", "", "nothing to run"},
+	} {
+		mode, command, err := elevateArgs(c.args, c.configured)
+		if c.fails != "" {
+			if err == nil || !strings.Contains(err.Error(), c.fails) {
+				t.Fatalf("%q: want error %q, got %v", c.args, c.fails, err)
+			}
+			continue
+		}
+		if err != nil || mode != c.mode || strings.Join(command, " ") != c.command {
+			t.Fatalf("%q: got %q %q %v", c.args, mode, command, err)
+		}
+	}
+}

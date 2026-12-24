@@ -3,14 +3,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,5 +272,104 @@ func TestAdminLocalProcessLifecycle(t *testing.T) {
 	out = b.dispatch(adminRequest{Op: "close", ID: "four", Session: id})
 	if out.Error || len(b.sessions) != 0 {
 		t.Fatalf("close: %+v", out)
+	}
+}
+
+// TestElevateFixture is the program an elevated host would run: it echoes its
+// input, then reports what it was given on stderr.
+func TestElevateFixture(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_ELEVATE_CHILD") != "1" {
+		return
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		fmt.Println("echo:" + sc.Text())
+	}
+	cwd, _ := os.Getwd()
+	fmt.Fprintf(os.Stderr, "cwd=%s\nmarker=%s\nleak=%s\n", cwd, os.Getenv("OMP_TABS_TEST_MARKER"), os.Getenv("OMP_TABS_TEST_LEAK"))
+	os.Exit(7)
+}
+
+// The host hands its pipe ends to the program as stdin, stdout and stderr,
+// with the environment and folder of the unelevated side, not its own.
+func TestElevateStreams(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OMP_TABS_TEST_LEAK", "inherited")
+	pipe := func() (*os.File, *os.File) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, w
+	}
+	inR, inW := pipe()
+	outR, outW := pipe()
+	errR, errW := pipe()
+	dir := t.TempDir()
+	env := []string{"OMP_TABS_TEST_ELEVATE_CHILD=1", "OMP_TABS_TEST_MARKER=passed through", "SystemRoot=" + os.Getenv("SystemRoot")}
+	line := windows.ComposeCommandLine([]string{self, "-test.run=^TestElevateFixture$"})
+	p, err := startInJob(context.Background(), self, line, dir, env, &[3]*os.File{inR, outW, errW}, 0)
+	_, _, _ = inR.Close(), outW.Close(), errW.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopJob(p.job)
+	go func() {
+		_, _ = inW.Write([]byte("hello\n你好\n"))
+		_ = inW.Close()
+	}()
+	var wg sync.WaitGroup
+	var out, errs []byte
+	wg.Add(2)
+	go func() { defer wg.Done(); out, _ = io.ReadAll(outR) }()
+	go func() { defer wg.Done(); errs, _ = io.ReadAll(errR) }()
+	select {
+	case <-p.done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the program did not finish after its input ended")
+	}
+	wg.Wait()
+	if got := strings.ReplaceAll(string(out), "\r", ""); got != "echo:hello\necho:你好\n" {
+		t.Fatalf("stdout %q", got)
+	}
+	report := string(errs)
+	for _, want := range []string{"marker=passed through", "leak=\n"} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("stderr %q lacks %q", report, want)
+		}
+	}
+	if !strings.Contains(strings.ToLower(report), "cwd="+strings.ToLower(dir)) {
+		t.Fatalf("stderr %q: want folder %s", report, dir)
+	}
+	if p.code != 7 {
+		t.Fatalf("exit code %d, want 7", p.code)
+	}
+}
+
+func TestElevateHeader(t *testing.T) {
+	frame := func(h any) io.Reader {
+		data, _ := json.Marshal(h)
+		return bytes.NewReader(append(binary.LittleEndian.AppendUint32(nil, uint32(len(data))), data...))
+	}
+	h, err := readElevateHeader(frame(elevateHeader{Exe: `C:\Tools\driver.exe`, Args: []string{"mcp"}, Cwd: `C:\work`, Env: []string{"A=1"}}))
+	if err != nil || h.Exe != `C:\Tools\driver.exe` || h.Args[0] != "mcp" || h.Env[0] != "A=1" {
+		t.Fatalf("valid header: %+v %v", h, err)
+	}
+	for name, r := range map[string]io.Reader{
+		"relative program": frame(elevateHeader{Exe: "driver.exe", Cwd: `C:\work`}),
+		"no folder":        frame(elevateHeader{Exe: `C:\Tools\driver.exe`}),
+		"too large":        bytes.NewReader(binary.LittleEndian.AppendUint32(nil, maxElevateHeader+1)),
+		"empty":            bytes.NewReader(binary.LittleEndian.AppendUint32(nil, 0)),
+		"truncated":        bytes.NewReader(append(binary.LittleEndian.AppendUint32(nil, 50), '{')),
+	} {
+		if _, err := readElevateHeader(r); err == nil {
+			t.Fatalf("%s: accepted", name)
+		}
+	}
+	if _, err := envBlock([]string{"A=1", "BROKEN"}); err == nil {
+		t.Fatal("an entry without = was accepted")
 	}
 }

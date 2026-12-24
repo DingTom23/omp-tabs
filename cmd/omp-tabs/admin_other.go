@@ -16,3 +16,9 @@ func adminClient(bool, bool) (adminCaller, func()) {
 }
 
 func adminBroker([]string) error { return errors.New("admin-broker runs on Windows only") }
+
+func adminElevate(string, []string) error {
+	return errors.New("elevate works on Windows only; use sudo in a terminal you control")
+}
+
+func adminElevateHost([]string) error { return errors.New("elevate-host runs on Windows only") }

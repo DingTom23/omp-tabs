@@ -97,6 +97,8 @@ OMP Tabs 自己绘制画面，OMP 发给终端的控制信息默认不会传出�
 
 在 OMP Tabs 之外用 `omp-tabs admin-mcp` 启动的服务也会从这个文件读取 `bypass`，其他值一律询问。`admin-mcp` 后面的 `--mode=ask` 或 `--mode=bypass` 优先于文件。
 
+`omp-tabs elevate` 用来以管理员身份运行桌面自动化驱动这类 MCP 服务，它也遵循这个设置：`off` 时拒绝启动，`ask` 时启动前询问一次。
+
 ## 键盘支持
 
 Windows 上所有按键完整传给 OMP，Shift+Enter 和 Ctrl+J 都是换行。

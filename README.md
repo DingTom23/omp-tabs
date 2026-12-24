@@ -139,6 +139,17 @@ The helper logs the time, request ID, operation, decision and outcome to `%Progr
 
 Other clients can run `omp-tabs admin-mcp` separately. A shared server cannot tell conversations apart, so it offers no standing conversation grant. In `ask` mode it also confirms reads and terminal closures. Avoid registering a second copy in `mcp.json` inside OMP Tabs.
 
+A desktop automation server running normally can see an Administrator window but can't operate it: Windows hides the window's controls from it and drops its input. `omp-tabs elevate -- program [args...]` runs such a stdio program as Administrator and relays its input and output, so it can be registered in `mcp.json` as is:
+
+```json
+"cua-driver": {
+  "command": "C:\\path\\to\\omp-tabs.exe",
+  "args": ["elevate", "--", "C:\\path\\to\\cua-driver.exe", "mcp"]
+}
+```
+
+It needs `admin.mode` set to `ask` or `bypass`, or `--mode=ask` or `--mode=bypass` before `--`. In `ask` mode one dialog asks before the program starts, and nothing it does afterwards is asked about. An elevated program that drives the screen can also click OMP Tabs approval dialogs, so `ask` no longer protects the conversations that use it. OMP shares the server between the sessions of a folder. The program gets the caller's environment and folder, runs in a Windows job, and ends when its client closes it or exits. Each start is logged with its decision.
+
 ## Boundaries
 
 Tabs share project files, provider accounts and OMP's normal user configuration. Avoid overlapping edits. A tab is a live pseudo-terminal with a 4,096-line display buffer. Closing the entire terminal ends the group and bypasses individual close confirmations. Unsaved drafts and running processes do not survive exit.

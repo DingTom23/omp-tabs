@@ -665,6 +665,46 @@ func adminMain(args []string) (bool, error) {
 	case "admin-tools":
 		// The OMP Tabs extension registers the same tools from this list.
 		return true, json.NewEncoder(os.Stdout).Encode(map[string]any{"tools": adminTools})
+	case "elevate":
+		configured := ""
+		if s, problems := loadSettings(settingsPath()); len(problems) == 0 {
+			configured = s.admin
+		} else {
+			fmt.Fprintln(os.Stderr, "omp-tabs.yml:", problems[0])
+		}
+		mode, command, err := elevateArgs(args[1:], configured)
+		if err != nil {
+			return true, err
+		}
+		return true, adminElevate(mode, command)
+	case "elevate-host":
+		return true, adminElevateHost(args[1:])
 	}
 	return false, nil
+}
+
+// elevateArgs reads "omp-tabs elevate [--mode=ask|bypass] -- program [args...]".
+// It runs a stdio program, typically an MCP server, as Administrator. That
+// needs admin.mode set to ask or bypass, or the same --mode option.
+func elevateArgs(args []string, configured string) (mode string, command []string, err error) {
+	mode = configured
+	for i, a := range args {
+		if a == "--" {
+			command = args[i+1:]
+			break
+		}
+		switch a {
+		case "--mode=ask", "--mode=bypass":
+			mode = strings.TrimPrefix(a, "--mode=")
+		default:
+			return "", nil, fmt.Errorf("unknown option %q; use: omp-tabs elevate [--mode=ask|bypass] -- program [args...]", a)
+		}
+	}
+	if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
+		return "", nil, errors.New("nothing to run; use: omp-tabs elevate [--mode=ask|bypass] -- program [args...]")
+	}
+	if mode != "ask" && mode != "bypass" {
+		return "", nil, errors.New("elevate needs admin.mode set to ask or bypass in omp-tabs.yml, or --mode=ask or --mode=bypass")
+	}
+	return mode, command, nil
 }

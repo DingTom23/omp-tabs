@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -48,10 +49,27 @@ func newJob() (windows.Handle, error) {
 
 // Exactly one of the output pipe and the ConPTY handle must be provided.
 func startManaged(ctx context.Context, exe, line, dir string, output *os.File, console uintptr) (*managedProcess, error) {
+	if (output == nil) == (console == 0) {
+		return nil, errors.New("invalid terminal handles")
+	}
+	if console != 0 {
+		return startInJob(ctx, exe, line, dir, nil, nil, console)
+	}
+	nul, err := os.Open(os.DevNull)
+	if err != nil {
+		return nil, err
+	}
+	defer nul.Close()
+	return startInJob(ctx, exe, line, dir, nil, &[3]*os.File{nul, output, output}, 0)
+}
+
+// startInJob starts exe inside a new job, wired to either stdin, stdout and
+// stderr or a ConPTY. A nil env inherits this process's environment.
+func startInJob(ctx context.Context, exe, line, dir string, env []string, stdio *[3]*os.File, console uintptr) (*managedProcess, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if (output == nil) == (console == 0) {
+	if (stdio == nil) == (console == 0) {
 		return nil, errors.New("invalid terminal handles")
 	}
 	app, err := windows.UTF16PtrFromString(exe)
@@ -66,6 +84,12 @@ func startManaged(ctx context.Context, exe, line, dir string, output *os.File, c
 	if dir != "" {
 		cwd, err = windows.UTF16PtrFromString(dir)
 		if err != nil {
+			return nil, err
+		}
+	}
+	var block *uint16
+	if env != nil {
+		if block, err = envBlock(env); err != nil {
 			return nil, err
 		}
 	}
@@ -87,7 +111,7 @@ func startManaged(ctx context.Context, exe, line, dir string, output *os.File, c
 	si.Cb = uint32(unsafe.Sizeof(si))
 	// Do not inherit the parent console streams when the parent itself has a console.
 	si.Flags = windows.STARTF_USESTDHANDLES
-	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_SUSPENDED)
+	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_SUSPENDED | windows.CREATE_UNICODE_ENVIRONMENT)
 	if console != 0 {
 		// The pseudo console attribute takes the handle itself, not a pointer to it.
 		if ok, _, e := updateConsoleAttribute.Call(uintptr(unsafe.Pointer(attrs.List())), 0, windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, console, unsafe.Sizeof(console), 0, 0); ok == 0 {
@@ -95,14 +119,9 @@ func startManaged(ctx context.Context, exe, line, dir string, output *os.File, c
 		}
 	} else {
 		flags |= windows.CREATE_NO_WINDOW
-		nul, e := os.Open(os.DevNull)
-		if e != nil {
-			return nil, e
-		}
-		defer nul.Close()
 		self := windows.CurrentProcess()
-		var handles [2]windows.Handle
-		for i, f := range []*os.File{nul, output} {
+		var handles [3]windows.Handle
+		for i, f := range stdio {
 			if err = windows.DuplicateHandle(self, windows.Handle(f.Fd()), self, &handles[i], 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
 				return nil, err
 			}
@@ -111,13 +130,13 @@ func startManaged(ctx context.Context, exe, line, dir string, output *os.File, c
 		if err = attrs.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), unsafe.Sizeof(handles)); err != nil {
 			return nil, err
 		}
-		si.StdInput, si.StdOutput, si.StdErr = handles[0], handles[1], handles[1]
+		si.StdInput, si.StdOutput, si.StdErr = handles[0], handles[1], handles[2]
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	var pi windows.ProcessInformation
-	err = windows.CreateProcess(app, cmdline, nil, nil, output != nil, flags, nil, cwd, &si.StartupInfo, &pi)
+	err = windows.CreateProcess(app, cmdline, nil, nil, stdio != nil, flags, block, cwd, &si.StartupInfo, &pi)
 	runtime.KeepAlive(attrs)
 	if err != nil {
 		return nil, fmt.Errorf("start %s: %w", filepath.Base(exe), err)
@@ -182,4 +201,21 @@ func stopJob(job windows.Handle) (err error) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+}
+
+// envBlock lays out an environment for CreateProcess: NUL-separated
+// "name=value" strings, ended by an empty one.
+func envBlock(env []string) (*uint16, error) {
+	var b []uint16
+	for _, kv := range env {
+		if strings.IndexByte(kv, 0) >= 0 || !strings.Contains(kv, "=") {
+			return nil, fmt.Errorf("invalid environment entry %q", kv)
+		}
+		b = append(b, windows.StringToUTF16(kv)...)
+	}
+	b = append(b, 0)
+	if len(b) == 1 {
+		b = append(b, 0)
+	}
+	return &b[0], nil
 }
