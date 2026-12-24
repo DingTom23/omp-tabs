@@ -858,7 +858,7 @@ func (a *app) paint() {
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
 }
 
-const version = "1.9.0"
+const version = "1.9.1"
 
 // Prefer a pinned OMP installation. Never pick up omp from the project
 // being worked on through a relative PATH component.
