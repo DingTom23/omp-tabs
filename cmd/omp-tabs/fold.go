@@ -32,6 +32,9 @@ type foldAnchor struct {
 	missingSince time.Time
 	lastChange   time.Time
 	lastHeight   int
+	opening      time.Time // set until the clicked row shows as open
+	reveal       bool      // scroll just enough to show what opened
+	live         bool      // pinned at the live edge, below the history
 }
 
 func foldHeading(line string) string {
@@ -44,42 +47,79 @@ func foldHeading(line string) string {
 	return ""
 }
 
+// A group is open when its own marker, the first one on the row, points down.
+func foldClosed(line string) bool {
+	closed, open := strings.Index(line, "▸"), strings.Index(line, "▾")
+	return closed >= 0 && (open < 0 || closed < open)
+}
+
+// While reading history, a toggled row keeps its place on screen. At the
+// live edge, closing a group or paging a detail keeps following the bottom.
+// Opening a row of the last transcript item (a group, or a command in it)
+// lets the transcript rise like new output until that row reaches the top.
+// Opening anything earlier keeps the row in place and expands downward,
+// scrolling only as far as needed to show what opened.
 func (a *app) pinFold(t *tab, ref string) {
-	if t != a.active || t.scroll == 0 || t.vt.IsAltScreen() {
-		return // At the live edge, continue following output.
+	if t != a.active || t.vt.IsAltScreen() {
+		return
 	}
-	top := max(0, t.vt.ScrollbackLen()-t.scroll)
-	if p := t.foldView; p != nil {
+	top := max(0, t.vt.ScrollbackLen()-t.scroll-t.fill)
+	if p := t.foldView; p != nil && t.scroll > 0 {
 		// A second click may land while the old frame is still on screen.
 		top = max(0, p.index-p.row)
 	}
 	for row, frame := range a.frames {
 		line := ansi.Strip(frame)
-		if foldHeading(line) == ref {
-			t.foldView = &foldAnchor{ref: ref, row: row, index: top + row}
-			return
-		}
+		heading := foldHeading(line) == ref
 		// PgUp/PgDn can target a detail whose header is above the viewport.
-		if m := detailFooter.FindStringSubmatch(line); m != nil && m[1] == ref {
-			t.foldView = &foldAnchor{ref: ref, row: row, index: top + row, footer: true}
+		m := detailFooter.FindStringSubmatch(line)
+		footer := !heading && m != nil && m[1] == ref
+		if !heading && !footer {
+			continue
+		}
+		p := &foldAnchor{ref: ref, row: row, index: top + row, footer: footer, live: t.scroll == 0}
+		if heading && foldClosed(line) {
+			p.opening, p.reveal = time.Now().Add(3*time.Second), true
+			if t.scroll == 0 && a.lastItem(t, row) {
+				p.row, p.reveal = 0, false
+			}
+		} else if t.scroll == 0 {
 			return
 		}
+		t.foldView = p
+		return
 	}
 }
+
+// Only blank rows and rows indented under a group lie between this row and
+// OMP's dock. Items and details are indented, transcript text is not.
+func (a *app) lastItem(t *tab, row int) bool {
+	end := t.dockTop(a.frames)
+	for y := row + 1; y < end; y++ {
+		if y >= len(a.frames) || !strings.HasPrefix(ansi.Strip(a.frames[y]), "  ") && !blankRow(a.frames[y]) {
+			return false
+		}
+	}
+	return end > row
+}
+
+func indent(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
 
 func (t *tab) alignFold(live []string, now time.Time) bool {
 	p := t.foldView
 	n := t.vt.ScrollbackLen()
-	matches := func(i int) bool {
-		var line string
+	text := func(i int) string {
 		switch {
 		case i < 0 || i >= n+len(live):
-			return false
+			return ""
 		case i < n:
-			line = t.vt.Scrollback().Line(i).String()
+			return t.vt.Scrollback().Line(i).String()
 		default:
-			line = ansi.Strip(live[i-n])
+			return ansi.Strip(live[i-n])
 		}
+	}
+	matches := func(i int) bool {
+		line := text(i)
 		if p.footer {
 			m := detailFooter.FindStringSubmatch(line)
 			if m != nil {
@@ -93,7 +133,8 @@ func (t *tab) alignFold(live []string, now time.Time) bool {
 	}
 	// Most folds only change rows below the header. Check that one row
 	// first, and avoid searching a half-replayed buffer on every read.
-	if p.index-p.row >= n || !matches(p.index) {
+	// A view pinned at the live edge starts outside the history.
+	if (!p.live && p.index-p.row >= n) || !matches(p.index) {
 		if p.missingSince.IsZero() {
 			p.missingSince = now
 			p.lastChange = now
@@ -128,8 +169,21 @@ func (t *tab) alignFold(live []string, now time.Time) bool {
 		}
 	}
 	p.missingSince = time.Time{}
-	t.scroll = min(n, max(0, n-p.index+p.row))
-	if t.scroll == 0 {
+	if !p.opening.IsZero() && (!foldClosed(text(p.index)) || now.After(p.opening)) {
+		if p.reveal && !foldClosed(text(p.index)) {
+			last, head := p.index, indent(text(p.index))
+			for next := text(last + 1); strings.TrimSpace(next) != "" && indent(next) > head; next = text(last + 1) {
+				last++
+			}
+			p.row = max(0, min(p.row, p.index+len(live)-1-last))
+		}
+		p.opening = time.Time{}
+	}
+	end := max(0, n-t.fill)
+	t.scroll = min(end, max(0, end-p.index+p.row))
+	if t.scroll > 0 {
+		t.watchHistory()
+	} else if p.opening.IsZero() {
 		t.bottom()
 	}
 	return true

@@ -448,12 +448,27 @@ func TestProjectTabs(t *testing.T) {
 			}
 			t.Fatal("missing prompt", view())
 		}
+		// Opening a row above the last item keeps it in place and shows only
+		// what opened, so later rows can sit below the pane. Wheel down to
+		// them over a row that is not an open detail, as a reader would.
 		toggle := func(match string) {
-			for i, line := range strings.Split(view(), "\n") {
-				if strings.Contains(line, match) {
-					send(fmt.Sprintf("\x1b[<0;8;%dM\x1b[<0;8;%dm", i+1, i+1))
-					return
+			t.Helper()
+			for range 16 {
+				rows := strings.Split(view(), "\n")
+				for i, line := range rows {
+					if strings.Contains(line, match) {
+						send(fmt.Sprintf("\x1b[<0;8;%dM\x1b[<0;8;%dm", i+1, i+1))
+						return
+					}
 				}
+				for i, line := range rows {
+					text := strings.TrimSpace(line)
+					if i > 0 && text != "" && !strings.HasPrefix(text, "│") && !strings.HasPrefix(text, "╭─") && !strings.HasPrefix(text, "╰─") {
+						send(fmt.Sprintf("\x1b[<65;8;%dM", i+1))
+						break
+					}
+				}
+				time.Sleep(120 * time.Millisecond)
 			}
 			t.Fatal("No group in transcript", view())
 		}
@@ -480,10 +495,12 @@ func TestProjectTabs(t *testing.T) {
 			return y > 0 && rowOf("⎋") == y+2
 		})
 		meter, editor := rowOf("⎋"), rowOf("Local Probe")
-		send("\x1b[<65;15;20M")
-		wait("manual dock spacing", func() bool { return rowOf("⎋") == meter+3 && rowOf("Local Probe") == editor+3 })
-		send("\x1b[<64;15;20M")
-		wait("restore compact spacing", func() bool { return rowOf("⎋") == meter })
+		// Nothing lies below the live edge. Wheel ticks there leave the dock alone.
+		send("\x1b[<65;15;20M\x1b[<65;15;20M")
+		time.Sleep(300 * time.Millisecond)
+		if rowOf("⎋") != meter || rowOf("Local Probe") != editor {
+			t.Fatal("wheel moved the dock past the bottom\n" + view())
+		}
 		dockStream <- struct{}{}
 		has("Thinking")
 		wait("no jump into thinking", func() bool { return rowOf("Thinking") == meter && rowOf("Local Probe") == editor })
@@ -610,6 +627,9 @@ func TestProjectTabs(t *testing.T) {
 		send("\x0f")
 		has("3 条命令")
 		has("2 条命令")
+		// The native cards pushed OMP's banner into history. After they fold,
+		// OMP leaves blank rows below its composer. Show the banner there again.
+		wait("history above the shrunken transcript", func() bool { return strings.Contains(view(), "████████████") })
 		send("/chats\r")
 		has("＋ 新对话")
 		send("n")

@@ -33,7 +33,7 @@ func (a *app) pinSelection() {
 	s.pinned = true
 	n := t.vt.ScrollbackLen()
 	below := min(t.scroll, n)
-	top := n - below
+	top := max(0, n-below-t.fill)
 	if top == 0 && below == 0 {
 		return
 	}

@@ -9,10 +9,11 @@ import (
 
 // OMP holds its inline dock at the screen bottom during work. After a
 // collapse or replay, the padding above it can be most of the terminal.
-// Move the dock as a unit, without scrolling the transcript to fill the gap.
+// Close that gap by moving the dock up as a unit. liveFill then brings the
+// dock back to the bottom row with earlier output above it.
 type dockLayout struct {
 	statusLayout
-	start, shift, room int // after joining the pulse, before moving the dock
+	start, shift int // after joining the pulse, before moving the dock
 }
 
 func (d dockLayout) visibleY(y int) int {
@@ -26,10 +27,23 @@ func (d dockLayout) visibleY(y int) int {
 func (d dockLayout) sourceY(y int) int {
 	if y >= d.start+d.shift {
 		y -= d.shift
-	} else if y >= d.start {
-		return -1 // Extra space requested with the wheel has no mouse target.
 	}
 	return d.statusLayout.sourceY(y)
+}
+
+// At the live edge the pane ends on OMP's last row, as a terminal would.
+// When OMP leaves blank rows under it (an idle collapse, or a working dock
+// that packDock moved up), show that many rows of scrollback above instead.
+// Short transcripts have no history to show and keep the space below.
+func liveFill(lines []string, cursor, history int) int {
+	last := min(max(0, cursor), len(lines)-1)
+	for y := len(lines) - 1; y > last; y-- {
+		if !blankRow(lines[y]) {
+			last = y
+			break
+		}
+	}
+	return max(0, min(history, len(lines)-1-last))
 }
 
 var liveMeter = regexp.MustCompile("^(?:" + pulseCount + "|" + pulseWait + "|Working(?:…|\\.\\.\\.)?)(?:$| · |  )")
@@ -89,7 +103,7 @@ func workingStart(lines []string) int {
 	return -1
 }
 
-func packDock(lines []string, width, cursor, extra int) dockLayout {
+func packDock(lines []string, width int) dockLayout {
 	d := dockLayout{statusLayout: packStatus(lines, width)}
 	d.start = d.at
 	if d.removed == 0 {
@@ -103,21 +117,10 @@ func packDock(lines []string, width, cursor, extra int) dockLayout {
 	for top > 0 && blankRow(lines[top-1]) {
 		top--
 	}
-	top = min(top+1, d.start)
-	last := len(lines) - 1
-	floor := max(d.start, d.statusLayout.visibleY(cursor))
-	for last > floor && blankRow(lines[last]) {
-		last--
-	}
-	d.room = d.start - top + len(lines) - 1 - last
-	d.shift = top + min(extra, d.room) - d.start
-	switch {
-	case d.shift < 0:
+	d.shift = min(top+1, d.start) - d.start
+	if d.shift < 0 {
 		copy(lines[d.start+d.shift:], lines[d.start:])
 		clear(lines[len(lines)+d.shift:])
-	case d.shift > 0:
-		copy(lines[d.start+d.shift:], lines[d.start:])
-		clear(lines[d.start : d.start+d.shift])
 	}
 	return d
 }
@@ -126,18 +129,18 @@ func (t *tab) layoutDock(lines []string, width int) dockLayout {
 	if !t.busy || t.waiting || t.vt.IsAltScreen() {
 		return dockLayout{}
 	}
-	return packDock(lines, width, t.vt.CursorPosition().Y, t.dockGap)
+	return packDock(lines, width)
 }
 
-// A downward wheel tick at the live edge can pull the dock down. Reverse
-// those ticks before entering scrollback. Page keys still page the transcript.
-func (a *app) wheel(delta int) {
-	t := a.active
-	adjustGap := (delta < 0 && t.dock.room > 0) || (delta > 0 && t.dockGap > 0)
-	if t.scroll == 0 && t.busy && !t.waiting && adjustGap {
-		t.dockGap = max(0, min(t.dock.room, t.dockGap-delta))
-		a.dirty = true
-		return
+// The painted row where OMP's dock begins: the joined progress line while
+// working, otherwise the block that holds the cursor (status and composer).
+func (t *tab) dockTop(frames []string) int {
+	if t.dock.start > 0 {
+		return t.dock.start + t.dock.shift + t.fill
 	}
-	a.scrollBy(delta)
+	y := min(t.dock.visibleY(t.vt.CursorPosition().Y)+t.fill, len(frames))
+	for y > 0 && !blankRow(frames[y-1]) {
+		y--
+	}
+	return y
 }

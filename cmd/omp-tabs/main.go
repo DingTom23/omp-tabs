@@ -33,7 +33,7 @@ type tab struct {
 	detailFocus        string
 	foldView           *foldAnchor
 	dock               dockLayout
-	dockGap            int
+	fill               int // scrollback rows shown above the live screen at the bottom
 	scroll             int
 	scrollEsc          time.Time
 	watch              string
@@ -250,9 +250,6 @@ func (a *app) retitle(t *tab, raw string) {
 		t.unread = true
 	}
 	t.name, t.busy, t.waiting = name, busy, wait
-	if !busy {
-		t.dockGap = 0
-	}
 	if busy || wait {
 		t.scrollEsc = time.Time{}
 	}
@@ -505,11 +502,10 @@ func (t *tab) kitty() int {
 }
 func (a *app) scrollBy(delta int) {
 	t := a.active
-	t.dockGap = 0
 	t.foldView = nil
 	t.detailFocus = ""
 	t.scrollEsc = time.Time{}
-	t.scroll = max(0, min(t.vt.ScrollbackLen(), t.scroll+delta))
+	t.scroll = max(0, min(t.vt.ScrollbackLen()-t.fill, t.scroll+delta))
 	if t.scroll > 0 {
 		t.watchHistory()
 	} else {
@@ -623,8 +619,8 @@ func (a *app) pointer(p pointer) {
 	}
 	t := a.active
 	if t.modes[1000] || t.modes[1002] || t.modes[1003] {
-		if t.dock.removed > 0 || t.dock.shift != 0 {
-			row := t.dock.sourceY(p.y - 2 - t.scroll)
+		if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 {
+			row := t.dock.sourceY(p.y - 2 - t.scroll - t.fill)
 			if row < 0 || row >= a.h {
 				return
 			}
@@ -633,9 +629,9 @@ func (a *app) pointer(p pointer) {
 		t.send(p.sequence())
 	} else if !t.vt.IsAltScreen() && !p.release {
 		if p.code == 64 {
-			a.wheel(3)
+			a.scrollBy(3)
 		} else if p.code == 65 {
-			a.wheel(-3)
+			a.scrollBy(-3)
 		}
 	}
 }
@@ -710,7 +706,6 @@ func (a *app) fit(w, h int) {
 	for _, t := range a.tabs {
 		t.foldView = nil
 		t.dock = dockLayout{}
-		t.dockGap = 0
 		if !t.dormant {
 			t.vt.Resize(a.w, h)
 			_ = t.p.Resize(a.w, h)
@@ -731,18 +726,32 @@ func (a *app) paint() {
 	}
 	t := a.active
 	var lines []string
-	if t.vt.IsAltScreen() {
-		t.bottom()
-	} else {
-		if a.dirty && t.foldView != nil {
-			lines = strings.Split(t.vt.Render(), "\n")
+	if a.dirty {
+		lines = strings.Split(t.vt.Render(), "\n")
+		dock, fill := t.layoutDock(lines, a.w), 0
+		if !t.vt.IsAltScreen() {
+			fill = liveFill(lines, dock.visibleY(t.vt.CursorPosition().Y), t.vt.ScrollbackLen())
+		}
+		previous := t.fill
+		t.fill = fill
+		if t.foldView != nil && !t.vt.IsAltScreen() {
 			if !t.alignFold(lines, time.Now()) {
 				// The replay hasn't reached this row yet. Keep the previous
 				// frame and its hit targets until the next paint tick.
+				t.fill = previous
 				return
 			}
+		} else if t.scroll > 0 {
+			// Keep the rows being read in place when the live screen grows
+			// into its blank rows or a collapse below adds more of them.
+			t.scroll = max(0, t.scroll-fill+previous)
 		}
-		t.scroll = min(t.scroll, t.vt.ScrollbackLen())
+		t.dock = dock
+	}
+	if t.vt.IsAltScreen() {
+		t.bottom()
+	} else {
+		t.scroll = min(t.scroll, max(0, t.vt.ScrollbackLen()-t.fill))
 		if t.scroll == 0 && t.watch != "" {
 			t.bottom()
 		}
@@ -793,11 +802,7 @@ func (a *app) paint() {
 		return
 	}
 	if a.dirty {
-		if lines == nil {
-			lines = strings.Split(t.vt.Render(), "\n")
-		}
-		t.dock = t.layoutDock(lines, a.w)
-		visibleHistory := t.scroll
+		visibleHistory := t.scroll + t.fill
 		if a.frames == nil {
 			a.frames = make([]string, a.h)
 			for i := range a.frames {
@@ -833,7 +838,7 @@ func (a *app) paint() {
 		a.dirty = false
 	}
 	pos := t.vt.CursorPosition()
-	pos.Y = t.dock.visibleY(pos.Y)
+	pos.Y = t.dock.visibleY(pos.Y) + t.fill
 	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
 	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus {
 		out.WriteString("\x1b[?25h")
