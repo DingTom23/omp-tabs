@@ -3,7 +3,16 @@
 // <name>.md, run as /name). A role (roles/<category>/<name>.md) adds its text
 // to the system prompt of the conversations started with it. The launcher only
 // receives names, folders, descriptions and models, never prompt or role text.
-import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 
 export const roleEntry = "omp-tabs-role";
@@ -144,12 +153,210 @@ export function currentRole(sessionManager) {
   }
 }
 
+// System prompt overrides edit the prompt OMP built from its template, so
+// the rest of OMP's prompt keeps up with its updates. In an override file:
+//   ```replace + ```with   swap exact text; an empty `with` removes it
+//   ```delete              remove exact text
+//   # Title + text         replace the section of that title, with its subsections
+//   # Title, nothing under it  remove that section
+//   # A title OMP lacks    added at the end
+// A heading over nothing but replace/delete blocks only groups them.
+const fenceOpen = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)[^`]*$/;
+const headingLine = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
+const titleKey = (title) => String(title).replace(/\s+/g, " ").trim().toLowerCase();
+
+export function parseOverride(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const edits = [],
+    problems = [],
+    kept = [];
+  let replace;
+  const unpaired = () => {
+    if (replace === undefined) return;
+    problems.push({ kind: "unpaired", text: replace });
+    replace = undefined;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const open = fenceOpen.exec(lines[i]);
+    if (open) {
+      const close = new RegExp("^ {0,3}" + (open[1][0] === "`" ? "`" : "~") + "{" + open[1].length + ",}[ \\t]*$");
+      let j = i + 1;
+      while (j < lines.length && !close.test(lines[j])) j++;
+      const body = lines.slice(i + 1, j).join("\n");
+      const kind = open[2].toLowerCase();
+      if (kind === "replace" || kind === "with" || kind === "delete") {
+        if (kind === "with") {
+          if (replace === undefined) problems.push({ kind: "unpaired", text: body });
+          else edits.push({ from: replace, to: body });
+          replace = undefined;
+        } else {
+          unpaired();
+          if (kind === "replace") replace = body;
+          else edits.push({ from: body, to: "" });
+        }
+        kept.push({ edit: true });
+      } else {
+        unpaired();
+        for (let k = i; k <= Math.min(j, lines.length - 1); k++) kept.push({ line: lines[k] });
+      }
+      i = j;
+      continue;
+    }
+    if (lines[i].trim()) unpaired();
+    const h = headingLine.exec(lines[i]);
+    kept.push(h ? { line: lines[i], level: h[1].length, title: h[2] } : { line: lines[i] });
+  }
+  unpaired();
+  // A section runs to the next heading of its level or above. Deeper
+  // headings belong to the section they sit in.
+  const preamble = [],
+    sections = [];
+  let top;
+  for (const item of kept) {
+    if (item.level && (!top || item.level <= top.level)) {
+      top = { level: item.level, title: item.title, heading: item.line, lines: [], edit: false };
+      sections.push(top);
+    } else if (top) {
+      if (item.edit) top.edit = true;
+      else top.lines.push(item.line);
+    } else if (!item.edit) preamble.push(item.line);
+  }
+  return {
+    edits: edits.filter((e) => e.from.length),
+    problems,
+    preamble: preamble.join("\n").trim(),
+    sections: sections
+      .map((s) => ({ ...s, content: s.lines.join("\n").trim() }))
+      .filter((s) => s.content || !s.edit)
+      .map(({ title, heading, content }) => ({ title, heading, content, remove: !content })),
+  };
+}
+
+// The first heading with this title, and where its section ends.
+function findSection(blocks, title) {
+  const want = titleKey(title);
+  for (let b = 0; b < blocks.length; b++) {
+    const text = blocks[b];
+    let at = 0,
+      fence,
+      found;
+    for (const line of text.split("\n")) {
+      const open = fenceOpen.exec(line);
+      if (fence) {
+        if (new RegExp("^ {0,3}" + (fence[0] === "`" ? "`" : "~") + "{" + fence.length + ",}[ \\t]*$").test(line))
+          fence = undefined;
+      } else if (open) fence = open[1];
+      else {
+        const h = headingLine.exec(line);
+        if (h && found && h[1].length <= found.level) return { block: b, ...found, end: at };
+        if (h && !found && titleKey(h[2]) === want) found = { start: at, level: h[1].length, line };
+      }
+      at += line.length + 1;
+    }
+    if (found) return { block: b, ...found, end: text.length };
+  }
+}
+
+// Apply one parsed override. `label` heads its leading text when added,
+// as a role's name does. `missing` hears of text or a section not found.
+export function applyOverride(prompt, override, missing = () => {}, label) {
+  const blocks = [...prompt];
+  for (const { from, to } of override.edits) {
+    const b = blocks.findIndex((text) => text.includes(from));
+    if (b < 0) {
+      missing(from);
+      continue;
+    }
+    const text = blocks[b];
+    const start = text.indexOf(from);
+    let end = start + from.length;
+    // Removing whole lines takes their line break along.
+    if (!to && (start === 0 || text[start - 1] === "\n") && text[end] === "\n") end++;
+    blocks[b] = text.slice(0, start) + to + text.slice(end);
+  }
+  const added = [];
+  if (override.preamble) added.push(label ? label + "\n\n" + override.preamble : override.preamble);
+  for (const s of override.sections) {
+    const hit = findSection(blocks, s.title);
+    if (!hit) {
+      if (s.remove) missing(s.heading);
+      else added.push(s.heading + "\n" + s.content);
+      continue;
+    }
+    const text = blocks[hit.block];
+    const rest = text.slice(hit.end);
+    // A section removed from the end leaves no blank lines behind.
+    const before = s.remove && !rest ? text.slice(0, hit.start).replace(/\s+$/, "") : text.slice(0, hit.start);
+    const body = s.remove ? "" : hit.line + "\n" + s.content + (rest ? "\n\n" : "");
+    blocks[hit.block] = before + body + rest;
+  }
+  if (added.length) blocks.push(added.join("\n\n"));
+  return blocks;
+}
+
+// Override files: the user's, then the project's, each folder in name order.
+export function overrideDirs(agentDir, cwd) {
+  return [join(agentDir, "system-overrides"), join(cwd, ".omp", "system-overrides")];
+}
+
 export function installLibrary(pi, channel, env = process.env) {
   let current,
     listing = false,
     names = new Set(),
     launch = env.OMP_TABS_ROLE;
   const cache = new Map();
+  const parsed = new Map();
+  const warned = new Set();
+  const en = env.OMP_TABS_LANG !== "zh";
+  function overrides(ctx) {
+    const out = [];
+    const cwd = ctx.sessionManager.getCwd?.() || ctx.cwd || process.cwd();
+    for (const dir of overrideDirs(pi.pi.getAgentDir(), cwd)) {
+      let names;
+      try {
+        names = readdirSync(dir).filter((n) => n.toLowerCase().endsWith(".md")).sort().slice(0, 50);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const file = join(dir, name);
+        try {
+          const st = lstatSync(file);
+          if (!st.isFile() || st.size > maxFile) continue;
+          const id = st.mtimeMs + ":" + st.size;
+          let hit = parsed.get(file);
+          if (hit?.id !== id) {
+            const { meta, body } = splitFrontmatter(readFileSync(file, "utf8"));
+            hit = { id, file, all: String(meta.agents ?? "").toLowerCase() === "all", override: parseOverride(body) };
+            parsed.set(file, hit);
+          }
+          out.push(hit);
+        } catch {
+          /* unreadable: skipped */
+        }
+      }
+    }
+    return out;
+  }
+  // Say once when an override no longer finds its text, such as after OMP
+  // reworded its prompt, or pairs a replace block with nothing.
+  function warn(ctx, file, problem, text) {
+    const key = file + "\n" + problem + "\n" + text;
+    if (warned.has(key) || ctx.agent.kind !== "main" || !ctx.hasUI) return;
+    warned.add(key);
+    const quote = plain(text, 40) + (plain(text, 41).length > 40 ? "…" : "");
+    const name = file.split(/[\\/]/).slice(-2).join("/");
+    ctx.ui.notify(
+      problem === "unpaired"
+        ? en
+          ? `${name}: a replace block needs a with block after it: "${quote}"`
+          : `${name}：replace 块后面要跟一个 with 块：「${quote}」`
+        : en
+          ? `${name}: not found in the system prompt: "${quote}"`
+          : `${name}：系统提示词里找不到「${quote}」`,
+      "warning"
+    );
+  }
   const dirs = (ctx) => roleDirs(pi.pi.getAgentDir(), ctx.sessionManager.getCwd?.() || ctx.cwd || process.cwd());
   const publish = (suffix, data) => {
     try {
@@ -174,7 +381,11 @@ export function installLibrary(pi, channel, env = process.env) {
     if (hit && hit.mtime === mtime) return hit.role;
     const read = readRole(dir, found.key);
     const value = read?.body.trim()
-      ? { name: plain(read.meta.name || found.key.split("/").pop(), 60), text: read.body.trim() }
+      ? {
+          name: plain(read.meta.name || found.key.split("/").pop(), 60),
+          file: rolePath(dir, found.key),
+          override: parseOverride(read.body.trim()),
+        }
       : undefined;
     cache.set(id, { mtime, role: value });
     return value;
@@ -195,11 +406,21 @@ export function installLibrary(pi, channel, env = process.env) {
   }
   for (const name of ["session_start", "session_switch", "session_branch", "session_tree", "session_clear"])
     pi.on(name, bind);
+  // Overrides apply first, user before project, then the conversation's
+  // role. Subagents get only the overrides marked `agents: all`.
   pi.on("before_agent_start", (ev, ctx) => {
-    if (ctx.agent.kind !== "main" || !Array.isArray(ev.systemPrompt)) return;
-    const r = role(ctx);
-    if (!r) return;
-    return { systemPrompt: [...ev.systemPrompt, "# Role: " + r.name + "\n\n" + r.text] };
+    if (!Array.isArray(ev.systemPrompt)) return;
+    const main = ctx.agent.kind === "main";
+    const steps = overrides(ctx).filter((o) => main || o.all);
+    const r = main ? role(ctx) : undefined;
+    if (r) steps.push({ file: r.file, override: r.override, label: "# Role: " + r.name });
+    if (!steps.length) return;
+    let prompt = ev.systemPrompt;
+    for (const { file, override, label } of steps) {
+      for (const p of override.problems) warn(ctx, file, p.kind, p.text);
+      prompt = applyOverride(prompt, override, (text) => warn(ctx, file, "missing", text), label);
+    }
+    return { systemPrompt: prompt };
   });
   async function list(ctx) {
     listing = true;

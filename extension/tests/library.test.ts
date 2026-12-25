@@ -2,7 +2,7 @@ import { test, expect, afterEach } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { installLibrary, promptItems, rolePath, scanRoles, splitFrontmatter } from "../omp-tabs-library.ts";
+import { applyOverride, installLibrary, parseOverride, promptItems, rolePath, scanRoles, splitFrontmatter } from "../omp-tabs-library.ts";
 
 const temp = new Set<string>();
 afterEach(() => {
@@ -144,4 +144,125 @@ test("the library lists prompts and roles on request and inserts a prompt ahead 
   writeFileSync(h.channel + ".insert", "bad name");
   h.poll();
   expect(h.editor()).toBe("/review this diff");
+});
+
+const official = [
+  [
+    "# Engineering",
+    "- Read before you edit. Facts first.",
+    "- Keep it small.",
+    "",
+    "# Personality",
+    "Be terse.",
+    "",
+    "# Delegation",
+    "Use subagents.",
+    "## Delegation gates",
+    "Gate one.",
+    "```sh",
+    "# not a heading",
+    "```",
+    "",
+    "# Verify",
+    "Run the tests.",
+  ].join("\n"),
+  "# Project\nAGENTS.md text",
+];
+
+test("an override swaps and removes text, replaces, removes and adds sections", () => {
+  const o = parseOverride(
+    [
+      "Leading note.",
+      "# Engineering",
+      "```replace",
+      "Read before you edit. Facts first.",
+      "```",
+      "```with",
+      "Read before you edit.",
+      "```",
+      "```delete",
+      "- Keep it small.",
+      "```",
+      "# Personality",
+      "Be warm.",
+      "# Delegation",
+      "Do it yourself.",
+      "## Own gates",
+      "None.",
+      "# Verify",
+      "",
+      "# 进度沟通",
+      "用用户的语言。",
+      "```text",
+      "# kept in a code block",
+      "```",
+    ].join("\n")
+  );
+  expect(o.edits).toEqual([
+    { from: "Read before you edit. Facts first.", to: "Read before you edit." },
+    { from: "- Keep it small.", to: "" },
+  ]);
+  expect(o.sections.map((s) => [s.title, s.remove])).toEqual([
+    ["Personality", false],
+    ["Delegation", false],
+    ["Verify", true],
+    ["进度沟通", false],
+  ]);
+  const missing = [];
+  const out = applyOverride(official, o, (t) => missing.push(t));
+  expect(missing).toEqual([]);
+  expect(out[0]).toBe(
+    [
+      "# Engineering",
+      "- Read before you edit.",
+      "",
+      "# Personality",
+      "Be warm.",
+      "",
+      "# Delegation",
+      "Do it yourself.",
+      "## Own gates",
+      "None.",
+    ].join("\n")
+  );
+  expect(out[1]).toBe(official[1]);
+  expect(out[2]).toBe("Leading note.\n\n# 进度沟通\n用用户的语言。\n```text\n# kept in a code block\n```");
+});
+
+test("text or sections an override no longer finds are reported, and pairs must match", () => {
+  const o = parseOverride("```replace\ngone text\n```\n```with\nnew\n```\n```replace\nlonely\n```\nplain\n# Missing\n");
+  expect(o.problems).toEqual([{ kind: "unpaired", text: "lonely" }]);
+  const missing = [];
+  const out = applyOverride(official, o, (t) => missing.push(t));
+  expect(missing).toEqual(["gone text", "# Missing"]);
+  // Text after an unpaired replace is a leading note, never an edit.
+  expect(out).toEqual([...official, "plain"]);
+  // A heading over nothing but edit blocks only groups them.
+  const grouped = parseOverride("# Verify\n```delete\nRun the tests.\n```\n");
+  expect(grouped.sections).toEqual([]);
+  expect(applyOverride(official, grouped)[0]).toEndWith("# Verify\n");
+});
+
+test("overrides apply user before project, subagents only take agents: all, and a lost text warns once", async () => {
+  const agent = dir(),
+    cwd = dir();
+  put(join(agent, "system-overrides", "b-main.md"), "# Personality\nBe warm.\n");
+  put(join(agent, "system-overrides", "a-all.md"), "---\nagents: all\n---\n```delete\nUse subagents.\n```\n");
+  put(join(cwd, ".omp", "system-overrides", "project.md"), "# Personality\nBe brief and warm.\n```delete\nNo such line\n```\n");
+  put(join(agent, "roles", "r.md"), "# Verify\nRun only what changed.\n");
+  const h = host(agent, cwd, "s1", { OMP_TABS_ROLE: "s1\tuser\tr", OMP_TABS_LANG: "en" });
+  const notes = [];
+  h.ctx.hasUI = true;
+  h.ctx.ui.notify = (m) => notes.push(m);
+  h.fire("session_start");
+  const main = h.fire("before_agent_start", { systemPrompt: official }).systemPrompt[0];
+  expect(main).toContain("# Personality\nBe brief and warm.");
+  expect(main).not.toContain("Use subagents.");
+  expect(main).toContain("# Verify\nRun only what changed.");
+  h.fire("before_agent_start", { systemPrompt: official });
+  expect(notes).toEqual(['system-overrides/project.md: not found in the system prompt: "No such line"']);
+  const sub = h.fire("before_agent_start", { systemPrompt: official }, { ...h.ctx, agent: { kind: "sub" } }).systemPrompt[0];
+  expect(sub).not.toContain("Use subagents.");
+  expect(sub).toContain("Be terse.");
+  expect(sub).toContain("Run the tests.");
 });

@@ -389,7 +389,12 @@ func TestRoleAndPromptLibrary(t *testing.T) {
 	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
 		t.Skip("run the PTY workspace pass")
 	}
-	var roleSeen, promptSeen, plainRole atomic.Bool
+	var roleSeen, promptSeen, plainRole, roleOverride, plainOverride atomic.Bool
+	// The override swaps a sentence of OMP's own prompt and adds a section.
+	overridden := func(system string) bool {
+		return strings.Contains(system, "OVERRIDE-MARKER") && strings.Contains(system, "ADDED-SECTION-MARKER") &&
+			!strings.Contains(system, "NEVER run checks just to confirm")
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Tools    []json.RawMessage
@@ -412,12 +417,14 @@ func TestRoleAndPromptLibrary(t *testing.T) {
 		switch {
 		case strings.Contains(user, "role-request"):
 			roleSeen.Store(strings.Contains(system, "ROLE-MARKER"))
+			roleOverride.Store(overridden(system))
 			reply = "role-completed"
 		case strings.Contains(user, "PROMPT-MARKER typed-args"):
 			promptSeen.Store(true)
 			reply = "prompt-completed"
 		case strings.Contains(user, "plain-request"):
 			plainRole.Store(strings.Contains(system, "ROLE-MARKER"))
+			plainOverride.Store(overridden(system))
 			reply = "plain-completed"
 		default:
 			http.Error(w, "unknown", 400)
@@ -431,6 +438,7 @@ func TestRoleAndPromptLibrary(t *testing.T) {
 		filepath.Join(project.agent, "roles", "审查", "reviewer.md"):     "---\nname: reviewer\ndescription: finds defects\nmodel: local-fixture/probe\n---\nROLE-MARKER: report only real defects.\n",
 		filepath.Join(project.agent, "prompts", "审查", "check.md"):      "---\ndescription: check a change\n---\nPROMPT-MARKER $ARGUMENTS\n",
 		filepath.Join(project.cwd, ".omp", "prompts", "local-note.md"): "Project note $ARGUMENTS\n",
+		filepath.Join(project.agent, "system-overrides", "mine.md"):    "```replace\nUser-reported errors, failures, observations are fact, NEVER run checks just to confirm.\n```\n```with\nOVERRIDE-MARKER\n```\n# 我的规则\nADDED-SECTION-MARKER\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 			t.Fatal(err)
@@ -456,8 +464,8 @@ func TestRoleAndPromptLibrary(t *testing.T) {
 	})
 	w.send("role-request\r")
 	w.has("role-completed")
-	if !roleSeen.Load() {
-		t.Fatal("the role tab's request had no role", w.compact())
+	if !roleSeen.Load() || !roleOverride.Load() {
+		t.Fatal("the role tab's request had no role or override", roleSeen.Load(), roleOverride.Load(), w.compact())
 	}
 	// The sidebar names the role of its tab.
 	closed := func(v string) bool { return !strings.Contains(v, "提示词") }
@@ -494,8 +502,8 @@ func TestRoleAndPromptLibrary(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	w.send("plain-request\r")
 	w.has("plain-completed")
-	if plainRole.Load() {
-		t.Fatal("a plain tab carried the role")
+	if plainRole.Load() || !plainOverride.Load() {
+		t.Fatal("a plain tab carried the role or missed the override", plainRole.Load(), plainOverride.Load())
 	}
 	w.stop()
 }

@@ -108,9 +108,42 @@ Layout files store only the format version, ordered session IDs, active ID and p
 The sidebar's third view, **Prompts**, lists prompt templates and roles grouped by the folder they sit in. Put Markdown files in `prompts/<category>/<name>.md` or `roles/<category>/<name>.md`, under `~/.omp/agent` for every project or under the project's `.omp` folder for that project only. Files directly in `prompts` or `roles` appear under **Uncategorized**. Click the footer to read the folders again.
 
 - **Prompt** (`/`): OMP's own templates. Choosing one puts `/name` in front of the text in the composer, so what you typed becomes its arguments. Choosing another replaces it. OMP expands the template when you send. On Windows, OMP names a template in a subfolder with its folder, such as `/审查\check`.
-- **Role** (`◆`): the file's text is added to the system prompt of every request in the conversation a role tab starts. Choosing one opens a new tab. The role is recorded in that conversation, so it keeps the role after a restart, a restore or a reopen from history. Edits to the file apply from the next request. `/new` in that tab starts a conversation without a role. Optional frontmatter sets `name`, `description` and `model`, which the new tab starts on. Subagents keep their own prompts. The sidebar shows a tab's role before its title.
+- **Role** (`◆`): the file's text is added to the system prompt of every request in the conversation a role tab starts. Choosing one opens a new tab. The role is recorded in that conversation, so it keeps the role after a restart, a restore or a reopen from history. Edits to the file apply from the next request. `/new` in that tab starts a conversation without a role. Optional frontmatter sets `name`, `description` and `model`, which the new tab starts on. Subagents keep their own prompts. The sidebar shows a tab's role before its title. A role file follows the rules of system prompt overrides below. Text before its first heading is added under `# Role: name`.
 
 Only names, folders, descriptions and models pass between OMP and the launcher, never the text of a prompt or role.
+
+## Changing OMP's system prompt
+
+Override files change parts of the system prompt OMP builds, before every request in OMP Tabs. OMP still renders its own template first, so everything you leave alone follows OMP's updates. Put them in `~/.omp/agent/system-overrides/*.md` for every project or in the project's `.omp/system-overrides/*.md`. They apply in file name order, the user's before the project's, and a conversation's role last.
+
+````markdown
+```replace
+Exact text from OMP's prompt.
+```
+```with
+What it should say instead. Leave this block empty to remove the text.
+```
+
+```delete
+Another exact text to remove.
+```
+
+# Personality
+A heading OMP's prompt also has replaces that section, including its subsections.
+
+# Tool Commands
+
+# My rules
+A heading OMP's prompt lacks is added at the end. One with nothing under it, as Tool Commands above, removes OMP's section.
+````
+
+- Text matches exactly, after OMP has filled in its template, so `{% if %}` and other template tags don't work here. `omp render-system` prints the prompt a new session in the current folder sends. Copy from it.
+- A heading whose section holds only replace or delete blocks just groups them. Any other text under it replaces the section.
+- Each file applies to the main conversation. `agents: all` in its frontmatter applies it to subagents too.
+- When a text or section is no longer found, for example after OMP rewords its prompt, the tab shows a warning once.
+- Project files come with the repository, as OMP's own `.omp/SYSTEM.md` does.
+
+Without OMP Tabs, OMP offers `SYSTEM_TEMPLATE.md` to replace its whole template and `model-instructions/*.md` to add text at one of its named sections.
 
 ## Preferences
 
