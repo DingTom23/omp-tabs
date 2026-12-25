@@ -606,8 +606,16 @@ func TestLockImage(t *testing.T) {
 			windows.CloseHandle(h)
 		}
 	}()
-	if !strings.EqualFold(path, exe) {
-		t.Fatalf("locked %s, want %s", path, exe)
+	// The temporary folder may be named in 8.3 form (C:\Users\RUNNER~1).
+	want := exe
+	if p, err := windows.UTF16PtrFromString(exe); err == nil {
+		buf := make([]uint16, windows.MAX_LONG_PATH)
+		if n, err := windows.GetLongPathName(p, &buf[0], uint32(len(buf))); err == nil && n > 0 && int(n) < len(buf) {
+			want = windows.UTF16ToString(buf[:n])
+		}
+	}
+	if !strings.EqualFold(path, want) {
+		t.Fatalf("locked %s, want %s", path, want)
 	}
 	if os.Rename(exe, exe+".old") == nil || os.Remove(exe) == nil || os.WriteFile(exe, []byte("x"), 0o755) == nil || os.Rename(real, real+".old") == nil {
 		t.Fatal("the locked program or its folder could be changed")
