@@ -78,3 +78,16 @@ test("Only deltas count, bounded labels and no stale estimate after reset", () =
   m.reset();
   expect(m.sample()).toBeUndefined();
 });
+test("A provider that reports output only at the end still shows the stream, and a stopped one keeps it", () => {
+  const m = createMeter(() => 0);
+  // Anthropic reports one output token when a request starts.
+  m.begin((s) => s.length / 4);
+  for (let i = 0; i < 20; i++) m.update({ type: "thinking_delta", delta: "x".repeat(100) }, { input: 900, output: 1 });
+  expect(m.sample()).toMatchObject({ count: 500, approx: true });
+  m.finish({ input: 900, output: 640 }, "stop");
+  expect(m.sample()).toMatchObject({ count: 640, approx: false });
+  m.request((s) => s.length / 4);
+  m.update({ type: "text_delta", delta: "y".repeat(400) }, { output: 1 });
+  m.finish({ output: 1 }, "aborted");
+  expect(m.sample()).toMatchObject({ count: 740, approx: true });
+});

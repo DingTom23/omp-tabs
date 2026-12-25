@@ -48,12 +48,13 @@ export function createMeter(now = () => performance.now()) {
     }
     estimated += Number.isFinite(n) && n > 0 ? n : Math.ceil(Buffer.byteLength(batch, "utf8") / 4);
   }
+  // Some providers report output only at the end of a request (Anthropic
+  // sends 1 when it starts), so the local estimate keeps running beside it.
   function report(usage) {
     const value = usage?.output || usage?.reasoningTokens;
     if (Number.isSafeInteger(value) && value > reported) {
       reported = value;
       lastData = now();
-      pending = "";
     }
   }
   function update(event, usage) {
@@ -63,18 +64,20 @@ export function createMeter(now = () => performance.now()) {
     report(usage);
     if (event.type.endsWith("_delta") && typeof event.delta === "string" && event.delta.length) {
       lastData = now();
-      if (!reported) {
-        pending += event.delta;
-        if (pending.length >= 4096) flush();
-      }
+      pending += event.delta;
+      if (pending.length >= 4096) flush();
     }
   }
-  function finish(usage) {
+  // A request that ended normally has the provider's final count. One that
+  // was stopped or failed may only have the count it started with.
+  function finish(usage, stopReason) {
     if (phase === "off" || phase === "tools") return;
     report(usage);
     flush();
-    settled += reported || estimated;
-    if (!reported && estimated) provisional = true;
+    const cut = stopReason === "aborted" || stopReason === "error";
+    const count = reported && !cut ? reported : Math.max(reported, estimated);
+    settled += count;
+    if (count > reported) provisional = true;
     reported = estimated = 0;
     counter = undefined;
     phase = "tools";
@@ -83,7 +86,7 @@ export function createMeter(now = () => performance.now()) {
     if (phase === "off") return;
     flush();
     const time = now();
-    const total = settled + (reported || estimated);
+    const total = settled + Math.max(reported, estimated);
     // A provider can reconcile a slightly high estimate at message end.
     // Keep the visible counter monotonic, marked approximate until caught up.
     highWater = Math.max(highWater, total);
@@ -91,7 +94,7 @@ export function createMeter(now = () => performance.now()) {
       phase,
       elapsed: duration(time - started),
       count: highWater,
-      approx: provisional || (!reported && estimated > 0) || total < highWater,
+      approx: provisional || estimated > reported || total < highWater,
       quiet:
         phase !== "tools" && lastData != null && time - lastData >= 8000 ? duration(time - lastData) : "",
     };
@@ -252,8 +255,11 @@ export function installProgress(pi, channel) {
     active = true;
     if (!last || last.phase === "tools") meter.request(counter?.(ctx.model));
   });
+  // OMP hands message_update to extensions later than message_end, so the
+  // last deltas of a reply can arrive after it ended. They are counted.
+  let ended;
   on("message_update", (ev) => {
-    if (!active || ev.message?.role !== "assistant") return;
+    if (!active || ev.message?.role !== "assistant" || ev.message.timestamp === ended) return;
     const delta = ev.assistantMessageEvent;
     if (delta?.delta?.length) activity();
     meter.update(delta, ev.message.usage);
@@ -261,7 +267,8 @@ export function installProgress(pi, channel) {
   on("message_end", (ev) => {
     if (ev.message?.role === "assistant") {
       activity();
-      meter.finish(ev.message.usage);
+      ended = ev.message.timestamp;
+      meter.finish(ev.message.usage, ev.message.stopReason);
       refresh();
     }
   });
