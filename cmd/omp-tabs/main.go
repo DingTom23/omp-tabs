@@ -491,6 +491,11 @@ func (t *tab) spell(seq []byte) []byte {
 		}
 		return seq
 	}
+	// A program in application cursor mode (DECCKM), such as an editor OMP
+	// opens, reads unmodified arrows, Home and End in their SS3 form.
+	if t.modes[1] && len(seq) == 3 && seq[0] == 27 && seq[1] == '[' && strings.IndexByte("ABCDHF", seq[2]) >= 0 {
+		return []byte{27, 'O', seq[2]}
+	}
 	if !ok || !extended(seq) {
 		return seq
 	}

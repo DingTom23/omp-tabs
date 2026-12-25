@@ -152,6 +152,33 @@ func TestSpell(t *testing.T) {
 			t.Errorf("%q: plain %q xterm %q kitty %q", tc.seq, p, x, k)
 		}
 	}
+	// An editor in application cursor mode reads plain arrows, Home and End
+	// as SS3. Modified keys and other programs keep the CSI form.
+	app := &tab{modes: map[int]bool{1: true}}
+	for seq, want := range map[string]string{"\x1b[A": "\x1bOA", "\x1b[H": "\x1bOH", "\x1b[1;5A": "\x1b[1;5A", "\x1b[5~": "\x1b[5~"} {
+		if got := string(app.spell([]byte(seq))); got != want {
+			t.Errorf("application cursor mode %q: %q, want %q", seq, got, want)
+		}
+	}
+	if got := string((&tab{}).spell([]byte("\x1b[A"))); got != "\x1b[A" {
+		t.Errorf("normal cursor mode: %q", got)
+	}
+}
+
+// A sequence-like Alt key that only a timeout settles is still a shortcut.
+func TestTimedOutKeyIsAShortcut(t *testing.T) {
+	s, problems := parseSettings([]byte("keys:\n  newTab: alt+[\n"))
+	if problems != nil {
+		t.Fatal(problems)
+	}
+	k := parser{keys: s.keys}
+	var r recorder
+	k.feed(&r, []byte("\x1b["))
+	k.since = time.Now().Add(-time.Second)
+	k.flush(&r)
+	if len(r.events) != 1 || r.input.Len() != 0 {
+		t.Fatalf("events %v typed %q", r.events, r.input.String())
+	}
 }
 
 func TestSettings(t *testing.T) {

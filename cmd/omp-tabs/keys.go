@@ -86,7 +86,9 @@ func (s *parser) flush(h inputHandler) {
 	if len(s.pending) > 0 {
 		p := s.pending
 		s.pending = nil
-		h.typeKey(press{seq: p})
+		// A lone Alt+[ or Alt+O can't be told from the start of a sequence
+		// until it times out. It can still be a shortcut.
+		s.press(h, press{seq: p}, 1)
 	}
 }
 
