@@ -21,6 +21,9 @@ const families = new Map([
   ["web_search", "搜索"],
 ]);
 const isMcp = (name) => typeof name === "string" && name.startsWith("mcp__");
+// A write to agent:// or proc:// (a message, process input, a kill) changes
+// no file, and OMP says so in its result.
+const isFileWrite = (entry) => entry.name === "write" && !entry.result?.details?.touchesNoFiles;
 const supported = (name) => families.has(name) || isMcp(name);
 
 function mcpName(entry) {
@@ -766,7 +769,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     tools;
   function queueWrite(item, delay = 35) {
     if (
-      item.name !== "write" ||
+      !isFileWrite(item) ||
       item.error ||
       item.writeDiff ||
       !owner?.sessionManager.getArtifactsDir ||
@@ -827,7 +830,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   // End a run at a settled file change. Calls already issued together keep
   // their original slots even if they finish out of order.
   function endsRun(tail) {
-    return !!tail?.done && (tail.name === "write" || tail.name === "edit" || !!tail.result?.details?.changesOmitted);
+    return !!tail?.done && (isFileWrite(tail) || tail.name === "edit" || !!tail.result?.details?.changesOmitted);
   }
   function add(id, name, args, started = false) {
     if (!id || !supported(name)) {
@@ -1206,7 +1209,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (entry.error) failed++;
       if (!entry.done) running++;
     }
-    const files = g.items.filter((x) => x.name === "edit" || x.name === "write");
+    const files = g.items.filter((x) => x.name === "edit" || isFileWrite(x));
     const unit =
       files.length || counts.has("MCP") ? (en ? " actions" : " 项操作") : en ? " commands" : " 条命令";
     const label = [

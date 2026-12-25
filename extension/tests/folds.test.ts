@@ -825,3 +825,21 @@ test("a write that settles while its reply streams keeps the reply's later calls
   expect(heads(live.show, ids)).toEqual(expected);
   expect(heads(restore(messages).show, ids)).toEqual(expected);
 });
+
+test("a write that touches no file neither ends the run nor reads as a file", () => {
+  const message = { type: "toolCall", id: "m", name: "write", arguments: { path: "agent://reviewer_0", content: "Go on" } };
+  const messages = [
+    { role: "assistant", content: [run(["a"]).content[0], message] },
+    ran("a"),
+    { role: "toolResult", toolCallId: "m", toolName: "write", content: [{ type: "text", text: "Sent" }], details: { touchesNoFiles: true } },
+    run(["b"]),
+  ];
+  const live = setup("en");
+  for (const m of messages) live.fire("message_end", { message: m });
+  const ids = ["a", "m", "b"];
+  const expected = ["▸ 3 commands #1", "-", "-"];
+  expect(heads(live.show, ids)).toEqual(expected);
+  const restored = restore(messages);
+  expect(heads(restored.show, ids)).toEqual(expected);
+  expect(labelText(restored.show("bash", "a"))).not.toContain("agent://");
+});
