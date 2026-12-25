@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -52,7 +53,10 @@ type parser struct {
 	pasting bool
 }
 
-const colorReply = "\x1b]11;"
+const (
+	colorReply = "\x1b]11;"
+	pasteEnd   = "\x1b[201~"
+)
 
 func (s *parser) flush(h inputHandler) {
 	if len(s.partial)+len(s.pending) == 0 {
@@ -66,6 +70,11 @@ func (s *parser) flush(h inputHandler) {
 		p := s.partial
 		s.partial = nil
 		s.tokens(h, p)
+	}
+	if s.pasting && strings.HasPrefix(pasteEnd, string(s.pending)) {
+		// A paste always ends with its marker. Typing half of it would leave
+		// every later key read as pasted text.
+		return
 	}
 	if bytes.HasPrefix(s.pending, []byte(colorReply)) {
 		// The rest of a reply can be late, but it must never be typed.
@@ -185,6 +194,24 @@ func (s *parser) shortcuts() *keymap {
 
 func (s *parser) press(h inputHandler, k press, repeat int) {
 	c, action, bound := s.shortcuts().lookup(k.seq)
+	if !bound && len(k.seq) > 1 && k.seq[0] == 27 && k.seq[1] >= utf8.RuneSelf {
+		// Alt with a key of another script, such as Cyrillic: shortcuts name
+		// the key on a US layout. The key still types what it typed.
+		var latin byte
+		r, _ := utf8.DecodeRune(k.seq[1:])
+		switch {
+		case k.vk >= 'A' && k.vk <= 'Z':
+			latin = byte(k.vk) + 'a' - 'A'
+			if unicode.IsUpper(r) {
+				latin = byte(k.vk)
+			}
+		case !unicode.IsUpper(r):
+			latin = byte(plainKey(k.vk))
+		}
+		if latin != 0 {
+			c, action, bound = s.shortcuts().lookup([]byte{27, latin})
+		}
+	}
 	if bound && !scrolls(action) && !h.owns(c) {
 		h.action(action)
 		return
@@ -238,7 +265,7 @@ func (s *parser) tokens(h inputHandler, p []byte) {
 			p = p[i:]
 		}
 		if s.pasting {
-			const end = "\x1b[201~"
+			const end = pasteEnd
 			if bytes.HasPrefix(p, []byte(end)) {
 				h.pasteMode(false)
 				s.pasting = false

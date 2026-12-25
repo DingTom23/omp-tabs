@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -381,5 +382,51 @@ func TestOuterReplies(t *testing.T) {
 	front.vt.WriteString("\x1b[?u\x1b[>5u\x1b[>4;2m")
 	if out.String() != "\x1b[>4;1m" || a.outer.restore() != "\x1b[>4m" || len(front.out) != 0 || front.kitty() != 0 || front.otherKeys != 2 {
 		t.Fatalf("plain terminal: %q %v %d", out, front.keyFlags, front.otherKeys)
+	}
+}
+
+// Keys that Windows reports without a character still reach shortcuts:
+// Ctrl with a digit or punctuation key, and Alt with a key of a non-Latin
+// layout, match the same bindings as their kitty and legacy forms.
+func TestRecordShortcutsWithoutLatinText(t *testing.T) {
+	events := func(s settings, records bool, input string) []int {
+		k := parser{keys: s.keys, records: records}
+		var r recorder
+		k.feed(&r, []byte(input))
+		return r.events
+	}
+	custom, problems := parseSettings([]byte("keys:\n  jump: ctrl\n  nextTab: ctrl+.\n"))
+	if problems != nil {
+		t.Fatal(problems)
+	}
+	want := events(custom, false, "\x1b[49;5u\x1b[46;5u")
+	if got := events(custom, true, pressed('1', 0, ctrlState)+pressed(190, 0, ctrlState)); len(want) != 2 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Ctrl+1 and Ctrl+. records: %v, kitty forms: %v", got, want)
+	}
+	defaults, _ := parseSettings(nil)
+	want = events(defaults, false, "\x1bt\x1b.")
+	// Alt+T and Alt+. on a Russian layout type е and ю.
+	if got := events(defaults, true, pressed('T', 0x435, altState)+pressed(190, 0x44e, altState)); len(want) != 2 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Alt records on a Cyrillic layout: %v, Latin forms: %v", got, want)
+	}
+	k := parser{keys: defaults.keys, records: true}
+	var r recorder
+	k.feed(&r, []byte(pressed('Z', 0x44f, altState)))
+	if len(r.events) != 0 || r.input.String() != "\x1bя" {
+		t.Fatalf("an unbound Alt key must still type its own letter: %v %q", r.events, r.input.String())
+	}
+}
+
+// A paste whose end marker arrives in two reads with a pause between them
+// ends, and no half marker is typed.
+func TestSplitPasteEnd(t *testing.T) {
+	var k parser
+	var r recorder
+	k.feed(&r, []byte("\x1b[200~hello\x1b[20"))
+	k.since = time.Now().Add(-time.Second)
+	k.flush(&r)
+	k.feed(&r, []byte("1~"))
+	if k.pasting || !reflect.DeepEqual(r.pastes, []bool{true, false}) || r.input.String() != "hello" {
+		t.Fatalf("pasting=%v pastes=%v typed %q", k.pasting, r.pastes, r.input.String())
 	}
 }

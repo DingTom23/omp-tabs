@@ -116,8 +116,47 @@ func (r keyRecord) sequence() string {
 	if ctrl && r.vk >= 'A' && r.vk <= 'Z' {
 		return fmt.Sprintf("\x1b[%d;%du", r.vk+32, mods+1)
 	}
+	// Ctrl with a digit or punctuation key types no character either.
+	if ctrl && text == "" {
+		if c := plainKey(r.vk); c != 0 {
+			return fmt.Sprintf("\x1b[%d;%du", c, mods+1)
+		}
+	}
 	if alt && !ctrl && text != "" {
 		return "\x1b" + text
 	}
 	return text
+}
+
+// plainKey names a digit or punctuation key by its character on a US
+// layout, which is how shortcuts and the kitty protocol name it.
+func plainKey(vk int) rune {
+	if vk >= '0' && vk <= '9' {
+		return rune(vk)
+	}
+	switch vk {
+	case 0xba:
+		return ';'
+	case 0xbb:
+		return '='
+	case 0xbc:
+		return ','
+	case 0xbd:
+		return '-'
+	case 0xbe:
+		return '.'
+	case 0xbf:
+		return '/'
+	case 0xc0:
+		return '`'
+	case 0xdb:
+		return '['
+	case 0xdc:
+		return '\\'
+	case 0xdd:
+		return ']'
+	case 0xde:
+		return '\''
+	}
+	return 0
 }
