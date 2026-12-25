@@ -220,3 +220,43 @@ func TestSlowCloseIsStillAClose(t *testing.T) {
 		t.Fatal("an acknowledged close must remove the tab")
 	}
 }
+
+// A layout save waits out another window reading the slot, which Windows
+// won't let a rename replace.
+func TestSaveWhileSlotIsRead(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows refuses to replace an open file")
+	}
+	s := &workspace{file: filepath.Join(t.TempDir(), "slot.json")}
+	if err := s.save(checkpoint{Version: 1, Tabs: []string{newID()}}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(s.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		f.Close()
+	}()
+	id := newID()
+	if err := s.save(checkpoint{Version: 1, Tabs: []string{id}}); err != nil || loadCheckpoint(s.file).Active != id {
+		t.Fatalf("save while another window read the slot: %v", err)
+	}
+}
+
+// A tab that OMP switches to a session another tab has warns about it.
+func TestSwitchToSessionOpenInAnotherTab(t *testing.T) {
+	dir := t.TempDir()
+	one, two := newID(), newID()
+	first := &tab{id: one, channel: filepath.Join(dir, "1.close")}
+	second := &tab{id: two, channel: filepath.Join(dir, "2.close")}
+	a := &app{tabs: []*tab{first, second}, active: first, controlDir: dir, storage: &workspace{file: filepath.Join(dir, "slot.json")}}
+	if err := os.WriteFile(second.channel+".id", []byte(one), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.pollPanel()
+	if second.id != one || !strings.Contains(a.notice, "1") {
+		t.Fatalf("id %s, notice %q", second.id, a.notice)
+	}
+}

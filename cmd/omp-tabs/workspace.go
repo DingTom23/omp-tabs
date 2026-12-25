@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -152,7 +153,15 @@ func (w *workspace) save(s checkpoint) error {
 	if err = os.WriteFile(tmp, data, 0600); err != nil {
 		return err
 	}
-	if err = os.Rename(tmp, w.file); err != nil {
+	// Windows refuses to replace a file another window is reading for a
+	// moment (ownedElsewhere), so try again briefly.
+	for range 5 {
+		if err = os.Rename(tmp, w.file); err == nil || runtime.GOOS != "windows" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil {
 		return err
 	}
 	w.last = string(data)

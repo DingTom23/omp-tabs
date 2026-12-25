@@ -127,6 +127,13 @@ func (a *app) pollPanel() {
 			if sessionUUID.MatchString(id) && id != t.id {
 				t.id = id
 				t.caption = ""
+				// OMP's own /resume can open a session another tab or window
+				// already has. Both would write it.
+				if i := slices.IndexFunc(a.tabs, func(o *tab) bool { return o != t && o.id == id }); i >= 0 {
+					a.alert(fmt.Sprintf(local("标签 %d 也是这个会话，两边会同时写入", "Tab %d has this session too. Both would write to it."), i+1))
+				} else if a.storage.ownedElsewhere(id) {
+					a.alert(local("会话已在另一个窗口打开，两边会同时写入", "Session open in another window. Both would write to it."))
+				}
 				a.checkpoint()
 				if a.side.open {
 					a.requestHistory()
