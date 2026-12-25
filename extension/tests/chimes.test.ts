@@ -3,19 +3,31 @@ import { installChimes } from "../omp-tabs-host.ts";
 
 function run() {
   const events = new Map(),
-    cues = [];
+    cues = [],
+    keys = new Set();
   let ms = 0;
   installChimes(
     { on: (event, fn) => events.set(event, fn) },
     (cue) => cues.push(cue),
     () => ms
   );
-  const fire = (event, data = {}, kind = "main") => events.get(event)(data, { mode: "tui", agent: { kind } });
+  const ui = {
+    onTerminalInput: (fn) => {
+      keys.add(fn);
+      return () => keys.delete(fn);
+    },
+  };
+  const fire = (event, data = {}, kind = "main") => events.get(event)(data, { mode: "tui", agent: { kind }, ui });
   const end = (stopReason = "stop") => fire("agent_end", { messages: [{ role: "assistant", stopReason }] });
+  fire("session_start");
   return {
     fire,
     end,
     cues,
+    keys,
+    press: (data) => {
+      for (const fn of keys) expect(fn(data)).toBeUndefined();
+    },
     wait: (delta) => {
       ms += delta;
     },
@@ -102,4 +114,47 @@ test("Prompts, approvals and review that were already answered stay quiet", asyn
   expect(cues).toEqual(["ask"]);
   fire("tool_execution_end", ask);
   fire("session_shutdown");
+});
+test("Esc during a pause cancels it quietly, other keys and a resumed run do not", () => {
+  const { fire, end, cues, keys, press, wait } = run();
+  const pause = () =>
+    fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }], willContinue: true, awaitingAsyncWork: true });
+  // Esc while streaming is the aborted reply's job; only a pause listens.
+  fire("agent_start");
+  press("\x1b");
+  wait(6000);
+  pause();
+  press("a");
+  press("\x1b[27;1:3u");
+  end();
+  expect(cues).toEqual(["complete"]);
+  for (const key of ["\x1b", "\x1b[27u", "\x1b[27;1:1u", "\x1b\x1b"]) {
+    fire("agent_start");
+    wait(6000);
+    pause();
+    press(key);
+    end();
+  }
+  expect(cues).toEqual(["complete"]);
+  // Esc closed something else, and the background work later went on.
+  fire("agent_start");
+  wait(6000);
+  pause();
+  press("\x1b");
+  fire("agent_start");
+  end();
+  expect(cues).toEqual(["complete", "complete"]);
+  // A switch forgets a pending Esc.
+  fire("agent_start");
+  wait(6000);
+  pause();
+  press("\x1b");
+  fire("session_switch");
+  fire("agent_start");
+  wait(6000);
+  pause();
+  end();
+  expect(cues).toEqual(["complete", "complete", "complete"]);
+  fire("session_shutdown");
+  expect(keys.size).toBe(0);
 });

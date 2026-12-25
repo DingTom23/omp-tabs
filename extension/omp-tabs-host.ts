@@ -118,16 +118,22 @@ function installCompactMessages(pi) {
 
 // A chime describes a settled user turn. Title changes and terminal BEL are
 // also emitted by other activity, and don't distinguish success from errors.
+// Esc as legacy bytes or a kitty press or repeat, never a release.
+const escKey = /^(?:\x1b(?:\[27(?:;1(?::[12])?)?u)?)+$/;
+
 export function installChimes(pi, emit, now = () => performance.now()) {
   const minimum = 5000;
   const pending = new Set<string>();
   let started,
     retrying = false,
-    waiting;
+    paused = false,
+    stopped = false,
+    waiting,
+    unlisten;
   const main = (ctx) => ctx.mode === "tui" && ctx.agent.kind === "main";
   function reset() {
     started = undefined;
-    retrying = false;
+    retrying = paused = stopped = false;
     clearTimeout(waiting);
     pending.clear();
   }
@@ -152,12 +158,27 @@ export function installChimes(pi, emit, now = () => performance.now()) {
   }
   function on(name, handler) {
     pi.on(name, (ev, ctx) => {
-      if (main(ctx)) handler(ev);
+      if (main(ctx)) handler(ev, ctx);
     });
   }
-  for (const ev of ["session_start", "session_switch", "session_clear", "session_shutdown"]) on(ev, reset);
+  // A paused run reports no cancellation: Esc ends it with the reply it
+  // paused on, so a run that ends after an Esc without going on stays quiet.
+  on("session_start", (_ev, ctx) => {
+    reset();
+    unlisten ??= ctx.ui?.onTerminalInput?.((data) => {
+      if (paused && escKey.test(data)) stopped = true;
+      return undefined;
+    });
+  });
+  for (const ev of ["session_switch", "session_clear"]) on(ev, reset);
+  on("session_shutdown", () => {
+    reset();
+    unlisten?.();
+    unlisten = undefined;
+  });
   on("agent_start", () => {
     started ??= now();
+    paused = stopped = false;
   });
   on("auto_retry_start", () => {
     retrying = true;
@@ -178,13 +199,17 @@ export function installChimes(pi, emit, now = () => performance.now()) {
   on("agent_end", (ev) => {
     // A loop that pauses while the run goes on (a reminder, a compaction
     // continuation, background work) has not settled. The run's end decides.
+    if (ev.willContinue) paused = started !== undefined;
     if (ev.willContinue || retrying || started === undefined) return;
     const elapsed = now() - started;
     const last = ev.messages?.findLast((m) => m.role === "assistant");
+    const cancelled = stopped;
     started = undefined;
+    paused = stopped = false;
     if (
       elapsed < minimum ||
       !last ||
+      cancelled ||
       last.stopReason === "aborted" ||
       last.stopReason === "toolUse" ||
       pending.size
