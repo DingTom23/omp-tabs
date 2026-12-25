@@ -411,13 +411,11 @@ const creation = (path, content = "saved\n") => ({
 
 test("a settled write ends the group before later commands", () => {
   const { fire, call, show, toggle } = setup();
+  const write = { type: "toolCall", id: "w", name: "write", arguments: { path: "report.md", content: "hello" } };
   call("bash", "a");
-  fire("tool_execution_start", {
-    toolName: "write",
-    toolCallId: "w",
-    args: { path: "report.md", content: "hello" },
-  });
+  fire("tool_execution_start", { toolName: "write", toolCallId: "w", args: write.arguments });
   fire("tool_execution_end", { toolCallId: "w", result: { content: "saved" } });
+  fire("message_end", { message: { role: "assistant", content: [run(["a"]).content[0], write] } });
   call("bash", "b");
   call("bash", "c");
   toggle(1);
@@ -810,4 +808,20 @@ test("calls started before their reply ended follow its boundaries, as restored"
     expect(heads(live.show, ids)).toEqual(expected);
     expect(heads(restore(messages).show, ids)).toEqual(expected);
   }
+});
+
+test("a write that settles while its reply streams keeps the reply's later calls in its run, as restored", () => {
+  const write = { type: "toolCall", id: "w", name: "write", arguments: { path: "w.txt", content: "w" } };
+  const reply = { role: "assistant", content: [run(["a"]).content[0], write, run(["c"]).content[0]] };
+  const messages = [reply, ran("a"), { ...ran("w"), toolName: "write" }, ran("c"), run(["d"])];
+  const live = setup("en");
+  live.call("bash", "a");
+  live.fire("tool_execution_start", { toolCallId: "w", toolName: "write", args: write.arguments });
+  live.fire("tool_execution_end", { toolCallId: "w", result: { content: [{ type: "text", text: "saved" }] } });
+  live.call("bash", "c");
+  for (const message of messages) live.fire("message_end", { message });
+  const ids = ["a", "w", "c", "d"];
+  const expected = ["▸ 4 actions #1", "-", "-", "-"];
+  expect(heads(live.show, ids)).toEqual(expected);
+  expect(heads(restore(messages).show, ids)).toEqual(expected);
 });

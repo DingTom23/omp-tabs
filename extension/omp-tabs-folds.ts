@@ -835,7 +835,10 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       return;
     }
     if (calls.has(id)) return;
-    if (endsRun(last?.items.at(-1))) last = undefined;
+    // A change that settled while its own reply still streamed does not end
+    // the run: the restored transcript reads the whole reply before any result.
+    const tail = last?.items.at(-1);
+    if (endsRun(tail) && !early.has(tail.owner ?? tail)) last = undefined;
     if (!last) {
       last = { seq: ++serial, items: [], open: false };
       groups.set(last.seq, last);
