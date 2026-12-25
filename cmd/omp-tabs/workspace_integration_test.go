@@ -428,7 +428,7 @@ func TestRoleAndPromptLibrary(t *testing.T) {
 	defer server.Close()
 	project := newTestProject(t, "library", server.URL)
 	for file, data := range map[string]string{
-		filepath.Join(project.agent, "roles", "审查", "reviewer.md"):     "---\nname: reviewer\ndescription: finds defects\n---\nROLE-MARKER: report only real defects.\n",
+		filepath.Join(project.agent, "roles", "审查", "reviewer.md"):     "---\nname: reviewer\ndescription: finds defects\nmodel: local-fixture/probe\n---\nROLE-MARKER: report only real defects.\n",
 		filepath.Join(project.agent, "prompts", "审查", "check.md"):      "---\ndescription: check a change\n---\nPROMPT-MARKER $ARGUMENTS\n",
 		filepath.Join(project.cwd, ".omp", "prompts", "local-note.md"): "Project note $ARGUMENTS\n",
 	} {
