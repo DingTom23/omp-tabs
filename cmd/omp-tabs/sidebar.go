@@ -28,10 +28,13 @@ type historyEntry struct {
 }
 type sidebar struct {
 	open, focus, alpha, loading, failed bool
-	onlyOpen                            bool
+	view                                int // viewAll, viewOpen or viewLibrary
 	totalSessions                       int
 	width, top, cursor                  int
 	history                             []historyEntry
+	library                             []libraryItem
+	libLoading, libFailed               bool
+	libDeadline                         time.Time
 	frames                              []string
 	rows                                []panelItem
 	hits                                []int
@@ -41,7 +44,8 @@ type sidebar struct {
 type panelItem struct {
 	name, icon, color, id string
 	tab                   *tab
-	section               bool
+	item                  *libraryItem
+	section, note         bool
 }
 
 func panelWidth(open bool, total int) int {
@@ -67,6 +71,10 @@ func (a *app) togglePanel() {
 	a.fit(a.total, a.h)
 	if s.open {
 		a.requestHistory()
+		if s.view == viewLibrary {
+			s.cursor = 0
+			a.requestLibrary()
+		}
 	}
 	a.checkpoint()
 }
@@ -90,13 +98,18 @@ func (a *app) pollPanel() {
 		a.side.failed = true
 		a.barDirty = true
 	}
+	if a.side.libLoading && time.Now().After(a.side.libDeadline) {
+		a.side.libLoading = false
+		a.side.libFailed = true
+		a.barDirty = true
+	}
 	entries, err := os.ReadDir(a.controlDir)
 	if err != nil || len(entries) == 0 {
 		return
 	}
 	for _, entry := range entries {
 		suffix := filepath.Ext(entry.Name())
-		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" {
+		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" {
 			continue
 		}
 		path := filepath.Join(a.controlDir, entry.Name())
@@ -138,6 +151,15 @@ func (a *app) pollPanel() {
 				if a.side.open {
 					a.requestHistory()
 				}
+				a.barDirty = true
+			}
+		case ".library":
+			if t == a.active {
+				a.readLibrary(b)
+			}
+		case ".role":
+			if role := clean(string(b)); len(role) <= 100 && role != t.role {
+				t.role = role
 				a.barDirty = true
 			}
 		case ".toggle":
@@ -212,6 +234,9 @@ func (a *app) panelHint() string {
 }
 
 func (a *app) panelRows() []panelItem {
+	if a.side.view == viewLibrary {
+		return a.libraryRows()
+	}
 	var rows []panelItem
 	seen := make(map[string]bool, len(a.tabs))
 	for i, t := range a.tabs {
@@ -222,6 +247,9 @@ func (a *app) panelRows() []panelItem {
 		}
 		if name == "" {
 			name = local("新会话", "New session") + fmt.Sprintf(" %d", i+1)
+		}
+		if t.role != "" {
+			name = t.role + " · " + name
 		}
 		icon, color := "·", muted
 		switch {
@@ -236,7 +264,7 @@ func (a *app) panelRows() []panelItem {
 		case t.dormant:
 			icon = "○"
 		}
-		rows = append(rows, panelItem{name, icon, color, t.id, t, false})
+		rows = append(rows, panelItem{name: name, icon: icon, color: color, id: t.id, tab: t})
 	}
 	history := len(rows)
 	// The picker also lists most of the open tabs. Count each session once,
@@ -248,7 +276,7 @@ func (a *app) panelRows() []panelItem {
 		}
 		seen[e.ID] = true
 		a.side.totalSessions++
-		if a.side.onlyOpen {
+		if a.side.view == viewOpen {
 			continue
 		}
 		if len(rows) == history {
@@ -258,22 +286,32 @@ func (a *app) panelRows() []panelItem {
 		if name == "" {
 			name = local("未命名", "Untitled") + "  " + time.UnixMilli(e.Modified).Format("01-02 15:04")
 		}
-		rows = append(rows, panelItem{name, " ", muted, e.ID, nil, false})
+		rows = append(rows, panelItem{name: name, icon: " ", color: muted, id: e.ID})
 	}
 	return rows
 }
 
 func (a *app) panelHeight() int { return max(1, a.h-3) }
 
-func (a *app) filterPanel(onlyOpen bool) {
+// showView switches between all sessions, open tabs and the library.
+func (a *app) showView(view int) {
 	s := &a.side
-	s.onlyOpen = onlyOpen
+	s.view = max(viewAll, min(viewLibrary, view))
 	s.focus = true
 	s.cursor = a.current
+	if s.view == viewLibrary {
+		s.cursor = 0
+	}
 	s.top = max(0, s.cursor-a.panelHeight()+1)
 	a.barDirty = true
-	if !onlyOpen && !s.loading && a.controlDir != "" {
+	if a.controlDir == "" {
+		return
+	}
+	if s.view == viewAll && !s.loading {
 		a.requestHistory()
+	}
+	if s.view == viewLibrary && !s.libLoading {
+		a.requestLibrary()
 	}
 }
 
@@ -285,7 +323,13 @@ func (a *app) panelCounts() string {
 	} else if s.loading && s.history == nil {
 		all = "…"
 	}
-	n := s.width / 2
+	lib := fmt.Sprint(len(s.library))
+	if s.libFailed {
+		lib = "?"
+	} else if s.libLoading && s.library == nil {
+		lib = "…"
+	}
+	n := s.width / 3
 	chip := func(label, value string, width int, on bool) string {
 		txt := label + " " + value
 		if ansi.StringWidth(txt) > width {
@@ -298,7 +342,9 @@ func (a *app) panelCounts() string {
 		}
 		return reset + style + fillLine(strings.Repeat(" ", indent)+txt, width)
 	}
-	return chip(local("全部", "All"), all, n, !s.onlyOpen) + chip(local("已打开", "Open"), fmt.Sprint(len(a.tabs)), s.width-n, s.onlyOpen)
+	return chip(local("全部", "All"), all, n, s.view == viewAll) +
+		chip(local("已打开", "Open"), fmt.Sprint(len(a.tabs)), n, s.view == viewOpen) +
+		chip(local("提示词", "Prompts"), lib, s.width-2*n, s.view == viewLibrary)
 }
 func fillLine(text string, w int) string {
 	text = cut(text, max(0, w))
@@ -340,14 +386,21 @@ func (a *app) paintPanel(out *strings.Builder) {
 			line = a.panelCounts()
 		case y == a.h-1 && a.h >= 4:
 			hint := a.panelHint()
-			if s.loading {
-				hint = local("读取历史中…", "Reading history…")
-			}
-			if s.failed {
-				hint = local("点此重新读取历史", "Retry history")
-			}
-			if s.focus && !s.loading && !s.failed {
-				hint = local("↑↓ 选择  Enter 打开", "↑↓ Move  Enter Open")
+			if s.view == viewLibrary {
+				hint = local("点此刷新", "Refresh")
+				if s.focus && len(s.library) > 0 {
+					hint = local("Enter 插入提示词 / 开角色", "Enter Insert / Open role")
+				}
+			} else {
+				if s.loading {
+					hint = local("读取历史中…", "Reading history…")
+				}
+				if s.failed {
+					hint = local("点此重新读取历史", "Retry history")
+				}
+				if s.focus && !s.loading && !s.failed {
+					hint = local("↑↓ 选择  Enter 打开", "↑↓ Move  Enter Open")
+				}
 			}
 			line = panelBG + muted + fillLine(" "+hint, w)
 			s.hits[y] = panelRefresh
@@ -358,6 +411,10 @@ func (a *app) paintPanel(out *strings.Builder) {
 				break
 			}
 			row := s.rows[i]
+			if row.note {
+				line = panelBG + muted + fillLine("  "+row.name, w)
+				break
+			}
 			if row.section {
 				line = panelBG + muted + fillLine(" ─ "+row.name+" ", w)
 				break
@@ -397,7 +454,11 @@ func (a *app) pickPanel(i int) {
 		a.barDirty = true
 		return
 	case panelRefresh:
-		a.requestHistory()
+		if s.view == viewLibrary {
+			a.requestLibrary()
+		} else {
+			a.requestHistory()
+		}
 		return
 	case toggleSidebar:
 		a.togglePanel()
@@ -407,7 +468,12 @@ func (a *app) pickPanel(i int) {
 			return
 		}
 		row := s.rows[i]
-		if row.tab != nil {
+		if row.item != nil {
+			if e := a.useLibrary(row.item); e != nil {
+				a.alert(e.Error())
+				return
+			}
+		} else if row.tab != nil {
 			a.selectTab(slices.Index(a.tabs, row.tab))
 		} else if e := a.openTab(row.id); e != nil {
 			a.alert(e.Error())
@@ -439,8 +505,10 @@ func (a *app) panelKey(key string) bool {
 	switch key {
 	case "\x1b":
 		a.togglePanel()
-	case "\x1b[D", "\x1b[C":
-		a.filterPanel(key == "\x1b[C")
+	case "\x1b[D":
+		a.showView(s.view - 1)
+	case "\x1b[C":
+		a.showView(s.view + 1)
 	case "\x1b[5~", "\x1b[6~", "\x1b[5;1~", "\x1b[6;1~":
 		if len(s.rows) == 0 {
 			return true
@@ -528,7 +596,7 @@ func (a *app) panelMouse(p *pointer) bool {
 					a.pickPanel(toggleSidebar)
 				}
 			} else if p.y == 3 {
-				a.filterPanel(p.x > s.width/2)
+				a.showView(min(viewLibrary, (p.x-1)/max(1, s.width/3)))
 			} else if p.y-2 < len(s.hits) {
 				a.pickPanel(s.hits[p.y-2])
 			}

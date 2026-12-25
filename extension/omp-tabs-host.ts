@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFi
 import { resolve, normalize } from "node:path";
 import { installAdmin } from "./omp-tabs-admin.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
+import { installLibrary } from "./omp-tabs-library.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
@@ -317,6 +318,7 @@ export default function tabHost(pi) {
   if (process.env.OMP_TABS_MESSAGES !== "classic") installCompactMessages(pi);
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
+  const library = installLibrary(pi, channel);
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =
@@ -341,6 +343,7 @@ export default function tabHost(pi) {
     timer = setInterval(() => {
       progress();
       workspace?.();
+      library();
       toggle?.resize();
       if (toggle && existsSync(foldPath)) {
         try {

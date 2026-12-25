@@ -242,7 +242,7 @@ func TestReopenProject(t *testing.T) {
 	w.has("历史会话")
 	w.has("已打开 1")
 	w.has("全部 2")
-	w.click(22, 3)
+	w.click(15, 3)
 	w.wait("open tabs only", func(v string) bool {
 		return strings.Contains(v, "已打开 1") && !strings.Contains(v, "历史会话") && !strings.Contains(v, "beta-request")
 	})
@@ -381,4 +381,121 @@ func TestDoubleEscRewind(t *testing.T) {
 	w.wait("second request back in the composer", func(v string) bool {
 		return !rewindOpen(v) && !strings.Contains(v, "second-completed") && strings.Contains(v, "second-request")
 	})
+}
+
+// A role from the sidebar's library opens a tab whose requests carry the
+// role, and a prompt from it lands in the composer as its template.
+func TestRoleAndPromptLibrary(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY workspace pass")
+	}
+	var roleSeen, promptSeen, plainRole atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools    []json.RawMessage
+			Messages []map[string]any
+		}
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Tools) == 0 {
+			http.Error(w, "no auxiliary calls", 400)
+			return
+		}
+		system, user := "", ""
+		for _, m := range req.Messages {
+			switch m["role"] {
+			case "system", "developer":
+				system += fmt.Sprint(m["content"])
+			case "user":
+				user = fmt.Sprint(m["content"])
+			}
+		}
+		reply := ""
+		switch {
+		case strings.Contains(user, "role-request"):
+			roleSeen.Store(strings.Contains(system, "ROLE-MARKER"))
+			reply = "role-completed"
+		case strings.Contains(user, "PROMPT-MARKER typed-args"):
+			promptSeen.Store(true)
+			reply = "prompt-completed"
+		case strings.Contains(user, "plain-request"):
+			plainRole.Store(strings.Contains(system, "ROLE-MARKER"))
+			reply = "plain-completed"
+		default:
+			http.Error(w, "unknown", 400)
+			return
+		}
+		fixtureReply(w, reply)
+	}))
+	defer server.Close()
+	project := newTestProject(t, "library", server.URL)
+	for file, data := range map[string]string{
+		filepath.Join(project.agent, "roles", "审查", "reviewer.md"):     "---\nname: reviewer\ndescription: finds defects\n---\nROLE-MARKER: report only real defects.\n",
+		filepath.Join(project.agent, "prompts", "审查", "check.md"):      "---\ndescription: check a change\n---\nPROMPT-MARKER $ARGUMENTS\n",
+		filepath.Join(project.cwd, ".omp", "prompts", "local-note.md"): "Project note $ARGUMENTS\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("LOCALAPPDATA", project.localData)
+	t.Setenv("XDG_STATE_HOME", project.localData)
+	t.Setenv("PI_CODING_AGENT_DIR", project.agent)
+	w := project.start(121, 29)
+	w.send("\x1bb")
+	w.has("提示词")
+	w.send("\x1b[C\x1b[C")
+	w.wait("library", func(v string) bool {
+		return strings.Contains(v, "审查") && strings.Contains(v, "◆ reviewer") && strings.Contains(v, "/ check") && strings.Contains(v, "local-note")
+	})
+	// The first row is the 审查 heading: down to the role, then open it.
+	w.send("\x1b[B\r")
+	w.wait("role tab", func(v string) bool {
+		return strings.Count(strings.Split(v, "\n")[0], "×") == 2 && strings.Contains(v, "Local Probe")
+	})
+	w.send("role-request\r")
+	w.has("role-completed")
+	if !roleSeen.Load() {
+		t.Fatal("the role tab's request had no role", w.compact())
+	}
+	// The sidebar names the role of its tab.
+	closed := func(v string) bool { return !strings.Contains(v, "提示词") }
+	// The console host can take a second Alt+B right after the first as
+	// part of it, as the other tests leave it time to settle.
+	toggle := func() { w.send("\x1bb"); time.Sleep(500 * time.Millisecond) }
+	toggle()
+	w.wait("sidebar closed", closed)
+	toggle()
+	w.has("提示词")
+	w.send("\x1b[D\x1b[D")
+	w.has("reviewer ·")
+	// A prompt goes into the composer ahead of the typed text.
+	toggle()
+	w.wait("sidebar closed", closed)
+	w.send("typed-args")
+	w.has("typed-args")
+	toggle()
+	w.has("提示词")
+	w.send("\x1b[C\x1b[C")
+	w.has("/ check")
+	w.send("\x1b[B\x1b[B\r")
+	w.has("check typed-args")
+	w.send("\r")
+	w.has("prompt-completed")
+	if !promptSeen.Load() {
+		t.Fatal("the prompt template did not expand", w.compact())
+	}
+	// Another tab has no role.
+	w.send("\x1bt")
+	w.wait("third tab", func(v string) bool {
+		return strings.Count(strings.Split(v, "\n")[0], "×") == 3 && strings.Contains(v, "Local Probe")
+	})
+	time.Sleep(300 * time.Millisecond)
+	w.send("plain-request\r")
+	w.has("plain-completed")
+	if plainRole.Load() {
+		t.Fatal("a plain tab carried the role")
+	}
+	w.stop()
 }

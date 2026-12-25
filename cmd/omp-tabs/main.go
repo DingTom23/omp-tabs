@@ -26,24 +26,27 @@ type event struct {
 	err   error
 }
 type tab struct {
-	id                 string
-	caption            string
-	dormant            bool
-	failed             bool // its process ended on an error in this window; not restarted on its own
-	closing            bool // OMP acknowledged a close request
-	visited            uint64
-	channel            string
-	detailFocus        string
-	foldView           *foldAnchor
-	dock               dockLayout
-	fill               int // scrollback rows shown above the live screen at the bottom
-	scroll             int
-	rebuild            []markRow // end of the history OMP cleared to replay while the user reads
-	rebuildUntil       time.Time
-	scrollEsc          time.Time
-	watch              string
-	fresh              bool
-	closeSent, confirm time.Time
+	id      string
+	caption string
+	dormant bool
+	failed  bool   // its process ended on an error in this window; not restarted on its own
+	closing bool   // OMP acknowledged a close request
+	role    string // the role its conversation carries, as the extension reports it
+	// A new role tab's first start passes its role and model to OMP.
+	launchRole, launchModel string
+	visited                 uint64
+	channel                 string
+	detailFocus             string
+	foldView                *foldAnchor
+	dock                    dockLayout
+	fill                    int // scrollback rows shown above the live screen at the bottom
+	scroll                  int
+	rebuild                 []markRow // end of the history OMP cleared to replay while the user reads
+	rebuildUntil            time.Time
+	scrollEsc               time.Time
+	watch                   string
+	fresh                   bool
+	closeSent, confirm      time.Time
 	label
 	process *os.Process
 	p       pty.Pty
@@ -192,16 +195,18 @@ func (a *app) startTab(t *tab) error {
 	// UUID opens an empty tab regardless of the autoResume setting.
 	a.serial++
 	channel := filepath.Join(a.controlDir, fmt.Sprintf("%d.close", a.serial))
-	cmd := p.Command(a.exe, "--session-id="+t.id, "--config", a.config, "--extension", filepath.Join(filepath.Dir(a.config), "omp-tabs-host.ts"))
+	roleArgs, roleEnv := t.launchExtras()
+	cmd := p.Command(a.exe, append([]string{"--session-id=" + t.id, "--config", a.config, "--extension", filepath.Join(filepath.Dir(a.config), "omp-tabs-host.ts")}, roleArgs...)...)
 	cmd.Dir = a.cwd
 	env := slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		name, _, _ := strings.Cut(pair, "=")
-		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE")
+		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ROLE")
 	})
 	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
 	if a.chimes != nil {
 		cmd.Env = append(cmd.Env, "OMP_TABS_CHIMES=1")
 	}
+	cmd.Env = append(cmd.Env, roleEnv...)
 	// The extension gives each conversation its own interactive terminals and,
 	// with admin.mode set, its own Administrator channel.
 	if runtime.GOOS == "windows" {
@@ -216,6 +221,8 @@ func (a *app) startTab(t *tab) error {
 		return err
 	}
 	afterStart(p)
+	// The conversation records its role; later starts resume it as is.
+	t.launchRole, t.launchModel = "", ""
 	t.process = cmd.Process
 	t.p = p
 	t.vt = cvt.NewEmulator(a.w, a.h)
@@ -954,7 +961,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}

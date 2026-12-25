@@ -82,7 +82,7 @@ func (t *tab) removeChannel() {
 	_ = os.Remove(t.channel + ".cue.tmp")
 	_ = os.Remove(t.channel + ".fold")
 	_ = os.Remove(t.channel + ".fold.read")
-	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list", ".watch", ".activity"} {
+	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list", ".watch", ".activity", ".catalog", ".library", ".library.tmp", ".insert", ".insert.read", ".role", ".role.tmp"} {
 		_ = os.Remove(t.channel + suffix)
 	}
 }

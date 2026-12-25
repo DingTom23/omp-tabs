@@ -103,6 +103,15 @@ Click **+** for a fresh conversation or **↕** to sort history by title. The wh
 
 Layout files store only the format version, ordered session IDs, active ID and panel visibility. Live windows use separate locked slots. Session transcripts stay in OMP. OMP Tabs uses `--session-id` to open a saved conversation, never `--restore` to resume unfinished work. Missing or still-empty sessions may reopen as blank tabs. The first launch cannot infer which tabs were open in an older launcher. The storage roots are `%LOCALAPPDATA%` on Windows, `~/.local/state` on Linux and `~/Library/Application Support` on macOS. Layouts live under `omp-tabs/workspaces` in each root. An absolute `XDG_STATE_HOME` overrides the Unix defaults.
 
+## Prompts and roles
+
+The sidebar's third view, **Prompts**, lists prompt templates and roles grouped by the folder they sit in. Put Markdown files in `prompts/<category>/<name>.md` or `roles/<category>/<name>.md`, under `~/.omp/agent` for every project or under the project's `.omp` folder for that project only. Files directly in `prompts` or `roles` appear under **Uncategorized**. Click the footer to read the folders again.
+
+- **Prompt** (`/`): OMP's own templates. Choosing one puts `/name` in front of the text in the composer, so what you typed becomes its arguments. Choosing another replaces it. OMP expands the template when you send. On Windows, OMP names a template in a subfolder with its folder, such as `/审查\check`.
+- **Role** (`◆`): the file's text is added to the system prompt of every request in the conversation a role tab starts. Choosing one opens a new tab. The role is recorded in that conversation, so it keeps the role after a restart, a restore or a reopen from history. Edits to the file apply from the next request. `/new` in that tab starts a conversation without a role. Optional frontmatter sets `name`, `description` and `model`, which the new tab starts on. Subagents keep their own prompts. The sidebar shows a tab's role before its title.
+
+Only names, folders, descriptions and models pass between OMP and the launcher, never the text of a prompt or role.
+
 ## Preferences
 
 - Shortcuts, terminal forwarding and the Administrator mode live in `~/.omp/agent/omp-tabs.yml`. See [settings](docs/configuration.md) for every option and its default.
