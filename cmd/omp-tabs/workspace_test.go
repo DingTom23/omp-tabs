@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -151,5 +152,71 @@ func TestCycleAndSidebarHitTargets(t *testing.T) {
 	}
 	if panelWidth(true, 70) != 70 || panelWidth(false, 100) != 0 {
 		t.Fatal("responsive layout")
+	}
+}
+
+// A crash, a kill or a failed start keeps the session in the layout, and a
+// tab that failed is not restarted on its own. Only a requested close or a
+// clean exit removes it.
+func TestFailedTabsStayInLayout(t *testing.T) {
+	dir := t.TempDir()
+	live := func(id string) *tab {
+		return &tab{id: id, vt: cvt.NewEmulator(20, 5), channel: filepath.Join(dir, id+".close")}
+	}
+	one, two, three := newID(), newID(), newID()
+	s := &workspace{file: filepath.Join(dir, "slot.json")}
+	a := &app{storage: s, exe: filepath.Join(dir, "missing-omp"), controlDir: dir, w: 20, h: 5}
+	first, second := live(one), live(two)
+	a.tabs = []*tab{first, second, {id: three, dormant: true}}
+	a.active, a.current = first, 0
+	a.exited(first, errors.New("exit status 1"))
+	if saved := loadCheckpoint(s.file); a.active != second || len(saved.Tabs) != 3 || saved.Active != two {
+		t.Fatalf("a crash must switch to a running tab and keep the layout: %+v", saved)
+	}
+	if !a.tabs[0].dormant || !a.tabs[0].failed || a.tabs[0].id != one {
+		t.Fatal("the crashed tab must stay as a dormant one")
+	}
+	// The last running tab fails, and the remaining restored one can't start.
+	a.exited(second, errors.New("signal: killed"))
+	if a.active != nil {
+		t.Fatal("a tab started though none could run")
+	}
+	if saved := loadCheckpoint(s.file); len(saved.Tabs) != 3 || saved.Active != three {
+		t.Fatalf("the next launch must keep every tab and start another one: %+v", saved)
+	}
+	// A clean exit and a requested close remove the tab.
+	a.tabs, a.active = []*tab{live(one), live(two)}, nil
+	a.active = a.tabs[0]
+	a.tabs[1].closeSent = time.Now()
+	a.exited(a.tabs[1], errors.New("exit status 1"))
+	a.exited(a.tabs[0], nil)
+	if saved := loadCheckpoint(s.file); len(a.tabs) != 0 || len(saved.Tabs) != 0 {
+		t.Fatalf("a requested close or /exit must remove the tab: %+v", saved)
+	}
+}
+
+// OMP answers "closing" and may take a while to exit. That is no missing
+// reply, and the exit stays a requested close.
+func TestSlowCloseIsStillAClose(t *testing.T) {
+	dir := t.TempDir()
+	tb := &tab{id: newID(), vt: cvt.NewEmulator(20, 5), channel: filepath.Join(dir, "1.close")}
+	s := &workspace{file: filepath.Join(dir, "slot.json")}
+	a := &app{storage: s, tabs: []*tab{tb}, active: tb}
+	sent := time.Now()
+	tb.closeSent = sent
+	if err := os.WriteFile(tb.channel, []byte("closing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.checkClose(sent.Add(6 * time.Second))
+	if a.notice != "" || tb.closeSent.IsZero() || !tb.closing {
+		t.Fatalf("a slow shutdown reported as no response: %q", a.notice)
+	}
+	a.checkClose(sent.Add(31 * time.Second))
+	if a.notice == "" || !tb.closeSent.IsZero() {
+		t.Fatal("a stuck shutdown must let × try again")
+	}
+	a.exited(tb, errors.New("exit status 1"))
+	if len(a.tabs) != 0 {
+		t.Fatal("an acknowledged close must remove the tab")
 	}
 }

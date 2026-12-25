@@ -95,7 +95,7 @@ Every tab shortcut above can be changed or given back to OMP. See [settings](doc
 
 ## Picking up where you left off
 
-Open OMP Tabs from the **same directory** again to bring back the tab strip, order, selected tab and sidebar visibility. Only the selected tab launches immediately. Select another restored tab to start its process. Already-running tabs continue to work when you switch away. An explicit ×, Alt+W or /exit removes that tab from the layout, leaving its saved chat in history.
+Open OMP Tabs from the **same directory** again to bring back the tab strip, order, selected tab and sidebar visibility. Only the selected tab launches immediately. Select another restored tab to start its process. Already-running tabs continue to work when you switch away. An explicit ×, Alt+W or /exit removes that tab from the layout, leaving its saved chat in history. A tab whose OMP crashes, is killed or fails to start stays in the layout and starts again when you select it. When no tab is left running, the window closes with the error and the next launch begins with another tab.
 
 The sidebar counts each session once. **All** includes this directory’s saved conversations and the tabs in this window. **Open** shows only the tabs on the top bar. Row numbers such as `#2` match the tab positions. Click a filter or press ← / → while the panel has focus. Closing a saved tab leaves its conversation available in All.
 

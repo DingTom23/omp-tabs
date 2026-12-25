@@ -179,7 +179,10 @@ func (w *workspace) ownedElsewhere(id string) bool {
 	}
 	return false
 }
-func (a *app) checkpoint() {
+func (a *app) checkpoint() { a.saveLayout(a.active) }
+
+// saveLayout saves the tabs with active as the one to start next time.
+func (a *app) saveLayout(active *tab) {
 	if a.storage == nil || a.booting {
 		return
 	}
@@ -189,7 +192,7 @@ func (a *app) checkpoint() {
 			continue
 		}
 		s.Tabs = append(s.Tabs, t.id)
-		if t == a.active {
+		if t == active {
 			s.Active = t.id
 		}
 	}

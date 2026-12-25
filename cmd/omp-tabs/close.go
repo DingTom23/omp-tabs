@@ -49,7 +49,17 @@ func (a *app) checkClose(now time.Time) {
 			continue
 		}
 		b, _ := os.ReadFile(t.channel)
-		if string(b) == "draft" || string(b) == "working" {
+		if string(b) == "closing" {
+			// OMP took the close. Its shutdown waits for a run to end and for
+			// servers to stop, so give it longer, and count the exit as asked.
+			t.closing = true
+			if now.Sub(t.closeSent) > 30*time.Second {
+				_ = os.Remove(t.channel)
+				t.closeSent = time.Time{}
+				t.closeHint = ""
+				a.alert(local("OMP 仍在关闭，可再点 × 重试或输入 /exit", "OMP is still closing. Press × again or try /exit."))
+			}
+		} else if string(b) == "draft" || string(b) == "working" {
 			t.closeSent = time.Time{}
 			t.confirm = now.Add(4500 * time.Millisecond)
 			t.closeHint = local("有草稿 · 再点 × 关闭", "Draft · × again to close")

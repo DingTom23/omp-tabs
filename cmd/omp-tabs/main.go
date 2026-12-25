@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -28,6 +29,8 @@ type tab struct {
 	id                 string
 	caption            string
 	dormant            bool
+	failed             bool // its process ended on an error in this window; not restarted on its own
+	closing            bool // OMP acknowledged a close request
 	visited            uint64
 	channel            string
 	detailFocus        string
@@ -641,6 +644,49 @@ func (a *app) pointer(p pointer) {
 	}
 }
 
+// exited handles a tab whose process ended. A close the user asked for (×,
+// Alt+W, /exit) removes it from the layout. A crash, a kill or a failed start
+// keeps its session there as a dormant tab, so a broken OMP can't empty a
+// saved layout one tab at a time. Tabs that failed here are not started again
+// on their own: when none is left to run, the launcher ends with the error.
+func (a *app) exited(t *tab, err error) {
+	idx := slices.Index(a.tabs, t)
+	if err == nil || !t.closeSent.IsZero() || t.closing || !sessionUUID.MatchString(t.id) || idx < 0 {
+		a.remove(t, err)
+		return
+	}
+	t.removeChannel()
+	_ = t.vt.Close()
+	parked := &tab{id: t.id, dormant: true, failed: true, visited: t.visited, caption: t.caption, label: t.label}
+	parked.busy, parked.waiting = false, false
+	a.tabs[idx] = parked
+	a.cycle = nil
+	a.hits = nil
+	a.barDirty = true
+	next := parked
+	if t == a.active {
+		a.active = nil
+		if live := slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.dormant }); live >= 0 {
+			a.selectTab(live)
+		}
+		for k := 1; a.active == nil && k < len(a.tabs); k++ {
+			i := (idx + k) % len(a.tabs)
+			if !a.tabs[i].failed {
+				next = a.tabs[i]
+				a.selectTab(i)
+			}
+		}
+	}
+	a.side.cursor = a.current
+	// With nothing left to run, the next launch starts with another session,
+	// so one session that always fails can't keep the window from opening.
+	a.saveLayout(cmp.Or(a.active, next))
+	if a.side.open {
+		a.requestHistory()
+	}
+	a.alert(fmt.Sprintf("Tab %d: %v", t.number, err))
+}
+
 func (a *app) remove(t *tab, err error) {
 	idx := slices.Index(a.tabs, t)
 	if idx < 0 {
@@ -977,12 +1023,12 @@ func run() error {
 				}
 				keys.feed(a, e.data)
 			} else if e.ended {
-				a.remove(e.t, e.err)
+				a.exited(e.t, e.err)
 				if len(a.tabs) == 0 {
 					return e.err
 				}
 				if a.active == nil {
-					return errors.New("could not start another OMP session")
+					return cmp.Or(e.err, errors.New("could not start another OMP session"))
 				}
 			} else if slices.Contains(a.tabs, e.t) {
 				if err := e.t.output(e.data, time.Now()); err != nil {
