@@ -86,6 +86,15 @@ function summarize(before, after, edits) {
   };
 }
 
+// OMP gives LF content the CRLF endings and BOM of the file it replaces and
+// journals what it wrote (applyTextFileConvention in OMP's write tool).
+function writtenForms(content) {
+  const forms = [content];
+  if (content.includes("\n") && !content.includes("\r")) forms.push(content.replaceAll("\n", "\r\n"));
+  for (const form of [...forms]) if (form.length && !form.startsWith("\uFEFF")) forms.push("\uFEFF" + form);
+  return forms;
+}
+
 export async function readWriteDiffs(dir, cwd, agent, items, claimed = new Set()) {
   const matches = new Map();
   const paths = new Map();
@@ -103,7 +112,8 @@ export async function readWriteDiffs(dir, cwd, agent, items, claimed = new Set()
       continue;
     const id = key(resolve(cwd, path));
     if (!paths.has(id)) paths.set(id, { requests: [], records: [] });
-    paths.get(id).requests.push({ item, sum: digest(text) });
+    const forms = writtenForms(text);
+    paths.get(id).requests.push({ item, forms, sums: new Set(forms.map(digest)) });
   }
   if (!paths.size || !dir) return matches;
   try {
@@ -132,9 +142,9 @@ export async function readWriteDiffs(dir, cwd, agent, items, claimed = new Set()
       if (claimed.has(token)) continue;
       let best,
         distance = 1001;
-      for (const { item, sum } of requests) {
+      for (const { item, sums } of requests) {
         const delta = Math.abs(item.at - r.at);
-        if (r.sum === sum && delta < distance) {
+        if (sums.has(r.sum) && delta < distance) {
           best = item;
           distance = delta;
         }
@@ -143,6 +153,7 @@ export async function readWriteDiffs(dir, cwd, agent, items, claimed = new Set()
         wanted.set(best, { r, token, distance });
     }
     if (!wanted.size) continue;
+    const forms = new Map(requests.map(({ item, forms }) => [item, forms]));
     const targets = new Map([...wanted].map(([item, { r, token }]) => [r, { item, token }]));
     let tip;
     let first = records.findIndex((r) => targets.has(r));
@@ -163,7 +174,7 @@ export async function readWriteDiffs(dir, cwd, agent, items, claimed = new Set()
         if (text.length > maxBytes || (after.length ? digest(text) : "-") !== r.sum)
           throw Error("Bad snapshot");
         tip = after;
-        if (target && text === target.item.args.content && !claimed.has(target.token)) {
+        if (target && forms.get(target.item).includes(text) && !claimed.has(target.token)) {
           matches.set(target.item, summarize(before, after, edits));
           claimed.add(target.token);
         }

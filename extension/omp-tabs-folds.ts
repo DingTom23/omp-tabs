@@ -448,9 +448,9 @@ function writeDetail(entry, put, en, startOutput) {
     for (const h of diff.hunks) {
       // Keep shifted line numbers on their respective sides of a hunk.
       for (let i = 0; i < h.old.length; i++)
-        if (!put("-" + (h.start + i + 1) + "|" + h.old[i].replace(/\r$/, ""), red)) return;
+        if (!put("-" + (h.start + i + 1) + "|" + h.old[i].replace(/^\uFEFF|\r$/g, ""), red)) return;
       for (let i = 0; i < h.fresh.length; i++)
-        if (!put("+" + (h.next + i + 1) + "|" + h.fresh[i].replace(/\r$/, ""), green)) return;
+        if (!put("+" + (h.next + i + 1) + "|" + h.fresh[i].replace(/^\uFEFF|\r$/g, ""), green)) return;
     }
     if (diff.eol)
       put(

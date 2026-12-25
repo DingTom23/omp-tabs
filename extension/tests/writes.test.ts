@@ -157,3 +157,22 @@ test("an empty file, a newline-only change and an actual blank line are distinct
     expect([d.created, d.added, d.removed, d.eol]).toEqual([before === null, added, removed, eol]);
   }
 });
+
+test("an LF write over a CRLF or BOM file finds the converted text OMP journaled", async () => {
+  const { blob, item, change, journal, find } = fixture();
+  const cases = [
+    ["a\r\nb\r\n", "a\nB\n", "a\r\nB\r\n", [[1, 1, ["B\r"]]]],
+    ["\uFEFFold\n", "new\n", "\uFEFFnew\n", [[0, 1, ["\uFEFFnew"]]]],
+    ["\uFEFFx\r\ny\r\n", "x\nY\n", "\uFEFFx\r\nY\r\n", [[1, 1, ["Y\r"]]]],
+  ];
+  for (const [before, content, written, edit] of cases) {
+    journal(change(5000, written, { base: blob(before), edit }));
+    const entry = item(5000, content);
+    const found = await find([entry]);
+    expect(found.get(entry)?.added).toBe(1);
+    expect(found.get(entry)?.removed).toBe(1);
+  }
+  // Content that differs in more than line endings is still no match.
+  journal(change(5000, "a\r\nC\r\n", { base: blob("a\r\nb\r\n"), edit: [[1, 1, ["C\r"]]] }));
+  expect((await find([item(5000, "a\nB\n")])).size).toBe(0);
+});
