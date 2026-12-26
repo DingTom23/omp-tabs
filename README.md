@@ -57,7 +57,7 @@ Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and 
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.9.1-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.10.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -256,7 +256,7 @@ On Linux or macOS, build and test the packaged launcher.
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.9.1-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.10.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 On Windows, use PowerShell 7. Add `-Race` to the integration command for race detection.
