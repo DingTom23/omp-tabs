@@ -475,22 +475,63 @@ func (h *rootHelper) showSudo(r adminRequest, dismiss func()) (*prompt, func() s
 	default:
 		detail += r.Op
 	}
+	// Keys arrive in order on the UI thread. One writer preserves that order
+	// even when a paste and Enter arrive together. If the PTY stalls, cancel
+	// the request instead of blocking the UI or sending a partial password.
+	input := make(chan []byte, 256)
+	done := make(chan struct{})
+	stop := sync.OnceFunc(func() { close(done) })
+	cancel := sync.OnceFunc(func() { stop(); dismiss() })
+	write := func(b []byte) {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		select {
+		case input <- bytes.Clone(b):
+		default:
+			cancel()
+		}
+	}
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-h.ready:
+				return
+			case <-h.exited:
+				return
+			case b := <-input:
+				select {
+				case <-done:
+					return
+				default:
+				}
+				n, err := h.term.Write(b)
+				clear(b)
+				if err != nil || n != len(b) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 	p := &prompt{owner: h, t: h.tab, title: local("需要你的 sudo 密码", "Your sudo password is needed"), detail: detail,
-		term: cvt.NewEmulator(sudoColumns, sudoRows),
-		keys: func(b []byte) {
-			b = bytes.Clone(b)
-			go func() { _, _ = h.term.Write(b) }()
-		},
-		answer: func(int) { dismiss() },
+		term:   cvt.NewEmulator(sudoColumns, sudoRows),
+		keys:   write,
+		answer: func(int) { cancel() },
 	}
 	var mu sync.Mutex
 	var tail []byte
 	go func() { // answers to terminal queries
+		defer stop()
 		buf := make([]byte, 256)
 		for {
 			n, err := p.term.Read(buf)
 			if n > 0 {
-				_, _ = h.term.Write(buf[:n])
+				write(buf[:n])
 			}
 			if err != nil {
 				return

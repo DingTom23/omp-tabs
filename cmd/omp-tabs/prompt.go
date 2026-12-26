@@ -124,17 +124,21 @@ func (a *app) promptsChanged() {
 	a.dirty, a.barDirty = true, true
 }
 
-// frontPrompt is the prompt on screen, if any.
-func (a *app) frontPrompt() *prompt {
-	if len(a.prompts) == 0 || a.h < promptRows || a.w < promptColumns || a.side.open && a.side.width == a.total {
-		return nil
-	}
+// The active tab owns its password input even when the overlay cannot fit.
+func (a *app) activePrompt() *prompt {
 	for _, p := range a.prompts {
 		if p.t == a.active {
 			return p
 		}
 	}
 	return nil
+}
+
+func (a *app) frontPrompt() *prompt {
+	if a.h < promptRows || a.w < promptColumns || a.side.open && a.side.width == a.total {
+		return nil
+	}
+	return a.activePrompt()
 }
 
 // trackPrompt runs before each paint and starts the delay when another
@@ -148,7 +152,7 @@ func (a *app) trackPrompt(now time.Time) {
 	a.dirty = true
 	if p != nil {
 		p.armed = now.Add(promptDelay)
-	} else if slices.ContainsFunc(a.prompts, func(p *prompt) bool { return p.t == a.active }) && (a.h < promptRows || a.w < promptColumns) {
+	} else if a.activePrompt() != nil && (a.h < promptRows || a.w < promptColumns) {
 		a.alert(local("窗口太小，放不下管理员请求", "Window too small to show the administrator request"))
 	}
 }
@@ -162,12 +166,25 @@ func (a *app) settle(p *prompt, choice int) {
 
 // promptKey reports whether a prompt took the key.
 func (a *app) promptKey(k press) bool {
-	p := a.frontPrompt()
 	if a.pasteThrough {
 		return false
 	}
+	p := a.frontPrompt()
+	if a.pasting && p != a.pastePrompt {
+		// A paste cannot move to another prompt or back to the composer.
+		return true
+	}
 	if p == nil {
-		// The rest of a paste into a prompt that just closed goes nowhere.
+		if pending := a.activePrompt(); pending != nil && pending.term != nil {
+			if a.side.open && a.side.width == a.total {
+				if !a.pasting && isEsc(k.seq) {
+					a.togglePanel()
+				}
+			} else {
+				a.alert(local("密码输入已暂停，请放大窗口", "Password input paused. Enlarge the window."))
+			}
+			return true
+		}
 		return a.pasting
 	}
 	now := time.Now()

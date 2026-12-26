@@ -23,6 +23,41 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type recordingSudoPty struct {
+	pty.Pty
+	writes chan string
+}
+
+func (p *recordingSudoPty) Read([]byte) (int, error) { return 0, io.EOF }
+func (p *recordingSudoPty) Write(b []byte) (int, error) {
+	p.writes <- string(b)
+	return len(b), nil
+}
+
+func TestSudoInputOrder(t *testing.T) {
+	fake := &recordingSudoPty{writes: make(chan string, 128)}
+	h := &rootHelper{term: fake}
+	p, _ := h.showSudo(adminRequest{}, func() { t.Error("unexpected cancellation") })
+	defer p.term.Close()
+	want := strings.Repeat("abcdef123", 12) + "\r"
+	for _, ch := range want {
+		p.keys([]byte(string(ch)))
+	}
+	timeout := time.After(3 * time.Second)
+	var got strings.Builder
+	for got.Len() < len(want) {
+		select {
+		case s := <-fake.writes:
+			got.WriteString(s)
+		case <-timeout:
+			t.Fatal("timed out waiting for the input")
+		}
+	}
+	if got.String() != want {
+		t.Fatalf("input out of order: %q", got.String())
+	}
+}
+
 func alive(pid int) bool {
 	st, err := readStat(pid)
 	return err == nil && !st.gone

@@ -87,6 +87,7 @@ type app struct {
 	prompts                   []*prompt
 	shown                     *prompt
 	pasting, pasteThrough     bool // a paste is under way, and it began in the tab
+	pastePrompt               *prompt
 	tabs                      []*tab
 	keys                      *keymap
 	held                      map[int]*tab // where each key now down was sent
@@ -549,6 +550,12 @@ func (a *app) pasteMode(on bool) {
 	if on {
 		p := a.frontPrompt()
 		a.pasteThrough = p == nil || p.term == nil && !p.ready(time.Now())
+		if pending := a.activePrompt(); pending != nil && pending.term != nil {
+			a.pasteThrough = false
+		}
+		a.pastePrompt = p
+	} else {
+		a.pastePrompt = nil
 	}
 	if !a.pasteThrough {
 		return

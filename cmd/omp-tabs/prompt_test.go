@@ -129,6 +129,34 @@ func TestPromptPassword(t *testing.T) {
 	}
 }
 
+func TestHiddenPasswordKeepsInput(t *testing.T) {
+	a, front := promptApp(t)
+	var sudo strings.Builder
+	p := &prompt{t: front, term: cvt.NewEmulator(40, 4), keys: func(b []byte) { sudo.Write(b) }}
+	defer p.term.Close()
+	a.addPrompt(p)
+	a.show(p)
+	a.typeIn([]byte("first"))
+	a.w, a.h, a.total = 25, 8, 25
+	a.trackPrompt(time.Now())
+	a.typeIn([]byte("second"))
+	a.pasteMode(true)
+	a.typeIn([]byte("hidden"))
+	a.w, a.h, a.total = 60, 20, 60
+	a.show(p)
+	a.typeIn([]byte("same paste"))
+	a.pasteMode(false)
+	a.side.open, a.side.width = true, a.total
+	a.trackPrompt(time.Now())
+	a.typeIn([]byte("covered"))
+	a.side.open, a.side.width = false, 0
+	a.show(p)
+	a.typeIn([]byte("last"))
+	if got := typed(front); got != "" || sudo.String() != "firstlast" {
+		t.Fatalf("tab received %q, sudo received %q", got, sudo.String())
+	}
+}
+
 // A long request can be allowed only once its end has been on screen.
 func TestPromptLongRequest(t *testing.T) {
 	a, front := promptApp(t)
