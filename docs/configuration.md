@@ -30,6 +30,12 @@ keys:
   pageDown: PageDown
   bottom: Ctrl+End
 
+appearance:
+  motion: subtle
+  liveGroup: auto
+  outputPreview: 2
+  highlightFailures: true
+
 forward:
   title: off
   notify: off
@@ -40,6 +46,13 @@ forward:
 admin:
   mode: off
 ```
+
+## Motion and command groups
+
+- `motion` defaults to `subtle`, keeping the animated dots and working star. `full` adds a sweep across the text on truecolor terminals. `off` stops OMP Tabs animations. OMP's reduced motion setting takes precedence.
+- `liveGroup` opens the latest group automatically with `auto`. Choose `collapsed` to open groups by hand.
+- `outputPreview` sets the maximum preview lines per command, from 0 to 8. At 0 you can still open the details.
+- `highlightFailures` set to `false` disables red text in failure output. Failure status and counts remain visible.
 
 ## Shortcuts
 

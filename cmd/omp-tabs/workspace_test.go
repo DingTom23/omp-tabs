@@ -195,6 +195,22 @@ func TestFailedTabsStayInLayout(t *testing.T) {
 	}
 }
 
+func TestCloseSkipsFailedNeighbour(t *testing.T) {
+	dir := t.TempDir()
+	first := &tab{id: newID(), vt: cvt.NewEmulator(60, 20), channel: filepath.Join(dir, "1.close")}
+	failed := &tab{id: newID(), dormant: true, failed: true}
+	other := &tab{id: newID(), vt: cvt.NewEmulator(60, 20), channel: filepath.Join(dir, "2.close")}
+	a := &app{active: first, tabs: []*tab{first, failed, other}, w: 60, h: 20, controlDir: dir, exe: filepath.Join(dir, "missing-omp")}
+	a.exited(first, nil)
+	if a.active != other || a.serial != 0 {
+		t.Fatal("closing the neighbour tried to restart the failed tab")
+	}
+	a.exited(other, nil)
+	if a.active != nil || a.serial != 0 || len(a.tabs) != 1 || a.tabs[0] != failed {
+		t.Fatal("closing the last live tab must leave the crashed tab dormant")
+	}
+}
+
 // OMP answers "closing" and may take a while to exit. That is no missing
 // reply, and the exit stays a requested close.
 func TestSlowCloseIsStillAClose(t *testing.T) {
@@ -258,5 +274,80 @@ func TestSwitchToSessionOpenInAnotherTab(t *testing.T) {
 	a.pollPanel()
 	if second.id != one || !strings.Contains(a.notice, "1") {
 		t.Fatalf("id %s, notice %q", second.id, a.notice)
+	}
+}
+
+func TestViewOwnershipAndResumeClaim(t *testing.T) {
+	dir := t.TempDir()
+	slot := func(name string) *workspace {
+		file := filepath.Join(dir, name+".json")
+		lock, err := lockSlot(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &workspace{file: file, lock: lock}
+		t.Cleanup(w.close)
+		return w
+	}
+	id := newID()
+	w1, w2 := slot("window-1"), slot("window-2")
+	first := &tab{id: id, channel: filepath.Join(dir, "one"), label: label{busy: true}}
+	second := &tab{id: newID(), channel: filepath.Join(dir, "two")}
+	a := &app{storage: w1, active: first, tabs: []*tab{first}}
+	b := &app{storage: w2, active: second, tabs: []*tab{second}}
+	a.checkpoint()
+	a.pollPresence(time.Now())
+	query := func(op string) {
+		data, _ := json.Marshal(map[string]string{"op": op, "id": id, "nonce": newID()})
+		b.viewRequest(second, data)
+	}
+	if owner := w2.others()[id]; owner.Tab != 1 || owner.State != "running" || owner.Window != "1" {
+		t.Fatal(owner)
+	}
+	query("resume")
+	if second.resume != nil {
+		t.Fatal("reserved a live session")
+	}
+	query("open")
+	if b.serial != 0 || b.active != second {
+		t.Fatal("started a second writer")
+	}
+	if err := b.viewSession(id); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(second.channel + ".peek"); string(data) != id {
+		t.Fatalf("view payload %q", data)
+	}
+	w1.close()
+	if len(w2.others()) != 0 {
+		t.Fatal("closed window retained ownership")
+	}
+	query("resume")
+	defer second.removeChannel()
+	if second.resume == nil {
+		t.Fatal("missing reservation")
+	}
+	available := func() bool {
+		f, err := w2.claim(id)
+		if err != nil {
+			return false
+		}
+		_ = f.Close()
+		return true
+	}
+	if available() {
+		t.Fatal("second writer could take a session being resumed")
+	}
+	if err := b.switchClaim(second, id); err != nil || available() {
+		t.Fatal("failed to retain claim", err)
+	}
+	second.removeChannel()
+	if !available() {
+		t.Fatal("claim leaked after close")
+	}
+	query("resume")
+	b.pollPresence(time.Now().Add(time.Minute))
+	if !available() {
+		t.Fatal("abandoned resume held lock")
 	}
 }

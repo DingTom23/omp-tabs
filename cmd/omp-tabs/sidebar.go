@@ -32,6 +32,7 @@ type sidebar struct {
 	totalSessions                       int
 	width, top, cursor                  int
 	history                             []historyEntry
+	owners                              map[string]sessionOwner
 	library                             []libraryItem
 	libLoading, libFailed               bool
 	libDeadline                         time.Time
@@ -109,7 +110,7 @@ func (a *app) pollPanel() {
 	}
 	for _, entry := range entries {
 		suffix := filepath.Ext(entry.Name())
-		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" {
+		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" {
 			continue
 		}
 		path := filepath.Join(a.controlDir, entry.Name())
@@ -128,6 +129,8 @@ func (a *app) pollPanel() {
 			continue
 		}
 		switch suffix {
+		case ".query":
+			a.viewRequest(t, b)
 		case ".activity":
 			if t.scroll > 0 && t.watch != "" && string(b) == t.watch {
 				t.fresh = true
@@ -138,10 +141,12 @@ func (a *app) pollPanel() {
 		case ".id":
 			id := string(b)
 			if sessionUUID.MatchString(id) && id != t.id {
+				if err := a.switchClaim(t, id); err != nil {
+					a.alert(local("会话已被占用，请停止同时写入", "Session already claimed. Avoid concurrent writes."))
+				}
 				t.id = id
 				t.caption = ""
-				// OMP's own /resume can open a session another tab or window
-				// already has. Both would write it.
+				// Also warn on switches that did not go through the resume hook.
 				if i := slices.IndexFunc(a.tabs, func(o *tab) bool { return o != t && o.id == id }); i >= 0 {
 					a.alert(fmt.Sprintf(local("标签 %d 也是这个会话，两边会同时写入", "Tab %d has this session too. Both would write to it."), i+1))
 				} else if a.storage.ownedElsewhere(id) {
@@ -158,7 +163,7 @@ func (a *app) pollPanel() {
 				a.readLibrary(b)
 			}
 		case ".role":
-			if role := clean(string(b)); len(role) <= 100 && role != t.role {
+			if role := clean(string(b)); (role == "" || validRoleName(role)) && role != t.role {
 				t.role = role
 				a.barDirty = true
 			}
@@ -286,7 +291,12 @@ func (a *app) panelRows() []panelItem {
 		if name == "" {
 			name = local("未命名", "Untitled") + "  " + time.UnixMilli(e.Modified).Format("01-02 15:04")
 		}
-		rows = append(rows, panelItem{name: name, icon: " ", color: muted, id: e.ID})
+		icon := " "
+		if owner, ok := a.side.owners[e.ID]; ok {
+			icon = "◌"
+			name = fmt.Sprintf(local("只读 %s·%d  %s", "View %s·%d  %s"), owner.Window, owner.Tab, name)
+		}
+		rows = append(rows, panelItem{name: name, icon: icon, color: muted, id: e.ID})
 	}
 	return rows
 }
@@ -399,7 +409,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 					hint = local("点此重新读取历史", "Retry history")
 				}
 				if s.focus && !s.loading && !s.failed {
-					hint = local("↑↓ 选择  Enter 打开", "↑↓ Move  Enter Open")
+					hint = local("↑↓ 选择  Enter 打开  V 只读", "↑↓ Move  Enter Open  V View")
 				}
 			}
 			line = panelBG + muted + fillLine(" "+hint, w)
@@ -475,6 +485,11 @@ func (a *app) pickPanel(i int) {
 			}
 		} else if row.tab != nil {
 			a.selectTab(slices.Index(a.tabs, row.tab))
+		} else if a.storage.ownedElsewhere(row.id) {
+			if e := a.viewSession(row.id); e != nil {
+				a.alert(e.Error())
+				return
+			}
 		} else if e := a.openTab(row.id); e != nil {
 			a.alert(e.Error())
 			return
@@ -503,6 +518,19 @@ func (a *app) panelKey(key string) bool {
 		key = "\x1b[6~"
 	}
 	switch key {
+	case "v", "V":
+		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || s.rows[s.cursor].section {
+			return true
+		}
+		if err := a.viewSession(s.rows[s.cursor].id); err != nil {
+			a.alert(err.Error())
+			return true
+		}
+		s.focus = false
+		if s.width == a.total {
+			a.togglePanel()
+		}
+		a.barDirty = true
 	case "\x1b":
 		a.togglePanel()
 	case "\x1b[D":

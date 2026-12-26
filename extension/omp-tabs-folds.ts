@@ -1,6 +1,6 @@
 // Display only: events reference OMP's records. Closing a detail clears
 // its wrapped text cache. Neither session data nor tool execution changes.
-import { attachLook, elapsed } from "./omp-tabs-look.ts";
+import { appearance, attachLook, elapsed } from "./omp-tabs-look.ts";
 import { readWriteDiffs } from "./omp-tabs-writes.ts";
 
 const families = new Map([
@@ -612,7 +612,7 @@ function detailLines(entry, width, en) {
             : p?.type === "text"
               ? p.text
               : "[" + (clean(p?.type, 24) || "media") + "]";
-        if (body) put(body, entry.error ? errorInk(body) : "#c6ced8");
+        if (body) put(body, entry.error && appearance.highlightFailures ? errorInk(body) : "#c6ced8");
       }
     } else
       put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
@@ -801,13 +801,13 @@ function lookSpans(entry, live) {
   if (entry.writeDiff) {
     const plain = [];
     diffLabel(plain, entry);
-    for (const p of plain) spans.push({ t: p.t, c: p.s ?? "muted" });
+    for (const p of plain) spans.push({ t: p.t, c: p.s ?? "muted", optional: true });
   }
   if (!entry.done) {
     if (live && entry.startedAt) spans.push({ t: "  ", c: "warning", fx: "clock", since: entry.startedAt });
   } else {
     if (entry.error) spans.push({ t: en ? "  failed" : "  失败", c: "error" });
-    if (entry.ms >= 1000) spans.push({ t: "  " + elapsed(entry.ms), c: "dim" });
+    if (entry.ms >= 1000) spans.push({ t: "  " + elapsed(entry.ms), c: "dim", optional: true });
   }
   return spans;
 }
@@ -845,12 +845,13 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
   const recede = (spans) => (current ? spans : spans.map((p) => (p.c === "text" ? { ...p, c: "muted" } : p)));
   const output = (entry, lead) => {
     if (entry.open || !(current || entry.error) || (held && active(entry))) return;
-    const lines = lastLines(entry, 2);
+    if (!appearance.outputPreview) return;
+    const lines = lastLines(entry, appearance.outputPreview);
     for (const [i, line] of lines.entries())
       rows.push({
         spans: [
           { t: lead + (i ? "  " : "⎿ "), c: "dim" },
-          { t: line, c: entry.error ? (trouble.test(line) || !lines.some((l) => trouble.test(l)) ? "error" : "muted") : "muted", give: 2 },
+          { t: line, c: appearance.highlightFailures && entry.error && (trouble.test(line) || !lines.some((l) => trouble.test(l))) ? "error" : "muted", give: 2 },
         ],
       });
   };
@@ -879,7 +880,7 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
       spans.push({ t: "  " + clean(files[0].what, 34), c: "dim", give: 1 });
       const plain = [];
       diffLabel(plain, files[0]);
-      for (const p of plain) spans.push({ t: p.t, c: p.s ?? "muted" });
+      for (const p of plain) spans.push({ t: p.t, c: p.s ?? "muted", optional: true });
     }
     const since = Math.min(...items.map((x) => x.startedAt ?? Infinity));
     if (running && since < Infinity) spans.push({ t: "  ", c: "muted", fx: "clock", since });
@@ -892,7 +893,10 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
     });
     if (open) {
       // The newest group shows its latest steps. Opened by hand it shows all.
-      const from = group.open ? 0 : Math.max(0, items.length - Math.max(3, Math.min(6, room - 5)));
+      const recent = Math.max(0, items.length - Math.max(3, Math.min(6, room - 5)));
+      // Keep a detail the reader opened in the list as new steps arrive.
+      const firstOpen = items.findIndex((item) => item.open);
+      const from = group.open ? 0 : firstOpen < 0 ? recent : Math.min(recent, firstOpen);
       if (from) rows.push({ spans: [{ t: "├ " + (en ? from + " earlier" : "前面还有 " + from + " 项"), c: "dim" }] });
       for (let i = from; i < items.length; i++) {
         const entry = items[i],
@@ -1031,7 +1035,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     settleFront();
     if (!look?.labels) return;
     front = group;
-    group.auto = group.current = true;
+    group.current = true;
+    group.auto = appearance.liveGroup === "auto";
     refresh(group);
   }
   function settleFront() {

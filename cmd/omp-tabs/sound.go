@@ -77,6 +77,14 @@ func (a *app) checkSounds() {
 }
 
 func (t *tab) removeChannel() {
+	t.releaseReservation()
+	if t.claim != nil {
+		_ = t.claim.Close()
+		t.claim = nil
+	}
+	for _, suffix := range []string{".peek", ".peek.tmp", ".query", ".query.tmp", ".answer", ".answer.tmp"} {
+		_ = os.Remove(t.channel + suffix)
+	}
 	_ = os.Remove(t.channel)
 	_ = os.Remove(t.channel + ".cue")
 	_ = os.Remove(t.channel + ".cue.tmp")

@@ -27,6 +27,8 @@ type event struct {
 	call  func() // work for the UI goroutine
 }
 type tab struct {
+	claim   *os.File
+	resume  *reservation
 	id      string
 	caption string
 	dormant bool
@@ -83,6 +85,7 @@ type app struct {
 	foldID                    string
 	exe, cwd, folder, config  string
 	self, admin               string // this launcher, and admin.mode for the tabs
+	appearance                appearanceSettings
 	adminSocket               string // where a tab's Administrator channel reaches this launcher; Linux only
 	prompts                   []*prompt
 	shown                     *prompt
@@ -189,6 +192,15 @@ func (a *app) openTab(id string) error {
 }
 
 func (a *app) startTab(t *tab) error {
+	claim, err := a.storage.claim(t.id)
+	if err != nil {
+		return fmt.Errorf(local("无法独占会话：%w", "Cannot claim session: %w"), err)
+	}
+	defer func() {
+		if claim != nil && t.claim != claim {
+			_ = claim.Close()
+		}
+	}()
 	p, err := pty.New()
 	if err != nil {
 		return err
@@ -206,12 +218,13 @@ func (a *app) startTab(t *tab) error {
 	cmd.Dir = a.cwd
 	env := slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		name, _, _ := strings.Cut(pair, "=")
-		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ADMIN_SOCKET") || strings.EqualFold(name, "OMP_TABS_ROLE")
+		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ADMIN_SOCKET") || strings.EqualFold(name, "OMP_TABS_ROLE") || strings.EqualFold(name, "OMP_TABS_APPEARANCE")
 	})
 	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
 	if a.chimes != nil {
 		cmd.Env = append(cmd.Env, "OMP_TABS_CHIMES=1")
 	}
+	cmd.Env = append(cmd.Env, a.appearance.env())
 	cmd.Env = append(cmd.Env, roleEnv...)
 	// The extension gives each conversation its own interactive terminals and,
 	// with admin.mode set, its own Administrator channel.
@@ -230,6 +243,7 @@ func (a *app) startTab(t *tab) error {
 		return err
 	}
 	afterStart(p)
+	t.claim = claim
 	// The conversation records its role; later starts resume it as is.
 	t.launchRole, t.launchModel = "", ""
 	t.process = cmd.Process
@@ -241,7 +255,7 @@ func (a *app) startTab(t *tab) error {
 	t.out = make(chan []byte, 128)
 	t.done = make(chan struct{})
 	t.started = time.Now()
-	t.dormant = false
+	t.dormant, t.failed = false, false
 	t.channel = channel
 	t.vt.SetScrollbackSize(4096)
 	t.vt.SetCallbacks(cvt.Callbacks{
@@ -689,6 +703,29 @@ func (a *app) pointer(p pointer) {
 	}
 }
 
+// selectAfterExit prefers a live tab, starting at the former neighbour.
+// Only a deliberate selection may retry a failed tab. Return the last
+// candidate even on a failed start so it can be saved for the next launch.
+func (a *app) selectAfterExit(start int) *tab {
+	a.active = nil
+	var next *tab
+	for _, dormant := range []bool{false, true} {
+		for offset := range a.tabs {
+			i := (start + offset) % len(a.tabs)
+			t := a.tabs[i]
+			if t.failed || t.dormant != dormant {
+				continue
+			}
+			next = t
+			a.selectTab(i)
+			if a.active != nil {
+				return a.active
+			}
+		}
+	}
+	return next
+}
+
 // exited handles a tab whose process ended. A close the user asked for (×,
 // Alt+W, /exit) removes it from the layout. A crash, a kill or a failed start
 // keeps its session there as a dormant tab, so a broken OMP can't empty a
@@ -702,30 +739,20 @@ func (a *app) exited(t *tab, err error) {
 	}
 	t.removeChannel()
 	_ = t.vt.Close()
-	parked := &tab{id: t.id, dormant: true, failed: true, visited: t.visited, caption: t.caption, label: t.label}
-	parked.busy, parked.waiting = false, false
+	parked := &tab{id: t.id, dormant: true, failed: true, visited: t.visited, caption: t.caption, role: t.role, label: t.label}
+	parked.busy, parked.waiting, parked.asking = false, false, false
 	a.tabs[idx] = parked
 	a.cycle = nil
 	a.hits = nil
 	a.barDirty = true
-	next := parked
+	next := a.active
 	if t == a.active {
-		a.active = nil
-		if live := slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.dormant }); live >= 0 {
-			a.selectTab(live)
-		}
-		for k := 1; a.active == nil && k < len(a.tabs); k++ {
-			i := (idx + k) % len(a.tabs)
-			if !a.tabs[i].failed {
-				next = a.tabs[i]
-				a.selectTab(i)
-			}
-		}
+		next = cmp.Or(a.selectAfterExit(idx+1), a.tabs[(idx+1)%len(a.tabs)])
 	}
 	a.side.cursor = a.current
 	// With nothing left to run, the next launch starts with another session,
 	// so one session that always fails can't keep the window from opening.
-	a.saveLayout(cmp.Or(a.active, next))
+	a.saveLayout(next)
 	if a.side.open {
 		a.requestHistory()
 	}
@@ -749,17 +776,12 @@ func (a *app) remove(t *tab, err error) {
 	a.hits = nil
 	a.barDirty = true
 	if t == a.active {
-		a.active = nil
-		if len(a.tabs) > 0 {
-			a.selectTab(min(idx, len(a.tabs)-1))
-			// A restored tab may now be in use elsewhere. Keep the remaining
-			// tabs reachable even when its process cannot be started.
-			if a.active == nil {
-				if live := slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.dormant }); live >= 0 {
-					a.selectTab(live)
-				} else if e := a.spawn(); e != nil {
-					a.alert(e.Error())
-				}
+		next := a.selectAfterExit(min(idx, len(a.tabs)-1))
+		// A restored tab may now be in use elsewhere. Keep the remaining
+		// tabs reachable without automatically restarting a crashed one.
+		if next != nil && a.active == nil {
+			if e := a.spawn(); e != nil {
+				a.alert(e.Error())
 			}
 		}
 	} else if idx < a.current {
@@ -999,7 +1021,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts"), filepath.Join(dir, "omp-tabs-views.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}
@@ -1029,6 +1051,7 @@ func run() error {
 		a.alert("omp-tabs.yml: " + problems[0].Error())
 		a.until = time.Now().Add(12 * time.Second)
 	}
+	a.appearance = preferences.appearance
 	a.clipboard = writeSelectedText
 	a.controlDir, err = os.MkdirTemp("", "omp-tabs-ctrl-")
 	if err != nil {
@@ -1103,6 +1126,7 @@ func run() error {
 				a.resize()
 				a.checkClose(now)
 				a.checkSounds()
+				a.pollPresence(now)
 				a.pollPanel()
 				last = now
 			}

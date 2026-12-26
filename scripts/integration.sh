@@ -16,4 +16,4 @@ tar -xzf "$2" -C "$lab"
 "$lab/omp-tabs/omp-tabs" --version
 cd "$(dirname "$0")/.."
 OMP_TABS_TEST_EXE="$lab/omp-tabs/omp-tabs" OMP_TABS_TEST_OMP="$omp" \
-  go test -race -count=1 -timeout 180s -run '^Test(ReopenProject|DoubleEscRewind|NativeKeys|RoleAndPromptLibrary|LiveLook|ToolsInOMP)$' ./cmd/omp-tabs
+  go test -race -count=1 -timeout 180s -run '^Test(ReopenProject|DoubleEscRewind|NativeKeys|RoleAndPromptLibrary|LiveLook|PromptInspector|WatchSession|ToolsInOMP)$' ./cmd/omp-tabs

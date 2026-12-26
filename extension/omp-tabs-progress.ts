@@ -1,7 +1,7 @@
 // Live status for one foreground agent. No content is copied to the
 // launcher. The small, transient tokenization batch is discarded on flush.
 import { existsSync, readFileSync, renameSync } from "node:fs";
-import { cut, mix, sweep, wrapPainter } from "./omp-tabs-look.ts";
+import { appearance, cut, mix, sweep, wrapPainter } from "./omp-tabs-look.ts";
 
 const number = new Intl.NumberFormat("en-US");
 const seconds = (ms) => Math.max(0, Math.floor(ms / 1000));
@@ -116,7 +116,7 @@ export function meterLabel(state, en, room) {
   );
 }
 
-async function loadCounter() {
+export async function loadCounter() {
   try {
     const { countTokens, Encoding } = await import("@oh-my-pi/pi-natives");
     const { tokenizerEncodingForModel } = await import("@oh-my-pi/pi-agent-core");
@@ -134,9 +134,9 @@ async function loadCounter() {
 // that stops it. The launcher finds the row by its star or key and the meter.
 // None of these has an emoji form. Windows Terminal draws ✳ as a green tile.
 const STAR = ["✢", "✶", "✻", "✽", "✻", "✶"];
-export function workRow(label, doing, key, quiet, cx) {
+export function workRow(label, doing, key, quiet, cx, motion = appearance.motion) {
   const { theme } = cx;
-  if (theme.depth !== "truecolor" || cx.reduceMotion) return;
+  if (theme.depth !== "truecolor" || cx.reduceMotion || motion === "off") return;
   const now = cx.now(true);
   const rgb = (hex) => [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)).join(";");
   const ink = (hex, text) => `\x1b[38;2;${rgb(hex)}m${text}\x1b[39m`;
@@ -146,10 +146,14 @@ export function workRow(label, doing, key, quiet, cx) {
   room -= Bun.stringWidth(stop) + 3;
   let text = "";
   if (doing && room >= 8) {
-    const chars = [...cut(doing, room)];
-    const lit = sweep(chars.length, now);
-    const strong = theme.dark === false ? "#000000" : "#ffffff";
-    text = theme.fg("dim", " · ") + chars.map((c, i) => ink(mix(theme.hex("muted"), strong, lit[i]), c)).join("");
+    const title = cut(doing, room);
+    text = theme.fg("dim", " · ");
+    if (motion === "full") {
+      const chars = [...title];
+      const lit = sweep(chars.length, now);
+      const strong = theme.dark === false ? "#000000" : "#ffffff";
+      text += chars.map((c, i) => ink(mix(theme.hex("muted"), strong, lit[i]), c)).join("");
+    } else text += theme.fg("muted", title);
   }
   return (
     theme.fg(quiet ? "warning" : "accent", STAR[Math.floor(now / 125) % STAR.length]) +

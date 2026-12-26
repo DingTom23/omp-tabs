@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // The sidebar's third view lists the prompt templates and roles the
@@ -16,11 +17,11 @@ import (
 // prompts/<category>/<name>.md and roles/<category>/<name>.md under the OMP
 // agent folder or the project's .omp folder. Choosing a prompt puts /name in
 // the composer. Choosing a role opens a new tab whose conversation carries
-// the role. Only names, folders, descriptions and models cross the channel,
-// never prompt or role text.
+// the role. The extension may use a role's first nonempty line as its
+// description when one isn't supplied.
 type libraryItem struct {
 	Kind        string `json:"kind"`  // "prompt" or "role"
-	Name        string `json:"name"`  // a prompt's name as OMP runs it
+	Name        string `json:"name"`  // a template command or a role's display name
 	Title       string `json:"title"` // the name without its folders
 	Key         string `json:"key"`   // a role's path under its roles folder, without .md
 	Category    string `json:"category"`
@@ -44,11 +45,12 @@ var (
 func validLibrary(items []libraryItem) []libraryItem {
 	out := items[:0]
 	for _, it := range items {
-		ok := libraryName.MatchString(it.Name) && (it.Location == "user" || it.Location == "project")
+		ok := it.Location == "user" || it.Location == "project"
 		switch it.Kind {
 		case "prompt":
+			ok = ok && libraryName.MatchString(it.Name)
 		case "role":
-			ok = ok && it.Key != "" && len(it.Key) <= 200 && !strings.ContainsAny(it.Key, "\t\r\n\x00") &&
+			ok = ok && validRoleName(it.Name) && it.Key != "" && utf8.RuneCountInString(it.Key) <= 200 && !strings.ContainsAny(it.Key, "\t\r\n\x00") &&
 				(it.Model == "" || libraryModel.MatchString(it.Model))
 		default:
 			ok = false
@@ -58,6 +60,10 @@ func validLibrary(items []libraryItem) []libraryItem {
 		}
 	}
 	return out
+}
+
+func validRoleName(name string) bool {
+	return name != "" && utf8.RuneCountInString(name) <= 60 && clean(name) == name
 }
 
 func (a *app) requestLibrary() {

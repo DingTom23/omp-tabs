@@ -30,6 +30,12 @@ keys:
   pageDown: PageDown
   bottom: Ctrl+End
 
+appearance:
+  motion: subtle
+  liveGroup: auto
+  outputPreview: 2
+  highlightFailures: true
+
 forward:
   title: off
   notify: off
@@ -40,6 +46,13 @@ forward:
 admin:
   mode: off
 ```
+
+## 动效和命令组
+
+- `motion` 默认 `subtle`，保留状态圆点和工作星号的动效。`full` 在真彩色终端里加上逐字流光，`off` 关闭 OMP Tabs 的动效。OMP 自身的减少动态效果设置优先。
+- `liveGroup` 选 `auto` 自动展开最新命令组，选 `collapsed` 保持折叠，仍可手动展开。
+- `outputPreview` 设置每条命令最多预览的输出行数，范围 0 到 8。设为 0 后，点开详情仍能看到输出。
+- `highlightFailures` 设为 `false` 时，命令输出中的报错行不再标红。失败状态和计数仍然显示。
 
 ## 快捷键
 

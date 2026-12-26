@@ -61,6 +61,19 @@ func TestLibraryRows(t *testing.T) {
 	}
 }
 
+func TestRoleDisplayNames(t *testing.T) {
+	long := strings.Repeat("审", 60)
+	items := validLibrary([]libraryItem{
+		{Kind: "role", Name: "Code Reviewer", Key: "review", Location: "user"},
+		{Kind: "role", Name: long, Key: long, Location: "project"},
+		{Kind: "role", Name: "bad\nname", Key: "bad", Location: "user"},
+		{Kind: "prompt", Name: "bad name", Location: "user"},
+	})
+	if len(items) != 2 || items[0].Name != "Code Reviewer" || items[1].Name != long {
+		t.Fatalf("unexpected entries: %+v", items)
+	}
+}
+
 // A prompt goes to the active tab's composer, and a role tab passes its role
 // and model to its first start only.
 func TestUseLibrary(t *testing.T) {

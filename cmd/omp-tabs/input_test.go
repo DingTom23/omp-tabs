@@ -243,6 +243,17 @@ func TestSettingsFile(t *testing.T) {
 	}
 }
 
+func TestAppearanceSettings(t *testing.T) {
+	s, issues := parseSettings([]byte("appearance:\n  motion: off\n  liveGroup: collapsed\n  outputPreview: 0\n  highlightFailures: false\n"))
+	if len(issues) != 0 || s.appearance != (appearanceSettings{"off", "collapsed", 0, false}) {
+		t.Fatal(s.appearance, issues)
+	}
+	s, issues = parseSettings([]byte("appearance:\n  motion: full\n  liveGroup: never\n  outputPreview: 9\n  highlightFailures: maybe\n"))
+	if len(issues) != 3 || s.appearance != (appearanceSettings{"full", "auto", 2, true}) {
+		t.Fatal(s.appearance, issues)
+	}
+}
+
 // The keys in the guides are copied by hand into real files.
 func TestDocumentedSettings(t *testing.T) {
 	for _, name := range []string{"docs/configuration.md", "docs/configuration.zh-CN.md"} {
@@ -253,7 +264,7 @@ func TestDocumentedSettings(t *testing.T) {
 		_, rest, _ := strings.Cut(strings.ReplaceAll(string(data), "\r\n", "\n"), "```yaml\n")
 		sample, _, ok := strings.Cut(rest, "```")
 		s, problems := parseSettings([]byte(sample))
-		if !ok || problems != nil || s.forward != (forwarding{}) || fmt.Sprint(s.keys.actions) != fmt.Sprint(defaultKeys.actions) {
+		if !ok || problems != nil || s.forward != (forwarding{}) || s.appearance != (appearanceSettings{"subtle", "auto", 2, true}) || fmt.Sprint(s.keys.actions) != fmt.Sprint(defaultKeys.actions) {
 			t.Fatalf("%s must list the defaults: %v %+v\n%v", name, problems, s.forward, s.keys.actions)
 		}
 	}

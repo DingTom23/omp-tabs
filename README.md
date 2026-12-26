@@ -19,7 +19,7 @@ Keep several [Oh My Pi](https://github.com/can1357/oh-my-pi) conversations in on
   ✶ 1,693 tokens · 23s · Boot it in QEMU   ⎋
 ```
 
-One column of dots marks what the model says, with its commands indented below. The **newest group** opens by itself on a light tint and shows each step with the last two lines of output. The dot of a running command breathes, light moves over its text and its time counts up. A finished one flashes and turns green, or red if it failed. When the model says something next, the group turns into one gray line. Groups you opened yourself stay open. A command the model described shows that description first, with the command itself dimmed after it. In a failed command only the lines that say what went wrong are red, or all of them if none do.
+One column of dots marks what the model says, with its commands indented below. The **newest group** opens by itself on a light tint and shows each step with the last two lines of output. The dot of a running command breathes and its time counts up. Set [appearance.motion](docs/configuration.md#motion-and-command-groups) to `full` for a sweep across the text. A finished one flashes and turns green, or red if it failed. When the model says something next, the group turns into one gray line. Groups you opened yourself stay open. A command the model described shows that description first, with the command itself dimmed after it. In a failed command only the lines that say what went wrong are red, or all of them if none do.
 
 Only a group at the bottom of the screen moves. In a very short window, with a long detail open or with another card below it, the group holds still and updates when a command ends. Turning down Motion in OMP stops the animation too. Without truecolor there is no moving light or tint.
 
@@ -108,6 +108,16 @@ Click **+** for a fresh conversation or **↕** to sort history by title. The wh
 
 Layout files store only the format version, ordered session IDs, active ID and panel visibility. Live windows use separate locked slots. Session transcripts stay in OMP. OMP Tabs uses `--session-id` to open a saved conversation, never `--restore` to resume unfinished work. Missing or still-empty sessions may reopen as blank tabs. The first launch cannot infer which tabs were open in an older launcher. The storage roots are `%LOCALAPPDATA%` on Windows, `~/.local/state` on Linux and `~/Library/Application Support` on macOS. Layouts live under `omp-tabs/workspaces` in each root. An absolute `XDG_STATE_HOME` overrides the Unix defaults.
 
+## Reading a session without opening a writer
+
+Select a session in the sidebar and press **V**, or click a history entry marked **View**. Within the same project and profile, `/resume` opens this reader when another tab owns the session. It shows the saved branch over the current tab, refreshing about every 1.2 seconds. It follows new rows at the bottom and holds your place when you scroll up. Drafts, streaming fragments, thinking and tool arguments stay out of the view. Tools show their name and outcome.
+
+- **O** selects the original tab. For another window, switch to the indicated terminal window.
+- **F** asks for confirmation and forks the session and its artifacts into a separate writable tab.
+- **Enter** opens the original once its owner releases it. **Esc** returns to your tab.
+
+Window presence files contain only session IDs, window and tab numbers and activity states. Session locks coordinate updated OMP Tabs windows sharing the same workspace. A standalone OMP process does not use those locks.
+
 ## Prompts and roles
 
 The sidebar's third view, **Prompts**, lists prompt templates and roles grouped by the folder they sit in. Put Markdown files in `prompts/<category>/<name>.md` or `roles/<category>/<name>.md`, under `~/.omp/agent` for every project or under the project's `.omp` folder for that project only. Files directly in `prompts` or `roles` appear under **Uncategorized**. Click the footer to read the folders again.
@@ -115,7 +125,15 @@ The sidebar's third view, **Prompts**, lists prompt templates and roles grouped 
 - **Prompt** (`/`): OMP's own templates. Choosing one puts `/name` in front of the text in the composer, so what you typed becomes its arguments. Choosing another replaces it. OMP expands the template when you send. On Windows, OMP names a template in a subfolder with its folder, such as `/审查\check`.
 - **Role** (`◆`): the file's text is added to the system prompt of every request in the conversation a role tab starts. Choosing one opens a new tab. The role is recorded in that conversation, so it keeps the role after a restart, a restore or a reopen from history. Edits to the file apply from the next request. `/new` in that tab starts a conversation without a role. Optional frontmatter sets `name`, `description` and `model`, which the new tab starts on. Subagents keep their own prompts. The sidebar shows a tab's role before its title. A role file follows the rules of system prompt overrides below. Text before its first heading is added under `# Role: name`.
 
-Only names, folders, descriptions and models pass between OMP and the launcher, never the text of a prompt or role.
+Role names can contain spaces, as in `Code Reviewer`. If the role file is missing, unreadable or empty, OMP Tabs warns once and clears the sidebar label when you next load the conversation or send a request. The conversation remembers the role and uses it again on the next request after you restore the file.
+
+The library sends names, folders, descriptions and models to the launcher. If a role has no `description`, the library uses up to 120 characters from the first nonempty line of its body.
+
+### Inspecting the prompt
+
+`/prompt inspect` opens a local reader. Use **← / →** for sources, changes, result and original, **PgUp / PgDn** to page and **Esc** to close. `/prompt diff`, `/prompt final` and `/prompt base` jump to a view.
+
+The reader shows the last turn in the current tab and conversation at the OMP Tabs hook, including each override file, the role, matches, misses and estimated token changes. Before the first turn, or with `/prompt preview`, it previews the current files. Later extensions and the provider can change the request. The snapshot stays in memory and inspecting it sends no model message. Be mindful of screen sharing.
 
 ## Changing OMP's system prompt
 
@@ -209,6 +227,7 @@ The first Administrator request in a conversation starts a helper through `sudo`
 - Each command or terminal gets a cgroup of its own, and ending it ends everything inside, detached processes included. Services started through systemd live elsewhere and stay. Where cgroups aren't available, as in many containers, OMP Tabs looks for the processes by session, parent and a mark in their environment. A process that sheds all three escapes. Ordinary terminals work the same way.
 - The helper runs from a private copy of the running `omp-tabs`, so replacing the file on disk changes nothing. It ends with the conversation or the window.
 - The audit log is `/var/log/omp-tabs/admin-audit.log`.
+- Password input pauses while the window is too small or the full-screen sidebar covers the prompt. Enlarge the window or press Esc to close the sidebar. Wait for the prompt to return before continuing. Input during the pause is discarded.
 - Your account needs sudo rights to run any command. If OMP Tabs itself runs as root, no password is asked, but `ask` still asks.
 - These tools need the OMP Tabs window. `omp-tabs admin-mcp` started by another client can open ordinary terminals only. `omp-tabs elevate` is for Windows.
 

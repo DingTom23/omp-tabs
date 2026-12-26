@@ -2,7 +2,8 @@
 // each file sits in. Prompts are OMP's own templates (prompts/<category>/
 // <name>.md, run as /name). A role (roles/<category>/<name>.md) adds its text
 // to the system prompt of the conversations started with it. The launcher only
-// receives names, folders, descriptions and models, never prompt or role text.
+// receives names, folders, descriptions and models. A role's first nonempty
+// line supplies the description if the author omitted it.
 import {
   existsSync,
   lstatSync,
@@ -14,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { inspectPrompt } from "./omp-tabs-views.ts";
 
 export const roleEntry = "omp-tabs-role";
 const maxFile = 256 * 1024;
@@ -259,7 +261,7 @@ function findSection(blocks, title) {
 
 // Apply one parsed override. `label` heads its leading text when added,
 // as a role's name does. `missing` hears of text or a section not found.
-export function applyOverride(prompt, override, missing = () => {}, label) {
+export function applyOverride(prompt, override, missing = () => {}, label, trace) {
   const blocks = [...prompt];
   for (const { from, to } of override.edits) {
     const b = blocks.findIndex((text) => text.includes(from));
@@ -273,14 +275,21 @@ export function applyOverride(prompt, override, missing = () => {}, label) {
     // Removing whole lines takes their line break along.
     if (!to && (start === 0 || text[start - 1] === "\n") && text[end] === "\n") end++;
     blocks[b] = text.slice(0, start) + to + text.slice(end);
+    trace?.(to ? "replace" : "remove", from, from, to);
   }
   const added = [];
-  if (override.preamble) added.push(label ? label + "\n\n" + override.preamble : override.preamble);
+  if (override.preamble) {
+    added.push(label ? label + "\n\n" + override.preamble : override.preamble);
+    trace?.("add", label ?? override.preamble, "", added.at(-1));
+  }
   for (const s of override.sections) {
     const hit = findSection(blocks, s.title);
     if (!hit) {
       if (s.remove) missing(s.heading);
-      else added.push(s.heading + "\n" + s.content);
+      else {
+        added.push(s.heading + "\n" + s.content);
+        trace?.("add", s.heading, "", added.at(-1));
+      }
       continue;
     }
     const text = blocks[hit.block];
@@ -289,6 +298,7 @@ export function applyOverride(prompt, override, missing = () => {}, label) {
     const before = s.remove && !rest ? text.slice(0, hit.start).replace(/\s+$/, "") : text.slice(0, hit.start);
     const body = s.remove ? "" : hit.line + "\n" + s.content + (rest ? "\n\n" : "");
     blocks[hit.block] = before + body + rest;
+    trace?.(s.remove ? "remove" : "replace", s.heading, text.slice(hit.start, hit.end), body);
   }
   if (added.length) blocks.push(added.join("\n\n"));
   return blocks;
@@ -303,15 +313,20 @@ export function installLibrary(pi, channel, env = process.env) {
   let current,
     listing = false,
     names = new Set(),
+    selected,
+    lastTurn,
+    publishedRole,
+    missingRole,
     launch = env.OMP_TABS_ROLE;
-  const cache = new Map();
   const parsed = new Map();
   const warned = new Set();
+  const announced = new Set();
   const en = env.OMP_TABS_LANG !== "zh";
   function overrides(ctx) {
     const out = [];
     const cwd = ctx.sessionManager.getCwd?.() || ctx.cwd || process.cwd();
-    for (const dir of overrideDirs(pi.pi.getAgentDir(), cwd)) {
+    for (const [index, dir] of overrideDirs(pi.pi.getAgentDir(), cwd).entries()) {
+      const source = index === 1 ? (en ? "Project" : "项目") : (en ? "User" : "用户");
       let names;
       try {
         names = readdirSync(dir).filter((n) => n.toLowerCase().endsWith(".md")).sort().slice(0, 50);
@@ -330,7 +345,7 @@ export function installLibrary(pi, channel, env = process.env) {
             hit = { id, file, all: String(meta.agents ?? "").toLowerCase() === "all", override: parseOverride(body) };
             parsed.set(file, hit);
           }
-          out.push(hit);
+          out.push({ ...hit, source: source + " · " + file, project: index === 1 });
         } catch {
           /* unreadable: skipped */
         }
@@ -362,24 +377,17 @@ export function installLibrary(pi, channel, env = process.env) {
     try {
       writeFileSync(channel + suffix + ".tmp", data);
       renameSync(channel + suffix + ".tmp", channel + suffix);
+      return true;
     } catch {
       /* the window is already gone */
     }
   };
+  // Resolve the role and its label together. A missing file leaves the
+  // session record intact so restoring it takes effect on the next request.
   function role(ctx) {
     const found = currentRole(ctx.sessionManager);
-    if (!found) return;
-    const dir = dirs(ctx)[found.location];
-    const id = found.location + "\n" + found.key;
-    let mtime = 0;
-    try {
-      mtime = lstatSync(rolePath(dir, found.key) ?? "").mtimeMs;
-    } catch {
-      /* gone: read below reports nothing */
-    }
-    const hit = cache.get(id);
-    if (hit && hit.mtime === mtime) return hit.role;
-    const read = readRole(dir, found.key);
+    const dir = found && dirs(ctx)[found.location];
+    const read = found && readRole(dir, found.key);
     const value = read?.body.trim()
       ? {
           name: plain(read.meta.name || found.key.split("/").pop(), 60),
@@ -387,12 +395,29 @@ export function installLibrary(pi, channel, env = process.env) {
           override: parseOverride(read.body.trim()),
         }
       : undefined;
-    cache.set(id, { mtime, role: value });
+    const label = value?.name ?? "";
+    if (ctx.mode === "tui" && publishedRole !== label && publish(".role", label)) publishedRole = label;
+    if (!found || value) missingRole = undefined;
+    else if (ctx.hasUI) {
+      const id = dir + "\n" + found.key;
+      if (missingRole !== id) {
+        missingRole = id;
+        const name = plain(found.key, 100);
+        ctx.ui.notify(
+          en ? `Role "${name}" is inactive. Its file is missing, unreadable or empty.`
+             : `角色「${name}」未生效，文件不存在、无法读取或内容为空。`,
+          "warning"
+        );
+      }
+    }
     return value;
   }
   function bind(_ev, ctx) {
     if (ctx.agent.kind !== "main") return;
     current = ctx;
+    lastTurn = undefined;
+    selected = undefined;
+    publishedRole = undefined;
     // The tab that started with a role records it in its first conversation.
     if (launch) {
       const [id, location, key] = launch.split("\t");
@@ -402,18 +427,45 @@ export function installLibrary(pi, channel, env = process.env) {
           pi.appendEntry(roleEntry, { location, key });
       }
     }
-    if (ctx.mode === "tui") publish(".role", role(ctx)?.name ?? "");
+    if (ctx.mode === "tui") role(ctx);
   }
   for (const name of ["session_start", "session_switch", "session_branch", "session_tree", "session_clear"])
     pi.on(name, bind);
+  function stepsFor(ctx, main) {
+    const steps = overrides(ctx).filter((o) => main || o.all);
+    const r = main ? role(ctx) : undefined;
+    if (r) steps.push({ ...r, label: "# Role: " + r.name, source: (en ? "Role" : "角色") + " · " + r.file });
+    return steps;
+  }
+  pi.on("session_shutdown", () => { lastTurn = undefined; });
+  pi.registerCommand?.("prompt", {
+    description: en ? "Inspect system prompt sources and changes" : "查看系统提示词来源和改动",
+    handler: async (args, ctx) => {
+      if (ctx.agent.kind !== "main" || ctx.mode !== "tui") return;
+      const op = (args ?? "").trim().toLowerCase();
+      const page = ["inspect", "diff", "final", "base"].indexOf(op || "inspect");
+      if (page < 0 && op !== "preview") return ctx.ui.notify("/prompt inspect · preview · diff · final · base", "info");
+      const snapshot = (op !== "preview" && lastTurn) || {
+        base: [...ctx.getSystemPrompt()], steps: stepsFor(ctx, true), model: ctx.model, preview: true,
+      };
+      return inspectPrompt(ctx, snapshot, applyOverride, en, Math.max(0, page));
+    },
+  });
   // Overrides apply first, user before project, then the conversation's
   // role. Subagents get only the overrides marked `agents: all`.
   pi.on("before_agent_start", (ev, ctx) => {
     if (!Array.isArray(ev.systemPrompt)) return;
     const main = ctx.agent.kind === "main";
-    const steps = overrides(ctx).filter((o) => main || o.all);
-    const r = main ? role(ctx) : undefined;
-    if (r) steps.push({ file: r.file, override: r.override, label: "# Role: " + r.name });
+    const steps = stepsFor(ctx, main);
+    if (main && ctx.mode === "tui") {
+      lastTurn = { base: [...ev.systemPrompt], steps, model: ctx.model };
+      const files = steps.filter((s) => s.project && !announced.has(s.file));
+      if (ctx.hasUI && files.length) {
+        for (const { file } of files) announced.add(file);
+        const list = files.slice(0, 3).map((s) => plain(s.file.split(/[\\/]/).pop(), 60)).join(", ") + (files.length > 3 ? " …" : "");
+        ctx.ui.notify((en ? "Project prompt overrides · " : "项目提示词覆盖 · ") + list + "   /prompt inspect", "info");
+      }
+    }
     if (!steps.length) return;
     let prompt = ev.systemPrompt;
     for (const { file, override, label } of steps) {
@@ -443,8 +495,11 @@ export function installLibrary(pi, channel, env = process.env) {
     if (!promptName.test(name)) return;
     let rest = String(ctx.ui.getEditorText() ?? "").replace(/^\s+/, "");
     const prev = /^\/(\S+)(?:\s+|$)/.exec(rest);
-    if (prev && names.has(prev[1])) rest = rest.slice(prev[0].length);
+    // Another tab may have loaded the shared sidebar's catalog. Remember
+    // what this editor received even when its local catalog is empty.
+    if (prev && (prev[1] === selected || names.has(prev[1]))) rest = rest.slice(prev[0].length);
     ctx.ui.setEditorText("/" + name + " " + rest);
+    selected = name;
   }
   return () => {
     const ctx = current;

@@ -4,6 +4,7 @@ import { resolve, normalize } from "node:path";
 import { installAdmin } from "./omp-tabs-admin.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
 import { installLibrary } from "./omp-tabs-library.ts";
+import { installWatch } from "./omp-tabs-views.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
@@ -261,6 +262,7 @@ function attachWorkspace(pi, channel) {
     },
   });
   const project = projectKey(process.cwd());
+  const watch = installWatch(pi, channel, projectKey);
   const list = async () => {
     listing = true;
     try {
@@ -299,7 +301,9 @@ function attachWorkspace(pi, channel) {
     }
   };
   return () => {
-    if (!current || listing || !existsSync(channel + ".list")) return;
+    if (!current) return;
+    watch(current);
+    if (listing || !existsSync(channel + ".list")) return;
     try {
       unlinkSync(channel + ".list");
     } catch {

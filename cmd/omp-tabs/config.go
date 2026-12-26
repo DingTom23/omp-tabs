@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -81,9 +83,22 @@ type forwarding struct {
 }
 
 type settings struct {
-	keys    *keymap
-	forward forwarding
-	admin   string // admin.mode: "off", "ask" or "bypass"
+	appearance appearanceSettings
+	keys       *keymap
+	forward    forwarding
+	admin      string // admin.mode: "off", "ask" or "bypass"
+}
+
+type appearanceSettings struct {
+	Motion            string `json:"motion"`
+	LiveGroup         string `json:"liveGroup"`
+	OutputPreview     int    `json:"outputPreview"`
+	HighlightFailures bool   `json:"highlightFailures"`
+}
+
+func (s appearanceSettings) env() string {
+	data, _ := json.Marshal(s)
+	return "OMP_TABS_APPEARANCE=" + string(data)
 }
 
 // parseSettings keeps every valid line. A typo never costs the other keys.
@@ -98,6 +113,7 @@ func parseSettings(data []byte) (settings, []error) {
 	chosen := map[int][]chord{}
 	where := map[int]*yaml.Node{}
 	var result settings
+	result.appearance = appearanceSettings{"subtle", "auto", 2, true}
 	jump := altMod
 
 	section := func(n *yaml.Node, each func(name, value *yaml.Node)) {
@@ -187,6 +203,38 @@ func parseSettings(data []byte) (settings, []error) {
 		}
 		unknown(name)
 	}
+	appearance := func(name, value *yaml.Node) {
+		v := strings.ToLower(strings.TrimSpace(value.Value))
+		if value.Kind == yaml.ScalarNode {
+			switch strings.ToLower(name.Value) {
+			case "motion":
+				if v == "full" || v == "subtle" || v == "off" {
+					result.appearance.Motion = v
+					return
+				}
+			case "livegroup":
+				if v == "auto" || v == "collapsed" {
+					result.appearance.LiveGroup = v
+					return
+				}
+			case "outputpreview":
+				if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 8 {
+					result.appearance.OutputPreview = n
+					return
+				}
+			case "highlightfailures":
+				switch v {
+				case "true", "on", "false", "off":
+					result.appearance.HighlightFailures = v == "on" || v == "true"
+					return
+				}
+			default:
+				unknown(name)
+				return
+			}
+		}
+		fail(value, fmt.Errorf(local("appearance.%s 的值无效", "invalid value for appearance.%s"), name.Value))
+	}
 	var adminSection, adminMode bool
 	admin := func(name, value *yaml.Node) {
 		if !strings.EqualFold(name.Value, "mode") {
@@ -226,6 +274,8 @@ func parseSettings(data []byte) (settings, []error) {
 				section(value, keys)
 			case "forward":
 				section(value, forward)
+			case "appearance":
+				section(value, appearance)
 			case "admin":
 				if adminSection {
 					fail(name, errors.New(local("admin 重复", "duplicate admin section")))

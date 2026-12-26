@@ -116,6 +116,48 @@ test("a role tab records its role once and adds its text to every main request",
   expect(escape.branch).toEqual([]);
 });
 
+test("the sidebar follows a role's removal, recovery and rename on the next request", () => {
+  const agent = dir(), file = join(agent, "roles", "review.md");
+  put(file, "---\nname: Code Reviewer\n---\nCheck changes.");
+  const h = host(agent, dir(), "s1", { OMP_TABS_ROLE: "s1\tuser\treview" });
+  const notes = [];
+  h.ctx.hasUI = true;
+  h.ctx.ui.notify = (text) => notes.push(text);
+  const label = () => readFileSync(h.channel + ".role", "utf8");
+  const request = () => h.fire("before_agent_start", { systemPrompt: ["base"] });
+  h.fire("session_start");
+  expect(label()).toBe("Code Reviewer");
+  rmSync(file);
+  expect(request()).toBeUndefined();
+  expect(label()).toBe("");
+  expect(request()).toBeUndefined();
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toContain("review");
+  put(file, "---\nname: New Reviewer\n---\nCheck tests.");
+  expect(request().systemPrompt[1]).toContain("Check tests.");
+  expect(label()).toBe("New Reviewer");
+  put(file, "  ");
+  expect(request()).toBeUndefined();
+  expect(notes).toHaveLength(2);
+  expect(label()).toBe("");
+});
+
+test("inserts from another tab's catalog replace the previous selection but preserve other commands", () => {
+  const h = host(dir(), dir(), "s1");
+  h.fire("session_start");
+  const select = (name) => {
+    writeFileSync(h.channel + ".insert", name);
+    h.poll();
+  };
+  h.type("task");
+  select("check");
+  select("review");
+  expect(h.editor()).toBe("/review task");
+  h.type("/unrelated task");
+  select("check");
+  expect(h.editor()).toBe("/check /unrelated task");
+});
+
 test("the library lists prompts and roles on request and inserts a prompt ahead of the draft", async () => {
   const agent = dir(),
     cwd = dir();
@@ -260,7 +302,7 @@ test("overrides apply user before project, subagents only take agents: all, and 
   expect(main).not.toContain("Use subagents.");
   expect(main).toContain("# Verify\nRun only what changed.");
   h.fire("before_agent_start", { systemPrompt: official });
-  expect(notes).toEqual(['system-overrides/project.md: not found in the system prompt: "No such line"']);
+  expect(notes).toEqual(["Project prompt overrides · project.md   /prompt inspect", 'system-overrides/project.md: not found in the system prompt: "No such line"']);
   const sub = h.fire("before_agent_start", { systemPrompt: official }, { ...h.ctx, agent: { kind: "sub" } }).systemPrompt[0];
   expect(sub).not.toContain("Use subagents.");
   expect(sub).toContain("Be terse.");

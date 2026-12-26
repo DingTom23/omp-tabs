@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { groupLook, installFolds } from "../omp-tabs-folds.ts";
-import { cut, elapsed, paintRows } from "../omp-tabs-look.ts";
+import { appearance, cut, elapsed, paintRows } from "../omp-tabs-look.ts";
 import { workRow } from "../omp-tabs-progress.ts";
 
 const theme = {
@@ -183,6 +183,39 @@ test("rows keep their click target at any width, and the title outlives the comm
   expect([cut("中文字", 4), cut("abc", 3), elapsed(1240), elapsed(65_000)]).toEqual(["中…", "abc", "1.2s", "1m05s"]);
 });
 
+test("narrow write and failure rows make room for the complete click target", () => {
+  const write = call("write", { name: "write", en: true, what: "文档.md", done: true, ms: 1245, writeDiff: { added: 120, removed: 114 } });
+  const fail = call("fail", { name: "read", en: true, done: true, error: true, ms: 12345 });
+  for (const items of [[write], [write, fail]]) {
+    const look = groupLook({ seq: 12, items, open: true }, true, 24);
+    for (let width = 10; width <= 50; width++) {
+      const rows = plain(draw(look, { width }).rows);
+      for (const [i, { ref }] of look.rows.entries()) {
+        if (!ref) continue;
+        expect(Bun.stringWidth(rows[i])).toBeLessThanOrEqual(width);
+        expect(rows[i]).toEndWith("#" + ref + (look.rows[i].open ? " ▾" : " ▸"));
+      }
+    }
+    expect(plain(draw(look).rows).join("\n")).toContain("+120  -114  1.2s");
+  }
+});
+
+test("a live group retains a manually opened detail until it is closed", async () => {
+  const s = setup();
+  await s.fire("session_start");
+  for (let i = 1; i <= 9; i++) {
+    s.start(String(i));
+    s.end(String(i), "output-" + i);
+    if (i === 2) s.toggle("1.1");
+  }
+  expect(s.text("1").join("\n")).toContain("#1.1 ▾");
+  expect(s.text("1").join("\n")).toContain("output-1");
+  expect(s.text("1").join("\n")).toContain("#1.9 ▸");
+  s.toggle("1.1");
+  expect(s.text("1").join("\n")).not.toContain("#1.1");
+  s.fire("session_shutdown");
+});
+
 test("a finished step flashes once, then its rows stay as they are", () => {
   const look = { band: true, rows: [{ dot: "done", at: 10_000, spans: [{ t: "ok", c: "text" }], ref: "1.1" }] };
   const flash = draw(look, { wall: 10_100 });
@@ -222,4 +255,39 @@ test("no glyph turns into an emoji", () => {
   const frames = Array.from({ length: 12 }, (_, i) => workRow("1s", "x", "⎋", "", { theme, width: 40, now: () => i * 125 }));
   expect(new Set(frames.map((f) => Bun.stripANSI(f)[0])).size).toBe(4);
   expect(Bun.stripANSI(frames.join(""))).not.toMatch(/[\u2733\u2734\u2744\u2747]/);
+});
+
+test("motion modes keep static rows stable and limit per-character color to full", () => {
+  const look = { live: true, rows: [{ dot: "run", spans: [{ t: "scanning", fx: "shine", c: "text" }] }] };
+  const show = (mode, time) => paintRows(look, 80, theme, () => time, 0, mode)[0];
+  expect(show("full", 100)).not.toContain("scanning");
+  expect(show("subtle", 100)).toContain("scanning");
+  expect(show("subtle", 100)).not.toBe(show("subtle", 800));
+  expect(show("off", 100)).toBe(show("off", 800));
+  paintRows(look, 80, theme, () => { throw Error("animated"); }, 100, "off");
+});
+
+test("collapsed live groups, preview size and failure color are independent", async () => {
+  const original = { ...appearance };
+  const s = setup();
+  try {
+    Object.assign(appearance, { liveGroup: "collapsed", outputPreview: 1, highlightFailures: false });
+    await s.fire("session_start");
+    s.start("a");
+    s.end("a","first\nsecond");
+    expect(s.text("a")).toHaveLength(2);
+    expect(s.text("a")[1]).toContain("second");
+    appearance.outputPreview = 0;
+    expect(s.text("a")).toHaveLength(1);
+    s.start("b");
+    s.end("b","Error: missing",true);
+    expect(s.text("a")).toHaveLength(1);
+    expect(s.text("a")[0]).toContain("1 条失败");
+    s.toggle(1);
+    appearance.outputPreview = 1;
+    expect(s.look("a").rows.at(-1).spans.at(-1).c).toBe("muted");
+  } finally {
+    s.fire("session_shutdown");
+    Object.assign(appearance, original);
+  }
 });

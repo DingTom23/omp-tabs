@@ -605,3 +605,138 @@ func TestLiveLook(t *testing.T) {
 	w.has("Slow step")
 	w.has("#1 ▾")
 }
+
+func TestPromptInspector(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY workspace pass")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fixtureReply(w, "inspect-complete") }))
+	defer server.Close()
+	project := newTestProject(t, "inspector", server.URL)
+	dir := filepath.Join(project.cwd, ".omp", "system-overrides")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "review.md")
+	put := func(s string) {
+		if err := os.WriteFile(file, []byte("# Audit policy\n"+s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("ORIGINAL-INSTRUCTIONS")
+	w := project.start(115, 30)
+	w.send("/prompt inspect\r")
+	w.has("提示词检查器")
+	w.has("review.md")
+	w.send("\x1b[C")
+	w.has("ORIGINAL-INSTRUCTIONS")
+	w.send("\x1b")
+	w.wait("closed", func(v string) bool { return !strings.Contains(v, "提示词检查器") })
+	w.send("hello audit\r")
+	w.has("inspect-complete")
+	put("CHANGED-INSTRUCTIONS")
+	w.send("/prompt diff\r")
+	w.has("上一轮")
+	w.has("ORIGINAL-INSTRUCTIONS")
+	w.send("\x1b")
+	w.wait("closed", func(v string) bool { return !strings.Contains(v, "提示词检查器") })
+	w.send("/prompt preview\r")
+	w.has("预览")
+	w.send("\x1b[C")
+	w.has("CHANGED-INSTRUCTIONS")
+}
+
+func TestWatchSession(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY workspace pass")
+	}
+	var turns atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools    []json.RawMessage
+			Messages []map[string]any
+		}
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Tools) == 0 {
+			http.Error(w, "no auxiliary calls", 400)
+			return
+		}
+		last := ""
+		for _, m := range req.Messages {
+			if m["role"] == "user" {
+				last = fmt.Sprint(m["content"])
+			}
+		}
+		switch {
+		case strings.Contains(last, "watch-next"):
+			turns.Add(1)
+			fixtureReply(w, "watch-answer-2")
+		case strings.Contains(last, "watch-source"):
+			turns.Add(1)
+			fixtureReply(w, "watch-answer-1")
+		default:
+			http.Error(w, "unknown", 400)
+		}
+	}))
+	defer server.Close()
+	p := newTestProject(t, "watch", server.URL)
+	t.Setenv("LOCALAPPDATA", p.localData)
+	t.Setenv("XDG_STATE_HOME", p.localData)
+	t.Setenv("PI_CODING_AGENT_DIR", p.agent)
+	t.Setenv("PI_PROFILE", "")
+	t.Setenv("OMP_PROFILE", "")
+	dir, _ := workspaceDir(p.cwd)
+	source, viewer := filepath.Join(dir, "window-1.json"), filepath.Join(dir, "window-2.json")
+	a := p.start(120, 30)
+	a.send("watch-source\r")
+	a.has("watch-answer-1")
+	id := loadCheckpoint(source).Active
+	b := p.start(120, 30)
+	own := loadCheckpoint(viewer).Active
+	if own == id || id == "" || own == "" {
+		t.Fatal("expected two different sessions", own, id)
+	}
+	b.send("\x1bb")
+	b.has("历史会话")
+	b.has("只读 1·1")
+	b.click(5, 6)
+	b.has("只读   窗口 1")
+	b.has("watch-answer-1")
+	b.send("xyz\r")
+	a.send("watch-next\r")
+	a.has("watch-answer-2")
+	b.has("watch-answer-2")
+	if s := loadCheckpoint(viewer); s.Active != own || len(s.Tabs) != 1 || turns.Load() != 2 {
+		t.Fatal("view activated a writer", s, turns.Load())
+	}
+	t.Log("viewer", b.compact())
+	a.send("\x1bt")
+	a.wait("another source tab", func(v string) bool {
+		return loadCheckpoint(source).Active != id && strings.Contains(v, "Local Probe") && !strings.Contains(v, "watch-answer-2")
+	})
+	b.send("o")
+	a.has("watch-answer-2")
+	b.wait("closed viewer", func(v string) bool { return !strings.Contains(v, "F  分叉") })
+	b.send("/resume " + id + "\r")
+	b.has("F  分叉")
+	if loadCheckpoint(viewer).Active != own {
+		t.Fatal("resume took the live session")
+	}
+	b.send("f")
+	b.has("分叉已保存的会话")
+	b.send("\r")
+	b.wait("fork in separate tab", func(v string) bool {
+		s := loadCheckpoint(viewer)
+		return len(s.Tabs) == 2 && s.Active != id && s.Active != own && strings.Contains(v, "watch-answer-2") && strings.Contains(v, "Local Probe")
+	})
+	b.send("/resume " + id + "\r")
+	b.has("F  分叉")
+	a.stop()
+	b.has("接管")
+	b.send("\r")
+	b.wait("take over", func(v string) bool {
+		return loadCheckpoint(viewer).Active == id && !strings.Contains(v, "接管") && strings.Contains(v, "watch-answer-2")
+	})
+	if turns.Load() != 2 {
+		t.Fatal("opening a saved session replayed a turn")
+	}
+}

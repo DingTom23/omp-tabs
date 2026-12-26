@@ -5,6 +5,14 @@
 
 export const DOT = "●";
 const FLASH_MS = 600;
+export const appearance = (() => {
+  const defaults = { motion: "subtle", liveGroup: "auto", outputPreview: 2, highlightFailures: true };
+  try {
+    return { ...defaults, ...JSON.parse(process.env.OMP_TABS_APPEARANCE || "{}") };
+  } catch {
+    return defaults;
+  }
+})();
 
 // Painters are shared by every session in the process. Wrap each role once
 // and only where OMP registered exactly one painter of its own.
@@ -113,15 +121,16 @@ export function elapsed(ms) {
  * - `dot`: "run" breathes; "done" and "fail" flash once after `at`; "quiet" is dim
  * - `fx`: "shine" sweeps light over the text, "clock" counts from `since`, "dot" is an inline status dot
  * - `give`: 1 shortens this span first when the row is too wide, 2 next
+ * - `optional`: drop whole statistics from the right before losing the click target
  * - `ref`: ends the row with "#ref ▸" (▾ when open), which the launcher reads for clicks
  * - `spans[].s` on rows with `native`: OMP's own style names, drawn as they are
  * `clock(fast)` asks OMP to repaint on its timer. Rows call it only while they move.
  */
-export function paintRows(look, width, theme, clock, wall = Date.now()) {
+export function paintRows(look, width, theme, clock, wall = Date.now(), motion = appearance.motion) {
   const colors = palette(theme);
   const full = theme.depth === "truecolor";
-  const live = look.live && !look.still;
-  const flash = (at) => (at && !look.still ? clamp(1 - (wall - at) / FLASH_MS) : 0);
+  const live = look.live && !look.still && motion !== "off";
+  const flash = (at) => (at && !look.still && motion !== "off" ? clamp(1 - (wall - at) / FLASH_MS) : 0);
   const moving = live || look.rows.some((r) => flash(r.at) > 0 || r.spans.some((p) => flash(p.at) > 0));
   const now = moving ? clock(true) : 0;
   const ink = (hex, token, text) => {
@@ -144,10 +153,9 @@ export function paintRows(look, width, theme, clock, wall = Date.now()) {
   const paint = (part) => {
     const token = part.c ?? "text";
     if (part.fx === "dot") return dot(part.state, part.at);
-    if (part.fx === "shine" && live) {
+    if (part.fx === "shine" && live && motion === "full" && full) {
       const chars = [...segments.segment(part.t)].map((x) => x.segment);
       const lit = sweep(chars.length, now);
-      if (!full) return ink(colors.text, "text", part.t);
       return chars.map((ch, i) => ink(mix(mix(colors.dim, colors.text, 0.8), colors.strong, lit[i]), "text", ch)).join("");
     }
     const text = ink(part.c === "strong" ? colors.strong : colors[token] ?? colors.text, token === "strong" ? "text" : token, part.t);
@@ -163,10 +171,21 @@ export function paintRows(look, width, theme, clock, wall = Date.now()) {
       const spans = [];
       for (const part of row.spans) {
         if (part.fx !== "clock") spans.push({ ...part, t: part.fx === "dot" ? DOT : part.t });
-        else if (live) spans.push({ ...part, t: part.t + elapsed(wall - part.since) });
+        else if (live) spans.push({ ...part, t: part.t + elapsed(wall - part.since), optional: true });
       }
       const tail = row.ref ? `  #${row.ref} ${row.open ? "▾" : "▸"}` : "";
-      let over = 2 + spans.reduce((n, p) => n + cells(p.t), 0) + cells(tail) - width;
+      const room = width - cells(tail) - 2;
+      let over = spans.reduce((n, p) => n + cells(p.t), 0) - room;
+      // Leave a readable piece of the main label. A clock or a diff
+      // count is useful only if it fits in full.
+      if (over > 0) {
+        const spare = spans.reduce((n, p) => n + (p.give === 1 ? cells(p.t) : p.give === 2 ? Math.max(0, cells(p.t) - 4) : 0), 0);
+        for (let i = spans.length - 1; over > spare && i >= 0; i--) {
+          if (!spans[i].optional) continue;
+          over -= cells(spans[i].t);
+          spans.splice(i, 1);
+        }
+      }
       for (const level of [1, 2]) {
         if (over <= 0) break;
         for (const part of spans) {
@@ -178,7 +197,17 @@ export function paintRows(look, width, theme, clock, wall = Date.now()) {
           over -= had - cells(part.t);
         }
       }
-      line = (row.dot ? dot(row.dot, row.at) : " ") + " " + spans.map(paint).join("") + ink(colors.dim, "dim", tail);
+      // Fixed text (branches, verbs, failure labels) may itself be too
+      // wide. Clip the body before painting, never the reference after it.
+      if (over > 0) {
+        let left = Math.max(0, room);
+        for (const part of spans) {
+          part.t = cut(part.t, left);
+          left -= cells(part.t);
+        }
+      }
+      if (room < 0 && tail) line = ink(colors.dim, "dim", cut(tail.trimStart(), width));
+      else line = (row.dot ? dot(row.dot, row.at) : " ") + " " + spans.filter((p) => p.t).map(paint).join("") + ink(colors.dim, "dim", tail);
     }
     if (!band) return line;
     const open = `\x1b[48;2;${rgb(band).join(";")}m`;
@@ -196,7 +225,7 @@ function paintLabel(next, node, cx) {
   const look = lookOf(node.props());
   if (!look) return;
   const { truncate } = paintLabel;
-  const rows = paintRows(look, cx.width, cx.theme, (fast) => (cx.reduceMotion ? 0 : cx.now(fast))).map((row) =>
+  const rows = paintRows(look, cx.width, cx.theme, (fast) => cx.now(fast), Date.now(), cx.reduceMotion ? "off" : appearance.motion).map((row) =>
     truncate(row, cx.width)
   );
   return { rows: cx.height === undefined ? rows : rows.slice(0, Math.max(0, cx.height)) };

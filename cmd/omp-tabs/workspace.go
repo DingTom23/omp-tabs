@@ -25,9 +25,11 @@ type checkpoint struct {
 	Sidebar bool     `json:"sidebar"`
 }
 type workspace struct {
-	file string
-	lock *os.File
-	last string
+	file       string
+	lock       *os.File
+	last       string
+	status     map[string]sessionOwner
+	nextStatus time.Time
 }
 
 var sessionUUID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -140,6 +142,8 @@ func openWorkspace(cwd string) (*workspace, checkpoint, error) {
 }
 func (w *workspace) close() {
 	if w != nil && w.lock != nil {
+		_ = os.Remove(w.file + ".presence")
+		_ = os.Remove(w.file + ".jump")
 		w.lock.Close()
 		w.lock = nil
 	}
@@ -187,6 +191,18 @@ func (w *workspace) ownedElsewhere(id string) bool {
 		}
 	}
 	return false
+}
+
+// Serialize simultaneous opens of a free session. Checkpoints alone have
+// a gap between the last ownership check and a new process starting.
+func (w *workspace) claim(id string) (*os.File, error) {
+	if w == nil || w.lock == nil {
+		return nil, nil
+	}
+	if !sessionUUID.MatchString(id) {
+		return nil, fmt.Errorf("invalid session id")
+	}
+	return lockSlot(filepath.Join(filepath.Dir(w.file), "session-"+id))
 }
 func (a *app) checkpoint() { a.saveLayout(a.active) }
 
