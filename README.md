@@ -157,11 +157,11 @@ Without OMP Tabs, OMP offers `SYSTEM_TEMPLATE.md` to replace its whole template 
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the system language. This does not set the model's language.
 - [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.
 
-## Interactive terminals and Administrator commands (Windows)
+## Interactive terminals and Administrator commands (Windows and Linux)
 
 Every conversation gets interactive terminals for programs that wait for input or keep running, such as python, ssh, a debugger or a shell. `shell_open` starts one and returns its id and first screen. `shell_send` types into it and returns the output that follows, once the program waits at a prompt, a pattern appears, output goes quiet or the timeout ends. `shell_read` collects later output without typing, and `shell_close` ends the terminal with every process it started. Terminals run with your normal privileges, need no setting and ask nothing, like the agent's own shell commands. They end with the conversation. Outside OMP Tabs, `omp-tabs shell-mcp` offers the same tools to any MCP client.
 
-An agent can't elevate the terminal it runs in, and `Start-Process -Verb RunAs` opens a window whose output it never sees. OMP Tabs can give each conversation its own Administrator tools instead: `admin_run`, and terminals opened with `admin` set to true. Turn them on in the [settings](docs/configuration.md#administrator-commands):
+An agent can't elevate the terminal it runs in, and `Start-Process -Verb RunAs` opens a window whose output it never sees. On Linux it can't answer sudo's password prompt. OMP Tabs can give each conversation its own Administrator tools instead: `admin_run`, and terminals opened with `admin` set to true. On Linux they run as root. Turn them on in the [settings](docs/configuration.md#administrator-commands):
 
 ```yaml
 admin:
@@ -172,6 +172,8 @@ Use `/admin` to check the mode, connection and terminal count for this conversat
 
 - `/admin status` checks the current state without starting a helper or requesting elevation.
 - `/admin revoke` ends the elevated helpers of this conversation and its subagents and closes their Administrator terminals. Their other terminals stay open. The next Administrator request here, including from subagents, asks for confirmation even if the configuration says `bypass`. Your chat history, settings and other tabs stay intact. Completed actions cannot be undone.
+
+What follows describes Windows. [Linux](#administrator-commands-on-linux) works the same way except where that section says otherwise.
 
 `admin_run` runs one command with closed stdin and returns its exit code and output. The default timeout is 120 seconds, with a one-hour maximum. On completion, cancellation or timeout, the helper stops descendants in the same Windows job. Failed job setup prevents launch. Unconfirmed cleanup is reported as an error. To keep a process alive, open a terminal with `shell_open` and `admin` set to true. Elevated commands find programs on PATH but not in the working folder, so a script there needs `.\`. Their pwsh is PowerShell 7 from Program Files or the Microsoft Store, and otherwise Windows PowerShell, never a pwsh.exe found elsewhere on PATH. While the Administrator tools run, `omp-tabs.exe` can't be renamed or replaced.
 
@@ -193,6 +195,21 @@ A desktop automation server running normally can see an Administrator window but
 ```
 
 It needs `admin.mode` set to `ask` or `bypass`, or `--mode=ask` or `--mode=bypass` before `--`. In `ask` mode one dialog asks before the program starts, and nothing it does afterwards is asked about. An elevated program that drives the screen can also click OMP Tabs approval dialogs, so `ask` no longer protects the conversations that use it. OMP shares the server between the sessions of a folder. The program gets the caller's environment and folder, runs in a Windows job, and ends when its client closes it or exits. Each start is logged with its decision.
+
+### Administrator commands on Linux
+
+The first Administrator request in a conversation starts a helper through `sudo`. When sudo wants a password, its prompt appears over the lower part of that conversation's tab. Only sudo receives what you type there. In `ask` mode each request then waits in the same place, with **Deny** selected: **↑ / ↓** choose, **Enter** confirms, **Esc** denies. Keys typed in the first moments after an approval appears still go to the conversation, so finishing a sentence can't approve anything. A long command has to be read to its end before it can be allowed. Control and invisible characters are spelled out. A request from a background tab marks that tab with **!** and doesn't take the keyboard.
+
+- Commands run in bash, or in `sh` or `zsh` on request, without startup files. Root gets a fresh environment: system folders on PATH, skipping any that someone other than root can write, and none of your variables except the locale and time zone.
+- Each command or terminal gets a cgroup of its own, and ending it ends everything inside, detached processes included. Services started through systemd live elsewhere and stay. Where cgroups aren't available, as in many containers, OMP Tabs looks for the processes by session, parent and a mark in their environment. A process that sheds all three escapes. Ordinary terminals work the same way.
+- The helper runs from a private copy of the running `omp-tabs`, so replacing the file on disk changes nothing. It ends with the conversation or the window.
+- The audit log is `/var/log/omp-tabs/admin-audit.log`.
+- Your account needs sudo rights to run any command. If OMP Tabs itself runs as root, no password is asked, but `ask` still asks.
+- These tools need the OMP Tabs window. `omp-tabs admin-mcp` started by another client can open ordinary terminals only. `omp-tabs elevate` is for Windows.
+
+Approvals on Linux keep an agent from going further than you meant. They are no barrier against a hostile program running under your account, which could, for example, type into your terminal through tmux. Windows separates the two; Linux doesn't.
+
+macOS has neither the terminals nor the Administrator tools yet.
 
 ## Boundaries
 

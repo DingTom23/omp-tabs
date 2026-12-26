@@ -83,19 +83,19 @@ The result depends on what your terminal supports. `notify` sounds alongside the
 
 ## Administrator commands
 
-Gives each conversation the Windows Administrator tools described in the [README](../README.md#interactive-terminals-and-administrator-commands-windows). Off by default. Interactive terminals at your normal privileges don't depend on this setting.
+Gives each conversation the Administrator tools described in the [README](../README.md#interactive-terminals-and-administrator-commands-windows-and-linux), on Windows and Linux. Off by default. Interactive terminals at your normal privileges don't depend on this setting.
 
 | `mode` | What happens |
 | --- | --- |
 | `off` | No Administrator tools. Terminals open at your normal privileges only |
-| `ask` | Each elevated request waits for Allow, Allow for this conversation or Deny in a dialog |
-| `bypass` | Each elevated request runs without asking. Only Windows' UAC prompt remains, when a conversation first elevates |
+| `ask` | Each elevated request waits for Allow, Allow for this conversation or Deny in a dialog, or on Linux in the tab |
+| `bypass` | Each elevated request runs without asking. Only the system's own prompt remains when a conversation first elevates: UAC on Windows, the sudo password on Linux |
 
 Restart the launcher after changing the file. Configuration errors, including duplicate Administrator settings, disable the tools in OMP Tabs. Valid shortcuts are preserved.
 
 Use `/admin` for the menu, `/admin status` to inspect this conversation and `/admin revoke` to close its Administrator terminals, keep its other terminals and require confirmation again. Revocation leaves the file and other tabs untouched. New conversations follow the launch configuration.
 
-A server started outside OMP Tabs with `omp-tabs admin-mcp` reads `bypass` from this file too, and asks otherwise. `--mode=ask` or `--mode=bypass` after `admin-mcp` overrides the file.
+On Windows, a server started outside OMP Tabs with `omp-tabs admin-mcp` reads `bypass` from this file too, and asks otherwise. `--mode=ask` or `--mode=bypass` after `admin-mcp` overrides the file.
 
 `omp-tabs elevate`, which runs an MCP server such as a desktop automation driver as Administrator, follows the same setting: it refuses to start with `off`, and asks once before starting with `ask`.
 

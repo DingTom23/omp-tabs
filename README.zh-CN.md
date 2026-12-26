@@ -159,11 +159,11 @@ OMP 提示词里没有的标题：加在最后。标题下面什么都不写，�
 - `$env:OMP_TABS_LANG = 'zh'` 或 `'en'` 控制命令组和启动器提示的语言，默认跟随 系统语言。模型语言不受影响。
 - [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) 只在多标签会话内生效。默认使用行内布局，开启 OMP 的对话显示扩展。启动器不写入人格、模型或 PowerShell 配置。
 
-## 交互式终端和管理员命令（Windows）
+## 交互式终端和管理员命令（Windows 和 Linux）
 
 每个对话都有交互式终端，用来运行要等输入或一直运行的程序，比如 python、ssh、调试器或 shell。`shell_open` 打开一个终端，返回它的编号和第一屏输出。`shell_send` 往里输入，等程序停在提示符、出现指定内容、输出静下来或超时后，返回这期间的新输出。`shell_read` 不输入，只取后来的输出。`shell_close` 结束终端和它启动的所有进程。终端以你的普通权限运行，不需要设置，也不弹框，和 agent 自己的 shell 命令一样。对话结束时终端随之结束。在 OMP Tabs 之外，任何 MCP 客户端都可以通过 `omp-tabs shell-mcp` 使用同一套工具。
 
-agent 没法给自己所在的终端提权，用 `Start-Process -Verb RunAs` 又会另开一个窗口，输出它看不到。OMP Tabs 可以给每个对话配一套自己的管理员工具：`admin_run`，以及 `admin` 设为 true 打开的终端。在[设置](docs/configuration.zh-CN.md)里打开：
+agent 没法给自己所在的终端提权，用 `Start-Process -Verb RunAs` 又会另开一个窗口，输出它看不到。在 Linux 上，它也没法回答 sudo 的密码提示。OMP Tabs 可以给每个对话配一套自己的管理员工具：`admin_run`，以及 `admin` 设为 true 打开的终端，在 Linux 上它们以 root 身份运行。在[设置](docs/configuration.zh-CN.md)里打开：
 
 ```yaml
 admin:
@@ -174,6 +174,8 @@ admin:
 
 - `/admin status` 只查看状态，不启动辅助进程，也不请求提权。
 - `/admin revoke` 结束本对话及其子代理的提权辅助进程，关闭它们的管理员终端，普通终端和聊天记录都保留。即使配置为 `bypass`，本次对话（包括子代理）下次的管理员请求也会询问。其他标签页和配置文件保持原样。已经完成的系统操作无法撤销。
+
+以下说明以 Windows 为准。[Linux](#linux-上的管理员命令) 除了那一节列出的不同之处，用法一样。
 
 `admin_run` 运行一条命令并返回退出码和输出。标准输入关闭，默认超时 120 秒，最多一小时。命令结束、超时或取消时清理同一 Windows Job 中的子进程。无法建立 Job 时拒绝启动，清理结果无法确认时报告错误。需要保留进程时，用 `shell_open` 并把 `admin` 设为 true，打开管理员终端。提权的命令只在 PATH 里找程序，不会从工作目录里找，运行那里的脚本要写 `.\`。提权时用的 pwsh 只取 Program Files 或 Microsoft Store 里的 PowerShell 7，找不到就用 Windows PowerShell，不会用 PATH 里其他位置的 pwsh.exe。管理员工具运行期间，`omp-tabs.exe` 不能被改名或替换。
 
@@ -195,6 +197,21 @@ admin:
 ```
 
 它要求 `admin.mode` 为 `ask` 或 `bypass`，或者在 `--` 前写 `--mode=ask` 或 `--mode=bypass`。`ask` 模式下程序启动前会弹一次框，之后它做的事都不再询问。以管理员身份操作界面的程序还能点击 OMP Tabs 的审批框，所以对用到它的对话来说，`ask` 就不再起保护作用了。OMP 会让同一个目录的会话共用这个服务。程序继承调用方的环境变量和工作目录，在 Windows job 里运行，客户端关闭它或退出时随之结束。每次启动和对应的决定都会记进审计日志。
+
+### Linux 上的管理员命令
+
+对话第一次发出管理员请求时，OMP Tabs 通过 `sudo` 启动辅助进程。sudo 需要密码时，它的提示会显示在该对话标签页的下半部分，在那里输入的内容只交给 sudo。`ask` 模式下，之后的每个请求也在同一位置等你确认，默认选中**拒绝**：**↑ / ↓** 选择，**Enter** 确认，**Esc** 拒绝。确认框刚出现的片刻，按键仍然送往对话，所以打字打到一半不会误批准。命令太长时，要翻到末尾才能允许。控制字符和不可见字符会以转义形式显示出来。后台标签页的请求只会把那个标签标成 **!**，不会抢走键盘。
+
+- 命令默认用 bash 运行，也可以指定 `sh` 或 `zsh`，都不读取启动文件。root 使用全新的环境：PATH 只含系统目录，并跳过 root 以外的人可写的目录；你的环境变量除了语言和时区都不传入。
+- 每条命令或每个终端都有自己的 cgroup，结束时里面的所有进程一起结束，包括脱离终端的。通过 systemd 启动的服务不在其中，会继续运行。没有 cgroup 可用时（例如在很多容器里），OMP Tabs 按会话、父进程和环境变量里的标记查找进程，三者都摆脱掉的进程会漏掉。普通终端也是这样处理。
+- 辅助进程运行的是当前 `omp-tabs` 的一份私有副本，替换磁盘上的文件对它没有影响。对话结束或窗口关闭时它随之退出。
+- 审计日志在 `/var/log/omp-tabs/admin-audit.log`。
+- 你的账户要有用 sudo 运行任意命令的权限。如果 OMP Tabs 本身就以 root 运行，则不需要密码，但 `ask` 仍会询问。
+- 这些工具依赖 OMP Tabs 窗口。由其他客户端启动的 `omp-tabs admin-mcp` 只能打开普通终端。`omp-tabs elevate` 仅用于 Windows。
+
+Linux 上的确认是为了不让 agent 做出你没打算让它做的事，防不住以你的账户运行的恶意程序，比如它可以通过 tmux 往你的终端里输入。Windows 会隔开这两者，Linux 不会。
+
+macOS 目前既没有这些终端，也没有管理员工具。
 
 ## 使用边界
 

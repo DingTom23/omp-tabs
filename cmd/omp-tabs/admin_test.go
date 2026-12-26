@@ -87,7 +87,7 @@ func TestToolRequest(t *testing.T) {
 		"shell_send":    `{"id":"1","ctrl_c":true,"input":"x"}`,
 		"shell_read":    `{}`,
 		"shell_close":   `{"id":""}`,
-		"shell_open":    `{"shell":"bash"}`,
+		"shell_open":    `{"shell":"tcsh"}`,
 		"admin_nothing": `{}`,
 	} {
 		if _, err := toolRequest(name, json.RawMessage(args)); err == nil {

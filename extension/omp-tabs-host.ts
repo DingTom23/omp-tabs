@@ -313,7 +313,7 @@ export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
   const progress = installProgress(pi, channel);
-  if (process.platform === "win32")
+  if (process.platform === "win32" || process.platform === "linux")
     installAdmin(pi, { exe: process.env.OMP_TABS_EXE, mode: process.env.OMP_TABS_ADMIN ?? "off" });
   if (process.env.OMP_TABS_MESSAGES !== "classic") installCompactMessages(pi);
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;

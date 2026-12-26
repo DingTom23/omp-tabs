@@ -26,6 +26,8 @@ jobs:
         with:
           bun-version: 1.3.14
       - name: Test launcher and extension
+        env:
+          OMP_TABS_TEST_SUDO: none # the runners' sudo asks for no password; used on Linux
         run: |
           test -z "$(gofmt -l cmd)"
           go mod verify
@@ -33,6 +35,8 @@ jobs:
           go test -race -count=1 ./...
           bun test ./extension/tests
       - name: Package and reopen real OMP sessions in a PTY
+        env:
+          OMP_TABS_TEST_SUDO: none
         run: |
           ./scripts/package.sh
           case "$(uname -s)-$(uname -m)" in

@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 
 // Interactive terminals and Administrator tools, one private channel per
-// conversation.
+// conversation. On Linux, Administrator means root.
 //
 // OMP binds extension factories to every session, subagents included, so the
 // state in installAdmin belongs to one conversation. Its first terminal or

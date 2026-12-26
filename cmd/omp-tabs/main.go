@@ -24,6 +24,7 @@ type event struct {
 	data  []byte
 	ended bool
 	err   error
+	call  func() // work for the UI goroutine
 }
 type tab struct {
 	id      string
@@ -82,6 +83,10 @@ type app struct {
 	foldID                    string
 	exe, cwd, folder, config  string
 	self, admin               string // this launcher, and admin.mode for the tabs
+	adminSocket               string // where a tab's Administrator channel reaches this launcher; Linux only
+	prompts                   []*prompt
+	shown                     *prompt
+	pasting, pasteThrough     bool // a paste is under way, and it began in the tab
 	tabs                      []*tab
 	keys                      *keymap
 	held                      map[int]*tab // where each key now down was sent
@@ -200,7 +205,7 @@ func (a *app) startTab(t *tab) error {
 	cmd.Dir = a.cwd
 	env := slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		name, _, _ := strings.Cut(pair, "=")
-		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ROLE")
+		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ADMIN_SOCKET") || strings.EqualFold(name, "OMP_TABS_ROLE")
 	})
 	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
 	if a.chimes != nil {
@@ -209,12 +214,15 @@ func (a *app) startTab(t *tab) error {
 	cmd.Env = append(cmd.Env, roleEnv...)
 	// The extension gives each conversation its own interactive terminals and,
 	// with admin.mode set, its own Administrator channel.
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		mode := a.admin
 		if mode != "ask" && mode != "bypass" {
 			mode = "off"
 		}
 		cmd.Env = append(cmd.Env, "OMP_TABS_ADMIN="+mode, "OMP_TABS_EXE="+a.self)
+	}
+	if a.adminSocket != "" {
+		cmd.Env = append(cmd.Env, "OMP_TABS_ADMIN_SOCKET="+a.adminSocket)
 	}
 	if err = cmd.Start(); err != nil {
 		p.Close()
@@ -370,6 +378,9 @@ func (a *app) owns(c chord) bool {
 func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 
 func (a *app) typeKey(k press) {
+	if a.promptKey(k) {
+		return
+	}
 	if a.side.open && a.panelKey(string(k.seq)) {
 		return
 	}
@@ -533,6 +544,18 @@ func (a *app) scrollBy(delta int) {
 	a.dirty = true
 }
 func (a *app) pasteMode(on bool) {
+	// A paste goes to one place as a whole, markers included.
+	a.pasting = on
+	if on {
+		p := a.frontPrompt()
+		a.pasteThrough = p == nil || p.term == nil && !p.ready(time.Now())
+	}
+	if !a.pasteThrough {
+		return
+	}
+	if !on {
+		defer func() { a.pasteThrough = false }()
+	}
 	if a.active != nil {
 		a.active.scrollEsc = time.Time{}
 	}
@@ -563,6 +586,9 @@ func (a *app) focus(on bool) {
 func (a *app) pointer(p pointer) {
 	if a.active != nil && !p.release {
 		a.active.scrollEsc = time.Time{}
+	}
+	if a.promptMouse(p) {
+		return
 	}
 	if a.panelMouse(&p) {
 		return
@@ -776,6 +802,7 @@ func (a *app) fit(w, h int) {
 	}
 }
 func (a *app) paint() {
+	a.trackPrompt(time.Now())
 	if !a.copiedUntil.IsZero() && time.Now().After(a.copiedUntil) {
 		a.copiedUntil = time.Time{}
 		a.barDirty = true
@@ -879,6 +906,7 @@ func (a *app) paint() {
 				a.frames[i] = "\x00"
 			}
 		}
+		overlay := a.promptOverlay()
 		for y := 0; y < a.h; y++ {
 			line := ""
 			if y < visibleHistory {
@@ -896,6 +924,9 @@ func (a *app) paint() {
 			if y == a.h-1 {
 				line = a.activityRow(line)
 			}
+			if i := y - a.h + len(overlay); i >= 0 {
+				line = overlay[i]
+			}
 			if a.frames[y] != line {
 				if offset == 0 {
 					fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", y+2, line, reset)
@@ -910,7 +941,7 @@ func (a *app) paint() {
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
 	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
-	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus {
+	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil {
 		out.WriteString("\x1b[?25h")
 	}
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
@@ -996,7 +1027,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer func() { a.cleanup(); a.storage.close() }()
+	stopAdmin, err := a.startAdminGate()
+	if err != nil {
+		a.admin = "off"
+		a.alert(local("管理员工具不可用：", "Administrator tools unavailable: ") + err.Error())
+	}
+	defer func() { stopAdmin(); a.cleanup(); a.storage.close() }()
 	a.startSound(dir)
 	if a.chimes != nil {
 		defer close(a.chimes)
@@ -1029,7 +1065,9 @@ func run() error {
 		case <-quit:
 			return nil
 		case e := <-a.events:
-			if e.t == nil {
+			if e.call != nil {
+				e.call()
+			} else if e.t == nil {
 				if e.ended {
 					return e.err
 				}

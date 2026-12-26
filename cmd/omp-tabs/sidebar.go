@@ -253,7 +253,7 @@ func (a *app) panelRows() []panelItem {
 		}
 		icon, color := "·", muted
 		switch {
-		case t.waiting:
+		case t.waiting, t.asking:
 			icon, color = "!", "\x1b[38;2;252;193;98m"
 		case t.busy:
 			icon, color = "◉", accent

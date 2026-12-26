@@ -23,6 +23,14 @@ import (
 // the program in its tab. That covers the keyboard without a copy of OMP.
 func TestMain(m *testing.M) {
 	switch {
+	case len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "admin-"):
+		main() // the server beside the agent, and the helper that runs as root
+	case os.Getenv("OMP_TABS_TEST_INSIDE") == "agent":
+		if os.Getenv("OMP_TABS_ACTIVE") == "" {
+			main()
+		} else {
+			agentInTab()
+		}
 	case os.Getenv("OMP_TABS_TEST_INSIDE") == "":
 		os.Exit(m.Run())
 	case os.Getenv("OMP_TABS_ACTIVE") == "":
@@ -76,13 +84,17 @@ func programInTab(kind string) {
 	}
 }
 
-type capture struct {
+type rawOutput struct {
 	sync.Mutex
 	bytes.Buffer
 }
 
-func (c *capture) Write(p []byte) (int, error) { c.Lock(); defer c.Unlock(); return c.Buffer.Write(p) }
-func (c *capture) text() string                { c.Lock(); defer c.Unlock(); return c.String() }
+func (c *rawOutput) Write(p []byte) (int, error) {
+	c.Lock()
+	defer c.Unlock()
+	return c.Buffer.Write(p)
+}
+func (c *rawOutput) text() string { c.Lock(); defer c.Unlock(); return c.String() }
 
 func TestKeyboardProtocols(t *testing.T) {
 	self, err := os.ReadFile(os.Args[0])
@@ -132,7 +144,7 @@ func TestKeyboardProtocols(t *testing.T) {
 			cmd.Dir = home
 			cmd.Env = []string{"HOME=" + home, "XDG_STATE_HOME=" + home, "PATH=" + os.Getenv("PATH"), "TERM=xterm-256color", "OMP_TABS_SOUND=off",
 				"OMP_TABS_OMP=" + bin, "OMP_TABS_TEST_INSIDE=" + tc.inside, "OMP_TABS_TEST_LOG=" + log}
-			screen, raw := cvt.NewSafeEmulator(80, 20), &capture{}
+			screen, raw := cvt.NewSafeEmulator(80, 20), &rawOutput{}
 			if tc.kitty {
 				screen.RegisterCsiHandler(ansi.Command('?', 0, 'u'), func(ansi.Params) bool {
 					screen.Emulator.SendText("\x1b[?0u")

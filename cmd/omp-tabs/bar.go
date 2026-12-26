@@ -27,6 +27,7 @@ type label struct {
 	number                int
 	name, closeHint       string
 	busy, waiting, unread bool
+	asking                bool // an administrator request waits for the user
 }
 
 func clean(s string) string {
@@ -122,7 +123,7 @@ func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
 			mark = "◉"
 			icon = accent
 		}
-		if tab.waiting {
+		if tab.waiting || tab.asking {
 			mark = "!"
 			icon = "\x1b[38;2;255;193;108m"
 		}
@@ -133,7 +134,7 @@ func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
 			closeStyle = style
 			mark = "!"
 		}
-		if tab.name == "" && tab.closeHint == "" && !tab.busy && !tab.waiting {
+		if tab.name == "" && tab.closeHint == "" && !tab.busy && !tab.waiting && !tab.asking {
 			mark = fmt.Sprint(i + 1)
 		}
 		bodyWidth := w - 3

@@ -1,12 +1,14 @@
 package main
 
-// The admin channel lets an agent run commands as Administrator without
-// elevating the terminal it lives in. "omp-tabs admin-mcp" is a stdio MCP
-// server. Inside OMP Tabs the extension starts a private one per
-// conversation (--private); elsewhere an MCP client starts it, and OMP may
-// share that process between sessions. On first use it elevates "omp-tabs
-// admin-broker", which owns the elevated processes and asks the user in a
-// separate application dialog. Windows controls the UAC elevation prompt.
+// The admin channel lets an agent run commands as Administrator, or as root
+// on Linux, without elevating the terminal it lives in. "omp-tabs admin-mcp"
+// is a stdio MCP server. Inside OMP Tabs the extension starts a private one
+// per conversation (--private); elsewhere an MCP client starts it, and OMP may
+// share that process between sessions. On first use "omp-tabs admin-broker" is
+// elevated. It owns the elevated processes and has the user approve each
+// request. On Windows the server elevates it through UAC and it asks in a
+// dialog of its own. On Linux the launcher elevates it through sudo and asks
+// in the window; see admin_linux.go.
 
 import (
 	"bufio"
@@ -19,6 +21,8 @@ import (
 	"io"
 	"maps"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +76,23 @@ func terminalID() string {
 	return hex.EncodeToString(b)
 }
 
+// What the elevated account is called, in replies and in dialogs.
+var adminName = map[bool]string{true: "Administrator", false: "root"}[runtime.GOOS == "windows"]
+
+func adminLabel() string {
+	if runtime.GOOS == "windows" {
+		return local("管理员", adminName)
+	}
+	return local(" root ", adminName)
+}
+
+// The user's answer to one approval.
+const (
+	choiceDeny = iota
+	choiceAllow
+	choiceConversation
+)
+
 func failed(format string, args ...any) adminReply {
 	return adminReply{Text: fmt.Sprintf(format, args...), Error: true}
 }
@@ -103,18 +124,23 @@ func toolCatalog(admin bool) []map[string]any {
 		maps.Copy(props, extra)
 		return props
 	}
+	windows := runtime.GOOS == "windows"
+	examples, exampleCommands := "python, ssh or gdb", "python3, ssh host or gdb -p 1234"
+	if windows {
+		examples, exampleCommands = "python, ssh or cdb", "python, ssh host or cdb.exe -p 1234"
+	}
 	openProps := map[string]any{
 		"shell":       shellProp,
-		"command":     prop("string", "A program command line to run in the terminal instead of a shell, for example: python, ssh host or cdb.exe -p 1234"),
+		"command":     prop("string", "A program command line to run in the terminal instead of a shell, for example: "+exampleCommands),
 		"cwd":         prop("string", "Working directory. Defaults to the agent's working directory."),
 		"timeout_sec": limit(prop("integer", "Longest wait for the first output. Default 30."), 1, maxShellWait),
 	}
-	open := "Open an interactive terminal, either a shell or a program such as python, ssh or cdb, and return its id and first screen. " +
+	open := "Open an interactive terminal, either a shell or a program such as " + examples + ", and return its id and first screen. " +
 		"Use it for programs that wait for input or keep running; use your ordinary shell tool for one-off commands. " +
 		"Type into it with shell_send, collect later output with shell_read and end it with shell_close. It also ends when the server serving you stops."
 	if admin {
-		openProps["admin"] = prop("boolean", "Run the terminal as Administrator. Default false.")
-		open += " It runs with your normal privileges unless admin is true. Opening an Administrator terminal and typing into it may require user approval."
+		openProps["admin"] = prop("boolean", "Run the terminal as "+adminName+". Default false.")
+		open += " It runs with your normal privileges unless admin is true. Opening a terminal as " + adminName + " and typing into it may require user approval."
 	}
 	tools := []map[string]any{
 		{"name": "shell_open", "description": open, "inputSchema": object(openProps)},
@@ -143,11 +169,15 @@ func toolCatalog(admin bool) []map[string]any {
 	if !admin {
 		return tools
 	}
+	instead := "Use this instead of sudo, su, doas or pkexec, whose password prompt you cannot answer. Your environment variables are not passed on, and files the command creates belong to root. "
+	if windows {
+		instead = "Use this instead of Start-Process -Verb RunAs, runas, sudo or gsudo, which open a separate window whose output you cannot read. "
+	}
 	run := map[string]any{
 		"name": "admin_run",
-		"description": "Run one command as Administrator and return its exit code and output, with stdout and stderr merged. " +
-			"Standard input is closed. Any remaining child processes stop when the command ends. Use this instead of Start-Process -Verb RunAs, runas, sudo or gsudo, " +
-			"which open a separate window whose output you cannot read. Requests may require user approval in an OMP Tabs dialog. " +
+		"description": "Run one command as " + adminName + " and return its exit code and output, with stdout and stderr merged. " +
+			"Standard input is closed. Any remaining child processes stop when the command ends. " + instead +
+			"Requests may require user approval in an OMP Tabs dialog. " +
 			"A denial is the user's decision: do not repeat the same request. For interactive or long-running programs use shell_open with admin set to true.",
 		"inputSchema": object(map[string]any{
 			"command":     prop("string", "The command to run elevated."),
@@ -159,8 +189,13 @@ func toolCatalog(admin bool) []map[string]any {
 	return append([]map[string]any{run}, tools...)
 }
 
-var shellProp = map[string]any{"type": "string", "enum": []string{"pwsh", "powershell", "cmd"},
-	"description": "pwsh (default, falls back to Windows PowerShell), powershell for Windows PowerShell 5.1, or cmd."}
+var shellNames, shellProp = func() ([]string, map[string]any) {
+	names, about := []string{"bash", "sh", "zsh"}, "bash (default, falls back to sh), sh or zsh. Startup files are not read."
+	if runtime.GOOS == "windows" {
+		names, about = []string{"pwsh", "powershell", "cmd"}, "pwsh (default, falls back to Windows PowerShell), powershell for Windows PowerShell 5.1, or cmd."
+	}
+	return names, map[string]any{"type": "string", "enum": names, "description": about}
+}()
 
 func prop(kind, description string) map[string]any {
 	return map[string]any{"type": kind, "description": description}
@@ -199,10 +234,8 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 			return adminRequest{}, fmt.Errorf("invalid arguments: %w", err)
 		}
 	}
-	switch a.Shell {
-	case "", "pwsh", "powershell", "cmd":
-	default:
-		return adminRequest{}, fmt.Errorf("shell must be pwsh, powershell or cmd")
+	if a.Shell != "" && !slices.Contains(shellNames, a.Shell) {
+		return adminRequest{}, fmt.Errorf("shell must be one of %s", strings.Join(shellNames, ", "))
 	}
 	if strings.ContainsAny(a.Command+a.Cwd, "\x00") || a.Input != nil && strings.ContainsRune(*a.Input, 0) {
 		return adminRequest{}, errors.New("NUL is not allowed in a command, directory or input")
@@ -277,7 +310,7 @@ type liveRequest struct{ cancel context.CancelFunc }
 
 type mcpServer struct {
 	private bool
-	admin   adminCaller // the elevated helper; nil when Administrator tools are off
+	admin   adminCaller // the elevated helper; nil when the elevated tools are off
 	local   adminCaller // terminals at the caller's own privilege
 	owners  sync.Map    // terminal id -> "admin" or "local"
 	cwd     string
@@ -452,9 +485,13 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 		}
 		name, instructions := "omp-tabs-shell", "Run interactive programs such as REPLs, debuggers and ssh in a terminal: shell_open, shell_send, shell_read and shell_close."
 		if s.admin != nil {
-			name, instructions = "omp-tabs-admin", "Run Windows commands as Administrator with admin_run. "+
-				"For interactive or long-running programs open a terminal with shell_open, with admin set to true to run it as Administrator. "+
-				"Never elevate with Start-Process -Verb RunAs, runas, sudo or gsudo: their output never comes back."
+			name, instructions = "omp-tabs-admin", "Run commands as "+adminName+" with admin_run. "+
+				"For interactive or long-running programs open a terminal with shell_open, with admin set to true to run it as "+adminName+". "
+			if runtime.GOOS == "windows" {
+				instructions += "Never elevate with Start-Process -Verb RunAs, runas, sudo or gsudo: their output never comes back."
+			} else {
+				instructions += "Never elevate with sudo, su, doas or pkexec: nobody can answer their password prompt."
+			}
 		}
 		s.reply(m.ID, map[string]any{
 			"protocolVersion": chosen,
@@ -554,7 +591,7 @@ func (s *mcpServer) route(tool string, r adminRequest) (adminCaller, string, err
 	case "open":
 		if r.Admin {
 			if s.admin == nil {
-				return nil, "", errors.New("Administrator terminals are not enabled here")
+				return nil, "", fmt.Errorf("terminals as %s are not enabled here", adminName)
 			}
 			return s.admin, "admin", nil
 		}
