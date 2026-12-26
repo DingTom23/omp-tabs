@@ -84,8 +84,12 @@ type app struct {
 	foldDown                  *tab
 	foldID                    string
 	exe, cwd, folder, config  string
-	self, admin               string // this launcher, and admin.mode for the tabs
-	appearance                appearanceSettings
+	self, admin               string   // this launcher, and admin.mode for the tabs
+	settings                  settings // as in omp-tabs.yml
+	page                      *settingsPage
+	settingsFile              string
+	settingsStamp             string
+	settingsCheck             time.Time
 	adminSocket               string // where a tab's Administrator channel reaches this launcher; Linux only
 	prompts                   []*prompt
 	shown                     *prompt
@@ -224,7 +228,7 @@ func (a *app) startTab(t *tab) error {
 	if a.chimes != nil {
 		cmd.Env = append(cmd.Env, "OMP_TABS_CHIMES=1")
 	}
-	cmd.Env = append(cmd.Env, a.appearance.env())
+	cmd.Env = append(cmd.Env, "OMP_TABS_APPEARANCE="+string(a.settings.look()))
 	cmd.Env = append(cmd.Env, roleEnv...)
 	// The extension gives each conversation its own interactive terminals and,
 	// with admin.mode set, its own Administrator channel.
@@ -306,6 +310,7 @@ func (a *app) selectTab(i int) {
 		}
 	}
 	a.deselect()
+	a.closeSettings()
 	if a.active != nil {
 		a.active.scrollEsc = time.Time{}
 	}
@@ -336,6 +341,9 @@ func (a *app) selectTab(i int) {
 }
 func (a *app) action(i int) {
 	switch i {
+	case openSettings:
+		a.toggleSettings()
+		return
 	case toggleSidebar:
 		a.togglePanel()
 		return
@@ -384,6 +392,9 @@ func (a *app) scrollKey(seq []byte) int {
 // OMP's full-screen pages use these for their own navigation: the model
 // picker switches kinds with Alt+Left/Right, /tree its graph with Alt+B.
 func (a *app) owns(c chord) bool {
+	if a.page != nil {
+		return true
+	}
 	if a.active == nil || a.active.vt == nil || !a.active.vt.IsAltScreen() || a.side.focus || a.side.open && a.side.width == a.total {
 		return false
 	}
@@ -394,6 +405,9 @@ func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 
 func (a *app) typeKey(k press) {
 	if a.promptKey(k) {
+		return
+	}
+	if a.settingsKey(k) {
 		return
 	}
 	if a.side.open && a.panelKey(string(k.seq)) {
@@ -415,7 +429,7 @@ func (a *app) typeKey(k press) {
 		}
 		if step != 0 {
 			s.edge = 0
-			a.panSelection(step * max(1, a.h-2))
+			a.panSelection(step * a.settings.scrolling.page(a.h))
 			return
 		}
 	}
@@ -463,14 +477,14 @@ func (a *app) typeKey(k press) {
 		if a.pageDetail(":prev") {
 			return
 		}
-		a.scrollBy(max(1, a.h-2))
+		a.scrollBy(a.settings.scrolling.page(a.h))
 		return
 	case pageDown:
 		t.scrollEsc = time.Time{}
 		if a.pageDetail(":next") {
 			return
 		}
-		a.scrollBy(-max(1, a.h-2))
+		a.scrollBy(-a.settings.scrolling.page(a.h))
 		return
 	}
 	if t.scroll != 0 {
@@ -563,7 +577,7 @@ func (a *app) pasteMode(on bool) {
 	a.pasting = on
 	if on {
 		p := a.frontPrompt()
-		a.pasteThrough = p == nil || p.term == nil && !p.ready(time.Now())
+		a.pasteThrough = a.page == nil && (p == nil || p.term == nil && !p.ready(time.Now()))
 		if pending := a.activePrompt(); pending != nil && pending.term != nil {
 			a.pasteThrough = false
 		}
@@ -612,6 +626,9 @@ func (a *app) pointer(p pointer) {
 		return
 	}
 	if a.panelMouse(&p) {
+		return
+	}
+	if a.settingsMouse(p) {
 		return
 	}
 	if a.activityMouse(p) {
@@ -696,9 +713,9 @@ func (a *app) pointer(p pointer) {
 		t.send(p.sequence())
 	} else if !t.vt.IsAltScreen() && !p.release {
 		if p.code == 64 {
-			a.scrollBy(3)
+			a.scrollBy(a.settings.scrolling.lines())
 		} else if p.code == 65 {
-			a.scrollBy(-3)
+			a.scrollBy(-a.settings.scrolling.lines())
 		}
 	}
 }
@@ -812,7 +829,10 @@ func (a *app) fit(w, h int) {
 	a.deselect()
 	a.activity = activityBar{}
 	a.total = w
-	a.side.width = panelWidth(a.side.open, w)
+	a.side.width = panelWidth(a.side.open, w, a.settings.sidebar)
+	if a.side.width == w {
+		a.closeSettings()
+	}
 	a.w = w - a.panelOffset()
 	a.side.frames = nil
 	a.side.top = 0
@@ -936,6 +956,7 @@ func (a *app) paint() {
 			}
 		}
 		overlay := a.promptOverlay()
+		page := a.settingsRows()
 		for y := 0; y < a.h; y++ {
 			line := ""
 			if y < visibleHistory {
@@ -952,6 +973,9 @@ func (a *app) paint() {
 			}
 			if y == a.h-1 {
 				line = a.activityRow(line)
+			}
+			if page != nil {
+				line = page[y]
 			}
 			if i := y - a.h + len(overlay); i >= 0 {
 				line = overlay[i]
@@ -970,7 +994,7 @@ func (a *app) paint() {
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
 	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
-	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil {
+	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil {
 		out.WriteString("\x1b[?25h")
 	}
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
@@ -1021,7 +1045,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts"), filepath.Join(dir, "omp-tabs-views.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts"), filepath.Join(dir, "omp-tabs-views.ts"), filepath.Join(dir, "omp-tabs-terminals.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}
@@ -1041,7 +1065,9 @@ func run() error {
 		return err
 	}
 	defer restoreTerminal()
-	preferences, problems := loadSettings(settingsPath())
+	settingsFile := settingsPath()
+	stamp := fileStamp(settingsFile)
+	preferences, problems := loadSettings(settingsFile)
 	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, self: self, admin: preferences.admin, w: w, h: h - 1, events: make(chan event, 128)}
 	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h" + askKeys + askColor)
 	defer func() {
@@ -1051,7 +1077,8 @@ func run() error {
 		a.alert("omp-tabs.yml: " + problems[0].Error())
 		a.until = time.Now().Add(12 * time.Second)
 	}
-	a.appearance = preferences.appearance
+	a.settings = preferences
+	a.settingsFile, a.settingsStamp = settingsFile, stamp
 	a.clipboard = writeSelectedText
 	a.controlDir, err = os.MkdirTemp("", "omp-tabs-ctrl-")
 	if err != nil {
@@ -1095,6 +1122,7 @@ func run() error {
 		case <-quit:
 			return nil
 		case e := <-a.events:
+			keys.keys = a.keys
 			if e.call != nil {
 				e.call()
 			} else if e.t == nil {
@@ -1120,6 +1148,7 @@ func run() error {
 				}
 			}
 		case now := <-timer.C:
+			keys.keys = a.keys
 			keys.flush(a)
 			a.selectionTick(now)
 			if now.Sub(last) > 120*time.Millisecond {
@@ -1128,6 +1157,7 @@ func run() error {
 				a.checkSounds()
 				a.pollPresence(now)
 				a.pollPanel()
+				a.pollSettings(now)
 				last = now
 			}
 			a.paint()
@@ -1146,7 +1176,7 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 {
-		fmt.Println("OMP Tabs " + version + " | Ctrl+Q switch, Alt+B sidebar, Alt+T new, Alt+W close, Ctrl+O details")
+		fmt.Println("OMP Tabs " + version + " | Ctrl+Q switch, Alt+B sidebar, Alt+T new, Alt+W close, Alt+Shift+S settings, Ctrl+O details")
 		if os.Args[1] != "--version" {
 			fmt.Println("Run omp-tabs without arguments in a terminal. See README.md for setup.")
 		}

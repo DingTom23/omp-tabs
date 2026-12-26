@@ -291,3 +291,23 @@ test("collapsed live groups, preview size and failure color are independent", as
     Object.assign(appearance, original);
   }
 });
+
+test("an open row grows a rail under its dot and keeps the branch beside it", async () => {
+  const s = setup();
+  await s.fire("session_start");
+  s.start("a", { i: "列出文件", command: "ls -la src" });
+  s.end("a", "one\ntwo");
+  s.toggle("1.1");
+  // The heading leaves the command to the detail.
+  expect(s.text("a")).toEqual([
+    expect.stringMatching(/^● 列出文件  \d+ms  #1\.1 ▾$/), "│ $ ls -la src", "│", "│ one", "│ two", "╰ 复制   #1.1",
+  ]);
+  s.start("b", { i: "第二条" });
+  s.end("b", "end");
+  expect(s.text("a").slice(1)).toEqual([
+    expect.stringMatching(/^  ├ ● 列出文件  \d+ms  #1\.1 ▾$/),
+    "  │ │ $ ls -la src", "  │ │", "  │ │ one", "  │ │ two", "  │ ╰ 复制   #1.1",
+    "  └ ● 第二条  echo b  #1.2 ▸", "      ⎿ end",
+  ]);
+  s.fire("session_shutdown");
+});

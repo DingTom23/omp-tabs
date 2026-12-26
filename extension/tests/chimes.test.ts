@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { appearance } from "../omp-tabs-look.ts";
 import { installChimes } from "../omp-tabs-host.ts";
 
 function run() {
@@ -157,4 +158,22 @@ test("Esc during a pause cancels it quietly, other keys and a resumed run do not
   expect(cues).toEqual(["complete", "complete", "complete"]);
   fire("session_shutdown");
   expect(keys.size).toBe(0);
+});
+
+test("chime delay follows settings in an existing session", () => {
+  const saved = appearance.chimeAfter;
+  const { fire, end, cues, wait } = run();
+  try {
+    appearance.chimeAfter = 10;
+    fire("agent_start");
+    wait(6000);
+    end();
+    expect(cues).toEqual([]);
+    appearance.chimeAfter = 0;
+    fire("agent_start");
+    end();
+    expect(cues).toEqual(["complete"]);
+  } finally {
+    appearance.chimeAfter = saved;
+  }
 });

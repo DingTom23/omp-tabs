@@ -31,6 +31,10 @@ func TestMain(m *testing.M) {
 		return
 	}
 	if os.Getenv("OMP_TABS_RECORD_TEST") == "1" {
+		if len(os.Args) > 1 && (os.Args[1] == "tool-catalog" || os.Args[1] == "shell-mcp") {
+			main()
+			return
+		}
 		writeSelectedText = func(s string) error {
 			return os.WriteFile(filepath.Join(os.Getenv("USERPROFILE"), "selection.txt"), []byte(s), 0600)
 		}
@@ -188,7 +192,7 @@ func TestProjectTabs(t *testing.T) {
 				call(1, "bash", "call_next", map[string]string{"command": "echo MIXED"})
 			} else if more {
 				fmt.Fprint(w, "data: {\"id\":\"chatcmpl-X\",\"model\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"One last command.\"},\"finish_reason\":null}]}\n\n")
-				call(0, "bash", "call_solo", map[string]string{"command": "echo SOLO"})
+				call(0, "bash", "call_solo", map[string]string{"i": "Single check", "command": "echo SOLO; echo ===; echo DONE"})
 			} else if !bytes.Contains(body, []byte("call_fa")) {
 				call(0, "read", "call_fa", map[string]string{"path": "apple.txt"})
 				call(1, "read", "call_fb", map[string]string{"path": "berry.txt"})
@@ -419,6 +423,20 @@ func TestProjectTabs(t *testing.T) {
 	}
 	has("项目 with space")
 	if folds {
+		send("\x1bS")
+		has("对话滚轮")
+		send("\x1b[C")
+		wait("saved wheel setting", func() bool {
+			b, _ := os.ReadFile(filepath.Join(dir, "omp-tabs.yml"))
+			return bytes.Contains(b, []byte("wheel: 4")) && strings.Contains(view(), "4 行")
+		})
+		t.Log("settings\n" + view())
+		send("\x7f\x1bS")
+		has("Local Probe")
+		wait("restored default", func() bool {
+			b, _ := os.ReadFile(filepath.Join(dir, "omp-tabs.yml"))
+			return !bytes.Contains(b, []byte("wheel:"))
+		})
 		for _, file := range []string{"apple.txt", "berry.txt"} {
 			body := "sample " + file
 			if file == "apple.txt" {
@@ -462,9 +480,9 @@ func TestProjectTabs(t *testing.T) {
 		has("读取 2 个文件，运行 1 条命令  #1 ▾")
 		has("berry.txt")
 		toggle("apple.txt")
-		has("╰─ #1.1")
+		has("复制   #1.1")
 		toggle("berry.txt")
-		has("╰─ #1.2")
+		has("复制   #1.2")
 		toggle("#1 ▾")
 		wait("collapsed tools", func() bool { return !strings.Contains(view(), "berry.txt") })
 		rowOf := func(needle string) int {
@@ -508,11 +526,11 @@ func TestProjectTabs(t *testing.T) {
 		has("berry.txt")
 		has("SOUND-PROBE")
 		// Reopening the group restores the two expanded read cards.
-		has("╰─ #1.1")
+		has("复制   #1.1")
 		toggle("apple.txt")
-		wait("collapse first read", func() bool { return !strings.Contains(view(), "╰─ #1.1") })
+		wait("collapse first read", func() bool { return !strings.Contains(view(), "复制   #1.1") })
 		toggle("berry.txt")
-		wait("collapse second read", func() bool { return !strings.Contains(view(), "╰─ #1.2") })
+		wait("collapse second read", func() bool { return !strings.Contains(view(), "复制   #1.2") })
 		if trace {
 			for i, line := range strings.Split(view(), "\n") {
 				start, _, found := strings.Cut(line, "echo SOUND-PROBE")
@@ -534,24 +552,35 @@ func TestProjectTabs(t *testing.T) {
 			t.Log("verified left drag -> right click on expanded command")
 		}
 		toggle("echo SOUND-PROBE")
-		has("╭─ Shell")
-		has("╰─ #1.3")
-		has("✓ 成功")
+		has("#1.3 ▾")
+		has("复制   #1.3")
+		has("│ SOUND-PROBE")
 		if strings.Contains(view(), "fruit line 01") {
 			t.Fatal("other command also opened")
 		}
 		t.Log("open\n" + view())
 		toggle("echo SOUND-PROBE")
-		wait("close shell detail", func() bool { return !strings.Contains(view(), "╭─ Shell") })
+		wait("close shell detail", func() bool { return !strings.Contains(view(), "#1.3 ▾") })
 		toggle("apple.txt")
 		has("fruit line 01")
-		has("下页")
+		has("还有 ")
+		// Change page size in an existing tab, then restore automatic sizing.
+		send("\x1bS\x1b[B\x1b[B\x1b[B\x1b[C")
+		has("详情每页行数")
+		send("\x1bS")
+		wait("live detail size", func() bool {
+			return strings.Contains(view(), "fruit line 01") && !strings.Contains(view(), "fruit line 08")
+		})
+		send("\x1bS\x1b[B\x1b[B\x1b[B\x7f")
+		has("详情每页行数")
+		send("\x1bS")
+		has("fruit line 08")
 		send("\x1b[6~")
-		has("fruit line 15")
+		has("fruit line 19")
 		send("\x1b[5~")
 		has("fruit line 01")
 		wait("read first page without raw parameters", func() bool {
-			return !strings.Contains(view(), "fruit line 15") && !strings.Contains(view(), "\"path\":")
+			return !strings.Contains(view(), "fruit line 19") && !strings.Contains(view(), "\"path\":")
 		})
 		for i, line := range strings.Split(view(), "\n") {
 			if strings.Contains(line, "fruit line 01") {
@@ -559,16 +588,16 @@ func TestProjectTabs(t *testing.T) {
 				break
 			}
 		}
-		wait("detail scroll", func() bool { return strings.Contains(view(), "4–") && strings.Contains(view(), "下页") })
+		wait("detail scroll", func() bool { return strings.Contains(view(), "前面 3 行") && strings.Contains(view(), "还有 ") })
 		for i, line := range strings.Split(view(), "\n") {
-			if before, _, ok := strings.Cut(line, "下页"); ok {
+			if before, _, ok := strings.Cut(line, "还有 "); ok {
 				col := ansi.StringWidth(before) + 2
 				send(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", col, i+1, col, i+1))
 				break
 			}
 		}
-		has("fruit line 16")
-		has("复制全部")
+		has("fruit line 24")
+		has("复制   #1.1")
 		if trace {
 			fixture, err := os.ReadFile(filepath.Join("testdata", "copy-fixture.ts"))
 			staged, readErr := os.ReadFile(filepath.Join(filepath.Dir(bin), "omp-tabs-folds.ts"))
@@ -576,7 +605,7 @@ func TestProjectTabs(t *testing.T) {
 				t.Fatal("Stage the clipboard fixture with scripts/integration.ps1 before testing Copy all")
 			}
 			for i, line := range strings.Split(view(), "\n") {
-				if before, _, ok := strings.Cut(line, "复制全部"); ok {
+				if before, _, ok := strings.Cut(line, "复制   #1.1"); ok {
 					col := ansi.StringWidth(before) + 2
 					send(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", col, i+1, col, i+1))
 					break
@@ -587,11 +616,11 @@ func TestProjectTabs(t *testing.T) {
 				return bytes.Contains(data, []byte("fruit line 01")) && bytes.Contains(data, []byte("fruit line 30")) && bytes.Count(data, []byte("fruit line ")) == 30
 			})
 			has("已复制")
-			has("fruit line 16")
+			has("fruit line 24")
 			t.Log("copied all 30 lines from the middle page")
 		}
 		toggle("apple.txt")
-		wait("close read detail", func() bool { return !strings.Contains(view(), "fruit line 16") })
+		wait("close read detail", func() bool { return !strings.Contains(view(), "fruit line 24") })
 		toggle("#1 ▾")
 		wait("closed again", func() bool { return !strings.Contains(view(), "apple.txt") && strings.Contains(view(), "#1 ▸") })
 		has("1 条失败")
@@ -600,7 +629,7 @@ func TestProjectTabs(t *testing.T) {
 		has("exit 1")
 		toggle("exit 1")
 		has("exit code 1")
-		has("✗ 失败")
+		has("#2.2 ▾")
 		toggle("exit 1")
 		if strings.Contains(view(), "apple.txt") {
 			t.Fatal("unrelated group toggled")
@@ -647,23 +676,25 @@ func TestProjectTabs(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		toggle("echo SOLO")
 		has("$ echo SOLO")
-		wait("colored command and output rail", func() bool {
+		has("│ DONE")
+		has("│ ─────")
+		wait("command and output share a quiet rail", func() bool {
 			for y, line := range strings.Split(view(), "\n") {
 				before, _, ok := strings.Cut(line, "│ $ echo SOLO")
 				if !ok {
 					continue
 				}
 				x := ansi.StringWidth(before)
-				input, output := screen.CellAt(x, y), screen.CellAt(x, y+1)
+				input, output := screen.CellAt(x, y), screen.CellAt(x, y+3)
 				cmd, arg := screen.CellAt(x+4, y), screen.CellAt(x+9, y)
 				return input != nil && output != nil && cmd != nil && arg != nil &&
-					output.Content == "│" && output.Style.Fg != nil && output.Style.Fg != input.Style.Fg &&
-					cmd.Style.Fg == output.Style.Fg && cmd.Style.Fg != arg.Style.Fg &&
+					output.Content == "│" && output.Style.Fg != nil && output.Style.Fg == input.Style.Fg &&
+					cmd.Style.Fg != arg.Style.Fg && arg.Style.Fg != nil &&
 					!strings.Contains(view(), "── 输出")
 			}
 			return false
 		})
-		toggle("echo SOLO")
+		toggle("#4.1 ▾")
 		wait("close single", func() bool { return !strings.Contains(view(), "$ echo SOLO") })
 		toggle("#3 ")
 		has("echo MIXED")

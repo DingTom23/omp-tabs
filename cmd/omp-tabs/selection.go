@@ -180,7 +180,7 @@ func (a *app) selectionMouse(p pointer) bool {
 		if s.dragging && !p.release && (p.code == 64 || p.code == 65) {
 			s.edge = 0
 			s.end = location{at.x, s.top + at.y}
-			step := min(3, max(1, a.h-1))
+			step := min(a.settings.scrolling.lines(), max(1, a.h-1))
 			if p.code == 64 {
 				step = -step
 			}

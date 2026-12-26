@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -36,12 +38,27 @@ var keyActions = []struct {
 	{"pageUp", pageUp, []string{"PageUp"}},
 	{"pageDown", pageDown, []string{"PageDown"}},
 	{"bottom", toBottom, []string{"Ctrl+End"}},
+	{"settings", openSettings, []string{"Alt+Shift+S"}},
 }
 
 // keymap holds the launcher's shortcuts. Every other key belongs to OMP.
 type keymap struct {
 	actions map[chord]int
 	labels  map[int]string // the first key of each action, for hints
+}
+
+// names lists the keys of an action, the one shown in hints first.
+func (m *keymap) names(action int) []string {
+	var list []string
+	for c, a := range m.actions {
+		if a == action {
+			list = append(list, c.String())
+		}
+	}
+	slices.SortFunc(list, func(p, q string) int {
+		return cmp.Or(cmp.Compare(rank(p != m.labels[action]), rank(q != m.labels[action])), strings.Compare(p, q))
+	})
+	return list
 }
 
 func (m *keymap) bind(action int, keys []chord) error {
@@ -87,6 +104,32 @@ type settings struct {
 	keys       *keymap
 	forward    forwarding
 	admin      string // admin.mode: "off", "ask" or "bypass"
+	scrolling  scrolling
+	sound      soundSettings
+	sidebar    int // columns, or 0 for a quarter of the window
+}
+
+// How far the view moves. Zero means the default.
+type scrolling struct {
+	wheel  int
+	detail int // -1 leaves details to the page keys and their buttons
+	half   bool
+}
+
+func (s scrolling) lines() int { return cmp.Or(s.wheel, 3) }
+func (s scrolling) detailLines() int {
+	return max(0, cmp.Or(s.detail, 3))
+}
+func (s scrolling) page(height int) int {
+	if s.half {
+		return max(1, height/2)
+	}
+	return max(1, height-2)
+}
+
+type soundSettings struct {
+	off   bool
+	after int // seconds a turn takes before its end is worth a chime
 }
 
 type appearanceSettings struct {
@@ -94,11 +137,16 @@ type appearanceSettings struct {
 	LiveGroup         string `json:"liveGroup"`
 	OutputPreview     int    `json:"outputPreview"`
 	HighlightFailures bool   `json:"highlightFailures"`
+	DetailRows        int    `json:"detailRows"` // 0 follows the window height
 }
 
-func (s appearanceSettings) env() string {
-	data, _ := json.Marshal(s)
-	return "OMP_TABS_APPEARANCE=" + string(data)
+// look is what the extension in each tab needs to know.
+func (s settings) look() []byte {
+	data, _ := json.Marshal(struct {
+		appearanceSettings
+		ChimeAfter int `json:"chimeAfter"`
+	}{s.appearance, s.sound.after})
+	return data
 }
 
 // parseSettings keeps every valid line. A typo never costs the other keys.
@@ -113,7 +161,8 @@ func parseSettings(data []byte) (settings, []error) {
 	chosen := map[int][]chord{}
 	where := map[int]*yaml.Node{}
 	var result settings
-	result.appearance = appearanceSettings{"subtle", "auto", 2, true}
+	result.appearance = appearanceSettings{"subtle", "auto", 2, true, 0}
+	result.sound.after = 5
 	jump := altMod
 
 	section := func(n *yaml.Node, each func(name, value *yaml.Node)) {
@@ -203,6 +252,59 @@ func parseSettings(data []byte) (settings, []error) {
 		}
 		unknown(name)
 	}
+	// number reads a whole number in a range, or a word that stands for one.
+	number := func(value *yaml.Node, low, high int, word string, meaning int) (int, bool) {
+		v := strings.ToLower(strings.TrimSpace(value.Value))
+		if value.Kind == yaml.ScalarNode && word != "" && v == word {
+			return meaning, true
+		}
+		n, err := strconv.Atoi(v)
+		return n, value.Kind == yaml.ScalarNode && err == nil && n >= low && n <= high
+	}
+	scroll := func(name, value *yaml.Node) {
+		ok := false
+		var n int
+		switch strings.ToLower(name.Value) {
+		case "wheel":
+			if n, ok = number(value, 1, 20, "", 0); ok {
+				result.scrolling.wheel = n
+			}
+		case "detail":
+			if n, ok = number(value, 1, 20, "off", -1); ok {
+				result.scrolling.detail = n
+			}
+		case "page":
+			v := strings.ToLower(strings.TrimSpace(value.Value))
+			if ok = v == "full" || v == "half"; ok {
+				result.scrolling.half = v == "half"
+			}
+		default:
+			unknown(name)
+			return
+		}
+		if !ok {
+			fail(value, fmt.Errorf(local("scroll.%s 的值无效", "invalid value for scroll.%s"), name.Value))
+		}
+	}
+	sound := func(name, value *yaml.Node) {
+		switch v := strings.ToLower(strings.TrimSpace(value.Value)); strings.ToLower(name.Value) {
+		case "chimes":
+			switch v {
+			case "on", "true", "off", "false":
+				result.sound.off = v == "off" || v == "false"
+				return
+			}
+		case "after":
+			if n, ok := number(value, 0, 600, "", 0); ok {
+				result.sound.after = n
+				return
+			}
+		default:
+			unknown(name)
+			return
+		}
+		fail(value, fmt.Errorf(local("sound.%s 的值无效", "invalid value for sound.%s"), name.Value))
+	}
 	appearance := func(name, value *yaml.Node) {
 		v := strings.ToLower(strings.TrimSpace(value.Value))
 		if value.Kind == yaml.ScalarNode {
@@ -220,6 +322,16 @@ func parseSettings(data []byte) (settings, []error) {
 			case "outputpreview":
 				if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 8 {
 					result.appearance.OutputPreview = n
+					return
+				}
+			case "detailrows":
+				if n, ok := number(value, 3, 40, "auto", 0); ok {
+					result.appearance.DetailRows = n
+					return
+				}
+			case "sidebarwidth":
+				if n, ok := number(value, 20, 80, "auto", 0); ok {
+					result.sidebar = n
 					return
 				}
 			case "highlightfailures":
@@ -276,6 +388,10 @@ func parseSettings(data []byte) (settings, []error) {
 				section(value, forward)
 			case "appearance":
 				section(value, appearance)
+			case "scroll":
+				section(value, scroll)
+			case "sound":
+				section(value, sound)
 			case "admin":
 				if adminSection {
 					fail(name, errors.New(local("admin 重复", "duplicate admin section")))

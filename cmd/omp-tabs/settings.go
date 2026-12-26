@@ -1,0 +1,414 @@
+package main
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+)
+
+// Only UI preferences are live. Forwarding and administrator access are
+// decided at startup, even when a second window edits the same file.
+func (a *app) pollSettings(now time.Time) {
+	if a.settingsFile == "" || now.Before(a.settingsCheck) {
+		return
+	}
+	a.settingsCheck = now.Add(time.Second)
+	stamp := fileStamp(a.settingsFile)
+	if stamp == a.settingsStamp {
+		return
+	}
+	a.reloadSettings(stamp)
+}
+
+func (a *app) reloadSettings(stamp string) {
+	s, issues := loadSettings(a.settingsFile)
+	a.settingsStamp = stamp
+	if len(issues) > 0 {
+		a.alert("omp-tabs.yml: " + issues[0].Error())
+		return
+	}
+	prev := a.settings
+	a.settings, a.keys = s, s.keys
+	a.dirty, a.barDirty = true, true
+	if a.side.open && prev.sidebar != s.sidebar {
+		a.fit(a.total, a.h)
+	}
+	if prev.appearance == s.appearance && prev.sound.after == s.sound.after {
+		return
+	}
+	data := s.look()
+	for _, t := range a.tabs {
+		if t.dormant || t.channel == "" {
+			continue
+		}
+		path := t.channel + ".look"
+		tmp := path + ".tmp"
+		err := os.WriteFile(tmp, data, 0600)
+		if err == nil {
+			err = os.Rename(tmp, path)
+		}
+		if err != nil {
+			a.alert(err.Error())
+		}
+	}
+}
+
+type settingsPage struct {
+	group, index, top int
+	capture           bool
+	message           string
+}
+
+func (a *app) closeSettings() {
+	if a.page != nil {
+		a.page = nil
+		a.dirty = true
+	}
+}
+
+func (a *app) toggleSettings() {
+	if a.page != nil {
+		a.closeSettings()
+		return
+	}
+	if a.activePrompt() != nil || a.pasting {
+		return
+	}
+	if a.side.open && a.side.width == a.total {
+		a.togglePanel()
+	}
+	a.deselect()
+	a.foldDown = nil
+	a.side.focus = false
+	a.page = &settingsPage{}
+	a.dirty, a.barDirty = true, true
+	a.settingsCheck = time.Time{}
+	a.pollSettings(time.Now())
+}
+
+type preference struct {
+	section, name, label, help, value string
+	options                           []string
+	low, high                         int
+	unit, special                     string
+	action                            int
+}
+
+func (a *app) preferences() []preference {
+	s := a.settings
+	var rows []preference
+	number := func(section, name, label, help string, v, low, high int, unit, special string) {
+		value := strconv.Itoa(v)
+		if v < low {
+			value = special
+		}
+		rows = append(rows, preference{section: section, name: name, label: label, help: help, value: value, low: low, high: high, unit: unit, special: special})
+	}
+	choice := func(section, name, label, help, value string, options ...string) {
+		rows = append(rows, preference{section: section, name: name, label: label, help: help, value: value, options: options})
+	}
+	onOff := func(on bool) string {
+		if on {
+			return "on"
+		}
+		return "off"
+	}
+	lines := local(" 行", " lines")
+	switch a.page.group {
+	case 0:
+		number("scroll", "wheel", local("对话滚轮", "Conversation wheel"), local("滚轮每格移动的行数，侧边栏和拖选也用这个值。", "Rows per wheel tick in chat, the sidebar and selections."), s.scrolling.lines(), 1, 20, lines, "")
+		number("scroll", "detail", local("详情滚轮", "Detail wheel"), local("调到关闭，滚轮就只滚动对话。仍可点击箭头翻页。", "Off sends the wheel to chat. Page buttons still work."), s.scrolling.detailLines(), 1, 20, lines, "off")
+		page := "full"
+		if s.scrolling.half {
+			page = "half"
+		}
+		choice("scroll", "page", local("对话翻页", "Chat page size"), local("用翻页键浏览对话历史时每次移动的距离。", "How far page keys move through conversation history."), page, "full", "half")
+		number("appearance", "detailRows", local("详情每页行数", "Detail page size"), local("自动跟随窗口高度。命令摘要不占输出行数。", "Auto follows window height. The command summary stays above the output."), s.appearance.DetailRows, 3, 40, lines, "auto")
+		number("appearance", "sidebarWidth", local("侧边栏宽度", "Sidebar width"), local("自动约为窗口的四分之一。窄窗口中侧边栏占满屏幕。", "Auto uses about a quarter of the window. Narrow windows use full screen."), s.sidebar, 20, 80, local(" 列", " cols"), "auto")
+	case 1:
+		choice("appearance", "motion", local("动效", "Motion"), local("控制状态点、工作指示和流光。OMP 的减少动效设置优先。", "Animate status dots and highlights. OMP reduced motion takes priority."), s.appearance.Motion, "off", "subtle", "full")
+		choice("appearance", "liveGroup", local("最新命令组", "Latest group"), local("新命令组是否自动展开。手动展开的详情保留。", "Open new groups automatically or keep them collapsed."), s.appearance.LiveGroup, "auto", "collapsed")
+		number("appearance", "outputPreview", local("输出预览", "Output preview"), local("设为 0 隐藏预览，仍可展开查看输出。", "Set to 0 to hide previews. Details are still available."), s.appearance.OutputPreview, 0, 8, lines, "")
+		choice("appearance", "highlightFailures", local("高亮报错行", "Highlight errors"), local("关闭后仍保留失败标记和红色竖线。", "Failure markers and red rails stay visible."), onOff(s.appearance.HighlightFailures), "off", "on")
+		hint := local("任务完成、失败或需要回答时播放提示音。", "Play a sound on completion, failure or a question.")
+		if !chimesEnabled() {
+			hint = local("环境变量已禁用提示音，重新启动前保持静音。", "Sound disabled by environment. Changes take effect after restart.")
+		}
+		choice("sound", "chimes", local("提示音", "Chimes"), hint, onOff(!s.sound.off), "off", "on")
+		number("sound", "after", local("提示音等待时间", "Chime delay"), local("短于此时间的对话回合静音。0 秒表示不限时长。", "Mute turns shorter than this. Zero allows turns of any length."), s.sound.after, 0, 600, local(" 秒", " s"), "")
+	case 2:
+		labels := map[int]string{
+			addTab: local("新建标签", "New tab"), closeActive: local("关闭标签", "Close tab"), recentTab: local("最近标签", "Recent tab"),
+			prevTab: local("上一个标签", "Previous tab"), nextTab: local("下一个标签", "Next tab"), toggleSidebar: local("侧边栏", "Sidebar"),
+			pageUp: local("向上翻页", "Page up"), pageDown: local("向下翻页", "Page down"), toBottom: local("回到底部", "Jump to bottom"), openSettings: local("设置页", "Settings"),
+		}
+		for _, k := range keyActions {
+			names := a.shortcuts().names(k.action)
+			rows = append(rows, preference{section: "keys", name: k.name, label: labels[k.action], value: strings.Join(names, " · "), action: k.action, help: local("Enter 改第一个键，保留其他绑定。Del 清空这项。", "Enter replaces the first shortcut. Del clears all bindings for this action.")})
+		}
+	}
+	return rows
+}
+
+func (r preference) display() string {
+	if r.section == "keys" {
+		return cmp.Or(r.value, local("未绑定", "Unbound"))
+	}
+	if len(r.options) == 0 && r.value != r.special {
+		return r.value + r.unit
+	}
+	if r.name == "page" && r.value == "full" {
+		return local("整页", "Full page")
+	}
+	return map[string]string{
+		"on": local("开启", "On"), "off": local("关闭", "Off"), "auto": local("自动", "Auto"), "half": local("半页", "Half page"), "collapsed": local("折叠", "Collapsed"), "subtle": local("轻微", "Subtle"), "full": local("完整", "Full"),
+	}[r.value]
+}
+
+func (r preference) step(delta int) string {
+	if n := len(r.options); n > 0 {
+		return r.options[(slices.Index(r.options, r.value)+delta+n)%n]
+	}
+	v, _ := strconv.Atoi(r.value)
+	if r.value == r.special {
+		v = r.low - 1
+	}
+	if r.special != "" && v+delta < r.low {
+		return r.special
+	}
+	return strconv.Itoa(min(r.high, max(r.low, v+delta)))
+}
+
+func (a *app) adjustPreference(r preference, decrease bool) {
+	step := 1
+	if decrease {
+		step = -1
+	}
+	if value := r.step(step); value != r.value {
+		a.changePreference(r, value)
+	}
+}
+
+func (a *app) changePreference(r preference, value string) {
+	p := a.page
+	p.capture = false
+	if err := saveSetting(a.settingsFile, r.section, r.name, value); err != nil {
+		p.message = clean(err.Error())
+		return
+	}
+	a.reloadSettings(fileStamp(a.settingsFile))
+	p.message = ""
+}
+
+func (a *app) bindPreference(r preference, c chord) {
+	p := a.page
+	if _, err := parseChord(c.String()); err != nil {
+		p.message = clean(err.Error())
+		return
+	}
+	if action, ok := a.shortcuts().actions[c]; ok && action != r.action {
+		p.message = fmt.Sprintf(local("%s 已被占用，换一个快捷键", "%s is already bound. Try another shortcut."), c)
+		return
+	}
+	names := a.shortcuts().names(r.action)
+	if len(names) > 0 {
+		names = names[1:]
+	}
+	names = slices.DeleteFunc(names, func(s string) bool { return s == c.String() })
+	data, _ := json.Marshal(append([]string{c.String()}, names...))
+	a.changePreference(r, string(data))
+}
+
+func (a *app) settingsKey(k press) bool {
+	p := a.page
+	if p == nil {
+		return false
+	}
+	c, action, bound := a.shortcuts().lookup(k.seq)
+	if a.pasting || c.key == 0 {
+		return true
+	}
+	a.dirty = true
+	rows := a.preferences()
+	r := rows[p.index]
+	p.message = ""
+	switch {
+	case isEsc(k.seq):
+		if p.capture {
+			p.capture = false
+		} else {
+			a.closeSettings()
+		}
+	case !p.capture && bound && action == openSettings:
+		a.closeSettings()
+	case a.w < 32 || a.h < 6:
+		// No edits while the values are hidden.
+		return true
+	case p.capture:
+		a.bindPreference(r, c)
+	case c.key == keyTab && c.mods&^shiftMod == 0:
+		step := 1
+		if c.mods == shiftMod {
+			step = -1
+		}
+		*p = settingsPage{group: (p.group + step + len(settingsGroups)) % len(settingsGroups)}
+	case c.mods != 0:
+		return true
+	case c.key == keyUp:
+		p.index = (p.index + len(rows) - 1) % len(rows)
+	case c.key == keyDown:
+		p.index = (p.index + 1) % len(rows)
+	case c.key == keyHome:
+		p.index = 0
+	case c.key == keyEnd:
+		p.index = len(rows) - 1
+	case c.key == keyBackspace:
+		a.changePreference(r, "")
+	case r.section == "keys":
+		if c.key == keyEnter {
+			p.capture = true
+		}
+		if c.key == keyDelete {
+			a.changePreference(r, "[]")
+		}
+	case c.key == keyLeft, c.key == keyRight, c.key == keyEnter, c.key == keySpace:
+		a.adjustPreference(r, c.key == keyLeft)
+	}
+	return true
+}
+
+var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts")}
+
+func (a *app) settingsLayout() (left, width, top, height int) {
+	width = min(78, a.w)
+	left = (a.w - width) / 2
+	top = 3
+	if a.h < 12 {
+		top = 2
+	}
+	height = max(1, a.h-top-3)
+	return
+}
+
+func (a *app) settingsRows() []string {
+	p := a.page
+	if p == nil {
+		return nil
+	}
+	lines := make([]string, a.h)
+	left, w, top, h := a.settingsLayout()
+	put := func(y int, s string) {
+		if y >= 0 && y < a.h {
+			lines[y] = strings.Repeat(" ", left) + cut(s, w) + reset
+		}
+	}
+	if w < 32 || a.h < 6 {
+		put(0, accent+local("设置 · Esc 返回", "Settings · Esc"))
+		put(1, muted+local("请放大窗口", "Enlarge window"))
+		return lines
+	}
+	put(0, pale+"\x1b[1m"+fillLine(" OMP Tabs  /  "+local("设置", "Settings"), w-8)+reset+muted+"Esc  ×")
+	var tabs string
+	for i, name := range settingsGroups {
+		style := muted
+		if i == p.group {
+			style = selectedBG + accent
+		}
+		tabs += style + fillLine(" "+name, (i+1)*w/3-i*w/3) + reset
+	}
+	put(1, tabs)
+	rows := a.preferences()
+	p.top = min(p.top, p.index, max(0, len(rows)-h))
+	p.top = max(p.top, p.index-h+1)
+	for i := p.top; i < min(len(rows), p.top+h); i++ {
+		r := rows[i]
+		style, fg, mark := panelBG, muted, "  "
+		if i == p.index {
+			style, fg, mark = selectedBG, accent, "› "
+		}
+		value := r.display()
+		if r.section == "keys" {
+			if i == p.index && p.capture {
+				value = local("按下新快捷键…", "Press shortcut…")
+			}
+		} else {
+			value = "‹  " + value + "  ›"
+		}
+		value = cut(value, w/2+2)
+		put(top+i-p.top, style+fg+mark+pale+fillLine(r.label, w-ansi.StringWidth(value)-4)+fg+value+"  ")
+	}
+	bottom := min(top+len(rows)+1, a.h-3)
+	help := rows[p.index].help
+	if p.capture {
+		help = local("按下新快捷键，Esc 取消。", "Press a shortcut or Esc to cancel.")
+	}
+	if p.message != "" {
+		put(bottom, "\x1b[33m "+p.message)
+	} else {
+		put(bottom, muted+" "+help)
+	}
+	keys := local(" Tab 分组   ↑↓ 选择   ←→ 调整   Backspace 恢复默认", " Tab Group   ↑↓ Select   ←→ Change   Backspace Reset")
+	if p.group == 2 {
+		keys = local(" Tab 分组   ↑↓ 选择   Enter 改键   Backspace 恢复默认", " Tab Group   ↑↓ Select   Enter Bind   Backspace Reset")
+	}
+	if ansi.StringWidth(keys) > w {
+		keys = local(" Tab 分组  ↑↓ 选择  ←→ 调整", " Tab Group  ↑↓ Move  ←→ Edit")
+		if p.group == 2 {
+			keys = local(" Tab 分组  Enter 改键  Del 清空", " Tab Group  Enter Bind  Del Clear")
+		}
+	}
+	put(bottom+1, accent+keys)
+	put(bottom+2, muted+local(" 自动保存 · ", " Auto-save · ")+clean(a.settingsFile))
+	return lines
+}
+
+func (a *app) settingsMouse(m pointer) bool {
+	p := a.page
+	if p == nil || m.y < 2 || a.clickBar {
+		return false
+	}
+	if m.release {
+		return true
+	}
+	left, w, top, h := a.settingsLayout()
+	x, y := m.x-1-left, m.y-2
+	if m.code == 0 && y == 0 && x >= w-8 && x < w {
+		a.closeSettings()
+		return true
+	}
+	if w < 32 || a.h < 6 || p.capture {
+		return true
+	}
+	rows := a.preferences()
+	a.dirty = true
+	p.message = ""
+	switch {
+	case m.code == 64:
+		p.index = max(0, p.index-1)
+	case m.code == 65:
+		p.index = min(len(rows)-1, p.index+1)
+	case m.code != 0 || x < 0 || x >= w:
+		return true
+	case y == 1:
+		*p = settingsPage{group: ((x+1)*3 - 1) / w}
+	case y >= top && y < top+h && p.top+y-top < len(rows):
+		p.index = p.top + y - top
+		r := rows[p.index]
+		if r.section == "keys" {
+			p.capture = true
+			break
+		}
+		start := w - 8 - ansi.StringWidth(r.display())
+		if x >= start {
+			a.adjustPreference(r, x < start+3)
+		}
+	}
+	return true
+}

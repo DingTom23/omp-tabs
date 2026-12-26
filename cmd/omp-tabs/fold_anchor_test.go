@@ -109,7 +109,7 @@ func TestFoldAnchorLiveBoundaryAndBottom(t *testing.T) {
 func TestHiddenFoldHeadingUsesVisibleFooter(t *testing.T) {
 	a := foldViewport(t, 30)
 	tab := a.active
-	const footer = "    ╰─ #13.1  ✓ Done  1–3/19  ‹ Prev   Next ›"
+	const footer = "    ╰ 16 more ↓   Copy   #13.1"
 	tab.vt.Write([]byte(strings.Repeat("older\r\n", 9) + footer + strings.Repeat("\r\nlater", 12)))
 	a.scrollBy(8)
 	a.frames[1] = footer
@@ -151,11 +151,11 @@ func TestFoldRowsOfTheExtension(t *testing.T) {
 	// The wheel over an open detail pages the command above it.
 	a := foldViewport(t, 30)
 	a.active.channel = filepath.Join(t.TempDir(), "tab")
-	copy(a.frames, []string{"  └ ● long output  seq 60  #3.1 ▾", "    ╭─ Shell", "    │ 1", "    ╰─ #3.1  ✓ Done  1–3/19  ‹ Prev   Next ›"})
+	copy(a.frames, []string{"  └ ● long output  seq 60  #3.1 ▾", "    │ $ seq 60", "    │ 1", "    ╰ 16 more ↓   Copy   #3.1"})
 	if !a.scrollDetail(pointer{code: 65, x: 8, y: 4}) {
 		t.Fatal("the wheel missed the detail")
 	}
-	if got, _ := os.ReadFile(a.active.channel + ".fold"); string(got) != "3.1:down" {
+	if got, _ := os.ReadFile(a.active.channel + ".fold"); string(got) != "3.1:down3" {
 		t.Fatalf("sent %q", got)
 	}
 }

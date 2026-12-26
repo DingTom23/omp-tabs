@@ -2,7 +2,11 @@
 
 [简体中文](configuration.zh-CN.md) · [Back to README](../README.md)
 
-An optional file changes the shortcuts, what reaches your terminal and the Administrator tools. Without it, everything runs on the defaults.
+Press **Alt+Shift+S**, click **Settings** at the bottom of the sidebar or type `/tabs settings`. **Alt+S** stays with OMP for asides and `/btw`. Use **Tab** to change groups, **↑↓** to select a row, **←→** to adjust, **Backspace** to restore that default and **Esc** to return. You can also click a group or the arrows beside a value.
+
+Under Shortcuts, press **Enter** or click a row, then press the new shortcut. This replaces the first binding and keeps the others. **Del** clears all bindings for that action. **Esc** cancels capture. The launcher checks for conflicts with its other bindings.
+
+Changes save automatically to the user file below. If it doesn't exist, the defaults apply until you make your first change.
 
 | System | Location |
 | --- | --- |
@@ -11,7 +15,7 @@ An optional file changes the shortcuts, what reaches your terminal and the Admin
 
 It sits beside OMP's own `keybindings.yml`, so upgrading OMP Tabs never overwrites it. When `PI_CODING_AGENT_DIR` is set, the file is read from that directory. `OMP_TABS_CONFIG` can name a full path instead. The file of the same name beside the launcher is OMP configuration that ships with the program. Leave that one alone.
 
-Restart `omp-tabs` to apply a change. The tab bar shows the line number of a mistake, and all other settings still apply.
+Scrolling, appearance, chimes and shortcuts take effect immediately. Other windows pick up changes in about a second. If a manual edit introduces an error, the bar reports it and the window keeps its last valid settings. Edit forwarding and Administrator options in the file and restart the launcher for those changes.
 
 ## Every setting and its default
 
@@ -29,12 +33,24 @@ keys:
   pageUp: PageUp
   pageDown: PageDown
   bottom: Ctrl+End
+  settings: Alt+Shift+S
+
+scroll:
+  wheel: 3
+  detail: 3
+  page: full
+
+sound:
+  chimes: on
+  after: 5
 
 appearance:
   motion: subtle
   liveGroup: auto
   outputPreview: 2
   highlightFailures: true
+  detailRows: auto
+  sidebarWidth: auto
 
 forward:
   title: off
@@ -46,6 +62,15 @@ forward:
 admin:
   mode: off
 ```
+
+## Scrolling, layout and sound
+
+- `scroll.wheel` sets the number of rows per wheel tick in chat, the sidebar and drag selections, from 1 to 20.
+- `scroll.detail` sets the wheel step inside details, from 1 to 20. Set it to `off` to scroll the conversation everywhere. The page keys and footer buttons still work. Scrolling past either end of a detail also scrolls the conversation.
+- `scroll.page` moves through chat history by a screen with two rows of overlap (`full`) or half a screen (`half`).
+- `appearance.detailRows` follows the window height by default (`auto`). Set it to 3–40 for a fixed page size, limited by window height. The command summary sits above the output.
+- `appearance.sidebarWidth` accepts `auto` or 20–80 columns. Chat keeps at least 40 columns when shown alongside the sidebar. Below 82 columns the sidebar uses the whole screen.
+- `sound.chimes` accepts `on` or `off`. Set `sound.after` to 0–600 seconds to mute shorter turns. Zero allows turns of any length. The environment variables `OMP_TABS_SOUND=off` and `PI_NOTIFICATIONS=off` take priority.
 
 ## Motion and command groups
 
@@ -72,6 +97,7 @@ keys:
 | `recent` | Switch to the last used tab | Queue a follow-up and approve a tool. Ctrl+Enter also does both in OMP |
 | `prevTab`, `nextTab` | Switch to the tab on the left or right | Move by word. Ctrl+Left / Right also does this in OMP |
 | `sidebar` | Toggle the sidebar | Move back one word |
+| `settings` | Toggle OMP Tabs settings | |
 | `jump` | Go straight to a tab, together with 1 to 9. Takes modifiers only | |
 | `pageUp`, `pageDown` | Page through the transcript or a paged detail | Page through the composer |
 | `bottom` | Return from history to the latest output | Taken only while viewing history |

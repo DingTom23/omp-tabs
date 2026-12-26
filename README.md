@@ -23,7 +23,7 @@ One column of dots marks what the model says, with its commands indented below. 
 
 Only a group at the bottom of the screen moves. In a very short window, with a long detail open or with another card below it, the group holds still and updates when a command ends. Turning down Motion in OMP stops the animation too. Without truecolor there is no moving light or tint.
 
-Click a group to list its commands, then click an individual row to show its input, output, duration when available and final status. Each row toggles independently. A single command opens directly. Scroll over a detail to browse long output, or click **Prev / Next** in its footer. **Ctrl+O** toggles OMP's native tool cards.
+Click a group to list its commands, then click an individual row to show its input, output, duration when available and final status. Each row toggles independently. A single command opens directly. Long commands show a few steps above the output. Click **Full command** to see the original. Failed commands open near the error with a red line beside the output. Use the wheel or click the line counts with arrows to page through output. Scrolling past either end scrolls the conversation. **Ctrl+O** toggles OMP's native tool cards.
 
 At the bottom, expanding any group or command lifts the transcript above it like new output, stopping when the clicked row reaches the top. Collapsing there lowers the transcript again. While reading earlier output, the clicked row keeps its place and opens downward. If what opens would run past the bottom, the pane scrolls just enough to show it.
 
@@ -36,6 +36,12 @@ At the bottom, the composer stays on the last row with progress and background j
 **write** shows change counts in the summary and numbered deletions and additions in the detail. The footer counts wrapped screen rows. For local files the extension checks the saved OMP change journal and snapshots, including on resume. If a change cannot be verified, the card labels the write content as a fallback. A failed write shows the request and error.
 
 **MCP** shows the server, tool and argument count. Open a call to see the recorded inputs by name, indented objects, indexed arrays and a separate result or error. If the original names are unavailable the card keeps the registered identifier. Expanded arguments can contain sensitive values.
+
+**Administrator commands and interactive terminals** appear alongside ordinary commands. `admin_run` counts as a command. An amber **Admin** label marks the request, even in a collapsed group. The heading shows duration and status. Open **Raw receipt** for the exit code, execution identity and cleanup information. Timeouts, cancellations, denials and unconfirmed cleanup have distinct labels. Approvals work as before.
+
+**T1**, **T2** and similar labels link `shell_open`, `shell_send`, `shell_read` and `shell_close` to the same terminal. Expand a row for its full ID. Resuming history rebuilds the labels without reconnecting. **Show input** reveals the input and response of one send. **Copy input** copies only the typed text. Collapse the row or group to hide it again. This display option leaves OMP records, native details, separate reads and other tool outputs untouched.
+
+**Extension** tools identified by OMP’s registry show their name and argument count. They use the same parameter tree and result layout as MCP calls. Unrecognized tools with no source metadata keep their native display.
 
 Actions follow invocation order. File changes reported by **bash** and **eval** appear immediately after the command that produced them. Open the corresponding **write** or **edit** row for details. Once a group ends with a completed file change, the next command starts a fresh group. So does a reply that OMP marks as retried, slow to its first token or silent mid-stream, so that OMP's divider stays between the commands before and after it. Calls from one reply keep their original order regardless of completion time, and a file change among them doesn't split them even if it finishes first.
 
@@ -77,6 +83,7 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | Input | Action |
 | --- | --- |
 | **+** or **Alt+T** | Open a session in the directory where the launcher started |
+| **Alt+Shift+S**, **Settings** in the sidebar or **/tabs settings** | Adjust wheel speed, detail size, sidebar width, motion, chimes and shortcuts. Changes save automatically |
 | **Ctrl+Q** | Jump to the last active session. Press repeatedly to cycle through recent tabs. With a single tab, show the project sidebar |
 | **Alt+B**, click **[Alt+B]**, or **/tabs** | Toggle the project sidebar. Use ↑ / ↓ and Enter when it opens, or click a session |
 | Click a tab or **Alt+1…9** | Switch without pausing other sessions |
@@ -86,7 +93,7 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | Left-drag, then right-click or **Ctrl+C** | Copy the selected text. With no selection, Ctrl+C reaches OMP |
 | Hold the left button near the top or bottom row | Scroll automatically after a short pause. You can also use the wheel while dragging |
 | **PgUp / PgDn** with a selection | Move the selection endpoint by a page. Reverse direction to shrink it |
-| **Copy all** in a paged detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
+| **Copy** in a detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
 | **Esc** with a selection | Clear the selection and resume the live display |
 | Click **New activity · ↓ Back to bottom**, press **Esc** or **Ctrl+End** | Return from scrollback to the latest output. When idle, pressing Esc twice also opens OMP rewind; at the bottom, Esc goes straight to OMP |
 | **PgUp / PgDn** | Page the focused detail, sidebar or transcript |
@@ -176,7 +183,7 @@ Without OMP Tabs, OMP offers `SYSTEM_TEMPLATE.md` to replace its whole template 
 
 - Sent messages have a thin accent line on the left. Short messages occupy one row. Longer messages retain paragraph breaks and the background fits the longest line. Set `$env:OMP_TABS_MESSAGES = 'classic'` before launch to use OMP's original full-width style.
 - When OMP hides detailed thinking, `Thinking` and live progress share one row. The `Steering` and `After yield` queues appear directly below it with the original item order and edit hint. **Alt+↑** restores the last queued message. Intervening replies or tool output keep the two status rows separate. Highlights are preserved, long labels shorten to fit, and a generic `Working…` is omitted.
-- Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). Turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
+- Set `$env:OMP_TABS_SOUND = 'off'` before launch to mute. `PI_NOTIFICATIONS=off` also silences chimes. Turn completion, input requests and errors have separate [WAVs](sounds). By default, turns under five seconds stay quiet. Cancelling a turn skips its completion sound.
 - Set `$env:OMP_TABS_LANG = 'en'` or `'zh'` for launcher messages and fold labels. The default follows the system language. This does not set the model's language.
 - [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) is a session-only overlay. The launcher uses inline rendering and OMP's transcript presenter. It never installs a prompt, selects a model or edits your profile.
 

@@ -95,12 +95,7 @@ func (a *app) addPrompt(p *prompt) {
 	if p.t != a.active {
 		a.alert(fmt.Sprintf(local("标签 %d 有管理员请求等你处理", "Tab %d has an administrator request for you"), p.t.number))
 	}
-	if a.chimes != nil {
-		select {
-		case a.chimes <- "ask":
-		default:
-		}
-	}
+	a.chime("ask")
 }
 
 // dropPrompts withdraws prompts without an answer.

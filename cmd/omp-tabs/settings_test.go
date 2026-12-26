@@ -1,0 +1,195 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+)
+
+func TestSettingsPage(t *testing.T) {
+	a := foldViewport(t, 80)
+	a.total, a.h = 80, 20
+	a.settingsFile = filepath.Join(t.TempDir(), "agent", "omp-tabs.yml")
+	a.settings, _ = parseSettings(nil)
+	keys := parser{}
+	press := func(seq string) { keys.keys = a.keys; keys.feed(a, []byte(seq)) }
+	press("\x1bS")
+	if a.page == nil {
+		t.Fatal("Alt+Shift+S didn't open preferences")
+	}
+	press("\x1b[200~\x1b[C\x1bS\x1b[201~")
+	if a.page == nil || fileStamp(a.settingsFile) != "" {
+		t.Fatal("paste changed settings")
+	}
+	press("\x1b[C")
+	if a.settings.scrolling.lines() != 4 {
+		t.Fatal(a.settings, a.page)
+	}
+	press("\x1b[B\x1b[D\x1b[D\x1b[D")
+	if a.settings.scrolling.detailLines() != 0 {
+		t.Fatal("detail wheel didn't turn off")
+	}
+	press("\x1b[B\x1b[C")
+	if a.settings.scrolling.page(20) != 10 {
+		t.Fatal("half page")
+	}
+	press("\x1b[B\x1b[C")
+	data, err := os.ReadFile(a.active.channel + ".look")
+	if err != nil || !strings.Contains(string(data), "\"detailRows\":3") {
+		t.Fatal(string(data), err)
+	}
+	press("\x7f")
+	if a.settings.appearance.DetailRows != 0 {
+		t.Fatal("reset didn't restore auto height")
+	}
+	press("\x1b[Z")
+	press("\r")
+	press("\x1bw")
+	if !a.page.capture || a.page.message == "" || len(a.tabs) != 1 {
+		t.Fatal("bound key escaped capture")
+	}
+	press("\x1bg")
+	if a.page.capture || a.keys.labels[addTab] != "Alt+G" || len(a.keys.names(addTab)) != 3 {
+		t.Fatal(a.page, a.keys)
+	}
+	press("\x1b[3~")
+	if a.keys.labels[addTab] != "" {
+		t.Fatal("Delete didn't clear shortcuts")
+	}
+	press("\x7f")
+	if a.keys.labels[addTab] != "Alt+T" {
+		t.Fatal("reset didn't restore defaults")
+	}
+	press("\x1b[F\r\x1by")
+	press("\x1by")
+	if a.page != nil {
+		t.Fatal("can't close with new shortcut")
+	}
+	press("\x1by")
+	if a.page == nil {
+		t.Fatal("can't reopen with new shortcut")
+	}
+	s, issues := loadSettings(a.settingsFile)
+	if len(issues) > 0 || s.keys.labels[openSettings] != "Alt+Y" || s.scrolling != a.settings.scrolling {
+		t.Fatal(issues, s)
+	}
+	if _, _, ok := s.keys.lookup([]byte("\x1bs")); ok {
+		t.Fatal("stole Alt+S from OMP")
+	}
+}
+
+func TestSettingsLayoutAndMouse(t *testing.T) {
+	a := foldViewport(t, 80)
+	a.total, a.h = 80, 20
+	a.settings, _ = parseSettings(nil)
+	a.settingsFile = filepath.Join(t.TempDir(), "config.yml")
+	a.toggleSettings()
+	click := func(x, y int) { a.pointer(pointer{0, x, y, false}); a.pointer(pointer{0, x, y, true}) }
+	left, w, top, _ := a.settingsLayout()
+	click(left+w-2, top+2)
+	if a.settings.scrolling.lines() != 4 {
+		t.Fatal("missed wheel setting")
+	}
+	click(left+w/2, 3)
+	if a.page.group != 1 {
+		t.Fatal("missed category")
+	}
+	a.typeIn([]byte("\x1b[F"))
+	a.typeIn([]byte("\x1b[D"))
+	if a.settings.sound.after != 4 {
+		t.Fatal(a.settings.sound)
+	}
+	for g := 0; g < 3; g++ {
+		a.page.group = g
+		a.page.index = len(a.preferences()) - 1
+		for _, width := range []int{20, 32, 45, 80, 135} {
+			for _, height := range []int{4, 6, 10, 20} {
+				a.w, a.h = width, height
+				rows := a.settingsRows()
+				if len(rows) != height {
+					t.Fatal(len(rows))
+				}
+				for _, line := range rows {
+					if ansi.StringWidth(line) > width {
+						t.Fatalf("%d: %q", width, line)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestPreferenceFilePreservesHandEdits(t *testing.T) {
+	const before = "\xef\xbb\xbf# hello\r\nScroll:\r\n    wheel: 2  # chat\r\n    detail: off\r\nadmin:\r\n  mode: ask\r\n"
+	out, err := setYAML([]byte(before), "scroll", "wheel", "8")
+	if err != nil || string(out) != strings.Replace(before, "wheel: 2", "wheel: 8", 1) {
+		t.Fatalf("%q %v", out, err)
+	}
+	for _, input := range []string{"# only\n", "keys:\n  # keep\n", "keys: {recent: Ctrl+R} # keep\n", "keys:\n  recent:\n    - Ctrl+R\n    - Alt+M\n# keep\n"} {
+		out, err := setYAML([]byte(input), "keys", "recent", "[\"Alt+,\", \"Ctrl+R\"]")
+		s, issues := parseSettings(out)
+		if err != nil || len(issues) > 0 || s.keys.labels[recentTab] != "Alt+," || !strings.Contains(string(out), "#") {
+			t.Fatalf("%q => %q %v %v", input, out, err, issues)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "omp-tabs.yml")
+	for _, input := range []string{"scroll: [", "scroll: nope\n", "keys: {}\n---\nadmin: {}\n", "admin:\n  mode: invalid\n", "scroll:\n  wheel: 1\n  wheel: 3\n"} {
+		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if saveSetting(path, "scroll", "wheel", "1") == nil {
+			t.Fatal("accepted invalid config", input)
+		}
+		if b, _ := os.ReadFile(path); string(b) != input {
+			t.Fatal("damaged settings", string(b))
+		}
+	}
+}
+
+func TestPollOnlyLiveSettings(t *testing.T) {
+	a := foldViewport(t, 80)
+	a.settingsFile = filepath.Join(t.TempDir(), "prefs")
+	a.admin = "ask"
+	write := func(data string) {
+		if err := os.WriteFile(a.settingsFile, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		a.pollSettings(a.settingsCheck.Add(time.Second))
+	}
+	write("scroll: {wheel: 7, detail: 20}\nappearance: {sidebarWidth: 69}\nsound: {chimes: off, after: 0}\nforward: {clipboard: on}\nadmin: {mode: bypass}\n")
+	if a.settings.scrolling.lines() != 7 || a.settings.scrolling.detailLines() != 20 || a.settings.sound.after != 0 || a.admin != "ask" || a.forward.clipboard || panelWidth(true, 100, a.settings.sidebar) != 60 {
+		t.Fatal(a.settings)
+	}
+	a.chimes = make(chan string, 1)
+	a.chime("ask")
+	if len(a.chimes) != 0 {
+		t.Fatal("chimes weren't muted")
+	}
+	write("scroll: {wheel: 0, detail: 21}\nsound: {after: 601}\n")
+	if a.settings.scrolling.lines() != 7 || a.notice == "" {
+		t.Fatal("bad reload replaced valid settings")
+	}
+}
+
+func TestDetailRailClicksAndWheel(t *testing.T) {
+	a := foldViewport(t, 30)
+	copy(a.frames, []string{"  ├ ● Work  #3.1 ▾", "  │ │ $ cmd", "  │ │   4 more steps · Full command", "  │ │ output #17.1 ▸", "  │ ╰ 12 more ↓   Copy   #3.1", "  └ ● Next  #3.2 ▸"})
+	if a.foldedAt(pointer{x: 26, y: 4}) != "3.1:cmd" || a.foldedAt(pointer{x: 8, y: 5}) != "" || a.foldedAt(pointer{x: 9, y: 6}) != "3.1:next" {
+		t.Fatal("invalid hit target")
+	}
+	a.settings.scrolling.detail = 9
+	if a.scrollDetail(pointer{code: 64, x: 4, y: 5}) || !a.scrollDetail(pointer{code: 65, x: 4, y: 5}) {
+		t.Fatal("wheel boundary")
+	}
+	if b, _ := os.ReadFile(a.active.channel + ".fold"); string(b) != "3.1:down9" {
+		t.Fatal(string(b))
+	}
+	a.settings.scrolling.detail = -1
+	if a.scrollDetail(pointer{code: 65, x: 4, y: 5}) {
+		t.Fatal("disabled wheel stole a tick")
+	}
+}

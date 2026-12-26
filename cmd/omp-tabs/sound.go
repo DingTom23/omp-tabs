@@ -69,10 +69,17 @@ func (a *app) checkSounds() {
 		default:
 			continue
 		}
-		select {
-		case a.chimes <- cue:
-		default:
-		}
+		a.chime(cue)
+	}
+}
+
+func (a *app) chime(cue string) {
+	if a.chimes == nil || a.settings.sound.off {
+		return
+	}
+	select {
+	case a.chimes <- cue:
+	default:
 	}
 }
 
@@ -82,7 +89,7 @@ func (t *tab) removeChannel() {
 		_ = t.claim.Close()
 		t.claim = nil
 	}
-	for _, suffix := range []string{".peek", ".peek.tmp", ".query", ".query.tmp", ".answer", ".answer.tmp"} {
+	for _, suffix := range []string{".peek", ".peek.tmp", ".query", ".query.tmp", ".answer", ".answer.tmp", ".look", ".look.tmp", ".look.read"} {
 		_ = os.Remove(t.channel + suffix)
 	}
 	_ = os.Remove(t.channel)

@@ -5,6 +5,7 @@ import { installAdmin } from "./omp-tabs-admin.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
 import { installLibrary } from "./omp-tabs-library.ts";
 import { installWatch } from "./omp-tabs-views.ts";
+import { appearance } from "./omp-tabs-look.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
@@ -124,7 +125,7 @@ function installCompactMessages(pi) {
 const escKey = /^(?:\x1b(?:\[27(?:;1(?::[12])?)?u)?)+$/;
 
 export function installChimes(pi, emit, now = () => performance.now()) {
-  const minimum = 5000;
+  const minimum = () => appearance.chimeAfter * 1000;
   const pending = new Set<string>();
   let started,
     retrying = false,
@@ -150,7 +151,7 @@ export function installChimes(pi, emit, now = () => performance.now()) {
       () => {
         if (pending.size) emit("ask");
       },
-      Math.max(250, minimum - elapsed)
+      Math.max(250, minimum() - elapsed)
     );
     waiting.unref?.();
   }
@@ -209,7 +210,7 @@ export function installChimes(pi, emit, now = () => performance.now()) {
     started = undefined;
     paused = stopped = false;
     if (
-      elapsed < minimum ||
+      elapsed < minimum() ||
       !last ||
       cancelled ||
       last.stopReason === "aborted" ||
@@ -257,8 +258,8 @@ function attachWorkspace(pi, channel) {
     pi.on(name, bind);
   pi.registerCommand("tabs", {
     description: process.env.OMP_TABS_LANG === "zh" ? "开关项目会话侧边栏" : "Toggle project sidebar",
-    handler: async (_, ctx) => {
-      if (ctx.mode === "tui" && ctx.agent.kind === "main") publish(".toggle", "toggle");
+    handler: async (args, ctx) => {
+      if (ctx.mode === "tui" && ctx.agent.kind === "main") publish(".toggle", args?.trim() === "settings" ? "settings" : "toggle");
     },
   });
   const project = projectKey(process.cwd());
@@ -348,6 +349,19 @@ export default function tabHost(pi) {
       progress();
       workspace?.();
       library();
+      const look = channel + ".look";
+      if (existsSync(look)) {
+        try {
+          renameSync(look, look + ".read");
+          const data = readFileSync(look + ".read", "utf8");
+          unlinkSync(look + ".read");
+          const next = JSON.parse(data);
+          for (const k of Object.keys(appearance)) if (typeof next[k] === typeof appearance[k]) appearance[k] = next[k];
+          toggle?.restyle();
+        } catch {
+          // The window can disappear while we read.
+        }
+      }
       toggle?.resize();
       if (toggle && existsSync(foldPath)) {
         try {

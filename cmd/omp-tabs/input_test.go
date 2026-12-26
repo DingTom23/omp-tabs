@@ -245,11 +245,11 @@ func TestSettingsFile(t *testing.T) {
 
 func TestAppearanceSettings(t *testing.T) {
 	s, issues := parseSettings([]byte("appearance:\n  motion: off\n  liveGroup: collapsed\n  outputPreview: 0\n  highlightFailures: false\n"))
-	if len(issues) != 0 || s.appearance != (appearanceSettings{"off", "collapsed", 0, false}) {
+	if len(issues) != 0 || s.appearance != (appearanceSettings{"off", "collapsed", 0, false, 0}) {
 		t.Fatal(s.appearance, issues)
 	}
 	s, issues = parseSettings([]byte("appearance:\n  motion: full\n  liveGroup: never\n  outputPreview: 9\n  highlightFailures: maybe\n"))
-	if len(issues) != 3 || s.appearance != (appearanceSettings{"full", "auto", 2, true}) {
+	if len(issues) != 3 || s.appearance != (appearanceSettings{"full", "auto", 2, true, 0}) {
 		t.Fatal(s.appearance, issues)
 	}
 }
@@ -264,7 +264,7 @@ func TestDocumentedSettings(t *testing.T) {
 		_, rest, _ := strings.Cut(strings.ReplaceAll(string(data), "\r\n", "\n"), "```yaml\n")
 		sample, _, ok := strings.Cut(rest, "```")
 		s, problems := parseSettings([]byte(sample))
-		if !ok || problems != nil || s.forward != (forwarding{}) || s.appearance != (appearanceSettings{"subtle", "auto", 2, true}) || fmt.Sprint(s.keys.actions) != fmt.Sprint(defaultKeys.actions) {
+		if !ok || problems != nil || s.forward != (forwarding{}) || s.appearance != (appearanceSettings{"subtle", "auto", 2, true, 0}) || fmt.Sprint(s.keys.actions) != fmt.Sprint(defaultKeys.actions) {
 			t.Fatalf("%s must list the defaults: %v %+v\n%v", name, problems, s.forward, s.keys.actions)
 		}
 	}

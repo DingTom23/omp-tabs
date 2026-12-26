@@ -72,7 +72,7 @@ test("a delayed journal updates an open write and CRLF stays on one display row 
     expect(render()).toContain("无差异记录");
     journal(change(now, content, { base: null, edit: [[0, 0, content.split("\n")]] }));
     for (let i = 0; i < 60 && !render().includes("+1|"); i++) await Bun.sleep(20);
-    expect(render()).toContain("+1|first\n    │ +2|second");
+    expect(render()).toContain("+1|first\n  │ +2|second");
     fire("session_switch");
     expect(draw({ type: "toolCall", toolName: "write", id: "w" })).toBe("compact");
   } finally {

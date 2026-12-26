@@ -17,6 +17,7 @@ const (
 	recentTab     = -7
 	panelSort     = -8
 	panelRefresh  = -9
+	openSettings  = -10
 )
 const panelBG = "\x1b[48;2;28;28;31m"
 const selectedBG = "\x1b[48;2;49;53;62m"
@@ -49,12 +50,15 @@ type panelItem struct {
 	section, note         bool
 }
 
-func panelWidth(open bool, total int) int {
+func panelWidth(open bool, total, want int) int {
 	if !open {
 		return 0
 	}
 	if total < 82 {
 		return total
+	}
+	if want > 0 {
+		return min(want, total-40)
 	}
 	return min(40, max(25, total/4))
 }
@@ -66,6 +70,7 @@ func (a *app) panelOffset() int {
 }
 func (a *app) togglePanel() {
 	s := &a.side
+	a.closeSettings()
 	s.open = !s.open
 	s.focus = s.open
 	s.cursor = a.current
@@ -168,8 +173,14 @@ func (a *app) pollPanel() {
 				a.barDirty = true
 			}
 		case ".toggle":
-			if t == a.active && string(b) == "toggle" {
+			if t != a.active {
+				break
+			}
+			switch string(b) {
+			case "toggle":
 				a.togglePanel()
+			case "settings":
+				a.toggleSettings()
 			}
 		case ".history":
 			var all []historyEntry
@@ -412,7 +423,8 @@ func (a *app) paintPanel(out *strings.Builder) {
 					hint = local("↑↓ 选择  Enter 打开  V 只读", "↑↓ Move  Enter Open  V View")
 				}
 			}
-			line = panelBG + muted + fillLine(" "+hint, w)
+			button := local("设置 ", "Settings ")
+			line = panelBG + muted + fillLine(" "+hint, w-ansi.StringWidth(button)-1) + " " + pale + button
 			s.hits[y] = panelRefresh
 		default:
 			i := s.top + y - 2
@@ -606,9 +618,9 @@ func (a *app) panelMouse(p *pointer) bool {
 		case 64, 65:
 			s.focus = false
 			if p.code == 64 {
-				s.top = max(0, s.top-3)
+				s.top = max(0, s.top-a.settings.scrolling.lines())
 			} else {
-				s.top = min(s.top+3, max(0, len(s.rows)-a.panelHeight()))
+				s.top = min(s.top+a.settings.scrolling.lines(), max(0, len(s.rows)-a.panelHeight()))
 			}
 			a.barDirty = true
 		case 0:
@@ -625,6 +637,8 @@ func (a *app) panelMouse(p *pointer) bool {
 				}
 			} else if p.y == 3 {
 				a.showView(min(viewLibrary, (p.x-1)/max(1, s.width/3)))
+			} else if p.y == a.h+1 && a.h >= 4 && p.x >= s.width-ansi.StringWidth(local("设置 ", "Settings ")) {
+				a.toggleSettings()
 			} else if p.y-2 < len(s.hits) {
 				a.pickPanel(s.hits[p.y-2])
 			}

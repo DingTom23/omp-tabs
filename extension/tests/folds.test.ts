@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
+import { appearance } from "../omp-tabs-look.ts";
 import { EOL } from "node:os";
-import { duplicateTodoWarning, installFolds, requestNoted } from "../omp-tabs-folds.ts";
+import { commandSteps, duplicateTodoWarning, installFolds, requestNoted } from "../omp-tabs-folds.ts";
 
 function setup(lang = "zh", session = {}, tools = [], copyText?) {
   const events = new Map();
@@ -136,44 +137,86 @@ test("A single command has a detail toggle, and control sequences never pass thr
 
 const bodyText = (block) => block.compact.rows.map((r) => r.map((s) => s.t).join("")).join("\n");
 
-test("Shell colors separate commands, flags, strings and operators from plain output", () => {
+test("An open command shows its steps quietly above the output", () => {
   const { fire, show, toggle } = setup("en");
-  const command = 'uname -a; echo "a | b"; df -h . 2>/dev/null | head -5';
+  const command = 'cd /work/app; uname -a; echo ===; echo "a | b" 2>/dev/null | head -5';
   fire("tool_execution_start", { toolCallId: "s", toolName: "bash", args: { command } });
-  fire("tool_execution_end", { toolCallId: "s", result: { text: "echo --plain | head" } });
+  fire("tool_execution_end", { toolCallId: "s", result: { text: "Linux\n===\necho --plain | head\n====" } });
   toggle("1.1");
   const card = show("bash", "s");
-  const rows = card.compact.rows;
-  const input = rows.slice(1, -2).flatMap((r) => r.slice(1));
-  expect(input.map((s) => s.t).join("")).toBe("$ " + command);
-  expect(input.filter((s) => s.s === "accent").map((s) => s.t)).toEqual(["uname", "echo", "df", "head"]);
-  expect(input.filter((s) => s.s === "warning").map((s) => s.t)).toEqual(["-a", "-h", "-5"]);
-  expect(input.find((s) => s.t === '"a | b"').s).toBe("success");
-  expect(input.find((s) => s.t === "2>").s).toBe("muted");
-  expect(rows[1][0].s).toBe("muted");
-  expect(rows.at(-2)[0].s).toBe("accent");
-  expect(rows.at(-2)[1].t).toBe("echo --plain | head");
-  expect(bodyText(card)).not.toContain("── Output");
+  expect(bodyText(card).split("\n")).toEqual([
+    "  │ $ cd /work/app",
+    "  │ $ uname -a",
+    '  │ $ echo "a | b" 2>/dev/null | head -5',
+    "  │",
+    "  │ Linux",
+    // The line that `echo ===` drew between two steps, and only that one.
+    "  │ ────────────────",
+    "  │ echo --plain | head",
+    "  │ ====",
+    "  ╰ Copy   #1.1",
+  ]);
+  const input = card.compact.rows.slice(0, 3).map((r) => r.slice(2));
+  const loud = input.flat().filter((s) => !s.s);
+  expect(loud.map((s) => s.t)).toEqual(["uname", "echo", "head"]);
+  expect(input[0].every((s) => s.s === "dim")).toBe(true);
+  expect(new Set(input.slice(1).flat().map((s) => s.s))).toEqual(new Set(["dim", "muted", undefined]));
+  expect(card.compact.rows.every((r) => r[1].s === "dim")).toBe(true);
   fire("session_shutdown");
 });
 
-test("A wrapped quoted argument keeps its color, and the rail follows paged errors", async () => {
+test("Commands split only where a shell ends a step", () => {
+  expect(commandSteps("a; b && c || d\ne | f; ")).toEqual(["a", "b &&", "c ||", "d", "e | f"]);
+  expect(commandSteps(`echo "x; y" 'p && q'; (cd z; ls); echo $(a; b) "$(c "d;" ; e)"`)).toEqual([
+    `echo "x; y" 'p && q'`, "(cd z; ls)", `echo $(a; b) "$(c "d;" ; e)"`,
+  ]);
+  expect(commandSteps("echo a\\;b; c # it's; fine\nd")).toEqual(["echo a\\;b", "c # it's; fine", "d"]);
+  expect(commandSteps("cat <<< x; b")).toEqual(["cat <<< x", "b"]);
+  expect(commandSteps("sleep 1 & echo b")).toEqual(["sleep 1 & echo b"]);
+  expect(commandSteps("cd 'C:\\'; dir", true)).toEqual(["cd 'C:\\'", "dir"]);
+  for (const whole of ["for x in 1 2; do echo $x; done", "cat <<EOF\na; b\nEOF", "case x in a) b;; esac", "echo 'open; x", "f() { a; }; f", ") ; a"])
+    expect(commandSteps(whole)).toBeUndefined();
+});
+
+test("A long command stays short until it is asked for, and copies in full", async () => {
   const copied = [];
   const { fire, show, toggle } = setup("zh", {}, [], (s) => copied.push(s));
-  const quoted = "'" + "中文 | ".repeat(Math.ceil((process.stdout.columns || 80) / 5)) + "'";
-  const command = "Write-Host " + quoted + "; Get-Date";
-  fire("tool_execution_start", { toolCallId: "p", toolName: "powershell", args: { script: command } });
-  const output = Array.from({ length: 25 }, (_, i) => "row " + i);
+  const command = Array.from({ length: 7 }, (_, i) => "step" + i + " --flag").join("; ");
+  fire("tool_execution_start", { toolCallId: "p", toolName: "bash", args: { command, i: "Many steps" } });
+  fire("tool_execution_end", { toolCallId: "p", result: { text: "out" } });
+  toggle("1.1");
+  const view = () => bodyText(show("bash", "p"));
+  expect(view()).toContain("$ step1 --flag");
+  expect(view()).not.toContain("step3");
+  expect(view()).toMatch(/还有 \d 段 · 展开命令/);
+  toggle("1.1:cmd");
+  expect(view().replace(/\n\s*│ /g, "")).toContain("$ " + command);
+  expect(view()).toContain("收起命令");
+  await toggle("1.1:copy");
+  expect(copied).toEqual(["$ " + command + EOL + "out"]);
+  toggle("1.1:cmd");
+  expect(view()).toContain("展开命令");
+  fire("session_shutdown");
+});
+
+test("A failed command opens at what went wrong, with a red rail and a dim one for the tree", async () => {
+  const { fire, show, toggle } = setup("zh");
+  fire("tool_execution_start", { toolCallId: "p", toolName: "powershell", args: { script: "go test" } });
+  const output = Array.from({ length: 40 }, (_, i) => (i === 25 ? "Error: broken" : "row " + i));
   fire("tool_execution_end", { toolCallId: "p", isError: true, result: { text: output.join("\n") } });
   toggle("1.1");
-  const rows = () => show("powershell", "p").compact.rows.slice(1, -1);
-  const colored = rows().flat().filter((s) => s.s === "success");
-  expect(colored.length).toBeGreaterThan(1);
-  expect(colored.map((s) => s.t).join("")).toBe(quoted);
-  toggle("1.1:next");
-  expect(rows().every((row) => row[0].s === "accent" && row[1].s === "error")).toBe(true);
-  await toggle("1.1:copy");
-  expect(copied).toEqual([["$ " + command, ...output].join(EOL)]);
+  const rows = () => show("powershell", "p").compact.rows;
+  expect(bodyText(show("powershell", "p"))).toContain("Error: broken");
+  expect(bodyText(show("powershell", "p"))).not.toContain("row 1\n");
+  expect(rows().every((row) => row[1].s === "error")).toBe(true);
+  expect(rows().at(-1).map((s) => s.t).join("")).toMatch(/╰ ↑ 前面 \d+ 行 +还有 \d+ 行 ↓ +复制 +#1\.1$/);
+  // The wheel moves by the number of lines the launcher asks for.
+  const above = () => Number(/前面 (\d+)/.exec(bodyText(show("powershell", "p")))[1]);
+  const before = above();
+  toggle("1.1:up5");
+  expect(above()).toBe(before - 5);
+  toggle("1.1:down");
+  expect(above()).toBe(before - 2);
   fire("session_shutdown");
 });
 
@@ -194,7 +237,7 @@ test("read starts with the returned slice and keeps source line numbers across e
   fire("message_end", { message: { role: "toolResult", toolCallId: "r", content: [], details: {} } });
   toggle("1.1");
   const view = bodyText(show("read", "r"));
-  expect(view.split("\n")[1]).toContain("51  标题");
+  expect(view.split("\n")[0]).toContain("51  标题");
   expect(view).toContain("102  结尾");
   expect(view).not.toContain("model-view-only");
   fire("session_shutdown");
@@ -213,10 +256,10 @@ test("edit displays the actual diff ahead of a large multiline patch and preserv
   fire("message_end", { message: { role: "toolResult", toolCallId: "e", content: [] } });
   toggle("1.1");
   const view = show("edit", "e");
-  expect(view.compact.label.at(-1).t).toBe("sample.md");
-  expect(bodyText(view).split("\n")[1]).toContain("-2|before");
-  expect(bodyText(view).split("\n")[2]).toContain("+2|after");
-  expect(view.compact.rows[1][1].fg).not.toBe(view.compact.rows[2][1].fg);
+  expect(labelText(view)).toContain("sample.md");
+  expect(bodyText(view).split("\n")[0]).toContain("-2|before");
+  expect(bodyText(view).split("\n")[1]).toContain("+2|after");
+  expect(view.compact.rows[0].at(-1).fg).not.toBe(view.compact.rows[1].at(-1).fg);
   expect(bodyText(view)).not.toContain("@@:find");
   fire("session_shutdown");
 });
@@ -250,7 +293,7 @@ test("a failed edit leads with the error and clearly identifies the requested pa
   });
   toggle("1.1");
   const text = bodyText(show("edit", "e"));
-  expect(text.split("\n")[1]).toContain("Failed to match");
+  expect(text.split("\n")[0]).toContain("Failed to match");
   expect(text).toContain("Requested edit");
   fire("session_shutdown");
 });
@@ -377,7 +420,7 @@ test("Copy all joins logical rows across pages and does not reflow or leak anoth
   toggle(1);
   toggle("1.1");
   const card = () => bodyText(show("bash", "copy"));
-  expect(card()).toContain("复制全部");
+  expect(card()).toContain("复制");
   toggle("1.1:next");
   expect(card()).not.toContain("start");
   await toggle("1.2:copy");
@@ -568,7 +611,7 @@ test("MCP history keeps errors, empty inputs and safe text without replay or med
   expect(text).toContain("(none)");
   expect(text).toContain("Error");
   expect(text).toContain("Rejected!");
-  expect(text).toContain("Failed");
+  expect(card.compact.rows[0][1].s).toBe("error");
   expect(text).not.toContain("RAW_BINARY");
   expect(text).not.toContain("\x1b");
   fire("session_shutdown");
@@ -713,7 +756,7 @@ test("a replayed call leaves its old run and shows only its new attempt", async 
   expect(labelText(show("bash", "a1"))).toContain("3 actions  #2");
   expect(labelText(show("bash", "a1"))).not.toContain("failed");
   expect(view()).toContain("done a1");
-  expect(Number(/Shell  ·  (\d+) ms/.exec(view())[1])).toBeGreaterThanOrEqual(40);
+  expect(Number(/echo a1  (\d+)ms/.exec(view())[1])).toBeGreaterThanOrEqual(40);
   // A replay that already starts the newest run stays where it is.
   fire("agent_end");
   fire("agent_start");
@@ -842,4 +885,48 @@ test("a write that touches no file neither ends the run nor reads as a file", ()
   const restored = restore(messages);
   expect(heads(restored.show, ids)).toEqual(expected);
   expect(labelText(restored.show("bash", "a"))).not.toContain("agent://");
+});
+
+test("full command stays collapsible across pages and restores the output position", async () => {
+  const saved = appearance.detailRows;
+  const copied = [];
+  const { fire, show, toggle } = setup("en", {}, [], (text) => copied.push(text));
+  try {
+    appearance.detailRows = 3;
+    const command = "echo\tstart;\n" + "echo next; ".repeat(80) + "echo end  ";
+    const output = Array.from({ length: 20 }, (_, i) => "value " + i);
+    fire("tool_execution_start", { toolCallId: "c", toolName: "bash", args: { command, i: "Steps" } });
+    fire("tool_execution_end", { toolCallId: "c", result: { text: output.join("\n") } });
+    toggle("1.1");
+    const detail = () => bodyText(show("bash", "c"));
+    expect(detail()).toContain("17 more ↓");
+    toggle("1.1:down5");
+    expect(detail()).toContain("value 5");
+    toggle("1.1:cmd");
+    expect(detail()).toContain("Short command");
+    toggle("1.1:next");
+    expect(detail()).toContain("Short command");
+    toggle("1.1:cmd");
+    expect(detail()).toContain("↑ 5 above");
+    expect(detail()).toContain("12 more ↓");
+    appearance.detailRows = 4;
+    toggle.restyle();
+    expect(detail()).toContain("11 more ↓");
+    await toggle("1.1:copy");
+    expect(copied).toEqual(["$ " + command.replaceAll("\n", EOL) + EOL + output.join(EOL)]);
+  } finally {
+    appearance.detailRows = saved;
+    fire("session_shutdown");
+  }
+});
+
+test("uncertain shell syntax keeps literal lines, even echo dividers", () => {
+  const { fire, show, toggle } = setup("en");
+  fire("tool_execution_start", { toolCallId: "p", toolName: "bash", args: { command: "cat <<END\necho ===\nEND" } });
+  fire("tool_execution_end", { toolCallId: "p", result: { text: "===" } });
+  toggle("1.1");
+  expect(bodyText(show("bash", "p"))).toContain("echo ===");
+  expect(bodyText(show("bash", "p"))).toContain("│ ===");
+  expect(commandSteps("[[ x && y ]]; z")).toBeUndefined();
+  fire("session_shutdown");
 });

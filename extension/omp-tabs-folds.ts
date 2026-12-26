@@ -1,12 +1,15 @@
 // Display only: events reference OMP's records. Closing a detail clears
 // its wrapped text cache. Neither session data nor tool execution changes.
-import { appearance, attachLook, elapsed } from "./omp-tabs-look.ts";
+import { appearance, attachLook, cut, elapsed } from "./omp-tabs-look.ts";
+import { concealed, elevated, privateInput, readReceipt, sendLabel, sessionVerbs, terminalHistory } from "./omp-tabs-terminals.ts";
 import { readWriteDiffs } from "./omp-tabs-writes.ts";
 
 const families = new Map([
   ["write", "写入"],
   ["edit", "编辑"],
   ["bash", "终端"],
+  ["admin_run", "终端"],
+  ...Array.from(sessionVerbs.keys(), (name) => [name, "终端会话"]),
   ["shell", "终端"],
   ["exec", "终端"],
   ["powershell", "终端"],
@@ -25,7 +28,9 @@ const isMcp = (name) => typeof name === "string" && name.startsWith("mcp__");
 // A write to agent:// or proc:// (a message, process input, a kill) changes
 // no file, and OMP says so in its result.
 const isFileWrite = (entry) => entry.name === "write" && !entry.result?.details?.touchesNoFiles;
-const supported = (name) => families.has(name) || isMcp(name);
+const structured = (entry) => isMcp(entry.name) || entry.extension;
+const toolKind = (entry) => isMcp(entry.name) ? "MCP" : entry.extension ? "扩展" : families.get(entry.name);
+const isTerminal = (name) => name === "admin_run" || sessionVerbs.has(name);
 
 function mcpName(entry) {
   const d = entry.result?.details;
@@ -62,7 +67,7 @@ function what(name, args) {
 // A failed command often prints pages of ordinary output first. Color the
 // lines that say what went wrong, or all of them when none stands out.
 const trouble =
-  /\b(?:error|errors|failed|failure|fatal|panic|exception|traceback|denied|not found|no such|cannot|can't|undefined reference|unable to)\b|\*\*\*|错误|失败|找不到|无法|拒绝/i;
+  /\b(?:error|errors|fail|failed|failure|fatal|panic|exception|traceback|denied|not found|no such|cannot|can't|undefined reference|unable to)\b|\*\*\*|错误|失败|找不到|无法|拒绝/i;
 function errorInk(text) {
   return trouble.test(text) ? (line) => (trouble.test(line) ? red : "#c6ced8") : red;
 }
@@ -73,13 +78,13 @@ function intentOf(args) {
 }
 // Render text only. Never replay a tool, interpret output as markup, or
 // write arguments/results to the launcher's control channel.
-function formatText(s) {
+function formatText(s, keepTabs = false) {
   return String(s ?? "")
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\r\n?/g, "\n")
-    .replace(/\t/g, "    ")
-    .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
+    .replace(/\t/g, keepTabs ? "\t" : "    ")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
 }
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 function wrapLine(text, width) {
@@ -396,7 +401,7 @@ function fileDetail(entry, put, en) {
   }
 }
 
-function mcpDetail(entry, put, en) {
+function structuredDetail(entry, put, en) {
   const args = entry.args ?? {};
   const fields = Object.entries(args);
   put((en ? "── Parameters" : "── 参数") + " · " + fields.length, blue);
@@ -454,7 +459,7 @@ function mcpDetail(entry, put, en) {
     put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
 }
 
-function writeDetail(entry, put, en, startOutput) {
+function writeDetail(entry, put, en) {
   const d = entry.result?.details;
   const diff = entry.writeDiff;
   if (!entry.error && diff) {
@@ -500,18 +505,16 @@ function writeDetail(entry, put, en, startOutput) {
     muted
   );
   put(entry.args?.content ?? "", "text");
-  if (!entry.error && parts.length) {
-    startOutput();
-    for (const p of parts) put(p, "text");
-  }
+  if (!entry.error) for (const p of parts) put(p, "text");
 }
 
-const shellTools = new Set(["bash", "shell", "exec", "powershell"]);
-// Tokenize one sanitized logical line. Split the colors at the existing wrap
-// boundaries so an argument never becomes a command halfway through a word.
+const shellTools = new Set(["bash", "shell", "exec", "powershell", "admin_run"]);
+// One step of a command, over one or more rows. What runs stands out from
+// its arguments, and all of it stays quieter than the output below.
 function shellRows(parts) {
   const text = parts.join("");
   const token = /\s+|"(?:\\.|[^"\\])*"?|'[^']*'?|[|&;]+|\d*[<>]+(?:&\d+)?|[^\s"'|&;<>]+/gu;
+  const place = /^\s*cd\s/.test(text);
   let head = true,
     pos = 0,
     ink;
@@ -521,15 +524,10 @@ function shellRows(parts) {
     while (pos < end) {
       if (pos === token.lastIndex) {
         const word = token.exec(text)[0];
-        ink = "#dce5ef";
-        if (/^[|&;]/.test(word)) {
-          ink = muted;
-          head = true;
-        } else if (word === "$" || /^\d*[<>]/.test(word)) ink = muted;
-        else if (!/^\s/.test(word)) {
-          if (/^["']/.test(word)) ink = green;
-          else if (head) ink = blue;
-          else if (/^-\S/.test(word)) ink = amber;
+        ink = place ? "dim" : muted;
+        if (/^[|&;]/.test(word)) head = true;
+        else if (!/^(?:\s|\d*[<>])/.test(word)) {
+          if (head && !place) ink = "#dce5ef";
           head = false;
         }
       }
@@ -541,12 +539,115 @@ function shellRows(parts) {
   });
 }
 
+/**
+ * Split a shell command at its top-level ; && || and line ends, for display.
+ * A loop, a here-document or anything else that has no such steps gives
+ * undefined, and so does whatever this can't read with certainty.
+ */
+export function commandSteps(text, powershell = false) {
+  if (text.length > 8192 || /\[\[|\]\]/.test(text) || (powershell && /@["']|<#/.test(text))) return;
+  const steps = [],
+    nest = [];
+  let from = 0;
+  const take = (to, next) => {
+    const step = text.slice(from, to).trim();
+    from = next;
+    if (step) steps.push(step);
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i],
+      top = nest.at(-1);
+    if (c === (powershell ? "`" : "\\")) {
+      i++;
+    } else if (top === '"') {
+      if (c === '"') nest.pop();
+      else if (c === "$" && text[i + 1] === "(") nest.push(text[++i]);
+      else if (c === "`") nest.push(c);
+    } else if (c === "'") {
+      i = text.indexOf("'", i + 1);
+      if (i < 0) return;
+    } else if (c === "`" && top === "`") nest.pop();
+    else if (c === '"' || c === "(" || c === "{" || c === "`") nest.push(c);
+    else if (c === ")" || c === "}") {
+      if (nest.pop() !== (c === ")" ? "(" : "{")) return;
+    } else if (c === "<" && text[i + 1] === "<") {
+      if (text[i + 2] !== "<") return;
+      i += 2;
+    } else if (c === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
+      const end = text.indexOf("\n", i);
+      i = (end < 0 ? text.length : end) - 1;
+    } else if (!nest.length) {
+      if (c === ";" && text[i + 1] === ";") return;
+      if (c === ";" || c === "\n") take(i, i + 1);
+      else if ((c === "&" || c === "|") && text[i + 1] === c) take(i + 2, ++i + 1);
+    }
+  }
+  if (nest.length) return;
+  take(text.length, text.length);
+  const block = /^(?:for|foreach|while|until|if|case|select|function|do|then|else|elif|fi|done|esac|try|switch|param)\b|^\w+\s*\(\)/i;
+  return steps.some((step) => block.test(step)) ? undefined : steps;
+}
+// `echo ===` only draws a line between the outputs of two steps.
+const divider = /^echo\s+(["']?)(([=\-_*#~])\3{2,})\1$/;
+
+// The command as it stands above its output: a step per row, a few at most.
+function commandHead(entry, command, width, en) {
+  const shell = shellTools.has(entry.name);
+  const powershell = entry.name === "powershell" || (entry.name === "admin_run" && /^(pwsh|powershell)$/.test(shellName(entry)));
+  const steps = shell ? commandSteps(command, powershell) : undefined;
+  const rules = new Set((steps ?? []).map((step) => divider.exec(step)?.[2]).filter(Boolean));
+  const shown = steps ? steps.filter((step) => !divider.test(step)) : command.split("\n");
+  if (!shown.length) shown.push(command);
+  // The heading already shows a short command that came without a label.
+  if (entry.name !== "admin_run" && shown.length === 1 && command === entry.what && !intentOf(entry.args) && Bun.stringWidth(command) <= width - 24) return { rules, rows: [] };
+  const cap = ((process.stdout.rows || 26) < 30 ? 3 : 4) * (shell ? 1 : 2);
+  const room = width - 2;
+  const paint = (step, parts) => {
+    const inks = shell ? shellRows(parts) : parts.map((part) => [span(part, muted)]);
+    return inks.map((row, i) => [span(shell && !i && (steps || step === shown[0]) ? "$ " : "  ", "dim"), ...row]);
+  };
+  if (shown.length <= cap && command.length <= 8192) {
+    const wrapped = shown.flatMap((step) => paint(step, step.split("\n").flatMap((line) => wrapLine(line, room))));
+    if (wrapped.length <= cap) return { rules, rows: wrapped };
+  }
+  const rows = shown.slice(0, shown.length > cap ? cap - 1 : cap).flatMap((step) => paint(step, [cut(step.replace(/\s*\n\s*/g, " "), room)]));
+  const rest = shown.length - rows.length;
+  const count = !rest ? "" : steps ? (en ? rest + " more steps · " : "还有 " + rest + " 段 · ") : en ? rest + " more lines · " : "还有 " + rest + " 行 · ";
+  const more = en ? "Full command" : "展开命令";
+  rows.push([span("  " + (Bun.stringWidth(count + more) <= room ? count : ""), "dim"), span(more, blue)]);
+  return { rules, rows };
+}
+
+function shellName(entry) {
+  return clean(entry.receipt?.shell || entry.args?.shell, 32) || (process.platform === "win32" ? "pwsh" : "bash");
+}
+
+function terminalDetail(entry, put, en) {
+  const t = entry.terminal, receipt = entry.receipt, args = entry.args ?? {};
+  const role = t?.admin === undefined ? "" : t.admin ? (en ? "Admin" : "管理员") : en ? "User" : "普通用户";
+  put([entry.name, role, t?.id].filter(Boolean).join(" · "), muted);
+  if (entry.name === "shell_open") put("$ " + (args.command || shellName(entry)), muted);
+  if (entry.name === "shell_send") {
+    if (concealed(entry)) {
+      put((en ? "Input and echo hidden · " : "输入和回显已隐藏 · ") + sendLabel(entry), muted);
+      return;
+    }
+    if (privateInput(entry)) put(args.input + (args.enter === false ? "" : " ↵"), muted);
+    else put(sendLabel(entry), muted);
+  }
+  if (receipt?.output) put(receipt.output, entry.error && appearance.highlightFailures ? errorInk(receipt.output) : "text");
+  if (receipt?.note) put(receipt.note, entry.error ? red : muted);
+  else if (!entry.done) put(en ? "Running…" : "执行中…", muted);
+  else if (!receipt?.output && !entry.error) put(en ? "No new output" : "无新输出", muted);
+}
+
 function detailLines(entry, width, en) {
-  if (entry.cache?.width === width) return entry.cache.lines;
-  const lines = [];
+  const tall = (process.stdout.rows || 26) >= 30;
+  if (entry.cache?.width === width && entry.cache.tall === tall) return entry.cache.lines;
+  let lines = [];
   const plain = [];
-  let outputStart = Infinity;
-  const startOutput = () => { outputStart = lines.length; };
+  let head = [],
+    outputStart = 0;
   let remaining = 1024 * 1024;
   function put(raw, color, prefix, label?) {
     if (remaining <= 0) return;
@@ -562,7 +663,8 @@ function detailLines(entry, width, en) {
       // borders or ANSI styling. Never include data beyond the preview.
       const shown = wrapped.length > available ? wrapped.slice(0, available) : wrapped;
       if (shown.length) plain.push(shown.join(""));
-      if (ink === "shell" && line.length && line.length <= 8192) {
+      if (ink === "rule") lines.push(span("─".repeat(Math.min(width, 16)), "dim"));
+      else if (ink === "shell" && line.length && line.length <= 8192) {
         for (const row of shellRows(shown)) lines.push(row);
       } else {
         for (const part of shown) {
@@ -581,25 +683,47 @@ function detailLines(entry, width, en) {
   }
   if (entry.card) entry.card.detail(put);
   else if (entry.name === "read" || entry.name === "edit") fileDetail(entry, put, en);
-  else if (entry.name === "write") writeDetail(entry, put, en, startOutput);
-  else if (isMcp(entry.name)) mcpDetail(entry, put, en);
+  else if (entry.name === "write") writeDetail(entry, put, en);
+  else if (structured(entry)) structuredDetail(entry, put, en);
+  else if (sessionVerbs.has(entry.name)) terminalDetail(entry, put, en);
   else {
     const a = entry.args ?? {};
     const input = a.command ?? a.cmd ?? a.code ?? a.script;
-    if (input != null) {
-      const command = Array.isArray(input) ? input.join(" ") : input;
-      put("$ " + command, shellTools.has(entry.name) ? "shell" : "#dce5ef");
+    const shell = shellTools.has(entry.name);
+    let command;
+    if (input != null) command = String(Array.isArray(input) ? input.join(" ") : input);
+    else
+      command = Object.entries(a)
+        .filter(([key]) => key !== "i")
+        .map(([key, value]) => clean(key) + ": " + formatText(typeof value === "string" ? value : JSON.stringify(value)))
+        .join("\n");
+    const original = (shell ? "$ " : "") + (command || entry.what);
+    put(original, shell ? "shell" : muted);
+    // Keep the original separators, tabs and trailing whitespace on copy.
+    if (remaining > 0) plain.splice(0, plain.length, ...formatText(original, true).split("\n"));
+    const brief = commandHead(entry, formatText((command || entry.what).slice(0, 1024 * 1024)).trimEnd(), width, en);
+    if (entry.full) {
+      head = [[span(en ? "Short command" : "收起命令", blue)]];
+      lines.push(span(" ", muted));
     } else {
-      put(JSON.stringify(a, null, 2) ?? entry.what, "#dce5ef");
+      head = brief.rows;
+      lines = [];
     }
+    outputStart = lines.length;
     const result = entry.result;
     const diff = result?.details?.diff;
     if (typeof diff === "string" && diff) {
       put(en ? "── Changes" : "── 改动", blue);
       put(diff, "#c5dece");
     }
-    startOutput();
-    const parts = Array.isArray(result?.content)
+    const receipt = entry.receipt;
+    const copyStart = plain.length;
+    if (receipt && !entry.raw) {
+      if (receipt.code) put((en ? "Exit code " : "退出码 ") + receipt.code, red);
+      if (receipt.cleanup) put((en ? "Cleanup unconfirmed · " : "清理未确认 · ") + receipt.cleanup, red);
+      if (receipt.note) put(receipt.note, muted);
+    }
+    const parts = receipt ? [entry.raw ? receipt.raw : receipt.output] : Array.isArray(result?.content)
       ? result.content
       : typeof result?.text === "string"
         ? [{ type: "text", text: result.text }]
@@ -612,75 +736,83 @@ function detailLines(entry, width, en) {
             : p?.type === "text"
               ? p.text
               : "[" + (clean(p?.type, 24) || "media") + "]";
-        if (body) put(body, entry.error && appearance.highlightFailures ? errorInk(body) : "#c6ced8");
+        if (!body) continue;
+        const ink = entry.error && appearance.highlightFailures ? errorInk(body) : "#c6ced8";
+        put(body, (line) => (brief.rules.has(line.trim()) ? "rule" : typeof ink === "function" ? ink(line) : ink));
       }
     } else
       put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
+    // Keep the broker envelope in a copy even in the quiet, parsed view.
+    if (receipt && remaining > 0 && !entry.raw && receipt.raw !== receipt.output) {
+      plain.splice(copyStart);
+      plain.push(formatText(receipt.raw, true).replaceAll("\n", process.platform === "win32" ? "\r\n" : "\n"));
+    }
   }
   if (remaining <= 0)
     lines.push(span(en ? "… Ctrl+O for the native card" : "… 按 Ctrl+O 查看原生详情", amber));
-  entry.cache = { width, lines, plain, outputStart, clipped: remaining <= 0 };
+  entry.cache = { width, tall, head, lines, plain, outputStart, clipped: remaining <= 0 };
   return lines;
 }
 
-function paintDetails(rows, entry, ref, en) {
+// An open command grows out of its own row: a rail under its dot, the command
+// in short, then the output. The last row ends with the reference, which the
+// launcher reads to tell whose detail the rail belongs to.
+function paintDetails(rows, entry, ref, en, lead = "") {
   const width = Math.max(8, (process.stdout.columns || 80) - 14);
-  const limit = Math.max(3, Math.min(10, Math.floor((process.stdout.rows || 26) / 3)));
   const lines = detailLines(entry, width, en);
+  const { head, outputStart } = entry.cache;
+  const height = process.stdout.rows || 26;
+  const room = Math.max(3, height - head.length - 5);
+  let limit = Math.min(room, appearance.detailRows || Math.max(3, Math.min(16, Math.floor(height / 3))));
+  // Automatic sizing can spare the reader a page for a row or two.
+  if (!appearance.detailRows && lines.length <= Math.min(room, limit + 2)) limit = lines.length;
   entry.limit = limit;
+  if (entry.seek) {
+    // A failure opens where it says what went wrong.
+    entry.seek = false;
+    const text = (line) => (Array.isArray(line) ? line.map((p) => p.t).join("") : line.t);
+    const at = lines.findLastIndex((line, i) => i >= outputStart && trouble.test(text(line)));
+    entry.offset = at < 0 ? lines.length : at - Math.floor((limit * 2) / 3);
+  }
   entry.offset = Math.max(0, Math.min(entry.offset || 0, Math.max(0, lines.length - limit)));
   const last = Math.min(lines.length, entry.offset + limit);
-  let title = entry.name === "bash" ? "Shell" : entry.name;
+  const rail = entry.error || entry.card?.ink === red ? red : "dim";
+  const row = (mark, spans) => rows.push([...(lead ? [span(lead, "dim")] : []), span(mark, rail), ...spans]);
+  for (const spans of head) row("│ ", spans);
+  if (head.length && lines.length) row("│", []);
+  for (let i = entry.offset; i < last; i++) row("│ ", Array.isArray(lines[i]) ? lines[i] : [lines[i]]);
+
   const details = entry.result?.details;
-  if (isMcp(entry.name)) title = "MCP · " + mcpName(entry);
-  else if (entry.name === "write" && entry.writeDiff)
-    title += entry.writeDiff.created ? (en ? " · Created" : " · 新建") : en ? " · Changes" : " · 改动";
-  else if (entry.name === "read") {
-    if (details?.summary) title += en ? " · summary" : " · 摘要";
-    if (details?.truncation?.truncated) title += en ? " · clipped" : " · 已截断";
-    if (details?.isDirectory) title += en ? " · directory" : " · 目录";
-  } else if (entry.name === "edit" && hasText(details?.diff)) {
-    title += en ? " · Changes" : " · 改动";
-  }
-  const duration =
-    entry.ms === undefined
-      ? ""
-      : "  ·  " +
-        (entry.ms < 1000 ? Math.max(1, Math.round(entry.ms)) + " ms" : (entry.ms / 1000).toFixed(1) + " s");
-  rows.push([span("    ╭─ " + clean(title) + duration, blue)]);
-  for (let i = entry.offset; i < last; i++) {
-    const line = lines[i];
-    const rail = i >= entry.cache.outputStart ? blue : muted;
-    rows.push([span("    │ ", rail), ...(Array.isArray(line) ? line : [line])]);
-  }
-  const status = entry.card ? (en ? "Collapse" : "收起") : entry.error
-    ? en
-      ? "✗ Failed"
-      : "✗ 失败"
-    : entry.done
-      ? en
-        ? "✓ Done"
-        : "✓ 成功"
-      : en
-        ? "· Running"
-        : "· 执行中";
-  const footer = [
-    span("    ╰─ #" + ref + "  ", muted),
-    span(status, entry.card ? blue : entry.error ? red : entry.done ? green : amber),
-  ];
-  if (lines.length > limit) {
-    footer.push(span("  " + (entry.offset + 1) + "–" + last + "/" + lines.length + "  ", muted));
-    const preview = entry.cache.clipped || entry.writeDiff?.clipped || details?.truncation?.truncated;
-    const label =
-      entry.copyStatus || (preview ? (en ? "Copy preview" : "复制预览") : en ? "Copy all" : "复制全部");
-    const action = span(label, entry.copyStatus ? (entry.copyFailed ? red : green) : blue);
-    if (width < 46) footer.push(action, span("   ", muted));
-    footer.push(span(en ? "‹ Prev" : "‹ 上页", entry.offset > 0 ? blue : muted));
-    footer.push(span(en ? "    Next ›" : "    下页 ›", last < lines.length ? blue : muted));
-    if (width >= 46) footer.push(span("   ", muted), action);
-    if (width >= 67) footer.push(span("   PgUp / PgDn", muted));
-  }
-  rows.push(footer);
+  const above = entry.offset, below = lines.length - last;
+  const preview = entry.cache.clipped || entry.writeDiff?.clipped || details?.truncation?.truncated;
+  const copy = entry.copyStatus || (preview ? (en ? "Copy preview" : "复制预览") : en ? "Copy" : "复制");
+  // Keep the reference and page controls intact when the sidebar narrows a tab.
+  const footer = (compact, short = false) => {
+    const spans = [];
+    const say = (text, ink) => spans.push(span(text, ink), span(compact ? " " : "   ", muted));
+    if (above) say(compact ? "↑ " + above : en ? "↑ " + above + " above" : "↑ 前面 " + above + " 行", blue);
+    if (below) say(compact ? below + " ↓" : en ? below + " more ↓" : "还有 " + below + " 行 ↓", blue);
+    if (entry.name === "admin_run" && entry.receipt?.raw)
+      say(entry.raw ? (en ? "Summary" : "整理视图") : short ? (en ? "Raw" : "原文") : en ? "Raw receipt" : "原始回执", blue);
+    if (privateInput(entry))
+      say(entry.reveal ? (short ? (en ? "Hide" : "隐藏") : en ? "Hide input" : "隐藏输入")
+        : short ? (en ? "Show" : "显示") : en ? "Show input" : "显示输入", blue);
+    if (!concealed(entry))
+      say(!short && privateInput(entry) && !entry.copyStatus && !preview ? (en ? "Copy input" : "复制输入") : copy,
+        entry.copyStatus ? (entry.copyFailed ? red : green) : blue);
+    if (!compact && entry.name === "read") {
+      if (details?.summary) say(en ? "summary" : "摘要", muted);
+      if (details?.truncation?.truncated) say(en ? "clipped" : "已截断", muted);
+      if (details?.isDirectory) say(en ? "directory" : "目录", muted);
+    }
+    spans.push(span("#" + ref, "dim"));
+    return spans;
+  };
+  const cells = (spans) => spans.reduce((n, part) => n + Bun.stringWidth(part.t), 0);
+  let controls = footer(false);
+  if (cells(controls) > width) controls = footer(true);
+  if (cells(controls) > width) controls = footer(true, true);
+  row("╰ ", controls);
 }
 function diffLabel(spans, entry) {
   const d = entry.writeDiff;
@@ -696,6 +828,11 @@ function diffLabel(spans, entry) {
 function itemRow(entry, ref) {
   const glyph = entry.error ? "×" : entry.done ? "✓" : "·";
   const c = entry.error ? red : entry.done ? green : amber;
+  if (isTerminal(entry.name) || entry.extension) {
+    const ink = { dim: "dim", warning: amber, error: red, muted };
+    return [span((entry.open ? "▾ #" : "▸ #") + ref + "  ", blue), span(glyph + " ", c),
+      ...lookSpans(entry, false).map((p) => span(p.t, ink[p.c] ?? "#d7e1ed"))];
+  }
   const spans = [
     span((entry.open ? "▾ #" : "▸ #") + ref + "  ", blue),
     span(glyph + " ", c),
@@ -711,6 +848,7 @@ function itemRow(entry, ref) {
       : 0;
     spans.push(span("  " + count + (entry.en ? " lines" : " 行"), muted));
   }
+  if (entry.open && entry.ms !== undefined) spans.push(span("  " + took(entry.ms), muted));
   return spans;
 }
 const muted = "#8b99ab",
@@ -727,6 +865,7 @@ const roles = new Map([
   [amber, "warning"],
   [muted, "muted"],
   ["key", "accent"],
+  ["dim", "dim"],
 ]);
 const span = (t, fg) => ({ t, fg: fg.startsWith("#") ? fg : undefined, s: roles.get(fg) });
 
@@ -756,22 +895,24 @@ const phrases = {
   写入: ["写入 # 个文件", "writing # file", "wrote # file"],
   编辑: ["编辑 # 个文件", "editing # file", "edited # file"],
   发送: ["发送 # 条消息", "sending # message", "sent # message"],
+  扩展: ["调用 # 次扩展工具", "calling # extension tool", "called # extension tool"],
   MCP: ["调用 # 次 MCP 工具", "making # MCP call", "made # MCP call"],
 };
 function groupSummary(items, live, en) {
   const counts = new Map();
   for (const item of items) {
-    const kind = isMcp(item.name)
-      ? "MCP"
-      : item.name === "write" && !isFileWrite(item)
-        ? "发送"
-        : families.get(item.name);
+    const kind = item.name === "write" && !isFileWrite(item) ? "发送" : toolKind(item);
     // The same file edited twice is still one file.
     const files = kind === "写入" || kind === "编辑" || kind === "读取";
     if (!counts.has(kind)) counts.set(kind, new Set());
     counts.get(kind).add(files ? item.what : item);
   }
   const parts = [...counts].map(([kind, set]) => {
+    if (kind === "终端会话") {
+      const n = new Set(Array.from(set, (x) => x.terminal ?? x)).size;
+      if (!en) return n + " 个终端 · " + set.size + " 次操作";
+      return n + (n === 1 ? " terminal" : " terminals") + " · " + set.size + (set.size === 1 ? " action" : " actions");
+    }
     const text = phrases[kind][en ? (live ? 1 : 2) : 0].replace("#", String(set.size));
     return en && set.size > 1 ? text.replace(/search$/, "searche") + "s" : text;
   });
@@ -780,18 +921,44 @@ function groupSummary(items, live, en) {
   return text[0].toUpperCase() + text.slice(1);
 }
 
+const took = (ms) => (ms < 1000 ? Math.max(1, Math.round(ms)) + "ms" : elapsed(ms));
+
 function lookSpans(entry, live) {
   const { en } = entry;
   const intent = intentOf(entry.args);
   const running = live;
   const main = { c: running ? "strong" : "text", give: 2, ...(running ? { fx: "shine" } : {}) };
   const spans = [];
-  if (isMcp(entry.name)) {
+  if (elevated(entry)) {
+    const refused = entry.receipt?.denied;
+    spans.push({ t: refused ? (en ? "Admin requested  " : "请求管理员  ") : en ? "Admin  " : "管理员  ", c: "warning" });
+  }
+  if (structured(entry)) {
     const count = Object.keys(entry.args ?? {}).length;
-    spans.push({ ...main, t: mcpName(entry) }, { t: "  MCP · " + count + (en ? " params" : " 个参数"), c: "dim", give: 1 });
+    const kind = entry.extension ? (en ? "Extension" : "扩展") : "MCP";
+    spans.push({ ...main, t: entry.extension ? clean(entry.name) : mcpName(entry) },
+      { t: "  " + kind + " · " + count + (en ? " params" : " 个参数"), c: "dim", give: 1 });
+  } else if (entry.name === "admin_run") {
+    spans.push({ ...main, t: intent || shellName(entry) });
+    if (!entry.open && entry.what !== intent) spans.push({ t: "  " + entry.what, c: "dim", give: 1 });
+  } else if (sessionVerbs.has(entry.name)) {
+    if (entry.terminal?.short) spans.push({ t: entry.terminal.short + "  ", c: "muted" });
+    spans.push({ ...main, t: sessionVerbs.get(entry.name)[en ? 1 : 0] });
+    if (!entry.open) {
+      const args = entry.args ?? {};
+      let sub = "";
+      if (entry.name === "shell_open") sub = clean(args.command) || shellName(entry);
+      if (entry.name === "shell_send") sub = sendLabel(entry);
+      if (entry.name === "shell_read" && entry.receipt?.output) {
+        const n = entry.receipt.output.split("\n").length;
+        sub = n + (en ? " new lines" : " 行新输出");
+      }
+      if (sub) spans.push({ t: "  " + sub, c: "dim", give: 1 });
+    }
   } else if (shellLike(entry.name)) {
+    // An open command shows the whole of it below.
     if (intent && entry.what !== intent)
-      spans.push({ ...main, t: intent }, { t: "  " + entry.what, c: "dim", give: 1 });
+      spans.push({ ...main, t: intent }, ...(entry.open ? [] : [{ t: "  " + entry.what, c: "dim", give: 1 }]));
     else spans.push({ ...main, t: entry.what });
   } else {
     const kind = families.get(entry.name);
@@ -806,16 +973,20 @@ function lookSpans(entry, live) {
   if (!entry.done) {
     if (live && entry.startedAt) spans.push({ t: "  ", c: "warning", fx: "clock", since: entry.startedAt });
   } else {
-    if (entry.error) spans.push({ t: en ? "  failed" : "  失败", c: "error" });
-    if (entry.ms >= 1000) spans.push({ t: "  " + elapsed(entry.ms), c: "dim", optional: true });
+    if (entry.error) spans.push({ t: "  " + (entry.receipt?.status || (en ? "failed" : "失败")), c: "error" });
+    else if (entry.receipt?.note && entry.name !== "shell_close" && !entry.open)
+      spans.push({ t: "  " + entry.receipt.note, c: "muted", give: 1 });
+    if (entry.ms >= 1000 || (entry.open && entry.ms !== undefined))
+      spans.push({ t: "  " + took(entry.ms), c: "dim", optional: true });
   }
   return spans;
 }
 
 // The last lines a command printed, or the ones that say why it failed.
 function lastLines(entry, limit) {
-  if (!entry.error && !shellLike(entry.name)) return [];
-  const text = textParts(entry.done ? entry.result : (entry.partial ?? entry.result)).join("\n");
+  if (privateInput(entry) || (!entry.error && !shellLike(entry.name) && !entry.extension && !sessionVerbs.has(entry.name))) return [];
+  const text = entry.receipt ? entry.receipt.cleanup || entry.receipt.output :
+    textParts(entry.done ? entry.result : (entry.partial ?? entry.result)).join("\n");
   // Only the end can show. Never walk megabytes of output for two rows.
   const all = formatText(text.slice(-8192)).split("\n").map((l) => l.trim()).filter(Boolean);
   // OMP appends notes for the model. They matter only when nothing else was printed.
@@ -855,10 +1026,10 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
         ],
       });
   };
-  const details = (entry, ref) => {
+  const details = (entry, ref, lead) => {
     if (!entry.open) return;
     const native = [];
-    paintDetails(native, entry, ref, en);
+    paintDetails(native, entry, ref, en, lead);
     for (const spans of native) rows.push({ native: true, spans });
   };
   const state = (entry, busy = "run") => (active(entry) ? busy : entry.error ? "fail" : entry.done ? "done" : "quiet");
@@ -870,11 +1041,22 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
     details(item, group.seq + ".1");
   } else {
     const open = group.open || auto;
-    const failed = items.filter((x) => x.error).length;
+    const failures = items.filter((x) => x.error);
+    const failed = failures.length;
     const spans = [
       { t: groupSummary(items, running, en), c: current ? "strong" : "muted", give: 2, ...(current && running ? { fx: "shine" } : current ? { b: true } : {}) },
     ];
-    if (failed) spans.push({ t: " · " + failed + (en ? " failed" : " 条失败"), c: "error" });
+    // Manual expansion shows everything. Automatic expansion keeps open
+    // details in view and flags any elevated calls hidden above them.
+    const recent = Math.max(0, items.length - Math.max(3, Math.min(6, room - 5)));
+    const firstOpen = items.findIndex((item) => item.open);
+    const from = group.open ? 0 : firstOpen < 0 ? recent : Math.min(recent, firstOpen);
+    if (items.slice(0, open ? from : items.length).some(elevated))
+      spans.push({ t: en ? " · Admin requested" : " · 含管理员请求", c: "warning" });
+    if (failed) {
+      const reason = failed === 1 && failures[0].receipt?.status;
+      spans.push({ t: " · " + (reason ? (en ? "1 " : "1 项") + reason : failed + (en ? " failed" : " 条失败")), c: "error" });
+    }
     const files = items.filter((x) => x.name === "edit" || isFileWrite(x));
     if (files.length === 1) {
       spans.push({ t: "  " + clean(files[0].what, 34), c: "dim", give: 1 });
@@ -892,11 +1074,6 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
       open,
     });
     if (open) {
-      // The newest group shows its latest steps. Opened by hand it shows all.
-      const recent = Math.max(0, items.length - Math.max(3, Math.min(6, room - 5)));
-      // Keep a detail the reader opened in the list as new steps arrive.
-      const firstOpen = items.findIndex((item) => item.open);
-      const from = group.open ? 0 : firstOpen < 0 ? recent : Math.min(recent, firstOpen);
       if (from) rows.push({ spans: [{ t: "├ " + (en ? from + " earlier" : "前面还有 " + from + " 项"), c: "dim" }] });
       for (let i = from; i < items.length; i++) {
         const entry = items[i],
@@ -913,7 +1090,7 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
           open: entry.open,
         });
         if (entry.error || active(entry) || end) output(entry, end ? "    " : "│   ");
-        details(entry, ref);
+        details(entry, ref, end ? "    " : "  │ ");
       }
     }
   }
@@ -936,11 +1113,25 @@ async function copyDetailText(text) {
 
 export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = copyDetailText, attach = attachLook) {
   const en = lang === "en";
-  const category = (name) => {
-    if (isMcp(name)) return "MCP";
-    const key = families.get(name);
+  const terminals = terminalHistory();
+  function toolInfo(name) {
+    if (!tools) {
+      try {
+        tools = new Map((pi.getAllTools?.() ?? []).map(({ name, mcpServerName, mcpToolName, sourceInfo }) =>
+          [name, { mcpServerName, mcpToolName, source: sourceInfo?.source }]));
+      } catch {
+        return; // No registry during early startup. Leave unknown tools native.
+      }
+    }
+    return tools.get(name);
+  }
+  const supported = (name) => families.has(name) || isMcp(name) ||
+    (name !== "ask" && !recordTools.has(name) && toolInfo(name)?.source === "extension");
+  const category = (entry) => {
+    const key = toolKind(entry);
+    if (key === "MCP") return key;
     return en
-      ? { 终端: "Shell", 搜索: "Search", 读取: "Read", 执行: "Run", 写入: "Write", 编辑: "Edit" }[key]
+      ? { 终端: "Shell", 终端会话: "Terminal", 扩展: "Extension", 搜索: "Search", 读取: "Read", 执行: "Run", 写入: "Write", 编辑: "Edit" }[key]
       : key;
   };
   const calls = new Map(),
@@ -1084,14 +1275,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       open: false,
       offset: 0,
     };
-    if (isMcp(name)) {
-      tools ??= new Map(
-        (pi.getAllTools?.() ?? [])
-          .filter((t) => t.mcpServerName)
-          .map(({ name, mcpServerName, mcpToolName }) => [name, { mcpServerName, mcpToolName }])
-      );
-      item.info = tools.get(name);
-    }
+    if (isMcp(name)) item.info = toolInfo(name);
+    else if (!families.has(name)) item.extension = true;
+    terminals.bind(item);
     if (last.items.length === 1 && last.items[0].open) last.open = true;
     last.items.push(item);
     calls.set(id, item);
@@ -1136,6 +1322,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       partial: undefined,
       settledAt: undefined,
       retries: 0,
+      receipt: undefined,
+      terminal: undefined,
+      raw: false,
+      reveal: false,
+      full: false,
       writeDiff: undefined,
       cache: undefined,
       offset: 0,
@@ -1212,14 +1403,20 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     item.partial = undefined;
     item.done = true;
   }
+  function applyResult(item, result, failed) {
+    settle(item);
+    item.result = mergeResult(item.result, result);
+    item.error = !!(failed || item.result?.isError || item.result?.details?.isError);
+    if (isTerminal(item.name)) item.receipt = readReceipt(item, textParts(item.result).join("\n"), terminals);
+    placeFileCards(item);
+    item.cache = undefined;
+    item.seek = item.open && item.error && shellLike(item.name);
+  }
   function finish(id, result, failed, at = Date.now()) {
     const item = calls.get(id);
     if (!item) return;
-    settle(item);
-    item.result = mergeResult(item.result, result);
-    item.error = !!failed || !!item.result?.details?.isError;
+    applyResult(item, result, failed);
     item.at = at;
-    placeFileCards(item);
     if (item.error) item.writeDiff = undefined;
     queueWrite(item);
     if (
@@ -1284,6 +1481,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     pending.clear();
     claimed = new Set();
     tools = writeTimer = undefined;
+    terminals.reset();
     for (const g of dirty) if (typeof g.seq === "number") dirty.delete(g);
     calls.clear();
     early.clear();
@@ -1352,6 +1550,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   });
   on("agent_start", () => {
     run++;
+    tools = undefined;
     last = undefined;
     early.clear();
     settleFront();
@@ -1397,8 +1596,10 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       entry.startedAt = Date.now();
       bringUp(entry.group);
       entry.run = run;
-      if (isMcp(entry.name) && ev.args) {
+      if ((structured(entry) || isTerminal(entry.name)) && ev.args) {
         entry.args = ev.args;
+        entry.what = what(entry.name, ev.args);
+        terminals.bind(entry);
         entry.cache = undefined;
         refresh(entry.group);
       }
@@ -1468,7 +1669,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         span("  " + clean(card.summary), "#d7e1ed"),
       ];
       const rows = [];
-      if (item.open) paintDetails(rows, item, ref, en);
+      if (item.open) paintDetails(rows, item, ref, en, look?.labels ? "" : "  ");
       if (look?.labels) {
         const ink = roles.get(card.ink);
         const dot = { error: "fail", success: "done", warning: "warn", accent: "info" }[ink] ?? "quiet";
@@ -1479,7 +1680,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     if (block.type !== "toolCall") return;
     if (fileCards.has(block.id) && !calls.has(block.id)) return "hidden";
-    if (!supported(block.toolName)) return;
+    if (!calls.has(block.id) && !supported(block.toolName)) return;
     const item = calls.get(block.id),
       g = item?.group;
     if (!g) {
@@ -1488,23 +1689,22 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (!look?.labels || !busy || block.result) return "compact";
       drafts.add(block.id);
       const args = block.args && typeof block.args === "object" ? block.args : {};
-      const draft = { name: block.toolName, args, en, what: what(block.toolName, args) };
-      const label = [span(block.toolName + "  " + draft.what, muted)];
+      const draft = { name: block.toolName, args, en, what: what(block.toolName, args),
+        extension: !families.has(block.toolName) && !isMcp(block.toolName) };
+      if (draft.name === "shell_open") draft.terminal = { admin: args.admin === true };
+      else if (sessionVerbs.has(draft.name)) draft.terminal = terminals.lookup(args.id);
+      const label = [span(clean(block.toolName) + (isTerminal(draft.name) || draft.extension ? "" : "  " + draft.what), muted)];
       label[0].look = { live: true, rows: [{ dot: "run", spans: lookSpans(draft, true) }] };
       return { compact: { label } };
     }
     drafts.delete(block.id);
     if (block.result && !block.isPartial && (!item.done || !item.result)) {
-      item.result = mergeResult(item.result, block.result);
-      settle(item);
-      item.error = !!block.isError || !!item.result?.details?.isError;
-      placeFileCards(item);
-      item.cache = undefined;
+      applyResult(item, block.result, block.isError);
     }
     if (g.items.length === 1) {
       const ref = g.seq + ".1",
         rows = [];
-      if (item.open) paintDetails(rows, item, ref, en);
+      if (item.open) paintDetails(rows, item, ref, en, "  ");
       const label = itemRow(item, ref);
       if (look?.labels) label[0].look = groupLook(g, en);
       return { compact: item.open ? { label, rows } : { label } };
@@ -1514,18 +1714,19 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     let failed = 0,
       running = 0;
     for (const entry of g.items) {
-      const k = category(entry.name);
+      const k = category(entry);
       counts.set(k, (counts.get(k) ?? 0) + 1);
       if (entry.error) failed++;
       if (!entry.done) running++;
     }
     const files = g.items.filter((x) => x.name === "edit" || isFileWrite(x));
     const unit =
-      files.length || counts.has("MCP") ? (en ? " actions" : " 项操作") : en ? " commands" : " 条命令";
+      files.length || g.items.some((x) => structured(x) || sessionVerbs.has(x.name)) ? (en ? " actions" : " 项操作") : en ? " commands" : " 条命令";
     const label = [
       span((g.open ? "▾ " : "▸ ") + g.items.length + unit, blue),
       span("  #" + g.seq + "  ", muted),
     ];
+    if (!g.open && g.items.some(elevated)) label.push(span(en ? "Admin requested  " : "含管理员请求  ", amber));
     if (failed) label.push(span(failed + (en ? " failed  " : " 条失败  "), red));
     if (running) label.push(span(running + (en ? " running  " : " 条运行中  "), amber));
     if (files.length === 1) {
@@ -1533,7 +1734,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       diffLabel(label, files[0]);
       label.push(span("  ", muted));
     }
-    if (counts.size === 1) label.push(span(category(item.name), muted));
+    if (counts.size === 1) label.push(span(category(item), muted));
     else label.push(span([...counts].map(([k, n]) => k + " " + n).join(" · "), muted));
     if (look?.labels) label[0].look = groupLook(g, en);
     if (!g.open) return { compact: { label } };
@@ -1541,13 +1742,16 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     for (const [index, entry] of g.items.entries()) {
       const ref = g.seq + "." + (index + 1);
       rows.push([span("  ", muted), ...itemRow(entry, ref)]);
-      if (entry.open) paintDetails(rows, entry, ref, en);
+      if (entry.open) paintDetails(rows, entry, ref, en, "    ");
     }
     return { compact: { label, rows } };
   });
   const copyDetail = async (entry) => {
-    if (!entry.cache || entry.copyStatus || entry.cache.lines.length <= entry.limit) return;
-    const text = entry.cache.plain.join(process.platform === "win32" ? "\r\n" : "\n");
+    if (!entry.cache || entry.copyStatus || concealed(entry)) return;
+    const eol = process.platform === "win32" ? "\r\n" : "\n";
+    const text = privateInput(entry) && !entry.cache.clipped
+      ? formatText(entry.args.input, true).replaceAll("\n", eol)
+      : entry.cache.plain.join(eol);
     if (!text.trim()) return;
     entry.copyStatus = en ? "Copying…" : "复制中…";
     entry.copyFailed = false;
@@ -1566,8 +1770,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }, 1300).unref?.();
   };
   const toggle = (code) => {
-    const match = /^(N?[1-9]\d{0,8})(?:\.([1-9]\d{0,8}))?(?::(up|down|prev|next|copy))?$/.exec(String(code));
-    if (!match) return;
+    const match = /^(N?[1-9]\d{0,8})(?:\.([1-9]\d{0,8}))?(?::(up|down|prev|next|copy|cmd|raw|input)(\d{0,2}))?$/.exec(String(code));
+    if (!match || (match[4] && match[3] !== "up" && match[3] !== "down")) return;
     const notice = match[1].startsWith("N");
     if (notice && match[2]) return;
     const group = notice ? notices.get(match[1]) : groups.get(Number(match[1]));
@@ -1578,7 +1782,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       const open = !(group.open || group.auto);
       group.open = open;
       group.auto = false;
-      if (!group.open) for (const item of group.items) item.cache = undefined;
+      if (!group.open) for (const item of group.items) {
+        item.cache = undefined;
+        item.reveal = false;
+        item.raw = false;
+      }
     } else {
       const entry = group.items[notice ? 0 : Number(match[2]) - 1];
       if (!entry || (group.items.length > 1 && !group.open && !group.auto)) return;
@@ -1586,12 +1794,28 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (action) {
         if (!entry.open) return;
         if (action === "copy") return copyDetail(entry);
-        const delta = action === "prev" || action === "next" ? entry.limit || 6 : 3;
-        entry.offset += action === "up" || action === "prev" ? -delta : delta;
+        if (action === "raw" || action === "input") {
+          if (action === "raw" && entry.name === "admin_run") entry.raw = !entry.raw;
+          else if (action === "input" && privateInput(entry)) entry.reveal = !entry.reveal;
+          else return;
+          entry.offset = 0;
+          entry.seek = false;
+          entry.cache = undefined;
+        } else if (action === "cmd") {
+          if (!entry.full) entry.outputOffset = entry.offset;
+          entry.full = !entry.full;
+          entry.offset = entry.full ? 0 : entry.outputOffset;
+          entry.cache = undefined;
+        } else {
+          const delta = action === "prev" || action === "next" ? entry.limit || 6 : Number(match[4]) || 3;
+          entry.offset += action === "up" || action === "prev" ? -delta : delta;
+        }
       } else {
         entry.open = !entry.open;
+        entry.seek = entry.open && entry.error && shellLike(entry.name);
         if (!entry.open) {
           entry.offset = 0;
+          entry.full = entry.raw = entry.reveal = false;
           entry.cache = undefined;
         }
       }
@@ -1599,6 +1823,22 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     refresh(group);
   };
   let size = "";
+  toggle.restyle = () => {
+    if (front) {
+      if (front.auto && appearance.liveGroup === "collapsed") {
+        front.open = front.items.some((x) => x.open);
+        front.auto = false;
+      }
+      refresh(front);
+    }
+    for (const g of [...groups.values(), ...notices.values()]) {
+      if (!(g.open || g.auto || g.items.length === 1)) continue;
+      for (const item of g.items) {
+        if (item.open) item.cache = undefined;
+        if (item.open || item.error) refresh(g);
+      }
+    }
+  };
   toggle.resize = () => {
     const next = process.stdout.columns + "x" + process.stdout.rows;
     if (size === next) return;

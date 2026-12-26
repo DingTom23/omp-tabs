@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -20,11 +21,37 @@ var commandItem = regexp.MustCompile(`^\s*(?:[•●·]\s*)?[▸▾]\s+#` + deta
 // The extension's own rows end with the reference and a marker: "#12 ▸".
 // Rows that OMP draws itself start with the marker instead.
 var foldTail = regexp.MustCompile(`(?:^|\s)#(N?[1-9][0-9]{0,8}(?:\.[1-9][0-9]{0,8})?) ([▸▾])\s*$`)
-var detailFooter = regexp.MustCompile(`^\s*╰─ #` + detailRef + `\s+`)
 
-// Only page the last detail the user interacted with. An open detail in a
-// different tab, off screen, or with a single page must not eat PgUp/PgDn.
-var detailPages = regexp.MustCompile("[0-9]+–[0-9]+/[0-9]+")
+// An open detail hangs on a rail: rows starting with │, then ╰ with its
+// controls and its reference. A branch of the command list can run beside it.
+var detailFooter = regexp.MustCompile(`^\s*(?:│ )?╰ .*#` + detailRef + `\s*$`)
+
+// The controls a detail shows. Each one is there only while it does something.
+var detailButtons = []struct {
+	op    string
+	label *regexp.Regexp
+}{
+	{":prev", regexp.MustCompile(`↑ (?:前面 )?[0-9]+(?: 行| above)?`)},
+	{":next", regexp.MustCompile(`(?:还有 )?[0-9]+(?: 行| more)? ↓`)},
+	{":raw", regexp.MustCompile("原始回执|整理视图|原文|Raw receipt|Raw|Summary")},
+	{":input", regexp.MustCompile("显示输入|隐藏输入|显示|隐藏|Show input|Hide input|Show|Hide")},
+	{":copy", regexp.MustCompile(`复制输入|复制预览|复制失败|复制中…|已复制|复制|Copy input|Copy preview|Retry copy|Copying…|Copied|Copy`)},
+}
+var fullCommand = regexp.MustCompile(`^\s*(?:│ )?│ (?:  (?:.* · )?(展开命令|Full command)|(收起命令|Short command))\s*$`)
+
+// No detail is taller than this: 40 rows of output, and the command above it.
+const detailRows = 56
+
+func onRail(line string) bool { return strings.HasPrefix(strings.TrimSpace(line), "│") }
+
+func detailCan(footer, op string) bool {
+	for _, b := range detailButtons {
+		if b.op == op {
+			return b.label.MatchString(footer)
+		}
+	}
+	return false
+}
 
 // Updating a retired block can clear and replay the entire transcript. Byte
 // chunks are not frames: the history length can pass through zero, or a full
@@ -42,6 +69,9 @@ type foldAnchor struct {
 }
 
 func foldHeading(line string) string {
+	if onRail(line) {
+		return "" // output of a command, whatever it looks like
+	}
 	if m := foldTail.FindStringSubmatch(line); m != nil {
 		return m[1]
 	}
@@ -173,8 +203,15 @@ func (t *tab) alignFold(live []string, now time.Time) bool {
 	if !p.opening.IsZero() && (!foldClosed(text(p.index)) || now.After(p.opening)) {
 		if p.reveal && !foldClosed(text(p.index)) {
 			last, head := p.index, indent(text(p.index))
-			for next := text(last + 1); strings.TrimSpace(next) != "" && indent(next) > head; next = text(last + 1) {
+			if isDetail(p.ref) {
+				for last-p.index < detailRows && onRail(text(last+1)) && !detailFooter.MatchString(text(last+1)) {
+					last++
+				}
 				last++
+			} else {
+				for next := text(last + 1); strings.TrimSpace(next) != "" && indent(next) > head; next = text(last + 1) {
+					last++
+				}
 			}
 			p.row = max(0, min(p.row, p.index+len(live)-1-last))
 		}
@@ -190,6 +227,8 @@ func (t *tab) alignFold(live []string, now time.Time) bool {
 	return true
 }
 
+// PgUp and PgDn page the last detail the user interacted with. One in a
+// different tab, off screen or shown in full must not eat them.
 func (a *app) pageDetail(action string) bool {
 	t := a.active
 	if t == nil || t.detailFocus == "" || t.vt.IsAltScreen() {
@@ -197,7 +236,7 @@ func (a *app) pageDetail(action string) bool {
 	}
 	for _, frame := range a.frames {
 		line := ansi.Strip(frame)
-		if m := detailFooter.FindStringSubmatch(line); m != nil && m[1] == t.detailFocus && detailPages.MatchString(line) {
+		if m := detailFooter.FindStringSubmatch(line); m != nil && m[1] == t.detailFocus && (detailCan(line, ":prev") || detailCan(line, ":next")) {
 			a.sendFold(t, t.detailFocus+action)
 			return true
 		}
@@ -206,21 +245,22 @@ func (a *app) pageDetail(action string) bool {
 	return false
 }
 
-// Find the owning detail even when its command row is above the viewport.
-func (a *app) detailAt(row int) string {
-	if row < 0 || row >= len(a.frames) {
-		return ""
+// detailAt finds the detail whose rail is on this row, by its last row. The
+// heading may be above the viewport.
+func (a *app) detailAt(row int) (ref, footer string) {
+	if row < 0 {
+		return "", ""
 	}
-	for j := row; j < len(a.frames) && j <= row+12; j++ {
-		line := strings.TrimSpace(ansi.Strip(a.frames[j]))
+	for j := row; j < len(a.frames) && j <= row+detailRows; j++ {
+		line := ansi.Strip(a.frames[j])
 		if end := detailFooter.FindStringSubmatch(line); end != nil {
-			return end[1]
+			return end[1], line
 		}
-		if !strings.HasPrefix(line, "│") && !strings.HasPrefix(line, "╭─") {
+		if !onRail(line) {
 			break
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func (a *app) sendFold(t *tab, id string) {
@@ -248,48 +288,23 @@ func (a *app) sendFold(t *tab, id string) {
 	}
 }
 
+// The wheel moves a detail only while it has more to show that way. At its
+// end, and over one that is shown in full, it scrolls the conversation.
 func (a *app) scrollDetail(p pointer) bool {
-	if p.release || (p.code != 64 && p.code != 65) || p.y < 2 || p.y-2 >= len(a.frames) || a.active == nil || a.active.vt == nil || a.active.vt.IsAltScreen() {
+	step := a.settings.scrolling.detailLines()
+	if step == 0 || p.release || (p.code != 64 && p.code != 65) || p.y < 2 || p.y-2 >= len(a.frames) || a.active == nil || a.active.vt == nil || a.active.vt.IsAltScreen() {
 		return false
 	}
-	row := p.y - 2
-	value := strings.TrimSpace(ansi.Strip(a.frames[row]))
-	if !strings.HasPrefix(value, "│") && !strings.HasPrefix(value, "╭─") && !strings.HasPrefix(value, "╰─") {
+	ref, footer := a.detailAt(p.y - 2)
+	op, button := ":down", ":next"
+	if p.code == 64 {
+		op, button = ":up", ":prev"
+	}
+	if ref == "" || !detailCan(footer, button) {
 		return false
 	}
-	for i := row; i >= 0 && i >= row-13; i-- {
-		text := strings.TrimSpace(ansi.Strip(a.frames[i]))
-		if m := detailFooter.FindStringSubmatch(text); m != nil {
-			if i == row && (strings.Contains(text, "上页") || strings.Contains(text, "Prev")) {
-				a.sendFold(a.active, m[1]+scrollDirection(p.code))
-				return true
-			}
-			break
-		}
-		if ref := foldHeading(text); isDetail(ref) && !foldClosed(text) {
-			for j := row; j < len(a.frames) && j <= row+12; j++ {
-				line := ansi.Strip(a.frames[j])
-				if end := detailFooter.FindStringSubmatch(line); end != nil && end[1] == ref {
-					if !strings.Contains(line, "上页") && !strings.Contains(line, "Prev") {
-						return false
-					}
-					break
-				}
-			}
-			a.sendFold(a.active, ref+scrollDirection(p.code))
-			return true
-		}
-		if !strings.HasPrefix(text, "│") && !strings.HasPrefix(text, "╭─") {
-			break
-		}
-	}
-	return false
-}
-func scrollDirection(code int) string {
-	if code == 64 {
-		return ":up"
-	}
-	return ":down"
+	a.sendFold(a.active, fmt.Sprint(ref, op, step))
+	return true
 }
 
 func (a *app) foldedAt(p pointer) string {
@@ -302,27 +317,29 @@ func (a *app) foldedAt(p pointer) string {
 		return ""
 	}
 	if m := detailFooter.FindStringSubmatch(line); m != nil {
-		for _, b := range []struct{ label, op string }{
-			{"‹ 上页", ":prev"}, {"下页 ›", ":next"}, {"‹ Prev", ":prev"}, {"Next ›", ":next"},
-			{"复制全部", ":copy"}, {"Copy all", ":copy"}, {"复制预览", ":copy"}, {"Copy preview", ":copy"},
-			{"已复制", ":copy"}, {"Copied", ":copy"}, {"复制失败", ":copy"}, {"Retry copy", ":copy"},
-		} {
-			pos := strings.Index(line, b.label)
-			if pos < 0 {
+		for _, b := range detailButtons {
+			at := b.label.FindStringIndex(line)
+			if at == nil {
 				continue
 			}
-			start := ansi.StringWidth(line[:pos]) + 1
-			if p.x >= start-1 && p.x <= start+ansi.StringWidth(b.label) {
+			start := ansi.StringWidth(line[:at[0]]) + 1
+			if p.x >= start-1 && p.x <= start+ansi.StringWidth(line[at[0]:at[1]]) {
 				return m[1] + b.op
 			}
 		}
 		return m[1]
 	}
+	if m := fullCommand.FindStringSubmatchIndex(line); m != nil {
+		at, end := max(m[2], m[4]), max(m[3], m[5])
+		if ref, _ := a.detailAt(y); ref != "" && p.x > ansi.StringWidth(line[:at]) && p.x <= ansi.StringWidth(line[:end]) {
+			return ref + ":cmd"
+		}
+	}
 	return foldHeading(line)
 }
 func (a *app) handleFold(p pointer) bool {
 	if a.active != nil && p.y >= 2 && !p.release && p.code == 0 {
-		a.active.detailFocus = a.detailAt(p.y - 2)
+		a.active.detailFocus, _ = a.detailAt(p.y - 2)
 	}
 	if a.scrollDetail(p) {
 		return true

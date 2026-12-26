@@ -133,7 +133,7 @@ func TestCycleAndSidebarHitTargets(t *testing.T) {
 	if a.current != 1 {
 		t.Fatal(a.current)
 	}
-	a.side = sidebar{open: true, width: panelWidth(true, 120)}
+	a.side = sidebar{open: true, width: panelWidth(true, 120, 0)}
 	var b strings.Builder
 	a.paintPanel(&b)
 	for _, line := range a.side.frames {
@@ -150,7 +150,7 @@ func TestCycleAndSidebarHitTargets(t *testing.T) {
 	if a.panelMouse(&p) || p.x != 7 {
 		t.Fatal("content coordinate", p)
 	}
-	if panelWidth(true, 70) != 70 || panelWidth(false, 100) != 0 {
+	if panelWidth(true, 70, 0) != 70 || panelWidth(false, 100, 0) != 0 {
 		t.Fatal("responsive layout")
 	}
 }
