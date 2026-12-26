@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -126,5 +127,47 @@ func TestHiddenFoldHeadingUsesVisibleFooter(t *testing.T) {
 	now := time.Now()
 	if tab.alignFold(nil, now) || !tab.alignFold(nil, now.Add(time.Second)) || tab.scroll != 9 {
 		t.Fatal("collapsed replacement moved away from the footer", tab.scroll)
+	}
+}
+
+func TestFoldRowsOfTheExtension(t *testing.T) {
+	for _, c := range []struct {
+		line, ref string
+		closed    bool
+	}{
+		{"  运行 4 条命令 · 1 条失败  #2 ▸", "2", true},
+		{"● Running 2 commands  4.2s  #12 ▾   ", "12", false},
+		{"  └ ● 用 QEMU 启动  qemu -kernel a  1.7s  #2.2 ▸", "2.2", true},
+		{"● 规则  ts-no-tiny-functions  #N3 ▾", "N3", false},
+		// The marker that ends the row counts, not one in the command.
+		{"  ├ ● echo '▾ #9.9 '  #2.1 ▸", "2.1", true},
+		{"● see issue #12 ▸ and more", "", true},
+		{"        ⎿ #12", "", false},
+	} {
+		if ref, closed := foldHeading(c.line), foldClosed(c.line); ref != c.ref || closed != c.closed {
+			t.Errorf("%q: got %q closed=%v", c.line, ref, closed)
+		}
+	}
+	// The wheel over an open detail pages the command above it.
+	a := foldViewport(t, 30)
+	a.active.channel = filepath.Join(t.TempDir(), "tab")
+	copy(a.frames, []string{"  └ ● long output  seq 60  #3.1 ▾", "    ╭─ Shell", "    │ 1", "    ╰─ #3.1  ✓ Done  1–3/19  ‹ Prev   Next ›"})
+	if !a.scrollDetail(pointer{code: 65, x: 8, y: 4}) {
+		t.Fatal("the wheel missed the detail")
+	}
+	if got, _ := os.ReadFile(a.active.channel + ".fold"); string(got) != "3.1:down" {
+		t.Fatalf("sent %q", got)
+	}
+}
+
+func TestWorkingRowOfTheExtension(t *testing.T) {
+	lines := []string{"reply", "", "", "", "✶ ≈1,693 tokens · 23s · Building scaffold   ⎋", "╭─ status"}
+	if got := workingStart(lines); got != 4 {
+		t.Fatal("working row at", got)
+	}
+	for _, line := range []string{"✶ a list item about ⎋", "✻ Thinking · 5s", "● 12 tokens · 3s ⎋"} {
+		if got := workingStart([]string{line}); got != -1 {
+			t.Errorf("%q taken for the working row", line)
+		}
 	}
 }

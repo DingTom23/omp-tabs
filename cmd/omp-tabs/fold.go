@@ -16,6 +16,10 @@ var commandFold = regexp.MustCompile(`[▸▾]\s+[1-9][0-9]* (?:条命令|comman
 const detailRef = `(N[1-9][0-9]{0,8}|[1-9][0-9]{0,8}\.[1-9][0-9]{0,8})`
 
 var commandItem = regexp.MustCompile(`^\s*(?:[•●·]\s*)?[▸▾]\s+#` + detailRef + `(?:\s|$)`)
+
+// The extension's own rows end with the reference and a marker: "#12 ▸".
+// Rows that OMP draws itself start with the marker instead.
+var foldTail = regexp.MustCompile(`(?:^|\s)#(N?[1-9][0-9]{0,8}(?:\.[1-9][0-9]{0,8})?) ([▸▾])\s*$`)
 var detailFooter = regexp.MustCompile(`^\s*╰─ #` + detailRef + `\s+`)
 
 // Only page the last detail the user interacted with. An open detail in a
@@ -38,6 +42,9 @@ type foldAnchor struct {
 }
 
 func foldHeading(line string) string {
+	if m := foldTail.FindStringSubmatch(line); m != nil {
+		return m[1]
+	}
 	if m := commandItem.FindStringSubmatch(line); m != nil {
 		return m[1]
 	}
@@ -47,8 +54,15 @@ func foldHeading(line string) string {
 	return ""
 }
 
-// A group is open when its own marker, the first one on the row, points down.
+// isDetail tells a command or a notice, which open a detail card, from a group.
+func isDetail(ref string) bool { return strings.Contains(ref, ".") || strings.HasPrefix(ref, "N") }
+
+// A group is open when its own marker points down: the one that ends the
+// row, or else the first one on it.
 func foldClosed(line string) bool {
+	if m := foldTail.FindStringSubmatch(line); m != nil {
+		return m[2] == "▸"
+	}
 	closed, open := strings.Index(line, "▸"), strings.Index(line, "▾")
 	return closed >= 0 && (open < 0 || closed < open)
 }
@@ -114,7 +128,7 @@ func (t *tab) alignFold(live []string, now time.Time) bool {
 			}
 			// Closing from a visible footer removes it along with the
 			// off-screen heading. Follow the collapsed replacement.
-			return strings.Contains(line, "▸") && foldHeading(line) == p.ref
+			return foldClosed(line) && foldHeading(line) == p.ref
 		}
 		return foldHeading(line) == p.ref
 	}
@@ -211,7 +225,7 @@ func (a *app) detailAt(row int) string {
 
 func (a *app) sendFold(t *tab, id string) {
 	ref, _, _ := strings.Cut(id, ":")
-	if strings.Contains(ref, ".") || strings.HasPrefix(ref, "N") {
+	if isDetail(ref) {
 		t.detailFocus = ref
 	} else {
 		t.detailFocus = ""
@@ -252,17 +266,17 @@ func (a *app) scrollDetail(p pointer) bool {
 			}
 			break
 		}
-		if m := commandItem.FindStringSubmatch(text); m != nil && strings.Contains(text, "▾") {
+		if ref := foldHeading(text); isDetail(ref) && !foldClosed(text) {
 			for j := row; j < len(a.frames) && j <= row+12; j++ {
 				line := ansi.Strip(a.frames[j])
-				if end := detailFooter.FindStringSubmatch(line); end != nil && end[1] == m[1] {
+				if end := detailFooter.FindStringSubmatch(line); end != nil && end[1] == ref {
 					if !strings.Contains(line, "上页") && !strings.Contains(line, "Prev") {
 						return false
 					}
 					break
 				}
 			}
-			a.sendFold(a.active, m[1]+scrollDirection(p.code))
+			a.sendFold(a.active, ref+scrollDirection(p.code))
 			return true
 		}
 		if !strings.HasPrefix(text, "│") && !strings.HasPrefix(text, "╭─") {

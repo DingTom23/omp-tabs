@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -120,7 +121,7 @@ func (p *testProject) start(width, height int) *testWindow {
 		"OMP_TABS_LANG=zh", "OMP_TABS_RECORD_TEST=1", "OMP_TABS_SOUND=off",
 		"USERPROFILE="+p.home, "HOME="+p.home, "LOCALAPPDATA="+p.localData, "APPDATA="+filepath.Join(p.home, "roaming"),
 		"PI_CODING_AGENT_DIR="+p.agent, "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1",
-		"NO_PROXY=127.0.0.1,localhost", "OMP_OFFLINE=1", "TERM=xterm-256color")
+		"NO_PROXY=127.0.0.1,localhost", "OMP_OFFLINE=1", "TERM=xterm-256color", "COLORTERM=truecolor")
 	if exe := os.Getenv("OMP_TABS_TEST_OMP"); exe != "" {
 		cmd.Env = append(cmd.Env, "OMP_TABS_OMP="+exe)
 	}
@@ -506,4 +507,101 @@ func TestRoleAndPromptLibrary(t *testing.T) {
 		t.Fatal("a plain tab carried the role or missed the override", plainRole.Load(), plainOverride.Load())
 	}
 	w.stop()
+}
+
+// The newest commands open by themselves and move while they run. The next
+// words turn them into one line, which a click opens again.
+func TestLiveLook(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY workspace pass")
+	}
+	proceed := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(proceed) }) // OMP may ask more than once
+	written := make(chan struct{})
+	write := sync.OnceFunc(func() { close(written) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools    []json.RawMessage
+			Messages []map[string]any
+		}
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Tools) == 0 {
+			http.Error(w, "no auxiliary calls", 400)
+			return
+		}
+		replies := 0
+		for _, m := range req.Messages {
+			if m["role"] == "assistant" {
+				replies++
+			}
+		}
+		if replies > 0 {
+			select {
+			case <-proceed:
+			case <-r.Context().Done():
+				return
+			}
+			fixtureReply(w, "All done here.")
+			return
+		}
+		chunk := func(delta map[string]any, reason any) {
+			data, _ := json.Marshal(map[string]any{"id": "x", "model": "probe", "object": "chat.completion.chunk",
+				"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": reason}}})
+			fmt.Fprintf(w, "data: %s\n\n", data)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk(map[string]any{"role": "assistant", "content": "Look around first."}, nil)
+		for i, c := range [][2]string{{"echo QUICK-OUT", "Quick step"}, {"for i in 1 2 3 4 5; do echo step-$i; sleep 0.5; done", "Slow step"}} {
+			args, _ := json.Marshal(map[string]string{"command": c[0], "i": c[1]})
+			// The model takes a while to write the last few characters.
+			head, tail := string(args[:len(args)-2]), string(args[len(args)-2:])
+			chunk(map[string]any{"tool_calls": []any{map[string]any{"index": i, "id": fmt.Sprint("call_", i), "type": "function",
+				"function": map[string]any{"name": "bash", "arguments": head}}}}, nil)
+			w.(http.Flusher).Flush()
+			select {
+			case <-written:
+			case <-r.Context().Done():
+				return
+			}
+			chunk(map[string]any{"tool_calls": []any{map[string]any{"index": i, "function": map[string]any{"arguments": tail}}}}, nil)
+		}
+		chunk(map[string]any{}, "tool_calls")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	defer finish()
+	defer write()
+	w := newTestProject(t, "project", server.URL).start(100, 32)
+	w.send("look-request\r")
+	w.has("● Look around first.")
+	w.wait("the call being written", func(v string) bool {
+		return strings.Contains(v, "● Quick") && strings.Contains(v, "echo QUICK-OUT") && !strings.Contains(v, "#1") && !strings.Contains(v, "• Bash")
+	})
+	t.Log("being written\n" + w.compact())
+	write()
+	w.has("● 正在运行 2 条命令")
+	w.has("● Quick step  echo QUICK-OUT  #1.1 ▸")
+	w.has("⎿ step-1")
+	ink := map[string]bool{}
+	w.wait("a breathing dot", func(string) bool {
+		for _, line := range strings.Split(w.vt.Render(), "\n") {
+			if before, _, ok := strings.Cut(line, "●"); ok && strings.Contains(ansi.Strip(line), "正在运行") {
+				ink[before] = true
+			}
+		}
+		return len(ink) >= 4
+	})
+	w.has("step-5")
+	w.has("● 运行 2 条命令  #1 ▾")
+	finish()
+	w.has("● All done here.")
+	w.wait("one quiet line", func(v string) bool {
+		return strings.Contains(v, "\n  运行 2 条命令  #1 ▸") && !strings.Contains(v, "step-5")
+	})
+	for y, line := range strings.Split(w.view(), "\n") {
+		if strings.Contains(line, "#1 ▸") {
+			w.click(8, y+1)
+		}
+	}
+	w.has("Slow step")
+	w.has("#1 ▾")
 }

@@ -992,7 +992,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}

@@ -7,16 +7,21 @@ Keep several [Oh My Pi](https://github.com/can1357/oh-my-pi) conversations in on
 ```text
   ● Check the build     ×    2 New session      ×    + New session
 
-  ▸ 3 commands  #1   Read 2 · Shell 1
+  ● The toolchain is there. Build it, then boot it.
 
-  ▾ 2 commands  #2   1 failed  Shell
-    ▸ #2.1  ✓ bash  go version
-    ▾ #2.2  × bash  go test ./...
-      ╭─ Shell  ·  1.3 s
-      │ $ go test ./...
-      │ FAIL  example.test/parser
-      ╰─ #2.2  ✗ Failed
+    Read 2 files, ran 1 command  #1 ▸
+
+  ● Running 2 commands  4.2s  #2 ▾
+    ├ ● Build the kernel  make -C /tmp/kbuild  #2.1 ▸
+    └ ● Boot it in QEMU  timeout 8 qemu-system-x86_64 …  1.7s  #2.2 ▸
+        ⎿ Multiboot OK
+
+  ✶ 1,693 tokens · 23s · Boot it in QEMU   ⎋
 ```
+
+One column of dots marks what the model says, with its commands indented below. The **newest group** opens by itself on a light tint and shows each step with the last two lines of output. The dot of a running command breathes, light moves over its text and its time counts up. A finished one flashes and turns green, or red if it failed. When the model says something next, the group turns into one gray line. Groups you opened yourself stay open. A command the model described shows that description first, with the command itself dimmed after it. In a failed command only the lines that say what went wrong are red, or all of them if none do.
+
+Only a group at the bottom of the screen moves. In a very short window, with a long detail open or with another card below it, the group holds still and updates when a command ends. Turning down Motion in OMP stops the animation too. Without truecolor there is no moving light or tint.
 
 Click a group to list its commands, then click an individual row to show its input, output, duration when available and final status. Each row toggles independently. A single command opens directly. Scroll over a detail to browse long output, or click **Prev / Next** in its footer. **Ctrl+O** toggles OMP's native tool cards.
 

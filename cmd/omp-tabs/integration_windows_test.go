@@ -458,14 +458,14 @@ func TestProjectTabs(t *testing.T) {
 			t.Fatal("No group in transcript", view())
 		}
 		send(prompt + "\r")
-		has("3 条命令")
-		toggle("3 条命令")
+		// The newest group opens by itself.
+		has("读取 2 个文件，运行 1 条命令  #1 ▾")
 		has("berry.txt")
 		toggle("apple.txt")
 		has("╰─ #1.1")
 		toggle("berry.txt")
 		has("╰─ #1.2")
-		toggle("3 条命令")
+		toggle("#1 ▾")
 		wait("collapsed tools", func() bool { return !strings.Contains(view(), "berry.txt") })
 		rowOf := func(needle string) int {
 			for y, line := range strings.Split(view(), "\n") {
@@ -476,7 +476,7 @@ func TestProjectTabs(t *testing.T) {
 			return -1
 		}
 		wait("inline progress after collapse", func() bool {
-			y := rowOf("3 条命令")
+			y := rowOf("#1 ▸")
 			return y > 0 && rowOf("⎋") == y+2
 		})
 		meter, editor := rowOf("⎋"), rowOf("Local Probe")
@@ -503,7 +503,7 @@ func TestProjectTabs(t *testing.T) {
 		if strings.Contains(view(), "apple.txt") || strings.Contains(view(), "SOUND-PROBE") {
 			t.Fatal("exposed details")
 		}
-		toggle("3 条命令")
+		toggle("#1 ▸")
 		has("apple.txt")
 		has("berry.txt")
 		has("SOUND-PROBE")
@@ -592,8 +592,8 @@ func TestProjectTabs(t *testing.T) {
 		}
 		toggle("apple.txt")
 		wait("close read detail", func() bool { return !strings.Contains(view(), "fruit line 16") })
-		toggle("3 条命令")
-		wait("closed again", func() bool { return !strings.Contains(view(), "apple.txt") && strings.Contains(view(), "3 条命令") })
+		toggle("#1 ▾")
+		wait("closed again", func() bool { return !strings.Contains(view(), "apple.txt") && strings.Contains(view(), "#1 ▸") })
 		has("1 条失败")
 		toggle("2 条命令")
 		has("SECOND-PROBE")
@@ -610,7 +610,7 @@ func TestProjectTabs(t *testing.T) {
 		send("\x0f")
 		wait("native cards", func() bool { return !strings.Contains(view(), "条命令") && strings.Contains(view(), "SOUND-PROBE") })
 		send("\x0f")
-		has("3 条命令")
+		has("运行 1 条命令  #1 ▸")
 		has("2 条命令")
 		// The native cards pushed OMP's banner into history. After they fold,
 		// OMP leaves blank rows below its composer. Show the banner there again.
@@ -624,7 +624,7 @@ func TestProjectTabs(t *testing.T) {
 		send("/chats\r")
 		has("＋ 新对话")
 		send("\x1b[B\r")
-		has("3 条命令")
+		has("运行 1 条命令  #1 ▸")
 		has("2 条命令")
 		checkPrompt()
 		toggle("2 条命令")
@@ -635,7 +635,7 @@ func TestProjectTabs(t *testing.T) {
 		toggle("2 条命令")
 		// The short row and the end of a wrapped paragraph must both survive.
 		send("\x1b[200~mixed-detail-request\r\r" + strings.Repeat("这是长消息，", 12) + "换行结束\x1b[201~\r")
-		has("2 项操作")
+		has("写入 1 个文件，运行 1 条命令")
 		has("echo SOLO")
 		has("▎ mixed-detail-request")
 		has("换行结束")
@@ -665,9 +665,9 @@ func TestProjectTabs(t *testing.T) {
 		})
 		toggle("echo SOLO")
 		wait("close single", func() bool { return !strings.Contains(view(), "$ echo SOLO") })
-		toggle("2 项操作")
+		toggle("#3 ")
 		has("echo MIXED")
-		toggle("write  notes.txt")
+		toggle("写入 notes.txt")
 		has("新建  +2")
 		has("+2|second-line-from-file")
 		if strings.Contains(view(), "+3|") {
@@ -693,21 +693,21 @@ func TestProjectTabs(t *testing.T) {
 			t.Fatal("opening a write expanded the shell")
 		}
 		t.Log("mixed details", strings.Join(strings.Fields(view()), " "))
-		toggle("2 项操作")
+		toggle("#3 ")
 		wait("file group closed", func() bool { return !strings.Contains(view(), "second-line-from-file") })
 		send("file-detail-request\r")
-		has("#5  ")
+		has("#5 ")
 		wait("test edit on disk", func() bool {
 			data, _ := os.ReadFile(filepath.Join(cwd, "notes.txt"))
 			return bytes.Contains(data, []byte("new-line-from-edit"))
 		})
 		time.Sleep(300 * time.Millisecond)
-		toggle("#5  ")
-		has("read  notes.txt")
-		has("edit  notes.txt")
-		toggle("read  notes.txt")
+		toggle("#5 ")
+		has("读取 notes.txt")
+		has("编辑 notes.txt")
+		toggle("读取 notes.txt")
 		has("first-line-from-file")
-		toggle("edit  notes.txt")
+		toggle("编辑 notes.txt")
 		has("new-line-from-edit")
 		has("追加行")
 		if strings.Contains(view(), "@@:rep") {
@@ -720,7 +720,7 @@ func TestProjectTabs(t *testing.T) {
 		})
 		send("\x1b[5~")
 		has("new-line-from-edit")
-		toggle("#5  ")
+		toggle("#5 ")
 		wait("edit group closed", func() bool { return !strings.Contains(view(), "new-line-from-edit") })
 		send("overwrite-detail-request\r")
 		has("+1  -23")
@@ -731,7 +731,7 @@ func TestProjectTabs(t *testing.T) {
 		}
 		send("\x1b[6~\x1b[6~")
 		has("+1|after-overwrite")
-		toggle("▾ #6.1")
+		toggle("#6.1 ▾")
 		wait("overwrite closed", func() bool { return !strings.Contains(view(), "+1|after-overwrite") })
 		send("mcp-detail-request\r")
 		has("fixture › inspect_item")
@@ -749,9 +749,13 @@ func TestProjectTabs(t *testing.T) {
 		checkTimeline := func() {
 			t.Helper()
 			has("echo AFTER-FILE")
-			has("#8  ")
-			toggle("#8  ")
-			has("write  ")
+			// Rows still move until the reply ends. A click then can miss.
+			wait("finished timeline", func() bool {
+				return strings.Contains(view(), "#8 ▸") && strings.Contains(view(), "#9.1 ▸") && !strings.Contains(view(), "⎋")
+			})
+			time.Sleep(200 * time.Millisecond)
+			toggle("#8 ▸")
+			has("写入 ")
 			has("TIMELINE-CONTENT > timeline.txt")
 			has("#8.2")
 			has("#9.1")
@@ -765,7 +769,7 @@ func TestProjectTabs(t *testing.T) {
 			toggle("#8.2")
 			has("+1|TIMELINE-CONTENT")
 			t.Log("timeline", strings.Join(strings.Fields(screenText[parent:]), " "))
-			toggle("#8  ")
+			toggle("#8 ")
 			wait("timeline closed", func() bool { return !strings.Contains(view(), "+1|TIMELINE-CONTENT") })
 		}
 		checkTimeline()
@@ -799,7 +803,7 @@ func TestProjectTabs(t *testing.T) {
 		has("＋ 新对话")
 		send("n")
 		wait("empty after files", func() bool {
-			return !strings.Contains(view(), "项操作") && !strings.Contains(view(), "条对话") && strings.Contains(view(), "Local Probe")
+			return !strings.Contains(view(), "条命令") && !strings.Contains(view(), "条对话") && strings.Contains(view(), "Local Probe")
 		})
 		send("/chats\r")
 		has("＋ 新对话")
@@ -843,7 +847,7 @@ func TestProjectTabs(t *testing.T) {
 		time.Sleep(350 * time.Millisecond)
 		heading := func() int {
 			for i, line := range strings.Split(view(), "\n") {
-				if strings.Contains(line, "#8  ") && strings.Contains(line, "项操作") {
+				if strings.Contains(line, "#8 ") {
 					return i + 1
 				}
 			}

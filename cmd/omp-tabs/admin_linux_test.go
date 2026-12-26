@@ -280,7 +280,7 @@ func adminWindow(t *testing.T, mode string) (w *testWindow, log, exe string, pid
 	if err := os.WriteFile(bin, self, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"omp-tabs.yml", "omp-tabs-host.ts", "omp-tabs-folds.ts", "omp-tabs-writes.ts", "omp-tabs-progress.ts", "omp-tabs-admin.ts", "omp-tabs-library.ts"} {
+	for _, name := range []string{"omp-tabs.yml", "omp-tabs-host.ts", "omp-tabs-folds.ts", "omp-tabs-writes.ts", "omp-tabs-progress.ts", "omp-tabs-admin.ts", "omp-tabs-library.ts", "omp-tabs-look.ts"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
 			t.Fatal(err)
 		}

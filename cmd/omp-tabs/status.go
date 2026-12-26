@@ -20,7 +20,10 @@ const (
 )
 
 var pulseLine = regexp.MustCompile(`^([ \t]*[✻✼❉❊✺✹✸✶✳] Thinking)(?: · (?:` + pulseRate + "|" + pulseWait + "|" + pulseCount + `))?$`)
-var workLine = regexp.MustCompile(`^[ \t]*(?:⎋|esc|Esc|ESC)[ \t]+`)
+
+// OMP's row starts with the key that stops the run. The extension's starts
+// with a turning star and ends with the key.
+var workLine = regexp.MustCompile(`^[ \t]*(?:⎋|esc|Esc|ESC|[✢✶✻✽])[ \t]+`)
 var queueHeading = regexp.MustCompile(`^(?:Steering|After yield)\s*[·•⋅.]\s*([1-9][0-9]*)$`)
 
 // Pending messages and other dock panels stay below the joined status.

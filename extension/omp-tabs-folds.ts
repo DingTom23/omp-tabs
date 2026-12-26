@@ -1,5 +1,6 @@
 // Display only: events reference OMP's records. Closing a detail clears
 // its wrapped text cache. Neither session data nor tool execution changes.
+import { attachLook, elapsed } from "./omp-tabs-look.ts";
 import { readWriteDiffs } from "./omp-tabs-writes.ts";
 
 const families = new Map([
@@ -57,6 +58,18 @@ function what(name, args) {
   }
   const cmd = a.command ?? a.cmd ?? a.code ?? a.script ?? a.pattern ?? a.query ?? a.path ?? a.file ?? a.url;
   return clean(Array.isArray(cmd) ? cmd.join(" ") : cmd) || clean(a.intent) || name;
+}
+// A failed command often prints pages of ordinary output first. Color the
+// lines that say what went wrong, or all of them when none stands out.
+const trouble =
+  /\b(?:error|errors|failed|failure|fatal|panic|exception|traceback|denied|not found|no such|cannot|can't|undefined reference|unable to)\b|\*\*\*|错误|失败|找不到|无法|拒绝/i;
+function errorInk(text) {
+  return trouble.test(text) ? (line) => (trouble.test(line) ? red : "#c6ced8") : red;
+}
+// The model's own line about a call: the label of "Label: question".
+function intentOf(args) {
+  const text = clean(args?.i);
+  return text.match(/^(.+?):\s/)?.[1] ?? text;
 }
 // Render text only. Never replay a tool, interpret output as markup, or
 // write arguments/results to the launcher's control channel.
@@ -599,7 +612,7 @@ function detailLines(entry, width, en) {
             : p?.type === "text"
               ? p.text
               : "[" + (clean(p?.type, 24) || "media") + "]";
-        if (body) put(body, entry.error ? red : "#c6ced8");
+        if (body) put(body, entry.error ? errorInk(body) : "#c6ced8");
       }
     } else
       put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
@@ -732,12 +745,192 @@ function recordedCreation(content) {
   };
 }
 
+// ---- The look: the same rows as plain data for omp-tabs-look.ts to draw.
+
+const shellLike = (name) => ["终端", "执行"].includes(families.get(name));
+const phrases = {
+  终端: ["运行 # 条命令", "running # command", "ran # command"],
+  执行: ["执行 # 段代码", "running # script", "ran # script"],
+  读取: ["读取 # 个文件", "reading # file", "read # file"],
+  搜索: ["搜索 # 次", "running # search", "ran # search"],
+  写入: ["写入 # 个文件", "writing # file", "wrote # file"],
+  编辑: ["编辑 # 个文件", "editing # file", "edited # file"],
+  发送: ["发送 # 条消息", "sending # message", "sent # message"],
+  MCP: ["调用 # 次 MCP 工具", "making # MCP call", "made # MCP call"],
+};
+function groupSummary(items, live, en) {
+  const counts = new Map();
+  for (const item of items) {
+    const kind = isMcp(item.name)
+      ? "MCP"
+      : item.name === "write" && !isFileWrite(item)
+        ? "发送"
+        : families.get(item.name);
+    // The same file edited twice is still one file.
+    const files = kind === "写入" || kind === "编辑" || kind === "读取";
+    if (!counts.has(kind)) counts.set(kind, new Set());
+    counts.get(kind).add(files ? item.what : item);
+  }
+  const parts = [...counts].map(([kind, set]) => {
+    const text = phrases[kind][en ? (live ? 1 : 2) : 0].replace("#", String(set.size));
+    return en && set.size > 1 ? text.replace(/search$/, "searche") + "s" : text;
+  });
+  if (!en) return (live ? "正在" : "") + parts.join("，");
+  const text = parts.join(", ");
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+function lookSpans(entry, live) {
+  const { en } = entry;
+  const intent = intentOf(entry.args);
+  const running = live;
+  const main = { c: running ? "strong" : "text", give: 2, ...(running ? { fx: "shine" } : {}) };
+  const spans = [];
+  if (isMcp(entry.name)) {
+    const count = Object.keys(entry.args ?? {}).length;
+    spans.push({ ...main, t: mcpName(entry) }, { t: "  MCP · " + count + (en ? " params" : " 个参数"), c: "dim", give: 1 });
+  } else if (shellLike(entry.name)) {
+    if (intent && entry.what !== intent)
+      spans.push({ ...main, t: intent }, { t: "  " + entry.what, c: "dim", give: 1 });
+    else spans.push({ ...main, t: entry.what });
+  } else {
+    const kind = families.get(entry.name);
+    const verb = en ? { 搜索: "Search", 读取: "Read", 写入: "Write", 编辑: "Edit" }[kind] : kind;
+    spans.push({ t: (entry.name === "write" && !isFileWrite(entry) ? (en ? "Send" : "发送") : verb) + " ", c: "muted" }, { ...main, t: entry.what });
+  }
+  if (entry.writeDiff) {
+    const plain = [];
+    diffLabel(plain, entry);
+    for (const p of plain) spans.push({ t: p.t, c: p.s ?? "muted" });
+  }
+  if (!entry.done) {
+    if (live && entry.startedAt) spans.push({ t: "  ", c: "warning", fx: "clock", since: entry.startedAt });
+  } else {
+    if (entry.error) spans.push({ t: en ? "  failed" : "  失败", c: "error" });
+    if (entry.ms >= 1000) spans.push({ t: "  " + elapsed(entry.ms), c: "dim" });
+  }
+  return spans;
+}
+
+// The last lines a command printed, or the ones that say why it failed.
+function lastLines(entry, limit) {
+  if (!entry.error && !shellLike(entry.name)) return [];
+  const text = textParts(entry.done ? entry.result : (entry.partial ?? entry.result)).join("\n");
+  // Only the end can show. Never walk megabytes of output for two rows.
+  const all = formatText(text.slice(-8192)).split("\n").map((l) => l.trim()).filter(Boolean);
+  // OMP appends notes for the model. They matter only when nothing else was printed.
+  const own = all.filter((l) => !/^\[(?:took|exit code|ended by|exited|wall time)\b[^\]]*\]$/i.test(l));
+  const lines = own.length || !entry.error ? own : all;
+  if (entry.error) {
+    const told = lines.filter((l) => trouble.test(l));
+    if (told.length) return told.slice(-limit);
+  }
+  return lines.slice(-limit);
+}
+
+/**
+ * Rows for one group. `group.current` marks the newest one: it is tinted and
+ * moves while something in it runs. `group.auto` says it is open by itself,
+ * until the user closes it. Everything else is one gray line until opened.
+ */
+export function groupLook(group, en, height = process.stdout.rows || 30, held = false) {
+  const { items, auto, current } = group;
+  const rows = [];
+  const room = Math.max(8, Math.floor(height * 0.45));
+  // A restored call may have no result, because its session ended first.
+  const active = (x) => !x.done && !group.ended && (current || !!x.startedAt);
+  const running = items.some(active);
+  const doneAt = running ? undefined : Math.max(...items.map((x) => x.settledAt ?? 0)) || undefined;
+  // Quieter than its text, so old groups recede.
+  const recede = (spans) => (current ? spans : spans.map((p) => (p.c === "text" ? { ...p, c: "muted" } : p)));
+  const output = (entry, lead) => {
+    if (entry.open || !(current || entry.error) || (held && active(entry))) return;
+    const lines = lastLines(entry, 2);
+    for (const [i, line] of lines.entries())
+      rows.push({
+        spans: [
+          { t: lead + (i ? "  " : "⎿ "), c: "dim" },
+          { t: line, c: entry.error ? (trouble.test(line) || !lines.some((l) => trouble.test(l)) ? "error" : "muted") : "muted", give: 2 },
+        ],
+      });
+  };
+  const details = (entry, ref) => {
+    if (!entry.open) return;
+    const native = [];
+    paintDetails(native, entry, ref, en);
+    for (const spans of native) rows.push({ native: true, spans });
+  };
+  const state = (entry, busy = "run") => (active(entry) ? busy : entry.error ? "fail" : entry.done ? "done" : "quiet");
+  if (items.length === 1) {
+    const [item] = items;
+    const dot = current || running ? state(item) : item.open ? (item.error ? "fail" : "quiet") : undefined;
+    rows.push({ dot, at: current ? item.settledAt : undefined, spans: recede(lookSpans(item, active(item))), ref: group.seq + ".1", open: item.open });
+    if (current) output(item, "");
+    details(item, group.seq + ".1");
+  } else {
+    const open = group.open || auto;
+    const failed = items.filter((x) => x.error).length;
+    const spans = [
+      { t: groupSummary(items, running, en), c: current ? "strong" : "muted", give: 2, ...(current && running ? { fx: "shine" } : current ? { b: true } : {}) },
+    ];
+    if (failed) spans.push({ t: " · " + failed + (en ? " failed" : " 条失败"), c: "error" });
+    const files = items.filter((x) => x.name === "edit" || isFileWrite(x));
+    if (files.length === 1) {
+      spans.push({ t: "  " + clean(files[0].what, 34), c: "dim", give: 1 });
+      const plain = [];
+      diffLabel(plain, files[0]);
+      for (const p of plain) spans.push({ t: p.t, c: p.s ?? "muted" });
+    }
+    const since = Math.min(...items.map((x) => x.startedAt ?? Infinity));
+    if (running && since < Infinity) spans.push({ t: "  ", c: "muted", fx: "clock", since });
+    rows.push({
+      dot: running ? "run" : current ? state(items.at(-1)) : open ? "quiet" : undefined,
+      at: current ? doneAt : undefined,
+      spans,
+      ref: String(group.seq),
+      open,
+    });
+    if (open) {
+      // The newest group shows its latest steps. Opened by hand it shows all.
+      const from = group.open ? 0 : Math.max(0, items.length - Math.max(3, Math.min(6, room - 5)));
+      if (from) rows.push({ spans: [{ t: "├ " + (en ? from + " earlier" : "前面还有 " + from + " 项"), c: "dim" }] });
+      for (let i = from; i < items.length; i++) {
+        const entry = items[i],
+          end = i === items.length - 1,
+          ref = group.seq + "." + (i + 1);
+        rows.push({
+          spans: [
+            { t: end ? "└ " : "├ ", c: "dim" },
+            { t: "", fx: "dot", state: state(entry, "work"), at: current ? entry.settledAt : undefined },
+            { t: " ", c: "dim" },
+            ...recede(lookSpans(entry, active(entry))),
+          ],
+          ref,
+          open: entry.open,
+        });
+        if (entry.error || active(entry) || end) output(entry, end ? "    " : "│   ");
+        details(entry, ref);
+      }
+    }
+  }
+  // OMP moves a settled block into scrollback once it no longer fits, and a
+  // row that changes there makes it draw the whole history again. The group
+  // belongs to its first call. Hold still when that one is settled and the
+  // group is tall, or has other rows under it, or its run is over.
+  const pinned = !!current && items[0].done && (group.buried || rows.length > room);
+  // The output of a running command changes too. Leave it out as well.
+  if (pinned && running && !held) return groupLook(group, en, height, true);
+  group.held = held || pinned;
+  const still = !current || group.ended || group.held;
+  return { rows, ...(current ? { band: true } : {}), ...(running && current ? { live: true } : {}), ...(still ? { still: true } : {}) };
+}
+
 async function copyDetailText(text) {
   const { copyToClipboard } = await import("@oh-my-pi/pi-natives/clipboard");
   await copyToClipboard(text);
 }
 
-export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = copyDetailText) {
+export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = copyDetailText, attach = attachLook) {
   const en = lang === "en";
   const category = (name) => {
     if (isMcp(name)) return "MCP";
@@ -760,7 +953,12 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     noticeSerial = 0,
     run = 0,
     owner,
+    look, // the painters, once they are attached
+    front, // the newest group: open by itself until something follows it
+    busy = false, // a run is under way
+    replied, // timestamp of the last reply that ended
     timer;
+  const drafts = new Set(); // calls still being written, by id
   const dirty = new Set();
   const owns = (group) => (typeof group.seq === "number" ? groups : notices).get(group.seq) === group;
   let pending = new Set(),
@@ -827,6 +1025,24 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (ids.length) owner?.ui.refreshTranscript(ids);
     }, 20);
   }
+  // Only live work opens by itself. Restored groups start as one line.
+  function bringUp(group) {
+    if (front === group) return;
+    settleFront();
+    if (!look?.labels) return;
+    front = group;
+    group.auto = group.current = true;
+    refresh(group);
+  }
+  function settleFront() {
+    const group = front;
+    front = undefined;
+    if (!group) return;
+    // Details the user opened stay open.
+    if (group.auto && group.items.length > 1 && group.items.some((x) => x.open)) group.open = true;
+    group.auto = group.current = false;
+    refresh(group);
+  }
   // End a run at a settled file change. Calls already issued together keep
   // their original slots even if they finish out of order.
   function endsRun(tail) {
@@ -835,6 +1051,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   function add(id, name, args, started = false) {
     if (!id || !supported(name)) {
       last = undefined;
+      // Its card goes below the newest group.
+      if (started && front && !front.buried) {
+        front.buried = true;
+        refresh(front);
+      }
       return;
     }
     if (calls.has(id)) return;
@@ -869,7 +1090,10 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (last.items.length === 1 && last.items[0].open) last.open = true;
     last.items.push(item);
     calls.set(id, item);
-    if (started) early.add(item);
+    if (started) {
+      early.add(item);
+      bringUp(last);
+    }
     refresh(last);
   }
 
@@ -883,6 +1107,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     last = { seq: ++serial, items: moved, open: false };
     groups.set(last.seq, last);
     for (const entry of moved) entry.group = last;
+    if (front === group) bringUp(last);
     refresh(group);
     refresh(last);
   }
@@ -903,6 +1128,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       result: undefined,
       ms: undefined,
       at: undefined,
+      partial: undefined,
+      settledAt: undefined,
       retries: 0,
       writeDiff: undefined,
       cache: undefined,
@@ -911,6 +1138,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     });
     if (last === old || (!last && old.seq === serial && old.items[0] === item)) {
       last = old;
+      old.ended = old.buried = false;
+      bringUp(old);
       refresh(old);
       return;
     }
@@ -924,6 +1153,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       groups.set(last.seq, last);
     }
     item.group = last;
+    bringUp(last);
     refresh(last);
   }
 
@@ -968,11 +1198,19 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     refresh(group);
   }
 
+  // OMP can ask for a row with its result before the tool's end event comes.
+  function settle(item) {
+    if (item.start !== undefined && !item.done) {
+      item.ms = Math.max(0, performance.now() - item.start);
+      item.settledAt = Date.now();
+    }
+    item.partial = undefined;
+    item.done = true;
+  }
   function finish(id, result, failed, at = Date.now()) {
     const item = calls.get(id);
     if (!item) return;
-    if (item.start !== undefined && !item.done) item.ms = Math.max(0, performance.now() - item.start);
-    item.done = true;
+    settle(item);
     item.result = mergeResult(item.result, result);
     item.error = !!failed || !!item.result?.details?.isError;
     item.at = at;
@@ -1047,7 +1285,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     fileCards.clear();
     groups.clear();
     serial = 0;
-    last = undefined;
+    last = front = undefined;
+    drafts.clear();
+    busy = false;
   }
   function clearNotices() {
     const shown = [...records.values()];
@@ -1086,11 +1326,18 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   let restoreWarnings;
   on("session_start", async (_ev, ctx) => {
     load(ctx);
+    try {
+      look ??= await attach();
+    } catch {
+      /* OMP draws the labels on versions without these painters. */
+    }
     restoreWarnings ??= await foldTodoWarnings(todoErrors);
   });
   on("session_shutdown", () => {
     restoreWarnings?.();
     restoreWarnings = undefined;
+    look?.dispose();
+    look = undefined;
     clearCommands();
     clearNotices();
     clearTimeout(timer);
@@ -1102,8 +1349,39 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     run++;
     last = undefined;
     early.clear();
+    settleFront();
+    busy = true;
   });
-  on("message_end", (ev) => message(ev.message));
+  on("message_end", (ev) => {
+    if (ev.message?.role === "assistant") replied = ev.message.timestamp;
+    message(ev.message);
+    if (ev.message?.role !== "assistant") return;
+    if (last) bringUp(last);
+    else if (front && !front.items.some((x) => !x.done) && ev.message.content?.some?.((c) => c.type === "text" && c.text?.trim()))
+      settleFront();
+  });
+  // The next words take over from the newest group. OMP can deliver a reply's
+  // last deltas after it ended or after its first tool started.
+  on("message_update", (ev) => {
+    const delta = ev.assistantMessageEvent;
+    if (!front || delta?.type !== "text_delta" || !delta.delta?.trim()) return;
+    if (ev.message?.timestamp === replied || front.items.some((x) => !x.done || early.has(x))) return;
+    settleFront();
+  });
+  // Show what a running command prints, a few times a second at most.
+  on("tool_execution_update", (ev) => {
+    const entry = calls.get(ev.toolCallId);
+    if (!entry || entry.done || entry.group !== front || !shellLike(entry.name)) return;
+    const { group } = entry;
+    if (group.held) return;
+    entry.partial = ev.partialResult;
+    if (group.paced) return;
+    group.paced = setTimeout(() => {
+      group.paced = undefined;
+      if (front === group) refresh(group);
+    }, 200);
+    group.paced.unref?.();
+  });
   on("tool_execution_start", (ev) => {
     const known = calls.get(ev.toolCallId);
     if (known?.done && known.run !== run) replay(known);
@@ -1111,6 +1389,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const entry = calls.get(ev.toolCallId);
     if (entry) {
       entry.start = performance.now();
+      entry.startedAt = Date.now();
+      bringUp(entry.group);
       entry.run = run;
       if (isMcp(entry.name) && ev.args) {
         entry.args = ev.args;
@@ -1123,6 +1403,14 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   on("agent_end", () => {
     last = undefined;
     early.clear();
+    busy = false;
+    if (drafts.size) refresh({ items: [...drafts].map((id) => ({ id })) });
+    drafts.clear();
+    // A stopped run keeps its last group open, but nothing in it moves.
+    if (front) {
+      front.ended = true;
+      refresh(front);
+    }
   });
   for (const event of ["ttsr_triggered", "todo_reminder"]) on(event, () => { last = undefined; });
 
@@ -1174,20 +1462,36 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         span(glyph + " " + card.name, card.ink),
         span("  " + clean(card.summary), "#d7e1ed"),
       ];
-      if (!item.open) return { compact: { label } };
       const rows = [];
-      paintDetails(rows, item, ref, en);
-      return { compact: { label, rows } };
+      if (item.open) paintDetails(rows, item, ref, en);
+      if (look?.labels) {
+        const ink = roles.get(card.ink);
+        const dot = { error: "fail", success: "done", warning: "warn", accent: "info" }[ink] ?? "quiet";
+        const spans = [{ t: card.name, c: ink }, { t: "  " + clean(card.summary), c: "text", give: 2 }];
+        label[0].look = { still: true, rows: [{ dot, spans, ref, open: item.open }, ...rows.map((r) => ({ native: true, spans: r }))] };
+      }
+      return { compact: item.open ? { label, rows } : { label } };
     }
     if (block.type !== "toolCall") return;
     if (fileCards.has(block.id) && !calls.has(block.id)) return "hidden";
     if (!supported(block.toolName)) return;
     const item = calls.get(block.id),
       g = item?.group;
-    if (!g) return "compact";
+    if (!g) {
+      // The model is still writing this call. Its row has no result yet, so
+      // OMP keeps it out of the history and it may move.
+      if (!look?.labels || !busy || block.result) return "compact";
+      drafts.add(block.id);
+      const args = block.args && typeof block.args === "object" ? block.args : {};
+      const draft = { name: block.toolName, args, en, what: what(block.toolName, args) };
+      const label = [span(block.toolName + "  " + draft.what, muted)];
+      label[0].look = { live: true, rows: [{ dot: "run", spans: lookSpans(draft, true) }] };
+      return { compact: { label } };
+    }
+    drafts.delete(block.id);
     if (block.result && !block.isPartial && (!item.done || !item.result)) {
       item.result = mergeResult(item.result, block.result);
-      item.done = true;
+      settle(item);
       item.error = !!block.isError || !!item.result?.details?.isError;
       placeFileCards(item);
       item.cache = undefined;
@@ -1197,6 +1501,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         rows = [];
       if (item.open) paintDetails(rows, item, ref, en);
       const label = itemRow(item, ref);
+      if (look?.labels) label[0].look = groupLook(g, en);
       return { compact: item.open ? { label, rows } : { label } };
     }
     if (g.items[0] !== item) return "hidden";
@@ -1225,6 +1530,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     if (counts.size === 1) label.push(span(category(item.name), muted));
     else label.push(span([...counts].map(([k, n]) => k + " " + n).join(" · "), muted));
+    if (look?.labels) label[0].look = groupLook(g, en);
     if (!g.open) return { compact: { label } };
     const rows = [];
     for (const [index, entry] of g.items.entries()) {
@@ -1264,11 +1570,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (!notice && !match[2]) {
       if (match[3]) return;
       if (group.items.length < 2) return;
-      group.open = !group.open;
+      const open = !(group.open || group.auto);
+      group.open = open;
+      group.auto = false;
       if (!group.open) for (const item of group.items) item.cache = undefined;
     } else {
       const entry = group.items[notice ? 0 : Number(match[2]) - 1];
-      if (!entry || (group.items.length > 1 && !group.open)) return;
+      if (!entry || (group.items.length > 1 && !group.open && !group.auto)) return;
       const action = match[3];
       if (action) {
         if (!entry.open) return;
@@ -1291,7 +1599,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (size === next) return;
     size = next;
     for (const g of [...groups.values(), ...notices.values()])
-      if ((g.open || g.items.length === 1) && g.items.some((x) => x.open)) refresh(g);
+      if ((g.open || g.auto || g.items.length === 1) && g.items.some((x) => x.open)) refresh(g);
   };
   return toggle;
 }

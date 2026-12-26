@@ -1,6 +1,7 @@
 // Live status for one foreground agent. No content is copied to the
 // launcher. The small, transient tokenization batch is discarded on flush.
 import { existsSync, readFileSync, renameSync } from "node:fs";
+import { cut, mix, sweep, wrapPainter } from "./omp-tabs-look.ts";
 
 const number = new Intl.NumberFormat("en-US");
 const seconds = (ms) => Math.max(0, Math.floor(ms / 1000));
@@ -128,36 +129,57 @@ async function loadCounter() {
   }
 }
 
+// The dock never reaches scrollback, so this row may move freely: a turning
+// star, the meter, what the agent is doing with light over it, then the key
+// that stops it. The launcher finds the row by its star or key and the meter.
+// None of these has an emoji form. Windows Terminal draws ✳ as a green tile.
+const STAR = ["✢", "✶", "✻", "✽", "✻", "✶"];
+export function workRow(label, doing, key, quiet, cx) {
+  const { theme } = cx;
+  if (theme.depth !== "truecolor" || cx.reduceMotion) return;
+  const now = cx.now(true);
+  const rgb = (hex) => [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)).join(";");
+  const ink = (hex, text) => `\x1b[38;2;${rgb(hex)}m${text}\x1b[39m`;
+  let room = cx.width - 2 - Bun.stringWidth(label);
+  if (room < 0) return;
+  const stop = room >= 3 + Bun.stringWidth(key) ? "   " + key : "";
+  room -= Bun.stringWidth(stop) + 3;
+  let text = "";
+  if (doing && room >= 8) {
+    const chars = [...cut(doing, room)];
+    const lit = sweep(chars.length, now);
+    const strong = theme.dark === false ? "#000000" : "#ffffff";
+    text = theme.fg("dim", " · ") + chars.map((c, i) => ink(mix(theme.hex("muted"), strong, lit[i]), c)).join("");
+  }
+  return (
+    theme.fg(quiet ? "warning" : "accent", STAR[Math.floor(now / 125) % STAR.length]) +
+    " " +
+    theme.fg(quiet ? "warning" : "muted", label) +
+    text +
+    theme.fg("dim", stop)
+  );
+}
+
 // Attach to the two live UI roles only. The assistant owns the pulse and
 // the dock owns the initial wait, text streams and tool calls.
 async function decorate(en) {
-  const { painterFor, defineRolePainter, rolePainterRegistrations } = await import(
-    "@oh-my-pi/pi-tui/term/paint"
-  );
   const { stripEscapes } = await import("@oh-my-pi/pi-tui/text/ansi");
   const { sliceColumns, visibleWidth, truncate } = await import("@oh-my-pi/pi-tui/text/width");
   const { signal } = await import("@oh-my-pi/pi-tui");
   const reading = signal(undefined);
   const restore = [];
-  function wrap(kind, role, apply) {
-    const spec = { kind, props: () => ({ role }) };
-    if (rolePainterRegistrations().get(kind + "|" + role) !== 1) return;
-    const original = painterFor(spec);
-    if (!original) return;
-    const paint = (node, cx) => {
-      const block = original(node, cx);
+  async function wrap(kind, role, apply) {
+    const off = await wrapPainter(kind, role, (next, node, cx) => {
+      const block = next(node, cx);
       try {
         return apply(block, node.props().term, cx) ?? block;
       } catch {
         return block;
       }
-    };
-    defineRolePainter(kind, role, paint);
-    restore.push(() => {
-      if (painterFor(spec) === paint) defineRolePainter(kind, role, original);
     });
+    if (off) restore.push(off);
   }
-  wrap("col", "omp.assistant", (block, term, cx) => {
+  await wrap("col", "omp.assistant", (block, term, cx) => {
     if (!term?.thinkingDots) return;
     const state = reading();
     if (state?.phase !== "thinking") return;
@@ -176,7 +198,7 @@ async function decorate(en) {
       return { ...block, rows };
     }
   });
-  wrap("row", "omp.working", (block, term, cx) => {
+  await wrap("row", "omp.working", (block, term, cx) => {
     if (term?.look !== "working") return;
     const state = reading();
     if (!state || state.phase === "thinking") return;
@@ -187,10 +209,14 @@ async function decorate(en) {
     const w = visibleWidth(key);
     const label = meterLabel(state, en, cx.width - w);
     if (!label) return;
-    const tail = /^Working(?:…|\.\.\.)?\s*$/.test(plain.slice(key.length))
-      ? ""
-      : " · " + sliceColumns(line, w, cx.width);
+    const idle = /^Working(?:…|\.\.\.)?\s*$/.test(plain.slice(key.length));
     const rows = block.rows.slice();
+    const work = workRow(label, idle ? "" : plain.slice(key.length).trim(), key.trim(), state.quiet, cx);
+    if (work) {
+      rows[rows.length - 1] = work;
+      return { ...block, rows };
+    }
+    const tail = idle ? "" : " · " + sliceColumns(line, w, cx.width);
     rows[rows.length - 1] = truncate(
       sliceColumns(line, 0, w) + cx.theme.fg(state.quiet ? "warning" : "muted", label) + tail,
       cx.width

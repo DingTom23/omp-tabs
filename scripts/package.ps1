@@ -18,7 +18,7 @@ try {
     $out = Join-Path $dist $name
     $assets = @(
         'extension/omp-tabs.yml', 'extension/omp-tabs-host.ts', 'extension/omp-tabs-folds.ts',
-        'extension/omp-tabs-writes.ts', 'extension/omp-tabs-progress.ts', 'extension/omp-tabs-admin.ts', 'extension/omp-tabs-library.ts',
+        'extension/omp-tabs-writes.ts', 'extension/omp-tabs-progress.ts', 'extension/omp-tabs-admin.ts', 'extension/omp-tabs-library.ts', 'extension/omp-tabs-look.ts',
         'sounds/complete.wav', 'sounds/ask.wav', 'sounds/error.wav',
         'README.md', 'README.zh-CN.md', 'docs/configuration.md', 'docs/configuration.zh-CN.md', 'LICENSE', 'licenses/LICENSE-OpenCode.txt', 'licenses/THIRD_PARTY_NOTICES.txt'
     )
