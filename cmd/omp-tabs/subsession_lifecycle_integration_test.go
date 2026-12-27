@@ -113,7 +113,7 @@ func TestSubsessionTabCloseStopsChild(t *testing.T) {
 	gate := make(chan struct{})
 	var release sync.Once
 	unlock := func() { release.Do(func() { close(gate) }) }
-	var childCanceled atomic.Bool
+	var childStarted, childCanceled atomic.Bool
 	mock, server := newSubMock(t, func(req subMockRequest) (string, string, any) {
 		if req.Parent {
 			if req.ToolResult {
@@ -125,6 +125,7 @@ func TestSubsessionTabCloseStopsChild(t *testing.T) {
 			return "PARENT_ECHO", "", nil
 		}
 		if strings.Contains(req.Last, "CLOSE_TASK") {
+			childStarted.Store(true)
 			select {
 			case <-gate:
 				return "CLOSE_LATE_REPORT", "", nil
@@ -140,17 +141,26 @@ func TestSubsessionTabCloseStopsChild(t *testing.T) {
 	t.Cleanup(unlock)
 	project := newSubProject(t, "subs-close", server.URL, "")
 	w := project.start(120, 34)
+	// Closing the last tab exits the launcher. Keep an identifiable
+	// conversation open to check that it never receives the late report.
+	w.send("keep-open\r")
+	w.has("PARENT_ECHO")
+	w.send("\x1bt")
+	w.wait("second tab ready", func(v string) bool {
+		return strings.Count(strings.Split(v, "\n")[0], "×") == 2 &&
+			strings.Contains(v, "Local Probe") && !strings.Contains(v, "PARENT_ECHO")
+	})
 	w.send("spawn-close\r")
 	w.wait("running child", func(v string) bool {
-		return strings.Contains(v, "子会话 1") && strings.Contains(v, "CloseChild") && strings.Contains(v, "#s1")
+		return childStarted.Load() && strings.Contains(v, "子会话 1") && strings.Contains(v, "CloseChild") && strings.Contains(v, "#s1")
 	})
 	w.send("\x1bw")
 	w.wait("close asks again because a job is running", func(v string) bool {
 		return strings.Contains(v, "再点") || strings.Contains(v, "任务中")
 	})
 	w.send("\x1bw")
-	w.wait("old tab closed and new tab opened", func(v string) bool {
-		return !strings.Contains(v, "CloseChild") && !strings.Contains(v, "子会话 1")
+	w.wait("parent closed and original tab restored", func(v string) bool {
+		return strings.Contains(v, "PARENT_ECHO") && !strings.Contains(v, "CloseChild") && !strings.Contains(v, "子会话 1")
 	})
 	deadline := time.Now().Add(8 * time.Second)
 	for !childCanceled.Load() && time.Now().Before(deadline) {

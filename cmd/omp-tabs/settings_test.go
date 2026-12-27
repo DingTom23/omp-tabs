@@ -10,6 +10,20 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+func TestSettingsBatchedTabs(t *testing.T) {
+	a, _, _ := newVoiceApp(t, "")
+	a.total = a.w
+	keys := parser{keys: a.keys}
+	keys.feed(a, []byte("\x1bS\x1b[200~\t\t\x1b[201~"))
+	if a.page == nil || a.page.group != 0 {
+		t.Fatal("pasted tabs changed the settings page")
+	}
+	keys.feed(a, []byte("\t\t"))
+	if a.page.group != settingsVoiceGroup {
+		t.Fatalf("two tabs in one read landed in group %d", a.page.group)
+	}
+}
+
 func TestSettingsPage(t *testing.T) {
 	a := foldViewport(t, 80)
 	a.total, a.h = 80, 20

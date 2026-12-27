@@ -247,8 +247,10 @@ func (s *parser) tokens(h inputHandler, p []byte) {
 				if b >= 32 {
 					return false
 				}
-				_, _, bound := s.shortcuts().lookup([]byte{b})
-				return bound
+				c, _, bound := s.shortcuts().lookup([]byte{b})
+				// Settings handles Tab locally. A PTY can deliver multiple
+				// presses together even when no global shortcut is bound.
+				return bound || b == '\t' && h.owns(c)
 			}); q >= 0 {
 				if q > 0 {
 					h.typeKey(press{seq: p[:q]})
