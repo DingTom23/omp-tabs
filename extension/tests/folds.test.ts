@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
-import { appearance } from "../omp-tabs-look.ts";
+import { appearance } from "../src/omp-tabs-look.ts";
 import { EOL } from "node:os";
-import { commandSteps, duplicateTodoWarning, installFolds, isAgentMessage, isNativeWrite, requestNoted } from "../omp-tabs-folds.ts";
+import { commandSteps, duplicateTodoWarning, installFolds, isAgentMessage, isNativeWrite, requestNoted } from "../src/omp-tabs-folds.ts";
 
 function setup(lang = "zh", session = {}, tools = [], copyText?) {
   const events = new Map();

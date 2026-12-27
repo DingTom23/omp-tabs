@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DingTom23/omp-tabs/internal/yamledit"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -139,12 +140,12 @@ func TestSettingsLayoutAndMouse(t *testing.T) {
 
 func TestPreferenceFilePreservesHandEdits(t *testing.T) {
 	const before = "\xef\xbb\xbf# hello\r\nScroll:\r\n    wheel: 2  # chat\r\n    detail: off\r\nadmin:\r\n  mode: ask\r\n"
-	out, err := setYAML([]byte(before), "scroll", "wheel", "8")
+	out, err := yamledit.Set([]byte(before), "scroll", "wheel", "8", local)
 	if err != nil || string(out) != strings.Replace(before, "wheel: 2", "wheel: 8", 1) {
 		t.Fatalf("%q %v", out, err)
 	}
 	for _, input := range []string{"# only\n", "keys:\n  # keep\n", "keys: {recent: Ctrl+R} # keep\n", "keys:\n  recent:\n    - Ctrl+R\n    - Alt+M\n# keep\n"} {
-		out, err := setYAML([]byte(input), "keys", "recent", "[\"Alt+,\", \"Ctrl+R\"]")
+		out, err := yamledit.Set([]byte(input), "keys", "recent", "[\"Alt+,\", \"Ctrl+R\"]", local)
 		s, issues := parseSettings(out)
 		if err != nil || len(issues) > 0 || s.keys.labels[recentTab] != "Alt+," || !strings.Contains(string(out), "#") {
 			t.Fatalf("%q => %q %v %v", input, out, err, issues)

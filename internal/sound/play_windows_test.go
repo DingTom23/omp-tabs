@@ -1,4 +1,4 @@
-package main
+package sound
 
 import (
 	"os"
@@ -10,7 +10,7 @@ func TestSilentWinMM(t *testing.T) {
 	if os.Getenv("OMP_TABS_TEST_WINMM") == "" {
 		t.Skip("set OMP_TABS_TEST_WINMM to check local playback with zeroed PCM")
 	}
-	b, err := os.ReadFile(filepath.Join("..", "..", "sounds", "complete.wav"))
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "sounds", "complete.wav"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +22,7 @@ func TestSilentWinMM(t *testing.T) {
 	if err = os.WriteFile(path, b, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if !playWAV(path) {
+	if !PlayWAV(path) {
 		t.Fatal("WinMM declined a silent stereo WAV")
 	}
 }

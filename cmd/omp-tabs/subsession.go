@@ -236,6 +236,7 @@ func (a *app) openSub(t *tab, id string) {
 	a.foldDown = nil
 	a.side.focus = false
 	t.detailFocus = ""
+	a.closeFind()
 	a.closeSettings()
 	if a.side.open && a.side.width == a.total {
 		a.togglePanel()

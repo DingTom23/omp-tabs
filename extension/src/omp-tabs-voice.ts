@@ -1,24 +1,31 @@
 // Launcher-driven voice input. The launcher owns the key state machine and
 // target binding; this bridge captures the microphone in the source tab's OMP
-// process and sends audio to OMP's daemon-shared speech worker. A private
-// SttClient instance is used per capture/download and terminated afterwards so
-// its lease never keeps the shared worker from idling out.
+// process and sends audio to OMP's daemon-shared speech worker. When OMP
+// exports its shared `sttClient` singleton, it is reused so normal completions
+// never trigger `ModelWorkerHost.terminate()` -> `failAllOpen("stt worker terminated")`;
+// otherwise a private `SttClient` is created per capture/download and terminated.
 import {
+  constants,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
-  statSync,
+  rmdirSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { copyFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const WIDGET_KEY = "omp-tabs-voice";
 export const VOICE_MODELS = {
-  "whisper-large-v3-turbo": { label: "Whisper Large V3 Turbo", sizeHint: "~600 MB" },
+  "whisper-large-v3-turbo": { label: "Whisper Large V3 Turbo", sizeHint: "~727 MiB" },
   "whisper-small": { label: "Whisper Small", sizeHint: "~190 MB" },
   "whisper-base": { label: "Whisper Base", sizeHint: "~60 MB" },
 };
@@ -251,16 +258,95 @@ function cacheDirBytes(path) {
       const child = join(path, name);
       let st;
       try {
-        st = statSync(child);
+        st = lstatSync(child);
       } catch {
         continue;
       }
-      total += st.isDirectory() ? cacheDirBytes(child) : st.size;
+      if (!st.isSymbolicLink()) total += st.isDirectory() ? cacheDirBytes(child) : st.size;
     }
   } catch {
     /* missing or unreadable cache */
   }
   return total;
+}
+
+// OMP's worker always opens its own per-model directory. Redirect only that
+// leaf, so native OMP and other tabs continue to resolve the same weights.
+async function setCachePath(base, expected, input, en) {
+  const fail = (zh, english) => { throw new Error(en ? english : zh); };
+  const stat = (path) => lstatSync(path, { throwIfNoEntry: false });
+  const original = base + ".omp-tabs-original";
+  const lock = base + ".omp-tabs-changing";
+  mkdirSync(dirname(base), { recursive: true });
+  mkdirSync(lock);
+  try {
+    const entry = stat(base);
+    const linked = entry?.isSymbolicLink();
+    const current = linked ? realpathSync(base) : base;
+    if (current !== expected) fail("缓存位置已变化，请重新打开。", "Cache changed. Reopen this page.");
+    if (input && !isAbsolute(input)) fail("请输入绝对路径。", "Enter an absolute path.");
+    const target = input ? resolve(input) : base;
+    if (!relative(current, target)) return;
+    const reset = !relative(base, target);
+    if (reset && !linked) return;
+    if (entry && !stat(current)?.isDirectory()) fail("缓存不是目录。", "Cache is not a directory.");
+    if (!linked && stat(original)) fail("原缓存备份已存在，无法覆盖。", "Cache backup already exists.");
+    const parent = dirname(base);
+    const staging = mkdtempSync(join(parent, ".omp-tabs-cache-"));
+    const next = join(staging, "next");
+    const old = linked ? join(staging, "previous") : original;
+    try {
+      const restore = reset && stat(original);
+      if (!restore) {
+        const destination = reset ? next : target;
+        // Require a fresh directory. Never merge two different sets of weights.
+        if (stat(destination)) fail("目标已存在，请指定新目录。", "Choose a new directory that does not exist.");
+        const inside = (root, child) => {
+          const rel = relative(root, child);
+          return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+        };
+        if (inside(base, destination) || inside(current, destination) || inside(original, destination))
+          fail("目标不能放在原缓存内。", "Choose a path outside the current cache.");
+        mkdirSync(dirname(destination), { recursive: true });
+        if (entry && inside(realpathSync(current), realpathSync(dirname(destination)))) fail("目标指向原缓存内部。", "Destination resolves inside the current cache.");
+        mkdirSync(destination);
+        if (entry) {
+          const copyTree = async (from, to) => {
+            for (const name of readdirSync(from)) {
+              const src = join(from, name);
+              const dst = join(to, name);
+              const file = lstatSync(src);
+              if ((!file.isFile() && !file.isDirectory()) || /\.tmp(?:\.|$)/.test(basename(src)))
+                fail("缓存含链接或未完成的下载。", "Cache contains links or an unfinished download.");
+              if (file.isDirectory()) {
+                mkdirSync(dst);
+                await copyTree(src, dst);
+              } else {
+                await copyFile(src, dst, constants.COPYFILE_EXCL);
+              }
+            }
+          };
+          await copyTree(current, destination);
+          if (cacheDirBytes(current) !== cacheDirBytes(destination)) fail("复制校验失败。", "Cache copy size mismatch.");
+        }
+        if (!reset) symlinkSync(target, next, process.platform === "win32" ? "junction" : "dir");
+      }
+      // No await between detaching the old path and publishing the new one.
+      if (entry) renameSync(base, old);
+      try {
+        renameSync(restore ? original : next, base);
+      } catch (error) {
+        if (entry) renameSync(old, base);
+        throw error;
+      }
+      if (linked) unlinkSync(old);
+    } finally {
+      if (stat(next)?.isSymbolicLink()) unlinkSync(next);
+      try { rmdirSync(staging); } catch {}
+    }
+  } finally {
+    rmdirSync(lock);
+  }
 }
 
 function speechNeedsSpace(current, next) {
@@ -412,6 +498,7 @@ export function installVoice(pi, channel, deps = {}) {
               sttModelCacheDir: stt.sttModelCacheDir,
               resolveSttModelSpec: stt.resolveSttModelSpec,
               rmsLevel: stt.rmsLevel,
+              sttClient: stt.sttClient,
               SttClient: stt.SttClient,
               AudioCapture: natives.AudioCapture,
             }),
@@ -533,25 +620,40 @@ export function installVoice(pi, channel, deps = {}) {
     setWidget(buildVoiceWidgetLines(publicCapture(c), en));
   }
 
+  function acquireClient(mod) {
+    if (mod?.sttClient) return { client: mod.sttClient, owned: false };
+    return { client: new mod.SttClient(), owned: true };
+  }
+
   function clearCapture(c) {
     c.closed = true;
     if (c.tickTimer) clearInterval(c.tickTimer);
     if (c.testTimer) clearTimeout(c.testTimer);
     c.tickTimer = c.testTimer = null;
     try {
+      c.offProgress?.();
+    } catch {}
+    c.offProgress = null;
+    try {
       c.recorder?.stop();
     } catch {}
     c.recorder = null;
-    try {
-      c.stream?.cancel?.();
-    } catch {}
+    if (c.state !== "done") {
+      try {
+        c.stream?.cancel?.();
+      } catch {}
+    }
     c.stream = null;
     if (c.client) {
       const client = c.client;
+      const owned = c.ownsClient === true;
       c.client = null;
-      try {
-        Promise.resolve(client.terminate?.()).catch(() => {});
-      } catch {}
+      c.ownsClient = false;
+      if (owned) {
+        try {
+          Promise.resolve(client.terminate?.()).catch(() => {});
+        } catch {}
+      }
     }
     try {
       c.abort?.abort?.();
@@ -737,6 +839,8 @@ export function installVoice(pi, channel, deps = {}) {
       recorder: null,
       stream: null,
       client: null,
+      ownsClient: false,
+      offProgress: null,
       abort: null,
       tickTimer: null,
       testTimer: null,
@@ -780,14 +884,16 @@ export function installVoice(pi, channel, deps = {}) {
     c.abort = new AbortController();
     let client;
     try {
-      client = new mod.SttClient();
+      const acquired = acquireClient(mod);
+      client = acquired.client;
       c.client = client;
-      client.onProgress?.((event, error) => {
+      c.ownsClient = acquired.owned;
+      c.offProgress = client.onProgress?.((event, error) => {
         if (c.closed || S.capture !== c) return;
         if (event?.status === "error" && (c.state === "starting" || c.state === "recording" || c.state === "transcribing")) {
           finishError(c, "worker_unavailable", String(error || event.error || "speech worker error"));
         }
-      });
+      }) ?? null;
       c.stream = client.startStream(model, {
         language: language === "auto" || language === "" ? undefined : language,
         signal: c.abort.signal,
@@ -893,7 +999,7 @@ export function installVoice(pi, channel, deps = {}) {
   }
 
   // --- cache + downloads ----------------------------------------------------
-  async function refreshCache(model) {
+  async function refreshCache(model, change) {
     const key = String(model || "");
     if (!Object.hasOwn(VOICE_MODELS, key)) {
       S.cache = { model: key, cached: false, bytes: 0, path: "", code: "invalid_model" };
@@ -902,10 +1008,24 @@ export function installVoice(pi, channel, deps = {}) {
     }
     try {
       const mod = await loadModule();
+      const base = String(mod.sttModelCacheDir(mod.resolveSttModelSpec(key)) ?? "");
+      let error;
+      if (change) {
+        try {
+          if (!isAbsolute(base) || typeof change.path !== "string") throw new Error("Invalid cache path");
+          if (S.download?.state === "downloading" || (S.capture && !S.capture.closed))
+            throw new Error(en ? "Finish recording or downloading first." : "请先结束录音或下载。");
+          await setCachePath(base, change.expected, change.path, en);
+        } catch (e) {
+          error = e.message ?? String(e);
+        }
+      }
       const cached = (await mod.isSttModelCached(key)) === true;
-      const path = String(mod.sttModelCacheDir(mod.resolveSttModelSpec(key)) ?? "");
+      const path = base && lstatSync(base, { throwIfNoEntry: false })?.isSymbolicLink()
+        ? (existsSync(base) ? realpathSync(base) : base) : base;
       const bytes = path ? cacheDirBytes(path) : 0;
-      S.cache = { model: key, cached, bytes, path, checkedAt: now() };
+      S.cache = { model: key, cached, bytes, path, checkedAt: now(), request: change?.id,
+        code: error ? "cache_change_failed" : undefined, detail: error };
     } catch (error) {
       S.cache = {
         model: key,
@@ -913,6 +1033,7 @@ export function installVoice(pi, channel, deps = {}) {
         bytes: 0,
         path: "",
         checkedAt: now(),
+        request: change?.id,
         code: "unsupported_host",
         detail: error instanceof Error ? error.message : String(error),
       };
@@ -940,6 +1061,7 @@ export function installVoice(pi, channel, deps = {}) {
       startedAt: now(),
       abort: new AbortController(),
       client: null,
+      ownsClient: false,
     };
     S.download = token;
     S.downloadToken = token;
@@ -957,8 +1079,10 @@ export function installVoice(pi, channel, deps = {}) {
     }
     if (S.downloadToken !== token || token.abort.signal.aborted) return;
     try {
-      const client = new mod.SttClient();
+      const acquired = acquireClient(mod);
+      const client = acquired.client;
       token.client = client;
+      token.ownsClient = acquired.owned;
       const files = new Map();
       const result = await client.downloadModel(model, {
         signal: token.abort.signal,
@@ -1015,8 +1139,10 @@ export function installVoice(pi, channel, deps = {}) {
       publish(true);
     } finally {
       const client = token.client;
+      const owned = token.ownsClient === true;
       token.client = null;
-      if (client) {
+      token.ownsClient = false;
+      if (client && owned) {
         try {
           Promise.resolve(client.terminate?.()).catch(() => {});
         } catch {}
@@ -1028,11 +1154,13 @@ export function installVoice(pi, channel, deps = {}) {
     if (!token || token.state !== "downloading") return;
     S.downloadToken = null;
     const client = token.client;
+    const owned = token.ownsClient === true;
     token.client = null;
+    token.ownsClient = false;
     try {
       token.abort?.abort();
     } catch {}
-    if (client) {
+    if (client && owned) {
       try {
         Promise.resolve(client.terminate?.()).catch(() => {});
       } catch {}
@@ -1058,6 +1186,7 @@ export function installVoice(pi, channel, deps = {}) {
     if (op === "hold") return hold(cmd.id);
     if (op === "dismiss") return dismiss(cmd.id);
     if (op === "status") return void refreshCache(cmd.model);
+    if (op === "cache_path") return refreshCache(cmd.model, cmd);
     if (op === "download") return void startDownload(cmd);
     if (op === "cancel_download") return cancelDownload();
   }

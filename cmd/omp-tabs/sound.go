@@ -4,9 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/DingTom23/omp-tabs/internal/sound"
 )
 
-var playSoundFile = playWAV
+var playSoundFile = sound.PlayWAV
 
 func chimesEnabled() bool {
 	for _, k := range []string{"OMP_TABS_SOUND", "PI_NOTIFICATIONS"} {
@@ -23,28 +25,9 @@ func (a *app) startSound(dir string) {
 		return
 	}
 	a.chimes = make(chan string, 6)
-	go playQueue(a.chimes, func(cue string) {
+	go sound.PlayQueue(a.chimes, func(cue string) {
 		playSoundFile(filepath.Join(dir, "sounds", cue+".wav"))
 	})
-}
-
-// Several sessions can settle together. Merge concurrent copies of the same
-// cue, but keep distinct notifications in order, without blocking the UI.
-func playQueue(in <-chan string, play func(string)) {
-	for cue := range in {
-		seen := map[string]bool{cue: true}
-		batch := []string{cue}
-		for i := 0; i < len(batch); i++ {
-			play(batch[i])
-			for len(in) > 0 {
-				next := <-in
-				if !seen[next] {
-					seen[next] = true
-					batch = append(batch, next)
-				}
-			}
-		}
-	}
 }
 
 func (a *app) checkSounds() {

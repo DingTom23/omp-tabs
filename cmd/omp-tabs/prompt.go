@@ -183,7 +183,9 @@ func (a *app) promptKey(k press) bool {
 			}
 			return true
 		}
-		return a.pasting
+		// The cache path is a text field in Settings. Its paste is local
+		// and must not be discarded by the generic prompt guard.
+		return a.pasting && !(a.page != nil && a.page.cacheEditor != nil && a.activePrompt() == nil)
 	}
 	now := time.Now()
 	if p != a.shown || !p.ready(now) {

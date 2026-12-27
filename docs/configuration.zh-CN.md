@@ -35,6 +35,7 @@ keys:
   pageUp: PageUp
   pageDown: PageDown
   bottom: Ctrl+End
+  find: Ctrl+Shift+F
   settings: Alt+Shift+S
 
 scroll:
@@ -91,7 +92,7 @@ admin:
 - `voice.enabled` 默认 `off`。关闭时不占用按键，也不会打开麦克风。
 - `voice.key` 默认 `Alt+X`，必须带 Alt、Ctrl 或 Super。与快捷键冲突时会被拒绝；语音关闭时快捷键可以使用该键，但之后启用语音会校验失败，需要先改掉其中一个。
 - `voice.trigger` 可选 `both`（默认）、`tap` 或 `hold`。`both` 下约 350 毫秒内松开保持切换式录音，按得更久则松开结束。按住说话需要按键释放事件（Windows 控制台会提供）；没有释放事件的终端自动回退为短按切换。
-- `voice.model` 可选 `whisper-large-v3-turbo`（默认，约 600 MB，99 种语言）、`whisper-small`（约 190 MB）或 `whisper-base`（约 60 MB）。不会自动下载模型；语音页显示缓存状态、路径、实际磁盘占用、下载进度和取消。推理设备跟随 OMP 的本地模型设置，需要时会回退到 CPU。
+- `voice.model` 可选 `whisper-large-v3-turbo`（默认，约 727 MiB，99 种语言）、`whisper-small`（约 190 MB）或 `whisper-base`（约 60 MB）。不会自动下载模型；语音页显示缓存状态、路径、实际磁盘占用、下载进度和取消。推理设备跟随 OMP 的本地模型设置，需要时会回退到 CPU。
 - `voice.language` 可选 `zh`（默认）、`auto` 或 `en`。短句里指定语言通常比自动检测更稳定。
 - `voice.preview` 默认 `on`，录音时在输入框上方显示波形、已确认文本和变暗的未确认预览。
 - `voice.autoSend` 默认 `off`。识别结果只插入主会话输入框或绑定的子会话草稿；打开后也只在目标视图仍在前台时提交，否则保留草稿。目标在开始录音时固定，切换标签或视图不会改变投递位置。
@@ -137,10 +138,20 @@ keys:
 | `jump` | 配合数字键 1 到 9 直接切换。只写修饰键 | |
 | `pageUp`、`pageDown` | 翻动对话历史或多页详情 | 在输入框里翻页 |
 | `bottom` | 从历史回到最新输出 | 只在翻看历史时占用 |
+| `find` | 搜索当前标签的滚动历史与屏幕 | 默认不占用（OMP 默认没有绑定 Ctrl+Shift+F）。搜索条打开时独占所有按键 |
 
 打开 `/model`、`/tree` 这类全屏页面时，**Alt+← / → 和 Alt+B** 自动交给 OMP。
 
 按键写法和 `keybindings.yml` 相同，不分大小写。修饰键有 `Ctrl`、`Alt`、`Shift`、`Super`，其他键名有 `Left`、`Right`、`Up`、`Down`、`Home`、`End`、`PageUp`、`PageDown`、`Insert`、`Delete`、`F1` 到 `F12`。会打出文字的键必须带 Ctrl、Alt 或 Super。Ctrl+C 不能改。
+
+### 搜索历史
+
+按 **Ctrl+Shift+F**（或自定义的 `keys.find`）会在标签栏下方为当前标签打开紧凑搜索条。输入关键词时实时扫描完整的 4096 行滚动历史和当前屏幕，按纯文本匹配并忽略 ANSI 样式。视口内所有命中都会高亮：当前焦点命中用醒目颜色，其余命中用次级颜色。计数显示当前位置，例如 `3/17`，没有命中时显示 `0/0`。中文等宽字符按显示列对齐。
+
+- **Enter** / **F3** 跳到下一处命中，**Shift+Enter** / **Shift+F3** 跳到上一处，到两端后循环，并自动滚屏使命中行位于清晰可见的位置。
+- **Alt+C** 切换大小写敏感，**Alt+R** 切换正则表达式。无效正则会给出简短提示并显示 `0/0`，不会崩溃。
+- **Backspace** 删除最后一个字符，**Ctrl+U** 清空关键词，**Esc** 关闭搜索条并保留当前滚动位置。
+- 搜索条打开期间独占所有按键，输入不会传给 OMP。切换或关闭被搜索的标签会关闭搜索条；调整窗口大小或输出新内容时会重新扫描，不会越界或残留高亮。
 
 ## 终端转发
 

@@ -1,4 +1,4 @@
-package main
+package stream
 
 import (
 	"os"
@@ -10,7 +10,7 @@ import (
 )
 
 func TestStreamLineFramingAndSanitization(t *testing.T) {
-	st, err := newStreamLog("abc12345", "", false, true, nil)
+	st, err := NewLog("abc12345", "", false, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -21,7 +21,7 @@ func TestStreamLineFramingAndSanitization(t *testing.T) {
 	// Partial prompt line without trailing newline.
 	_, _ = st.Write([]byte("(gdb) "))
 
-	out, err := st.Query(streamQueryReq{Mode: "tail", Limit: 10})
+	out, err := st.Query(QueryReq{Mode: "tail", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestStreamLineFramingAndSanitization(t *testing.T) {
 
 	// Idle timer should flush partial prompt line.
 	time.Sleep(streamPartialFlush + 100*time.Millisecond)
-	out, err = st.Query(streamQueryReq{Mode: "tail", Limit: 10})
+	out, err = st.Query(QueryReq{Mode: "tail", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestStreamLineFramingAndSanitization(t *testing.T) {
 	big := strings.Repeat("A", streamPartialCap+100)
 	_, _ = st.Write([]byte(big))
 	st.Flush()
-	stats, err := st.Query(streamQueryReq{Mode: "stats"})
+	stats, err := st.Query(QueryReq{Mode: "stats"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestStreamLineFramingAndSanitization(t *testing.T) {
 func TestStreamRingSpoolSliceSearchStats(t *testing.T) {
 	dir := t.TempDir()
 	spool := filepath.Join(dir, "logs", "stream.log")
-	st, err := newStreamLog("deadbeef", spool, true, true, nil)
+	st, err := NewLog("deadbeef", spool, true, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestStreamRingSpoolSliceSearchStats(t *testing.T) {
 	}
 
 	// Slice old line that was evicted from ring buffer (must hit sparse disk index).
-	sl, err := st.Query(streamQueryReq{Mode: "slice", FromLine: 14, ToLine: 17, Limit: 10})
+	sl, err := st.Query(QueryReq{Mode: "slice", FromLine: 14, ToLine: 17, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestStreamRingSpoolSliceSearchStats(t *testing.T) {
 	}
 
 	// Search with exclude and context.
-	sr, err := st.Query(streamQueryReq{
+	sr, err := st.Query(QueryReq{
 		Mode:    "search",
 		Pattern: "NEEDLE_",
 		Exclude: "NOISE",
@@ -104,7 +104,7 @@ func TestStreamRingSpoolSliceSearchStats(t *testing.T) {
 		t.Fatalf("unexpected search:\n%s", sr)
 	}
 
-	for _, q := range []streamQueryReq{
+	for _, q := range []QueryReq{
 		{Mode: "tail", FromLine: 10, ToLine: 15, Limit: 1},
 		{Mode: "tail", Pattern: "NEEDLE_EARLY"},
 	} {
@@ -115,7 +115,7 @@ func TestStreamRingSpoolSliceSearchStats(t *testing.T) {
 	}
 
 	// Stats exposes spool path when exposeSpool=true.
-	stats, err := st.Query(streamQueryReq{Mode: "stats"})
+	stats, err := st.Query(QueryReq{Mode: "stats"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,12 +130,12 @@ func TestStreamRingSpoolSliceSearchStats(t *testing.T) {
 	}
 
 	// Auto temp spool is removed on Close.
-	tmpSt, err := newStreamLog("temp1234", "", false, false, nil)
+	tmpSt, err := NewLog("temp1234", "", false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tmpPath := tmpSt.spoolPath
-	stats2, err := tmpSt.Query(streamQueryReq{Mode: "stats"})
+	stats2, err := tmpSt.Query(QueryReq{Mode: "stats"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,8 +150,8 @@ func TestStreamRingSpoolSliceSearchStats(t *testing.T) {
 
 func TestStreamWatchOnceContinuousAndExit(t *testing.T) {
 	var mu sync.Mutex
-	var events []watchEvent
-	st, err := newStreamLog("feedcafe", "", false, true, func(ev watchEvent) {
+	var events []Event
+	st, err := NewLog("feedcafe", "", false, true, func(ev Event) {
 		mu.Lock()
 		events = append(events, ev)
 		mu.Unlock()
@@ -164,7 +164,7 @@ func TestStreamWatchOnceContinuousAndExit(t *testing.T) {
 	// Pre-existing line must NOT trigger watches added later.
 	_, _ = st.Write([]byte("BREAK old-hit\n"))
 
-	wOnce, err := st.AddWatch(watchAddReq{
+	wOnce, err := st.AddWatch(WatchReq{
 		Label:         "bp",
 		Pattern:       "BREAK",
 		Exclude:       "ignore",
@@ -176,7 +176,7 @@ func TestStreamWatchOnceContinuousAndExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = st.AddWatch(watchAddReq{
+	_, err = st.AddWatch(WatchReq{
 		Label:      "frida",
 		Pattern:    "FRIDA:",
 		Mode:       "continuous",
@@ -186,7 +186,7 @@ func TestStreamWatchOnceContinuousAndExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = st.AddWatch(watchAddReq{
+	_, err = st.AddWatch(WatchReq{
 		Label:  "done",
 		OnExit: true,
 		Mode:   "once",
@@ -206,7 +206,7 @@ func TestStreamWatchOnceContinuousAndExit(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 
 	mu.Lock()
-	snapshot := append([]watchEvent(nil), events...)
+	snapshot := append([]Event(nil), events...)
 	mu.Unlock()
 
 	var onceCount, fridaCount int
@@ -255,7 +255,7 @@ func TestStreamPreservesExistingFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := newStreamLog("test", path, true, true, nil); err == nil {
+	if st, err := NewLog("test", path, true, true, nil); err == nil {
 		st.Close()
 		t.Error("opened an existing file as a fresh spool")
 	}
@@ -267,13 +267,13 @@ func TestStreamPreservesExistingFile(t *testing.T) {
 func TestStreamWithdrawPendingMatch(t *testing.T) {
 	for _, action := range []string{"remove", "clear"} {
 		t.Run(action, func(t *testing.T) {
-			events := make(chan watchEvent, 2)
-			st, err := newStreamLog("test", "", false, false, func(ev watchEvent) { events <- ev })
+			events := make(chan Event, 2)
+			st, err := NewLog("test", "", false, false, func(ev Event) { events <- ev })
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer st.Close()
-			w, err := st.AddWatch(watchAddReq{Pattern: "hit", ContextAfter: 2})
+			w, err := st.AddWatch(WatchReq{Pattern: "hit", ContextAfter: 2})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -295,7 +295,7 @@ func TestStreamWithdrawPendingMatch(t *testing.T) {
 }
 
 func TestStreamSearchAfterSpoolLimit(t *testing.T) {
-	st, err := newStreamLog("test", "", false, false, nil)
+	st, err := NewLog("test", "", false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,14 +303,14 @@ func TestStreamSearchAfterSpoolLimit(t *testing.T) {
 	st.Write([]byte("needle old\n"))
 	st.spoolOffset = streamMaxSpoolBytes
 	st.Write([]byte(strings.Repeat("other\n", streamRingCap) + "needle new\n"))
-	out, err := st.Query(streamQueryReq{Mode: "search", Pattern: "needle"})
+	out, err := st.Query(QueryReq{Mode: "search", Pattern: "needle"})
 	if err != nil || !strings.Contains(out, "2 match(es)") || !strings.Contains(out, "needle new") {
 		t.Fatalf("search lost recent matches: %v %s", err, out)
 	}
 }
 
 func TestStreamConcurrentWriteAndQuery(t *testing.T) {
-	st, err := newStreamLog("race0001", "", false, false, nil)
+	st, err := NewLog("race0001", "", false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,8 +330,8 @@ func TestStreamConcurrentWriteAndQuery(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range 50 {
-			_, _ = st.Query(streamQueryReq{Mode: "tail", Limit: 10})
-			_, _ = st.Query(streamQueryReq{Mode: "stats"})
+			_, _ = st.Query(QueryReq{Mode: "tail", Limit: 10})
+			_, _ = st.Query(QueryReq{Mode: "stats"})
 		}
 	}()
 	wg.Wait()

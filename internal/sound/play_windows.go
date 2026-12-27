@@ -1,4 +1,4 @@
-package main
+package sound
 
 import (
 	"unsafe"
@@ -10,7 +10,7 @@ var playSoundW = windows.NewLazySystemDLL("winmm.dll").NewProc("PlaySoundW")
 
 // Synchronous WinMM playback runs only on the sound goroutine. NODEFAULT
 // avoids a surprise Windows error beep if the user removes an individual WAV.
-func playWAV(path string) bool {
+func PlayWAV(path string) bool {
 	const sndFilename = 0x20000
 	const sndNoDefault = 0x2
 	name, err := windows.UTF16PtrFromString(path)

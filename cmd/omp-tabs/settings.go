@@ -66,6 +66,7 @@ type settingsPage struct {
 	message           string
 	testID            string
 	dict              *voiceDictEditor
+	cacheEditor       *voiceCacheEditor
 }
 
 func (a *app) closeSettings() {
@@ -77,6 +78,7 @@ func (a *app) closeSettings() {
 }
 
 func (a *app) toggleSettings() {
+	a.closeFind()
 	if a.page != nil {
 		a.closeSettings()
 		return
@@ -166,6 +168,7 @@ func (a *app) preferences() []preference {
 			addTab: local("新建标签", "New tab"), closeActive: local("关闭标签", "Close tab"), recentTab: local("最近标签", "Recent tab"),
 			prevTab: local("上一个标签", "Previous tab"), nextTab: local("下一个标签", "Next tab"), toggleSidebar: local("侧边栏", "Sidebar"),
 			pageUp: local("向上翻页", "Page up"), pageDown: local("向下翻页", "Page down"), toBottom: local("回到底部", "Jump to bottom"), openSettings: local("设置页", "Settings"),
+			findAction: local("搜索历史", "Find in history"),
 		}
 		for _, k := range keyActions {
 			names := a.shortcuts().names(k.action)
@@ -277,6 +280,9 @@ func (a *app) settingsKey(k press) bool {
 	if p == nil {
 		return false
 	}
+	if p.cacheEditor != nil {
+		return a.voiceCacheKey(k)
+	}
 	if p.dict != nil {
 		return a.voiceDictKey(k)
 	}
@@ -376,6 +382,9 @@ func (a *app) settingsRows() []string {
 	p := a.page
 	if p == nil {
 		return nil
+	}
+	if p.cacheEditor != nil {
+		return a.voiceCacheRows()
 	}
 	if p.dict != nil {
 		return a.voiceDictRows()
@@ -491,7 +500,7 @@ func (a *app) settingsMouse(m pointer) bool {
 	if w < 32 || a.h < 6 {
 		return true
 	}
-	if p.dict != nil || p.testID != "" {
+	if p.dict != nil || p.testID != "" || p.cacheEditor != nil {
 		return true
 	}
 	if p.capture {

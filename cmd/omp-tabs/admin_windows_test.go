@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/DingTom23/omp-tabs/internal/stream"
 	"golang.org/x/sys/windows"
 )
 
@@ -310,8 +311,8 @@ func TestLocalTerminals(t *testing.T) {
 }
 
 func TestLocalTerminalStreamAndWatch(t *testing.T) {
-	evCh := make(chan watchEvent, 8)
-	call, stop := localTerminals(func(ev watchEvent) {
+	evCh := make(chan stream.Event, 8)
+	call, stop := localTerminals(func(ev stream.Event) {
 		select {
 		case evCh <- ev:
 		default:

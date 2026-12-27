@@ -14,7 +14,7 @@ import {
   normalizeEffort,
   parentEffort,
   splitModelSelector,
-} from "../omp-tabs-subsessions.ts";
+} from "../src/omp-tabs-subsessions.ts";
 
 const cleanup = [];
 // The supervisor assertions below cover the English UI. Keep the host's

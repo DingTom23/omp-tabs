@@ -1,9 +1,9 @@
 // Run with bun scripts/benchmark-look.ts. Replay 10 seconds of synthetic
 // command output through the actual painters, without starting any model.
 // Counts changed ANSI rows before PTY compression, not OS terminal bytes.
-import { paintRows } from "../extension/omp-tabs-look.ts";
-import { groupLook } from "../extension/omp-tabs-folds.ts";
-import { workRow } from "../extension/omp-tabs-progress.ts";
+import { paintRows } from "../extension/src/omp-tabs-look.ts";
+import { groupLook } from "../extension/src/omp-tabs-folds.ts";
+import { workRow } from "../extension/src/omp-tabs-progress.ts";
 
 const theme = {
   dark: true, depth: "truecolor",

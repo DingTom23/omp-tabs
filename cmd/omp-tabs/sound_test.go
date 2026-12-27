@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/DingTom23/omp-tabs/internal/sound"
 )
 
 func TestChimeDelivery(t *testing.T) {
@@ -36,7 +38,7 @@ func TestChimeDelivery(t *testing.T) {
 	}
 	close(a.chimes)
 	var played []string
-	playQueue(a.chimes, func(c string) { played = append(played, c) })
+	sound.PlayQueue(a.chimes, func(c string) { played = append(played, c) })
 	if fmt.Sprint(played) != "[complete ask error]" || a.active != second {
 		t.Fatal(played)
 	}

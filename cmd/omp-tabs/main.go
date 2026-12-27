@@ -107,6 +107,7 @@ type app struct {
 	held                      map[int]*tab // where each key now down was sent
 	forward                   forwarding
 	outer                     outerTerminal
+	find                      *findState
 	hits                      []hit
 	current, w, h, first      int
 	frames                    []string
@@ -319,6 +320,9 @@ func (a *app) selectTab(i int) {
 	}
 	a.deselect()
 	a.closeSettings()
+	if a.find != nil && a.find.tab != a.tabs[i] {
+		a.closeFind()
+	}
 	if a.active != nil {
 		a.active.scrollEsc = time.Time{}
 		if a.active != a.tabs[i] {
@@ -354,6 +358,9 @@ func (a *app) action(i int) {
 	switch i {
 	case openSettings:
 		a.toggleSettings()
+		return
+	case findAction:
+		a.openFind()
 		return
 	case toggleSidebar:
 		a.togglePanel()
@@ -403,6 +410,9 @@ func (a *app) scrollKey(seq []byte) int {
 // OMP's full-screen pages use these for their own navigation: the model
 // picker switches kinds with Alt+Left/Right, /tree its graph with Alt+B.
 func (a *app) owns(c chord) bool {
+	if a.find != nil {
+		return true
+	}
 	if a.page != nil {
 		return true
 	}
@@ -415,6 +425,9 @@ func (a *app) owns(c chord) bool {
 func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 
 func (a *app) typeKey(k press) {
+	if a.findKey(k) {
+		return
+	}
 	if a.voiceKey(k) {
 		return
 	}
@@ -654,6 +667,11 @@ func (a *app) pointer(p pointer) {
 	if a.active != nil && !p.release {
 		a.active.scrollEsc = time.Time{}
 	}
+	// While searching, the pane ignores the pointer except for the tab bar
+	// and an in-progress tab press or drag.
+	if a.find != nil && !a.clickBar && p.y != 1 {
+		return
+	}
 	if a.promptMouse(p) {
 		return
 	}
@@ -790,6 +808,9 @@ func (a *app) exited(t *tab, err error) {
 		return
 	}
 	a.voiceDropTab(t)
+	if a.find != nil && a.find.tab == t {
+		a.closeFind()
+	}
 	t.removeChannel()
 	_ = t.vt.Close()
 	parked := &tab{id: t.id, dormant: true, failed: true, visited: t.visited, caption: t.caption, role: t.role, label: t.label}
@@ -818,6 +839,9 @@ func (a *app) remove(t *tab, err error) {
 		return
 	}
 	a.voiceDropTab(t)
+	if a.find != nil && a.find.tab == t {
+		a.closeFind()
+	}
 	if !t.dormant {
 		t.removeChannel()
 		_ = t.vt.Close()
@@ -878,6 +902,9 @@ func (a *app) fit(w, h int) {
 	a.frames = nil
 	a.dirty = true
 	a.barDirty = true
+	if a.find != nil {
+		a.find.stale = true
+	}
 	for _, t := range a.tabs {
 		t.foldView = nil
 		t.dock = dockLayout{}
@@ -905,6 +932,11 @@ func (a *app) paint() {
 		return
 	}
 	t := a.active
+	if a.find != nil && (a.find.tab != t || t == nil || t.vt == nil) {
+		a.find = nil
+	} else if a.find != nil && a.find.stale {
+		a.findUpdate(a.find, false)
+	}
 	var lines []string
 	if a.dirty && !subview {
 		lines = strings.Split(t.vt.Render(), "\n")
@@ -1007,15 +1039,38 @@ func (a *app) paint() {
 		if subview && page == nil {
 			subRows = a.subsessionRows(t)
 		}
+		findOn := a.find != nil && a.find.tab == t && page == nil && !subview
+		findBase := findBase(t)
+		findDelta := 0
+		if findOn {
+			findDelta = a.find.delta
+		}
 		for y := 0; y < a.h; y++ {
 			line := ""
+			// While searching, slot 0 is the bar and the pane keeps its
+			// height by dropping one edge row from the shortened window.
+			pane := y
+			if findOn {
+				pane = y - 1 + findDelta
+			}
 			if subRows != nil {
 				line = subRows[y]
-			} else if y < visibleHistory && !subview {
-				row := t.vt.Scrollback().Line(t.vt.ScrollbackLen() - visibleHistory + y)
-				line = cut(row.Render(), a.w)
-			} else if !subview && y-visibleHistory < len(lines) {
-				line = strings.TrimSuffix(lines[y-visibleHistory], "\r")
+			} else if findOn && y == 0 {
+				// Filled by the search bar below.
+			} else if pane < visibleHistory && !subview {
+				index := t.vt.ScrollbackLen() - visibleHistory + pane
+				if row := t.vt.Scrollback().Line(index); row != nil {
+					line = cut(row.Render(), a.w)
+					if findOn {
+						line = a.findHighlight(t, line, index)
+					}
+				}
+			} else if !subview && pane-visibleHistory < len(lines) && pane >= visibleHistory {
+				source := pane - visibleHistory
+				line = strings.TrimSuffix(lines[source], "\r")
+				if findOn {
+					line = a.findHighlight(t, line, findBase+t.dock.sourceY(source))
+				}
 			}
 			if !t.painted && time.Since(t.started) < 2*time.Second && y == 1 && subRows == nil {
 				line = muted + "  Starting omp…" + reset
@@ -1033,6 +1088,9 @@ func (a *app) paint() {
 				if i := y - a.h + len(overlay); i >= 0 {
 					line = overlay[i]
 				}
+			}
+			if findOn && y == 0 {
+				line = a.findBar()
 			}
 			if a.frames[y] != line {
 				if offset == 0 {
@@ -1052,7 +1110,7 @@ func (a *app) paint() {
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
 	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
-	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil {
+	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil {
 		out.WriteString("\x1b[?25h")
 	}
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
@@ -1214,6 +1272,9 @@ func run() error {
 				e.t.painted = true
 				if e.t == a.active {
 					a.dirty = true
+					if a.find != nil && a.find.tab == e.t {
+						a.find.stale = true
+					}
 				}
 			}
 		case now := <-timer.C:

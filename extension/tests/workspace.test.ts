@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { projectKey } from "../omp-tabs-host.ts";
+import { projectKey } from "../src/omp-tabs-host.ts";
 
 test("history accepts a project alias without merging case-sensitive paths", () => {
   const root = mkdtempSync(join(tmpdir(), "omp-tabs-key-"));

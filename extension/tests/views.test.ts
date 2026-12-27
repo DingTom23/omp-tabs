@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { transcript, inspectPrompt, reader } from "../omp-tabs-views.ts";
-import { applyOverride, parseOverride } from "../omp-tabs-library.ts";
+import { transcript, inspectPrompt, reader } from "../src/omp-tabs-views.ts";
+import { applyOverride, parseOverride } from "../src/omp-tabs-library.ts";
 
 test("reader shows only the persisted active branch and hides tool data and thinking", () => {
   const entries = [

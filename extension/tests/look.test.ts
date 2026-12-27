@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
-import { groupLook, installFolds } from "../omp-tabs-folds.ts";
-import { appearance, cut, elapsed, paintLabel, paintRows } from "../omp-tabs-look.ts";
-import { workRow } from "../omp-tabs-progress.ts";
+import { groupLook, installFolds } from "../src/omp-tabs-folds.ts";
+import { appearance, cut, elapsed, paintLabel, paintRows } from "../src/omp-tabs-look.ts";
+import { workRow } from "../src/omp-tabs-progress.ts";
 
 const theme = {
   dark: true,

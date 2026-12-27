@@ -70,6 +70,7 @@ func (a *app) panelOffset() int {
 }
 func (a *app) togglePanel() {
 	s := &a.side
+	a.closeFind()
 	a.closeSettings()
 	if !s.open && a.total < 82 && a.active != nil {
 		a.active.subs.closeView()

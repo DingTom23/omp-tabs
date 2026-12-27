@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"errors"
+
+	"github.com/DingTom23/omp-tabs/internal/stream"
 )
 
 // The terminals and the Administrator channel exist on Windows and Linux.
@@ -17,7 +19,7 @@ func adminClient(bool, bool) (adminCaller, func()) {
 
 func adminBroker([]string) error { return errors.New("admin-broker runs on Windows and Linux only") }
 
-func localTerminals(func(watchEvent)) (adminCaller, func()) {
+func localTerminals(func(stream.Event)) (adminCaller, func()) {
 	return func(context.Context, adminRequest) adminReply {
 		return failed("interactive terminals work on Windows and Linux only for now")
 	}, func() {}

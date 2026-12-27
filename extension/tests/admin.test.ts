@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { installAdmin, serverArgs } from "../omp-tabs-admin.ts";
+import { installAdmin, serverArgs } from "../src/omp-tabs-admin.ts";
 
 const shellTools = [
   { name: "shell_open", description: "open", inputSchema: { type: "object" } },

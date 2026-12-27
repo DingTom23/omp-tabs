@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { appearance } from "../omp-tabs-look.ts";
-import { installChimes } from "../omp-tabs-host.ts";
+import { appearance } from "../src/omp-tabs-look.ts";
+import { installChimes } from "../src/omp-tabs-host.ts";
 
 function run() {
   const events = new Map(),

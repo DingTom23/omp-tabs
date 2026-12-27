@@ -7,7 +7,7 @@ import {
   formatIrcReaderLines,
   formatIrcWidgetLines,
   installIrc,
-} from "../omp-tabs-irc.ts";
+} from "../src/omp-tabs-irc.ts";
 
 test("extracts and formats all IRC directions and hides/re-shows cleanly", async () => {
   const events = new Map();

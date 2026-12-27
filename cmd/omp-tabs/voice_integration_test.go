@@ -208,8 +208,27 @@ func TestVoiceSettingsFixtureIntegration(t *testing.T) {
 		t.Fatal("download went through the model provider")
 	}
 
+	// Row 9 edits only the selected model's cache. Exercise the same
+	// junction / directory link that the standalone worker follows.
+	w.send("\x1b[B\r")
+	w.has("新的绝对路径")
+	destination := filepath.Join(p.home, "new-cache", "whisper-base")
+	w.send("\x15\x1b[200~" + destination + "\x1b[201~\r")
+	w.has("缓存位置已更新")
+	if !os.SameFile(mustVoiceStat(t, cache), mustVoiceStat(t, destination)) {
+		t.Fatal("OMP cache did not resolve to the selected directory")
+	}
+	w.send("\r")
+	w.has("新的绝对路径")
+	w.send("\x15")
+	w.send("\r")
+	w.has("缓存位置已更新")
+	if os.SameFile(mustVoiceStat(t, cache), mustVoiceStat(t, destination)) {
+		t.Fatal("default cache not restored")
+	}
+
 	// Row 12 is Microphone test; record, stop early, and verify dictionary result.
-	w.send(strings.Repeat("\x1b[B", 4))
+	w.send(strings.Repeat("\x1b[B", 3))
 	w.has("录制约 5 秒")
 	w.send("\r")
 	w.has("正在听")
@@ -227,4 +246,13 @@ func TestVoiceSettingsFixtureIntegration(t *testing.T) {
 	if sent.Load() != 0 {
 		t.Fatal("microphone test or download called the model provider")
 	}
+}
+
+func mustVoiceStat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
 }

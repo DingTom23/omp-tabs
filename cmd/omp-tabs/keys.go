@@ -248,9 +248,9 @@ func (s *parser) tokens(h inputHandler, p []byte) {
 					return false
 				}
 				c, _, bound := s.shortcuts().lookup([]byte{b})
-				// Settings handles Tab locally. A PTY can deliver multiple
-				// presses together even when no global shortcut is bound.
-				return bound || b == '\t' && h.owns(c)
+				// Settings handles control keys locally. A PTY can deliver
+				// e.g. Ctrl+U and Enter together in a single read.
+				return bound || h.owns(c)
 			}); q >= 0 {
 				if q > 0 {
 					h.typeKey(press{seq: p[:q]})

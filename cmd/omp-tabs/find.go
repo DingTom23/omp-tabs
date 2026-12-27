@@ -1,0 +1,541 @@
+package main
+
+import (
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/charmbracelet/x/ansi"
+)
+
+const findAction = -11
+
+// findState is the compact search bar over a tab's scrollback and screen.
+// It lives only while the bar is open and belongs to one tab.
+type findState struct {
+	tab           *tab
+	query         string
+	caseSensitive bool
+	regex         bool
+	matcher       *findMatcher
+	matches       []findMatch
+	current       int // index into matches, or -1 when there is none
+	err           string
+	stale         bool // tab content changed; rescan before painting or moving
+	delta         int  // 0 drops the bottom viewport row for the bar, 1 the top
+}
+
+// findMatch is one hit in plain row text. row is an absolute index: a
+// scrollback row, or scrollback length plus a screen row.
+type findMatch struct {
+	row        int
+	start, end int // byte offsets in the plain row
+	col, width int // display columns in the row
+}
+
+// findSpan is a hit in a single plain line, already placed on screen columns.
+type findSpan struct {
+	start, end int
+	col, width int
+}
+
+// findMatcher compiles one query for plain lines. Literal matching is byte
+// exact, or folding case rune by rune. Regex matching runs on Go's regexp.
+type findMatcher struct {
+	query string
+	fold  bool
+	re    *regexp.Regexp
+	lit   []rune // folded literal needle
+}
+
+func newFindMatcher(query string, caseSensitive, isRegex bool) (*findMatcher, error) {
+	m := &findMatcher{query: query, fold: !caseSensitive}
+	if query == "" {
+		return m, nil
+	}
+	if isRegex {
+		pattern := query
+		if !caseSensitive {
+			pattern = "(?i:" + query + ")"
+		}
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, err
+		}
+		m.re = re
+	} else if !caseSensitive {
+		for _, r := range query {
+			m.lit = append(m.lit, unicode.ToLower(r))
+		}
+	}
+	return m, nil
+}
+
+type findBound struct{ at, col int }
+
+// findColumns maps byte boundaries to display columns. Grapheme clusters
+// keep wide CJK characters and combining marks on their whole cells.
+func findColumns(text string) []findBound {
+	bounds := make([]findBound, 0, len(text)+1)
+	col, at := 0, 0
+	for rest := text; len(rest) > 0; {
+		cluster, width := ansi.FirstGraphemeCluster(rest, ansi.GraphemeWidth)
+		if len(cluster) == 0 {
+			break
+		}
+		bounds = append(bounds, findBound{at, col})
+		at += len(cluster)
+		rest = rest[len(cluster):]
+		col += width
+	}
+	return append(bounds, findBound{at, col})
+}
+
+// colStart is the column where the grapheme containing byte off begins.
+func colStart(bounds []findBound, off int) int {
+	i := sort.Search(len(bounds), func(i int) bool { return bounds[i].at > off }) - 1
+	if i < 0 {
+		return 0
+	}
+	return bounds[i].col
+}
+
+// colEnd is the column after the grapheme containing byte off.
+func colEnd(bounds []findBound, off int) int {
+	i := sort.Search(len(bounds), func(i int) bool { return bounds[i].at >= off })
+	if i >= len(bounds) {
+		return bounds[len(bounds)-1].col
+	}
+	return bounds[i].col
+}
+
+func (m *findMatcher) literal(text string) [][2]int {
+	var found [][2]int
+	if m.query == "" {
+		return found
+	}
+	for from := 0; from+len(m.query) <= len(text); {
+		i := strings.Index(text[from:], m.query)
+		if i < 0 {
+			break
+		}
+		start := from + i
+		end := start + len(m.query)
+		found = append(found, [2]int{start, end})
+		from = end
+	}
+	return found
+}
+
+func (m *findMatcher) folded(text string) [][2]int {
+	type runeAt struct {
+		r  rune
+		at int
+	}
+	var found [][2]int
+	if len(m.lit) == 0 {
+		return found
+	}
+	rs := make([]runeAt, 0, len(text))
+	for i, r := range text {
+		rs = append(rs, runeAt{r, i})
+	}
+	for i := 0; i+len(m.lit) <= len(rs); {
+		match := true
+		for j, want := range m.lit {
+			if unicode.ToLower(rs[i+j].r) != want {
+				match = false
+				break
+			}
+		}
+		if !match {
+			i++
+			continue
+		}
+		end := len(text)
+		if i+len(m.lit) < len(rs) {
+			end = rs[i+len(m.lit)].at
+		}
+		found = append(found, [2]int{rs[i].at, end})
+		i += len(m.lit)
+	}
+	return found
+}
+
+// spans finds every non-overlapping match in one plain line.
+func (m *findMatcher) spans(text string) []findSpan {
+	if m == nil || m.query == "" || text == "" {
+		return nil
+	}
+	var offsets [][2]int
+	switch {
+	case m.re != nil:
+		for _, p := range m.re.FindAllStringIndex(text, -1) {
+			if p[0] < p[1] {
+				offsets = append(offsets, [2]int{p[0], p[1]})
+			}
+		}
+	case m.fold:
+		offsets = m.folded(text)
+	default:
+		offsets = m.literal(text)
+	}
+	if len(offsets) == 0 {
+		return nil
+	}
+	bounds := findColumns(text)
+	spans := make([]findSpan, 0, len(offsets))
+	for _, o := range offsets {
+		col, end := colStart(bounds, o[0]), colEnd(bounds, o[1])
+		if end <= col {
+			continue
+		}
+		spans = append(spans, findSpan{start: o[0], end: o[1], col: col, width: end - col})
+	}
+	return spans
+}
+
+// findScanLines returns every searchable plain row of t: the scrollback
+// first, then the screen rows. In the alternate screen only the screen is
+// searchable. The row index is the absolute row used by findMatch.
+func findScanLines(t *tab) []string {
+	if t == nil || t.vt == nil {
+		return nil
+	}
+	var rows []string
+	if !t.vt.IsAltScreen() {
+		n := t.vt.ScrollbackLen()
+		sb := t.vt.Scrollback()
+		rows = make([]string, 0, n+1)
+		for i := 0; i < n; i++ {
+			if line := sb.Line(i); line != nil {
+				rows = append(rows, line.String())
+			} else {
+				rows = append(rows, "")
+			}
+		}
+	}
+	for _, line := range strings.Split(t.vt.Render(), "\n") {
+		rows = append(rows, strings.TrimRight(ansi.Strip(strings.TrimSuffix(line, "\r")), " "))
+	}
+	return rows
+}
+
+// findBase is the absolute row where screen rows begin: the scrollback
+// length, or zero on the alternate screen.
+func findBase(t *tab) int {
+	if t == nil || t.vt == nil || t.vt.IsAltScreen() {
+		return 0
+	}
+	return t.vt.ScrollbackLen()
+}
+
+// findTopRow is the absolute row currently painted at the top of the pane.
+func (a *app) findTopRow(t *tab) int {
+	if t == nil || t.vt == nil || t.vt.IsAltScreen() {
+		return 0
+	}
+	return max(0, t.vt.ScrollbackLen()-(t.scroll+t.fill))
+}
+
+// openFind opens the compact find bar on the active tab. The view stays
+// where it is. Nothing is sent to the program inside the tab while it's open.
+func (a *app) openFind() {
+	t := a.active
+	if t == nil || t.vt == nil || t.dormant || a.pasting || a.activePrompt() != nil {
+		return
+	}
+	if a.side.open && a.side.width == a.total {
+		a.togglePanel()
+	}
+	a.closeSettings()
+	if a.voice.origin == t {
+		if a.voiceActive() {
+			a.voiceCancel()
+		} else if a.voiceErrorShown() {
+			a.voiceDismissError()
+		}
+	}
+	a.deselect()
+	a.foldDown = nil
+	a.side.focus = false
+	t.foldView = nil
+	t.detailFocus = ""
+	if a.subviewActive(t) {
+		t.subs.closeView()
+	}
+	// Keep the live bottom row (often the composer) visible when opening
+	// at the edge; otherwise keep the top row being read in place. The
+	// alternate screen starts from its top row.
+	delta := 0
+	if t.scroll == 0 && !t.vt.IsAltScreen() {
+		delta = 1
+	}
+	a.find = &findState{tab: t, current: -1, delta: delta}
+	a.findUpdate(a.find, false)
+	a.dirty = true
+}
+
+// closeFind closes the bar and leaves the scroll position as it is.
+func (a *app) closeFind() {
+	if a.find == nil {
+		return
+	}
+	a.find = nil
+	a.dirty = true
+}
+
+// findUpdate rebuilds the matcher and matches from the tab's current rows.
+// With pick, the next match at or after the previous current match (or the
+// top of the pane) becomes current; otherwise the ordinal position is kept
+// and clamped. It never scrolls.
+func (a *app) findUpdate(f *findState, pick bool) {
+	if f == nil || f.tab == nil || f.tab.vt == nil {
+		return
+	}
+	f.stale = false
+	anchorRow, anchorStart, hasAnchor := 0, 0, false
+	if pick {
+		if f.current >= 0 && f.current < len(f.matches) {
+			m := f.matches[f.current]
+			anchorRow, anchorStart, hasAnchor = m.row, m.start, true
+		} else {
+			anchorRow, anchorStart, hasAnchor = a.findTopRow(f.tab), 0, true
+		}
+	}
+	previous := f.current
+	m, err := newFindMatcher(f.query, f.caseSensitive, f.regex)
+	f.matcher = m
+	f.err = ""
+	if err != nil {
+		f.err = local("正则无效", "invalid regex")
+		f.matches = nil
+		f.current = -1
+		return
+	}
+	if f.query == "" {
+		f.matches = nil
+		f.current = -1
+		return
+	}
+	var matches []findMatch
+	for row, text := range findScanLines(f.tab) {
+		for _, sp := range m.spans(text) {
+			matches = append(matches, findMatch{row: row, start: sp.start, end: sp.end, col: sp.col, width: sp.width})
+		}
+	}
+	f.matches = matches
+	if len(matches) == 0 {
+		f.current = -1
+		return
+	}
+	if hasAnchor {
+		f.current = len(matches)
+		for i, m := range matches {
+			if m.row > anchorRow || m.row == anchorRow && m.start >= anchorStart {
+				f.current = i
+				break
+			}
+		}
+		if f.current == len(matches) {
+			f.current = 0
+		}
+		return
+	}
+	if previous < 0 {
+		f.current = 0
+	} else {
+		f.current = min(previous, len(matches)-1)
+	}
+}
+
+// findChanged rescans after the query or an option changed, selects the
+// closest match from the current position and reveals it.
+func (a *app) findChanged() {
+	f := a.find
+	if f == nil {
+		return
+	}
+	a.findUpdate(f, true)
+	a.findReveal()
+	a.dirty = true
+}
+
+// findStep moves to the next or previous match, wrapping around.
+func (a *app) findStep(dir int) {
+	f := a.find
+	if f == nil {
+		return
+	}
+	if f.stale {
+		a.findUpdate(f, false)
+	}
+	if f.err != "" || len(f.matches) == 0 {
+		return
+	}
+	if f.current < 0 || f.current >= len(f.matches) {
+		f.current = 0
+	} else {
+		n := len(f.matches)
+		f.current = ((f.current+dir)%n + n) % n
+	}
+	a.findReveal()
+	a.dirty = true
+}
+
+// findReveal scrolls the active tab so the current match sits in a clear
+// part of the pane, below the bar drawn on its first row.
+func (a *app) findReveal() {
+	f := a.find
+	if f == nil || f.tab == nil || f.tab.vt == nil || f.tab != a.active {
+		return
+	}
+	if f.current < 0 || f.current >= len(f.matches) {
+		return
+	}
+	t := f.tab
+	m := f.matches[f.current]
+	if t.vt.IsAltScreen() {
+		t.foldView = nil
+		t.detailFocus = ""
+		// The alternate screen has no scroll offset. Choose which edge
+		// row the bar hides so the focused match stays visible.
+		if a.h > 1 {
+			f.delta = 0
+			if m.row >= a.h-1 {
+				f.delta = 1
+			}
+		}
+		a.dirty = true
+		return
+	}
+	a.findScrollTo(t, m)
+}
+
+func (a *app) findScrollTo(t *tab, m findMatch) {
+	n := t.vt.ScrollbackLen()
+	fill := max(0, min(t.fill, n))
+	maxScroll := max(0, n-fill)
+	screen := m.row >= n
+	display := m.row
+	if screen {
+		display = t.dock.visibleY(m.row - n)
+		if display < 0 {
+			return
+		}
+	}
+	// Slot 0 is the search bar itself; rows 1..h-1 show a window of the
+	// pane that is one row shorter, dropping its top or bottom row.
+	target := min(max(1, a.h/3), max(0, a.h-1))
+	if a.h <= 1 {
+		target = 0
+	}
+	base := m.row - n + fill // full-pane row of the match before scrolling
+	if screen {
+		base = display + fill
+	}
+	scroll := max(0, min(maxScroll, target-base))
+	full := base + scroll
+	delta := 0
+	if a.h > 1 && full >= a.h-1 {
+		delta = 1 // the bottom pane row is only reachable as slot h-1
+	}
+	if f := a.find; f != nil {
+		f.delta = delta
+	}
+	t.foldView = nil
+	t.detailFocus = ""
+	t.scrollEsc = time.Time{}
+	t.rebuild = nil
+	t.scroll = scroll
+	if t.scroll > 0 {
+		t.watchHistory()
+	} else {
+		t.bottom()
+	}
+	a.dirty = true
+}
+
+// findTyped extracts printable text from a press. Escape sequences and
+// control characters are never text here.
+func findTyped(seq []byte) (string, bool) {
+	if len(seq) == 0 || seq[0] == 27 || !utf8.Valid(seq) {
+		return "", false
+	}
+	var b strings.Builder
+	for _, r := range string(seq) {
+		if r == utf8.RuneError || r < 32 || r == 127 || unicode.IsControl(r) {
+			return "", false
+		}
+		if !unicode.IsPrint(r) && !unicode.IsSpace(r) {
+			return "", false
+		}
+		b.WriteRune(r)
+	}
+	return b.String(), b.Len() > 0
+}
+
+// findKey handles one key while the find bar is open. It consumes every
+// key, so nothing typed while searching reaches the program in the tab.
+func (a *app) findKey(k press) bool {
+	f := a.find
+	if f == nil {
+		return false
+	}
+	seq := k.seq
+	if len(seq) == 0 {
+		return true
+	}
+	if c, ok := readChord(seq); ok {
+		switch {
+		case c == chord{keyEsc, 0}:
+			a.closeFind()
+			return true
+		case c.key == keyEnter && c.mods == 0, c.key == keyF1-2 && c.mods == 0:
+			a.findStep(1)
+			return true
+		case c.key == keyEnter && c.mods == shiftMod, c.key == keyF1-2 && c.mods == shiftMod:
+			a.findStep(-1)
+			return true
+		case c == chord{'c', altMod}:
+			f.caseSensitive = !f.caseSensitive
+			a.findChanged()
+			return true
+		case c == chord{'r', altMod}:
+			f.regex = !f.regex
+			a.findChanged()
+			return true
+		case c.key == keyBackspace && c.mods&^ctrlMod == 0:
+			if c.mods&ctrlMod != 0 {
+				if f.query != "" {
+					f.query = ""
+					a.findChanged()
+				}
+				return true
+			}
+			if runes := []rune(f.query); len(runes) > 0 {
+				f.query = string(runes[:len(runes)-1])
+				a.findChanged()
+			}
+			return true
+		case c == chord{'u', ctrlMod}:
+			if f.query != "" {
+				f.query = ""
+				a.findChanged()
+			}
+			return true
+		}
+		if action, bound := a.shortcuts().actions[c]; bound && action == findAction {
+			a.closeFind()
+			return true
+		}
+	}
+	if text, ok := findTyped(seq); ok {
+		f.query += text
+		a.findChanged()
+	}
+	return true
+}

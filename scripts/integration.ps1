@@ -9,10 +9,11 @@ $previous = $env:OMP_TABS_TEST_OMP, $env:OMP_TABS_TEST_EXE, $env:OMP_TABS_TEST_C
 try {
     $lab = Join-Path $root 'dist/integration'
     $null = New-Item -Path $lab -ItemType Directory -Force
-    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts', 'omp-tabs-admin.ts', 'omp-tabs-library.ts', 'omp-tabs-look.ts', 'omp-tabs-views.ts', 'omp-tabs-terminals.ts', 'omp-tabs-subsessions.ts', 'omp-tabs-child.ts', 'omp-tabs-voice.ts', 'omp-tabs-irc.ts', 'omp-tabs.yml') {
-        Copy-Item -LiteralPath (Join-Path 'extension' $asset) -Destination $lab -Force
+    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts', 'omp-tabs-admin.ts', 'omp-tabs-library.ts', 'omp-tabs-look.ts', 'omp-tabs-views.ts', 'omp-tabs-terminals.ts', 'omp-tabs-subsessions.ts', 'omp-tabs-child.ts', 'omp-tabs-voice.ts', 'omp-tabs-irc.ts') {
+        Copy-Item -LiteralPath (Join-Path 'extension/src' $asset) -Destination $lab -Force
     }
-    Copy-Item -LiteralPath 'extension/omp-tabs-folds.ts' -Destination (Join-Path $lab 'folds-under-test.ts') -Force
+    Copy-Item -LiteralPath 'extension/omp-tabs.yml' -Destination $lab -Force
+    Copy-Item -LiteralPath 'extension/src/omp-tabs-folds.ts' -Destination (Join-Path $lab 'folds-under-test.ts') -Force
     Copy-Item -LiteralPath 'cmd/omp-tabs/testdata/copy-fixture.ts' -Destination (Join-Path $lab 'omp-tabs-folds.ts') -Force
     $env:OMP_TABS_TEST_OMP = $exe
     $env:OMP_TABS_TEST_EXE = Join-Path $lab 'test-launcher.exe'

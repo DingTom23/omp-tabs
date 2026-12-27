@@ -70,6 +70,7 @@ type voiceDownload struct {
 }
 
 type voiceCache struct {
+	Request   string `json:"request"`
 	Model     string `json:"model"`
 	Cached    bool   `json:"cached"`
 	Bytes     int64  `json:"bytes"`
@@ -406,6 +407,14 @@ func (a *app) pollVoices() {
 		}
 		t.voice.raw, t.voice.snap = raw, snap
 		if t == a.active && a.page != nil && a.page.group == settingsVoiceGroup {
+			if d := a.page.cacheEditor; d != nil && d.request != "" && snap.Cache != nil && snap.Cache.Request == d.request {
+				if snap.Cache.Code != "" {
+					d.request, d.message, d.original = "", clean(snap.Cache.Detail), snap.Cache.Path
+				} else {
+					a.page.cacheEditor = nil
+					a.page.message = local("缓存位置已更新", "Cache location updated")
+				}
+			}
 			a.dirty = true
 		}
 		if t == a.voice.origin {

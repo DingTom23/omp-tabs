@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { EOL } from "node:os";
-import { installFolds } from "../omp-tabs-folds.ts";
-import { paintRows } from "../omp-tabs-look.ts";
+import { installFolds } from "../src/omp-tabs-folds.ts";
+import { paintRows } from "../src/omp-tabs-look.ts";
 
 const text = (text) => ({ type: "text", text });
 const theme = { fg: (_, s) => s, style: (_, s) => s };

@@ -2,7 +2,7 @@ import { test, expect, afterEach } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyOverride, installLibrary, parseOverride, promptItems, rolePath, scanRoles, splitFrontmatter } from "../omp-tabs-library.ts";
+import { applyOverride, installLibrary, parseOverride, promptItems, rolePath, scanRoles, splitFrontmatter } from "../src/omp-tabs-library.ts";
 
 const temp = new Set<string>();
 afterEach(() => {

@@ -17,8 +17,8 @@ try {
     $name = "omp-tabs-v$version-windows-amd64.zip"
     $out = Join-Path $dist $name
     $assets = @(
-        'extension/omp-tabs.yml', 'extension/omp-tabs-host.ts', 'extension/omp-tabs-folds.ts',
-        'extension/omp-tabs-writes.ts', 'extension/omp-tabs-progress.ts', 'extension/omp-tabs-admin.ts', 'extension/omp-tabs-library.ts', 'extension/omp-tabs-look.ts', 'extension/omp-tabs-views.ts', 'extension/omp-tabs-terminals.ts', 'extension/omp-tabs-subsessions.ts', 'extension/omp-tabs-child.ts', 'extension/omp-tabs-voice.ts', 'extension/omp-tabs-irc.ts',
+        'extension/omp-tabs.yml', 'extension/src/omp-tabs-host.ts', 'extension/src/omp-tabs-folds.ts',
+        'extension/src/omp-tabs-writes.ts', 'extension/src/omp-tabs-progress.ts', 'extension/src/omp-tabs-admin.ts', 'extension/src/omp-tabs-library.ts', 'extension/src/omp-tabs-look.ts', 'extension/src/omp-tabs-views.ts', 'extension/src/omp-tabs-terminals.ts', 'extension/src/omp-tabs-subsessions.ts', 'extension/src/omp-tabs-child.ts', 'extension/src/omp-tabs-voice.ts', 'extension/src/omp-tabs-irc.ts',
         'sounds/complete.wav', 'sounds/ask.wav', 'sounds/error.wav',
         'README.md', 'README.zh-CN.md', 'docs/configuration.md', 'docs/configuration.zh-CN.md', 'LICENSE', 'licenses/LICENSE-OpenCode.txt', 'licenses/THIRD_PARTY_NOTICES.txt'
     )
@@ -28,7 +28,9 @@ try {
         foreach ($asset in @('omp-tabs.exe') + $assets) {
             $src = if ($asset -eq 'omp-tabs.exe') { $exe } else { Join-Path $root $asset }
             # Preserve the portable layout next to omp-tabs.exe, including sounds/.
-            $entry = $zip.CreateEntry(($asset -replace '^(extension|licenses)/', ''))
+            # Extension sources live in extension/src/ but ship flat, as the
+            # launcher, OMP and the child bridge resolve them beside the exe.
+            $entry = $zip.CreateEntry(($asset -replace '^(extension/src/|extension/|licenses/)', ''))
             $entry.LastWriteTime = [DateTimeOffset]::new(2026, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
             $stream = [IO.File]::OpenRead($src)
             try {

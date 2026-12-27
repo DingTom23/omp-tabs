@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/DingTom23/omp-tabs/internal/sound"
 )
 
 func TestUnixWorkspaceAndLanguage(t *testing.T) {
@@ -57,7 +59,7 @@ func TestLinuxDesktopHelpers(t *testing.T) {
 	t.Setenv("DISPLAY", "")
 	t.Setenv("WAYLAND_DISPLAY", "")
 	t.Setenv("RECORD", filepath.Join(dir, "record"))
-	if copyUnicode("text") == nil || playWAV("missing.wav") {
+	if copyUnicode("text") == nil || sound.PlayWAV("missing.wav") {
 		t.Fatal("headless state reported success")
 	}
 	for _, helper := range []string{"wl-copy", "xclip", "paplay"} {
@@ -84,7 +86,7 @@ func TestLinuxDesktopHelpers(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("xclip", "-selection clipboard|abc")
-	if !playWAV("with spaces.wav") {
+	if !sound.PlayWAV("with spaces.wav") {
 		t.Fatal("PulseAudio fallback failed")
 	}
 	check("paplay", "with spaces.wav|")

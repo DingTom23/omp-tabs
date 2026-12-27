@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/DingTom23/omp-tabs/internal/stream"
 )
 
 func sampleScreen(t *testing.T) *session {
@@ -194,7 +196,7 @@ func TestAdminWaitForSkipsEcho(t *testing.T) {
 
 func TestBrokerWatchPollQueueAndCancel(t *testing.T) {
 	b := &broker{private: true, sessions: map[string]*session{}}
-	ev := watchEvent{WatchID: "w1", Session: "abc12345", Kind: "match", Seq: 7, Line: "HIT", Wake: "turn"}
+	ev := stream.Event{WatchID: "w1", Session: "abc12345", Kind: "match", Seq: 7, Line: "HIT", Wake: "turn"}
 
 	go func() {
 		time.Sleep(30 * time.Millisecond)

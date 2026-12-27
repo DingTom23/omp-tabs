@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/DingTom23/omp-tabs/internal/stream"
 	"github.com/aymanbagabas/go-pty"
 )
 
@@ -39,13 +40,13 @@ type broker struct {
 	sessions  map[string]*session
 	audit     sync.Mutex
 	auditSink func([]byte) error // tests use an isolated sink
-	onEvent   func(watchEvent)
+	onEvent   func(stream.Event)
 	eventMu   sync.Mutex
-	events    []watchEvent
+	events    []stream.Event
 	eventWake chan struct{}
 }
 
-func (b *broker) emitEvent(ev watchEvent) {
+func (b *broker) emitEvent(ev stream.Event) {
 	if b.onEvent != nil {
 		b.onEvent(ev)
 		return
@@ -55,9 +56,9 @@ func (b *broker) emitEvent(ev watchEvent) {
 		b.eventWake = make(chan struct{}, 1)
 	}
 	b.events = append(b.events, ev)
-	if len(b.events) > streamMaxPendingEv {
-		cut := len(b.events) - streamMaxPendingEv
-		b.events = append([]watchEvent(nil), b.events[cut:]...)
+	if len(b.events) > stream.MaxPendingEv {
+		cut := len(b.events) - stream.MaxPendingEv
+		b.events = append([]stream.Event(nil), b.events[cut:]...)
 	}
 	wake := b.eventWake
 	b.eventMu.Unlock()
@@ -67,7 +68,7 @@ func (b *broker) emitEvent(ev watchEvent) {
 	}
 }
 
-func (b *broker) drainEvents() []watchEvent {
+func (b *broker) drainEvents() []stream.Event {
 	b.eventMu.Lock()
 	defer b.eventMu.Unlock()
 	if len(b.events) == 0 {
@@ -78,7 +79,7 @@ func (b *broker) drainEvents() []watchEvent {
 	return out
 }
 
-func (b *broker) pollEvents(ctx context.Context, timeout time.Duration) []watchEvent {
+func (b *broker) pollEvents(ctx context.Context, timeout time.Duration) []stream.Event {
 	b.eventMu.Lock()
 	if b.eventWake == nil {
 		b.eventWake = make(chan struct{}, 1)
@@ -474,7 +475,7 @@ type session struct {
 	job       jobHandle
 	mu        sync.Mutex // guards log and last
 	log       *screenLog
-	stream    *streamLog
+	stream    *stream.Log
 	last      time.Time
 	wake      chan struct{}
 	exited    chan struct{}
@@ -542,7 +543,7 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 	// Reserve the output file before executing anything. A rejected log
 	// path must not leave a command running or cause side effects on retry.
 	id := terminalID()
-	st, err := newStreamLog(id, spoolPath, keepSpool, b.local, b.emitEvent)
+	st, err := stream.NewLog(id, spoolPath, keepSpool, b.local, b.emitEvent)
 	if err != nil {
 		_ = p.Close()
 		return failed("could not initialize stream log: %v", err)
@@ -563,7 +564,7 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 	}
 	for b.sessions[s.id] != nil {
 		s.id = terminalID()
-		st.sessionID = s.id
+		st.SetSessionID(s.id)
 	}
 	b.sessions[s.id] = s
 	b.mu.Unlock()
@@ -776,7 +777,7 @@ func (b *broker) query(ctx context.Context, r adminRequest) adminReply {
 	if s.stream == nil {
 		return failed("stream log unavailable for %s", s.id)
 	}
-	text, err := s.stream.Query(streamQueryReq{
+	text, err := s.stream.Query(stream.QueryReq{
 		Mode:     r.QueryMode,
 		Pattern:  r.Pattern,
 		Exclude:  r.Exclude,
@@ -808,7 +809,7 @@ func (b *broker) watch(ctx context.Context, r adminRequest) adminReply {
 	}
 	switch action {
 	case "add":
-		w, err := s.stream.AddWatch(watchAddReq{
+		w, err := s.stream.AddWatch(stream.WatchReq{
 			Label:         r.Label,
 			Pattern:       r.Pattern,
 			Exclude:       r.Exclude,
@@ -916,7 +917,7 @@ func (b *broker) closeAll() {
 // localTerminals serves interactive terminals at the caller's own privilege,
 // in this process: the same sessions as the elevated helper, without
 // approvals, audit or elevation.
-func localTerminals(onEvent func(watchEvent)) (adminCaller, func()) {
+func localTerminals(onEvent func(stream.Event)) (adminCaller, func()) {
 	b := &broker{local: true, private: true, sessions: map[string]*session{}, onEvent: onEvent}
 	stopOnSignal(b.closeAll)
 	return func(ctx context.Context, r adminRequest) adminReply {

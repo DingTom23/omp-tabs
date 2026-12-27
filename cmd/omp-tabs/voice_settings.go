@@ -19,7 +19,7 @@ var voiceModelLabels = map[string]string{
 }
 
 var voiceModelSizes = map[string]string{
-	"whisper-large-v3-turbo": "600 MB",
+	"whisper-large-v3-turbo": "727 MiB",
 	"whisper-small":          "190 MB",
 	"whisper-base":           "60 MB",
 }
@@ -176,9 +176,9 @@ func (a *app) voicePreferences(onOff func(bool) string) []preference {
 	pathValue, cacheHelp := "—", local("检查模型状态后显示本机缓存目录与实际磁盘占用。", "The local cache path and disk usage appear after checking the model.")
 	if cache != nil && cache.Model == model && cache.CheckedAt != 0 && cache.Path != "" {
 		pathValue = cache.Path
-		cacheHelp = local("实际磁盘占用 ", "On disk: ") + voiceBytes(cache.Bytes) + " · " + cache.Path
+		cacheHelp = local("Enter 修改 · ", "Enter to edit · ") + voiceBytes(cache.Bytes) + " · " + cache.Path
 	}
-	rows = append(rows, preference{kind: "info", name: "cachePath", label: local("缓存位置", "Cache location"), value: pathValue, help: cacheHelp})
+	rows = append(rows, preference{kind: "action", name: "cachePath", label: local("缓存位置", "Cache location"), value: pathValue, help: cacheHelp})
 	rows = append(rows, preference{kind: "info", name: "device", label: local("推理设备", "Device"), value: local("跟随 OMP 设置", "Follows OMP"), help: local("默认使用 CPU；OMP 会按其本地模型设置选择设备或回退到 CPU。语音输入不修改 OMP 配置。", "CPU by default; OMP selects the device from its local model settings and falls back to CPU when needed. Voice input never edits OMP settings.")})
 	rows = append(rows, preference{kind: "action", name: "dictionary", label: local("项目术语词典", "Dictionary"), value: voiceRuleCount(len(s.Dictionary)), help: local("识别结果按固定规则替换，不送入模型改写；不区分大小写，长词优先，只替换一次。Enter 打开编辑器。", "Deterministic replacements after recognition, never sent to a model. Case-insensitive, longest match first, single pass. Enter opens the editor.")})
 	rows = append(rows, preference{kind: "action", name: "micTest", label: local("麦克风测试", "Microphone test"), value: local("开始 ›", "Start ›"), help: local("录制约 5 秒并显示识别结果，不会提交或写入任何草稿、输入框。", "Records for about 5 seconds and shows the result without submitting or touching any draft or composer.")})
@@ -210,6 +210,19 @@ func (a *app) voiceAction(name string) {
 	}
 	p.message = ""
 	switch name {
+	case "cachePath":
+		snap := a.voiceStatusSnap()
+		c := snap.Cache
+		if a.voiceActive() || snap.Download != nil && snap.Download.State == "downloading" {
+			p.message = local("请先结束录音或下载", "Finish recording or downloading first")
+			return
+		}
+		if c == nil || c.Path == "" || c.Model != a.settings.voice.Model {
+			a.voiceRequestStatus()
+			p.message = local("正在获取缓存目录，请稍后再试", "Checking cache location. Try again shortly.")
+			return
+		}
+		p.cacheEditor = &voiceCacheEditor{tab: t, model: c.Model, original: c.Path, input: c.Path}
 	case "download":
 		if t == nil || t.channel == "" || t.dormant {
 			p.message = local("当前标签尚未就绪", "The active tab is not ready")

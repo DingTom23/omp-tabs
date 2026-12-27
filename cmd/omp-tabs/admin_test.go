@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/DingTom23/omp-tabs/internal/stream"
 )
 
 func TestAdminMode(t *testing.T) {
@@ -382,7 +384,7 @@ func TestMCPWatchNotifications(t *testing.T) {
 			case "watch_poll":
 				if polled.Add(1) == 1 {
 					return adminReply{
-						Events:        []watchEvent{{WatchID: "w1", Session: "adm10001", Kind: "match", Seq: 3, Line: "HIT", Wake: "turn"}},
+						Events:        []stream.Event{{WatchID: "w1", Session: "adm10001", Kind: "match", Seq: 3, Line: "HIT", Wake: "turn"}},
 						ActiveWatches: 0,
 					}
 				}
@@ -425,7 +427,7 @@ func TestMCPWatchNotifications(t *testing.T) {
 		t.Fatalf("unexpected notification: %+v", seenNotify)
 	}
 	// Direct local notification path (run async because io.Pipe is unbuffered).
-	go srv.notify("omp-tabs/watch_event", watchEvent{WatchID: "w2", Session: "loc10001", Kind: "match", Line: "LOCAL_HIT"})
+	go srv.notify("omp-tabs/watch_event", stream.Event{WatchID: "w2", Session: "loc10001", Kind: "match", Line: "LOCAL_HIT"})
 	readUntil(func(m map[string]any) bool {
 		return m["method"] == "omp-tabs/watch_event" && m["params"].(map[string]any)["line"] == "LOCAL_HIT"
 	})

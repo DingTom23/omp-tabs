@@ -99,6 +99,7 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | Hold the left button near the top or bottom row | Scroll automatically after a short pause. You can also use the wheel while dragging |
 | **PgUp / PgDn** with a selection | Move the selection endpoint by a page. Reverse direction to shrink it |
 | **Copy** in a detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
+| **Ctrl+Shift+F** | Search this tab's scrollback and screen. **Enter** / **Shift+Enter** or **F3** / **Shift+F3** move between hits, **Alt+C** toggles case, **Alt+R** toggles regex, **Esc** closes and keeps the scroll position |
 | **Alt+J** | Open the first running or waiting subsession; press again inside a subsession to move to the next one |
 | **Esc** with a selection | Clear the selection and resume the live display |
 | Click **New activity · ↓ Back to bottom**, press **Esc** or **Ctrl+End** | Return from scrollback to the latest output. When idle, pressing Esc twice also opens OMP rewind; at the bottom, Esc goes straight to OMP |
@@ -138,7 +139,8 @@ Voice input is **off by default**. Enable it under **Settings → Voice**. Captu
 - The destination is fixed when recording starts: the parent composer or the open subsession's draft. Switching tabs or views never reroutes text; the origin tab shows **♪**. Closing that tab, switching its conversation, or removing the target subsession cancels the capture. One capture runs per window, and typing into the bound input is paused until it settles.
 - Finished text is inserted at the cursor in the parent composer, or appended to the bound subsession draft with a separating space only between Latin words. It is **never sent automatically** by default. If **Auto-send** is enabled, it submits only when the target view is still in front; background targets just keep the draft.
 - **Dictionary** entries replace fixed phrases after recognition, not through an LLM and without acoustic hotword bias: matching is ASCII case-insensitive, whitespace-normalized, longest phrase first, in one pass. Edit rules in the Voice tab.
-- **Local model** choices are multilingual Whisper Base (~60 MB), Small (~190 MB) and Large V3 Turbo (~600 MB). Nothing downloads automatically: press **Download model** to see progress and cancel. Model status shows the cache path and actual disk usage; the inference device follows OMP's local model settings (CPU by default, with CPU fallback).
+- **Local model** choices are multilingual Whisper Base (~60 MB), Small (~190 MB) and Large V3 Turbo (~727 MiB). Nothing downloads automatically: press **Download model** to see progress and cancel. Model status shows the cache path and actual disk usage; the inference device follows OMP's local model settings (CPU by default, with CPU fallback).
+- **Cache location** opens with Enter. Press Ctrl+U to clear, enter an absolute path to a new directory, and press Enter to save. Save an empty path to restore the default. OMP Tabs copies the selected model and links the new directory into the cache shared by OMP and tabs in this profile. Original files are retained. An existing default directory gets the suffix `.omp-tabs-original`.
 - **Microphone test** records for about five seconds and shows the dictionary-applied result next to the raw recognition without touching any composer or sending anything.
 
 Voice input requires an OMP build that exports `@oh-my-pi/pi-coding-agent/stt` and `AudioCapture` (verified with OMP 19.8.14). Otherwise it reports that local speech input is unavailable. Configuration lives under `voice:` in [settings](docs/configuration.md).
@@ -290,7 +292,7 @@ Command folding groups consecutive shell, read, search, edit, write, evaluation 
 
 ## Build and test
 
-The launcher and PTY tests live in `cmd/omp-tabs/`, the extensions and Bun tests in `extension/`. Run these commands with Go 1.26.2 or newer. Bun is only needed for the extension tests. Integration tests use a standalone OMP with a temporary home and a loopback model fixture. Race detection requires a C compiler.
+The launcher and PTY tests live in `cmd/omp-tabs/`, reusable modules in `internal/`, and the extension sources, overlay and Bun tests in `extension/` (`src/`, `omp-tabs.yml`, `tests/`). Packaging stages the extension files flat beside the executable. Run these commands with Go 1.26.2 or newer. Bun is only needed for the extension tests. Integration tests use a standalone OMP with a temporary home and a loopback model fixture. Race detection requires a C compiler.
 
 ```sh
 go mod verify

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,7 +9,7 @@ import {
   formatVoiceTime,
   installVoice,
   normalizeSpeechText,
-} from "../omp-tabs-voice.ts";
+} from "../src/omp-tabs-voice.ts";
 
 const cleanups = [];
 afterEach(() => {
@@ -284,6 +284,34 @@ test("voice polling ignores a command until the launcher publishes it", async ()
   renameSync(path + ".tmp", path);
   expect(await h.wait(() => h.snapshot()?.capture?.state === "done")).toBe(true);
   expect(h.inserted).toHaveLength(1);
+});
+
+test("cache changes keep the worker path usable and protect existing files", async () => {
+  const h = setup();
+  const base = h.env.cacheDir = join(h.dir, "cache", "whisper-base");
+  mkdirSync(join(base, "onnx"), { recursive: true });
+  writeFileSync(join(base, "onnx", "weights.bin"), "model");
+  const target = join(h.dir, "语音 缓存", "base");
+  const change = async (id, expected, path) => {
+    h.command({ op: "cache_path", id, expected, path, model: "whisper-base" });
+    const snap = await h.waitSnap((s) => s.cache?.request === id);
+    expect(snap.cache.request).toBe(id);
+    return snap.cache;
+  };
+  expect((await change("unsafe", base, join(base, "other"))).code).toBe("cache_change_failed");
+  expect((await change("existing", base, h.dir)).code).toBe("cache_change_failed");
+  const moved = await change("copy", base, target);
+  expect(moved.detail).toBeUndefined();
+  expect(moved.path).toBe(realpathSync(target));
+  expect(moved.bytes).toBe(5);
+  expect(realpathSync(base)).toBe(realpathSync(target));
+  expect(readFileSync(join(base, "onnx", "weights.bin"), "utf8")).toBe("model");
+  expect((await change("stale", base, "")).code).toBe("cache_change_failed");
+  const reset = await change("reset", moved.path, "");
+  expect(reset.detail).toBeUndefined();
+  expect(realpathSync(base)).not.toBe(realpathSync(target));
+  expect(readFileSync(join(base, "onnx", "weights.bin"), "utf8")).toBe("model");
+  expect(readFileSync(join(target, "onnx", "weights.bin"), "utf8")).toBe("model");
 });
 
 const dictionary = [
@@ -815,6 +843,47 @@ test("fixture provider drives real capture flow without a microphone or model", 
   host.command({ op: "download", model: "whisper-small" });
   const downloaded = await host.waitSnap((s) => s.download?.model === "whisper-small" && s.download.state === "done");
   expect(downloaded.download.percent).toBe(100);
+});
+
+test("shared sttClient singleton is reused without terminate() and unsubscribes on completion", async () => {
+  const env = makeEnv({ final: "你好" });
+  const shared = new FakeVoiceClient(env);
+  let ctorCalls = 0;
+  const loader = {
+    ...makeLoader(env),
+    sttClient: shared,
+    SttClient: class {
+      constructor() {
+        ctorCalls++;
+        return new FakeVoiceClient(env);
+      }
+    },
+  };
+  const host = setup({ loader });
+  host.command({ op: "start", id: "s1", kind: "dictate", target: "parent", model: "whisper-large-v3-turbo" });
+  await host.waitSnap((s) => s.capture?.state === "recording");
+  expect(shared.progressListeners.size).toBe(1);
+
+  host.command({ op: "stop", id: "s1" });
+  const done = await host.waitSnap((s) => s.capture?.state === "done");
+  expect(done.capture.finalText).toBe("你好");
+  expect(host.inserted).toEqual(["你好"]);
+  expect(ctorCalls).toBe(0);
+  expect(shared.terminated).toBe(0);
+  expect(env.terminateCalls).toBe(0);
+  expect(env.cancelCalls).toBe(0);
+  expect(shared.progressListeners.size).toBe(0);
+
+  // A later error emitted on the shared client must not affect the finished capture.
+  shared.emitProgress({ status: "error", error: "unrelated failure" });
+  expect(host.snapshot().capture.state).toBe("done");
+
+  host.command({ op: "download", model: "whisper-small" });
+  const downloaded = await host.waitSnap((s) => s.download?.model === "whisper-small" && s.download.state === "done");
+  expect(downloaded.download.percent).toBe(100);
+  expect(ctorCalls).toBe(0);
+  expect(shared.terminated).toBe(0);
+  expect(env.terminateCalls).toBe(0);
 });
 
 test("installVoice without a channel or host bridge is a no-op", () => {

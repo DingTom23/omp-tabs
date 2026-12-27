@@ -1,4 +1,4 @@
-package main
+package stream
 
 import (
 	"bufio"
@@ -28,40 +28,40 @@ const (
 	streamMaxEventRunes  = 500
 	streamDefaultTail    = 50
 	streamDefaultSearch  = 30
-	streamMaxQueryLimit  = 500
-	streamMaxContext     = 10
+	MaxQueryLimit        = 500
+	MaxContext           = 10
 	streamDefaultCoolMs  = 1500
-	streamMinCoolMs      = 200
-	streamMaxCoolMs      = 60000
-	streamMaxPendingEv   = 128
+	MinCoolMs            = 200
+	MaxCoolMs            = 60000
+	MaxPendingEv         = 128
 )
 
-type streamLine struct {
+type Line struct {
 	Seq  int64     `json:"seq"`
 	Time time.Time `json:"-"`
 	Text string    `json:"text"`
 }
 
-type watchEvent struct {
-	WatchID         string       `json:"watch_id"`
-	Label           string       `json:"label,omitempty"`
-	Session         string       `json:"session"`
-	Kind            string       `json:"kind"` // "match" or "exit"
-	Pattern         string       `json:"pattern,omitempty"`
-	Seq             int64        `json:"seq,omitempty"`
-	Line            string       `json:"line,omitempty"`
-	Before          []streamLine `json:"before,omitempty"`
-	After           []streamLine `json:"after,omitempty"`
-	Coalesced       int          `json:"coalesced,omitempty"`
-	TotalLines      int64        `json:"total_lines"`
-	ExitCode        *int         `json:"exit_code,omitempty"`
-	SpoolPath       string       `json:"spool_path,omitempty"`
-	Wake            string       `json:"wake"` // "turn" or "passive"
-	RemainingActive int          `json:"remaining_active"`
-	Timestamp       int64        `json:"timestamp"`
+type Event struct {
+	WatchID         string `json:"watch_id"`
+	Label           string `json:"label,omitempty"`
+	Session         string `json:"session"`
+	Kind            string `json:"kind"` // "match" or "exit"
+	Pattern         string `json:"pattern,omitempty"`
+	Seq             int64  `json:"seq,omitempty"`
+	Line            string `json:"line,omitempty"`
+	Before          []Line `json:"before,omitempty"`
+	After           []Line `json:"after,omitempty"`
+	Coalesced       int    `json:"coalesced,omitempty"`
+	TotalLines      int64  `json:"total_lines"`
+	ExitCode        *int   `json:"exit_code,omitempty"`
+	SpoolPath       string `json:"spool_path,omitempty"`
+	Wake            string `json:"wake"` // "turn" or "passive"
+	RemainingActive int    `json:"remaining_active"`
+	Timestamp       int64  `json:"timestamp"`
 }
 
-type watchSummary struct {
+type WatchSummary struct {
 	ID            string `json:"id"`
 	Label         string `json:"label,omitempty"`
 	Pattern       string `json:"pattern,omitempty"`
@@ -76,7 +76,7 @@ type watchSummary struct {
 	CooldownMs    int    `json:"cooldown_ms"`
 }
 
-type streamQueryReq struct {
+type QueryReq struct {
 	Mode     string
 	Pattern  string
 	Exclude  string
@@ -86,7 +86,7 @@ type streamQueryReq struct {
 	Context  int
 }
 
-type watchAddReq struct {
+type WatchReq struct {
 	Label         string
 	Pattern       string
 	Exclude       string
@@ -104,7 +104,7 @@ type indexEntry struct {
 }
 
 type pendingMatch struct {
-	event     watchEvent
+	event     Event
 	targetSeq int64
 	timer     *time.Timer
 	done      bool
@@ -132,20 +132,20 @@ type streamWatch struct {
 	coalesced     int
 	latestSeq     int64
 	latestLine    string
-	latestBefore  []streamLine
+	latestBefore  []Line
 }
 
-type streamLog struct {
+type Log struct {
 	sessionID   string
 	keepSpool   bool
 	exposeSpool bool
-	onEvent     func(watchEvent)
+	onEvent     func(Event)
 
 	mu             sync.Mutex
 	partial        []byte
 	flushTimer     *time.Timer
 	flushGen       int64
-	ring           []streamLine
+	ring           []Line
 	ringStart      int
 	ringLen        int
 	nextSeq        int64 // total committed lines (1-based last seq)
@@ -165,7 +165,7 @@ type streamLog struct {
 	closed   bool
 }
 
-func newStreamLog(sessionID, spoolPath string, keepSpool, exposeSpool bool, onEvent func(watchEvent)) (*streamLog, error) {
+func NewLog(sessionID, spoolPath string, keepSpool, exposeSpool bool, onEvent func(Event)) (*Log, error) {
 	var f *os.File
 	var err error
 	actualPath := spoolPath
@@ -187,17 +187,24 @@ func newStreamLog(sessionID, spoolPath string, keepSpool, exposeSpool bool, onEv
 		actualPath = f.Name()
 		keepSpool = false
 	}
-	return &streamLog{
+	return &Log{
 		sessionID:   sessionID,
 		keepSpool:   keepSpool,
 		exposeSpool: exposeSpool,
 		onEvent:     onEvent,
-		ring:        make([]streamLine, streamRingCap),
+		ring:        make([]Line, streamRingCap),
 		spoolPath:   actualPath,
 		spool:       f,
 		spoolIndex:  []indexEntry{{seq: 1, offset: 0}},
 		watches:     make(map[string]*streamWatch),
 	}, nil
+}
+
+// SetSessionID changes the session identifier reported in events and status.
+func (s *Log) SetSessionID(id string) {
+	s.mu.Lock()
+	s.sessionID = id
+	s.mu.Unlock()
 }
 
 func sanitizeTempPart(s string) string {
@@ -213,11 +220,11 @@ func sanitizeTempPart(s string) string {
 	return b.String()
 }
 
-func (s *streamLog) Write(p []byte) (int, error) {
+func (s *Log) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	var emit []watchEvent
+	var emit []Event
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -248,15 +255,15 @@ func (s *streamLog) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *streamLog) Flush() {
-	var emit []watchEvent
+func (s *Log) Flush() {
+	var emit []Event
 	s.mu.Lock()
 	emit = s.flushLocked()
 	s.mu.Unlock()
 	s.emitAll(emit)
 }
 
-func (s *streamLog) flushLocked() []watchEvent {
+func (s *Log) flushLocked() []Event {
 	s.stopFlushLocked()
 	if s.closed || len(s.partial) == 0 {
 		return nil
@@ -266,14 +273,14 @@ func (s *streamLog) flushLocked() []watchEvent {
 	return s.commitLocked(raw)
 }
 
-func (s *streamLog) scheduleFlushLocked() {
+func (s *Log) scheduleFlushLocked() {
 	if s.flushTimer != nil {
 		s.flushTimer.Stop()
 	}
 	s.flushGen++
 	gen := s.flushGen
 	s.flushTimer = time.AfterFunc(streamPartialFlush, func() {
-		var emit []watchEvent
+		var emit []Event
 		s.mu.Lock()
 		if !s.closed && s.flushGen == gen && len(s.partial) > 0 {
 			emit = s.flushLocked()
@@ -283,7 +290,7 @@ func (s *streamLog) scheduleFlushLocked() {
 	})
 }
 
-func (s *streamLog) stopFlushLocked() {
+func (s *Log) stopFlushLocked() {
 	if s.flushTimer != nil {
 		s.flushTimer.Stop()
 		s.flushTimer = nil
@@ -318,10 +325,10 @@ func cleanStreamLine(raw []byte) string {
 	return b.String()
 }
 
-func (s *streamLog) commitLocked(raw []byte) []watchEvent {
+func (s *Log) commitLocked(raw []byte) []Event {
 	text := cleanStreamLine(raw)
 	s.nextSeq++
-	sl := streamLine{Seq: s.nextSeq, Time: time.Now(), Text: text}
+	sl := Line{Seq: s.nextSeq, Time: time.Now(), Text: text}
 
 	// Write into memory ring buffer.
 	if s.ringLen < streamRingCap {
@@ -350,7 +357,7 @@ func (s *streamLog) commitLocked(raw []byte) []watchEvent {
 		}
 	}
 
-	var emit []watchEvent
+	var emit []Event
 	// Feed pending after-context captures first.
 	emit = append(emit, s.feedPendingLocked(sl)...)
 	// Evaluate active watches against the newly committed line.
@@ -358,11 +365,11 @@ func (s *streamLog) commitLocked(raw []byte) []watchEvent {
 	return emit
 }
 
-func (s *streamLog) feedPendingLocked(sl streamLine) []watchEvent {
+func (s *Log) feedPendingLocked(sl Line) []Event {
 	if len(s.pending) == 0 {
 		return nil
 	}
-	var emit []watchEvent
+	var emit []Event
 	kept := s.pending[:0]
 	for _, pm := range s.pending {
 		if pm.done {
@@ -387,11 +394,11 @@ func (s *streamLog) feedPendingLocked(sl streamLine) []watchEvent {
 	return emit
 }
 
-func (s *streamLog) ringBeforeLocked(seq int64, n int) []streamLine {
+func (s *Log) ringBeforeLocked(seq int64, n int) []Line {
 	if n <= 0 || s.ringLen == 0 {
 		return nil
 	}
-	var out []streamLine
+	var out []Line
 	start := seq - int64(n)
 	if start < 1 {
 		start = 1
@@ -404,23 +411,23 @@ func (s *streamLog) ringBeforeLocked(seq int64, n int) []streamLine {
 	return out
 }
 
-func (s *streamLog) ringGetLocked(seq int64) (streamLine, bool) {
+func (s *Log) ringGetLocked(seq int64) (Line, bool) {
 	if s.ringLen == 0 {
-		return streamLine{}, false
+		return Line{}, false
 	}
 	first := s.nextSeq - int64(s.ringLen) + 1
 	if seq < first || seq > s.nextSeq {
-		return streamLine{}, false
+		return Line{}, false
 	}
 	pos := (s.ringStart + int(seq-first)) % streamRingCap
 	return s.ring[pos], true
 }
 
-func (s *streamLog) evalWatchesLocked(sl streamLine) []watchEvent {
+func (s *Log) evalWatchesLocked(sl Line) []Event {
 	if len(s.watches) == 0 {
 		return nil
 	}
-	var emit []watchEvent
+	var emit []Event
 	for _, w := range s.watches {
 		if !w.active || w.re == nil {
 			continue
@@ -455,7 +462,7 @@ func (s *streamLog) evalWatchesLocked(sl streamLine) []watchEvent {
 	return emit
 }
 
-func (s *streamLog) startCooldownLocked(w *streamWatch) {
+func (s *Log) startCooldownLocked(w *streamWatch) {
 	if w.cooldownTimer != nil {
 		w.cooldownTimer.Stop()
 	}
@@ -463,11 +470,11 @@ func (s *streamLog) startCooldownLocked(w *streamWatch) {
 	gen := w.cooldownGen
 	dur := time.Duration(w.cooldownMs) * time.Millisecond
 	w.cooldownTimer = time.AfterFunc(dur, func() {
-		var emit []watchEvent
+		var emit []Event
 		s.mu.Lock()
 		if !s.closed && w.cooldownGen == gen {
 			if w.coalesced > 0 && w.active {
-				ev := watchEvent{
+				ev := Event{
 					WatchID:         w.id,
 					Label:           w.label,
 					Session:         s.sessionID,
@@ -497,8 +504,8 @@ func (s *streamLog) startCooldownLocked(w *streamWatch) {
 	})
 }
 
-func (s *streamLog) makeMatchEventLocked(w *streamWatch, sl streamLine, before []streamLine, coalesced int) watchEvent {
-	return watchEvent{
+func (s *Log) makeMatchEventLocked(w *streamWatch, sl Line, before []Line, coalesced int) Event {
+	return Event{
 		WatchID:         w.id,
 		Label:           w.label,
 		Session:         s.sessionID,
@@ -516,16 +523,16 @@ func (s *streamLog) makeMatchEventLocked(w *streamWatch, sl streamLine, before [
 	}
 }
 
-func (s *streamLog) scheduleAfterLocked(ev watchEvent, after int) []watchEvent {
+func (s *Log) scheduleAfterLocked(ev Event, after int) []Event {
 	if after <= 0 {
-		return []watchEvent{ev}
+		return []Event{ev}
 	}
 	pm := &pendingMatch{
 		event:     ev,
 		targetSeq: ev.Seq + int64(after),
 	}
 	pm.timer = time.AfterFunc(streamAfterWait, func() {
-		var emit []watchEvent
+		var emit []Event
 		s.mu.Lock()
 		if !s.closed && !pm.done {
 			pm.done = true
@@ -541,7 +548,7 @@ func (s *streamLog) scheduleAfterLocked(ev watchEvent, after int) []watchEvent {
 	return nil
 }
 
-func (s *streamLog) prunePendingLocked() {
+func (s *Log) prunePendingLocked() {
 	kept := s.pending[:0]
 	for _, pm := range s.pending {
 		if !pm.done {
@@ -551,14 +558,14 @@ func (s *streamLog) prunePendingLocked() {
 	s.pending = kept
 }
 
-func (s *streamLog) exposedSpoolLocked() string {
+func (s *Log) exposedSpoolLocked() string {
 	if s.exposeSpool {
 		return s.spoolPath
 	}
 	return ""
 }
 
-func (s *streamLog) activeCountLocked() int {
+func (s *Log) activeCountLocked() int {
 	n := 0
 	for _, w := range s.watches {
 		if w.active {
@@ -568,28 +575,28 @@ func (s *streamLog) activeCountLocked() int {
 	return n
 }
 
-func (s *streamLog) ActiveWatchCount() int {
+func (s *Log) ActiveWatchCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.activeCountLocked()
 }
 
-func (s *streamLog) AddWatch(req watchAddReq) (watchSummary, error) {
+func (s *Log) AddWatch(req WatchReq) (WatchSummary, error) {
 	if req.Pattern == "" && !req.OnExit {
-		return watchSummary{}, fmt.Errorf("pattern or on_exit is required")
+		return WatchSummary{}, fmt.Errorf("pattern or on_exit is required")
 	}
 	var re, excludeRe *regexp.Regexp
 	var err error
 	if req.Pattern != "" {
 		re, err = regexp.Compile(req.Pattern)
 		if err != nil {
-			return watchSummary{}, fmt.Errorf("pattern: %w", err)
+			return WatchSummary{}, fmt.Errorf("pattern: %w", err)
 		}
 	}
 	if req.Exclude != "" {
 		excludeRe, err = regexp.Compile(req.Exclude)
 		if err != nil {
-			return watchSummary{}, fmt.Errorf("exclude: %w", err)
+			return WatchSummary{}, fmt.Errorf("exclude: %w", err)
 		}
 	}
 	mode := req.Mode
@@ -597,50 +604,50 @@ func (s *streamLog) AddWatch(req watchAddReq) (watchSummary, error) {
 		mode = "once"
 	}
 	if mode != "once" && mode != "continuous" {
-		return watchSummary{}, fmt.Errorf("mode must be once or continuous")
+		return WatchSummary{}, fmt.Errorf("mode must be once or continuous")
 	}
 	wake := req.Wake
 	if wake == "" {
 		wake = "turn"
 	}
 	if wake != "turn" && wake != "passive" {
-		return watchSummary{}, fmt.Errorf("wake must be turn or passive")
+		return WatchSummary{}, fmt.Errorf("wake must be turn or passive")
 	}
 	cb := req.ContextBefore
 	if cb < 0 {
 		cb = 0
 	}
-	if cb > streamMaxContext {
-		cb = streamMaxContext
+	if cb > MaxContext {
+		cb = MaxContext
 	}
 	ca := req.ContextAfter
 	if ca < 0 {
 		ca = 0
 	}
-	if ca > streamMaxContext {
-		ca = streamMaxContext
+	if ca > MaxContext {
+		ca = MaxContext
 	}
 	cool := req.CooldownMs
 	if cool <= 0 {
 		cool = streamDefaultCoolMs
 	}
-	if cool < streamMinCoolMs {
-		cool = streamMinCoolMs
+	if cool < MinCoolMs {
+		cool = MinCoolMs
 	}
-	if cool > streamMaxCoolMs {
-		cool = streamMaxCoolMs
+	if cool > MaxCoolMs {
+		cool = MaxCoolMs
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return watchSummary{}, fmt.Errorf("stream closed")
+		return WatchSummary{}, fmt.Errorf("stream closed")
 	}
 	if s.exited {
-		return watchSummary{}, fmt.Errorf("terminal has already exited")
+		return WatchSummary{}, fmt.Errorf("terminal has already exited")
 	}
 	if s.activeCountLocked() >= streamMaxWatches {
-		return watchSummary{}, fmt.Errorf("too many active watches (max %d); remove or clear one first", streamMaxWatches)
+		return WatchSummary{}, fmt.Errorf("too many active watches (max %d); remove or clear one first", streamMaxWatches)
 	}
 	s.watchSeq++
 	id := fmt.Sprintf("w%d", s.watchSeq)
@@ -660,12 +667,12 @@ func (s *streamLog) AddWatch(req watchAddReq) (watchSummary, error) {
 		active:        true,
 	}
 	s.watches[id] = w
-	return watchSummaryOf(w), nil
+	return summaryOf(w), nil
 }
 
 // A match waiting for context is still cancellable, even for a once watch
 // that has already disarmed itself. An empty id withdraws all pending matches.
-func (s *streamLog) cancelPendingLocked(id string) {
+func (s *Log) cancelPendingLocked(id string) {
 	for _, pm := range s.pending {
 		if id == "" || pm.event.WatchID == id {
 			pm.done = true
@@ -675,7 +682,7 @@ func (s *streamLog) cancelPendingLocked(id string) {
 	s.prunePendingLocked()
 }
 
-func (s *streamLog) RemoveWatch(id string) bool {
+func (s *Log) RemoveWatch(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	w, ok := s.watches[strings.TrimSpace(id)]
@@ -694,7 +701,7 @@ func (s *streamLog) RemoveWatch(id string) bool {
 	return true
 }
 
-func (s *streamLog) ClearWatches() int {
+func (s *Log) ClearWatches() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cancelPendingLocked("")
@@ -712,19 +719,19 @@ func (s *streamLog) ClearWatches() int {
 	return n
 }
 
-func (s *streamLog) ListWatches() []watchSummary {
+func (s *Log) ListWatches() []WatchSummary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]watchSummary, 0, len(s.watches))
+	out := make([]WatchSummary, 0, len(s.watches))
 	for _, w := range s.watches {
-		out = append(out, watchSummaryOf(w))
+		out = append(out, summaryOf(w))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-func watchSummaryOf(w *streamWatch) watchSummary {
-	return watchSummary{
+func summaryOf(w *streamWatch) WatchSummary {
+	return WatchSummary{
 		ID:            w.id,
 		Label:         w.label,
 		Pattern:       w.pattern,
@@ -740,8 +747,8 @@ func watchSummaryOf(w *streamWatch) watchSummary {
 	}
 }
 
-func (s *streamLog) NotifyExit(code int) {
-	var emit []watchEvent
+func (s *Log) NotifyExit(code int) {
+	var emit []Event
 	s.mu.Lock()
 	if s.exited {
 		s.mu.Unlock()
@@ -766,7 +773,7 @@ func (s *streamLog) NotifyExit(code int) {
 	s.pending = nil
 
 	// Flush coalesced continuous hits and emit exit notifications.
-	var exitEvents []watchEvent
+	var exitEvents []Event
 	for _, w := range s.watches {
 		if w.cooldownTimer != nil {
 			w.cooldownTimer.Stop()
@@ -775,7 +782,7 @@ func (s *streamLog) NotifyExit(code int) {
 		w.cooldownGen++
 		w.cooling = false
 		if w.coalesced > 0 && w.active {
-			emit = append(emit, watchEvent{
+			emit = append(emit, Event{
 				WatchID:    w.id,
 				Label:      w.label,
 				Session:    s.sessionID,
@@ -794,7 +801,7 @@ func (s *streamLog) NotifyExit(code int) {
 		}
 		if w.active && w.onExit {
 			c := code
-			exitEvents = append(exitEvents, watchEvent{
+			exitEvents = append(exitEvents, Event{
 				WatchID:    w.id,
 				Label:      w.label,
 				Session:    s.sessionID,
@@ -817,7 +824,7 @@ func (s *streamLog) NotifyExit(code int) {
 	s.emitAll(emit)
 }
 
-func (s *streamLog) Close() {
+func (s *Log) Close() {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -849,7 +856,7 @@ func (s *streamLog) Close() {
 	}
 }
 
-func (s *streamLog) emitAll(events []watchEvent) {
+func (s *Log) emitAll(events []Event) {
 	if s.onEvent == nil || len(events) == 0 {
 		return
 	}
@@ -858,8 +865,8 @@ func (s *streamLog) emitAll(events []watchEvent) {
 	}
 }
 
-func clipStreamLine(sl streamLine) streamLine {
-	return streamLine{Seq: sl.Seq, Time: sl.Time, Text: clipRunes(sl.Text, streamMaxEventRunes)}
+func clipStreamLine(sl Line) Line {
+	return Line{Seq: sl.Seq, Time: sl.Time, Text: clipRunes(sl.Text, streamMaxEventRunes)}
 }
 
 func clipRunes(s string, max int) string {
@@ -870,7 +877,7 @@ func clipRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-func (s *streamLog) Query(req streamQueryReq) (string, error) {
+func (s *Log) Query(req QueryReq) (string, error) {
 	mode := req.Mode
 	if mode == "" {
 		mode = "tail"
@@ -900,15 +907,15 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 			limit = streamDefaultTail
 		}
 	}
-	if limit > streamMaxQueryLimit {
-		limit = streamMaxQueryLimit
+	if limit > MaxQueryLimit {
+		limit = MaxQueryLimit
 	}
 	ctxLines := req.Context
 	if ctxLines < 0 {
 		ctxLines = 0
 	}
-	if ctxLines > streamMaxContext {
-		ctxLines = streamMaxContext
+	if ctxLines > MaxContext {
+		ctxLines = MaxContext
 	}
 
 	s.mu.Lock()
@@ -925,13 +932,13 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 	exposeSpool := s.exposeSpool
 	spoolTruncated := s.spoolTruncated
 	indexCopy := append([]indexEntry(nil), s.spoolIndex...)
-	watches := make([]watchSummary, 0, len(s.watches))
+	watches := make([]WatchSummary, 0, len(s.watches))
 	for _, w := range s.watches {
-		watches = append(watches, watchSummaryOf(w))
+		watches = append(watches, summaryOf(w))
 	}
-	var ringCopy []streamLine
+	var ringCopy []Line
 	if ringLen > 0 {
-		ringCopy = make([]streamLine, ringLen)
+		ringCopy = make([]Line, ringLen)
 		for i := 0; i < ringLen; i++ {
 			ringCopy[i] = s.ring[(s.ringStart+i)%streamRingCap]
 		}
@@ -939,7 +946,7 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 	s.mu.Unlock()
 	sort.Slice(watches, func(i, j int) bool { return watches[i].ID < watches[j].ID })
 
-	readRange := func(from, to int64, fn func(streamLine) bool) error {
+	readRange := func(from, to int64, fn func(Line) bool) error {
 		if total == 0 || from > to || from > total {
 			return nil
 		}
@@ -953,7 +960,7 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 		// growing while newer lines are still available in memory.
 		if from < ringFirst && spoolPath != "" {
 			more := true
-			err := scanSpoolFile(spoolPath, indexCopy, from, min(to, ringFirst-1), func(sl streamLine) bool {
+			err := scanSpoolFile(spoolPath, indexCopy, from, min(to, ringFirst-1), func(sl Line) bool {
 				more = fn(sl)
 				return more
 			})
@@ -1016,14 +1023,14 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 		if total == 0 {
 			return "(empty stream)", nil
 		}
-		var matched []streamLine
+		var matched []Line
 		from, to := max(int64(1), req.FromLine), req.ToLine
 		if to <= 0 || to > total {
 			to = total
 		}
 		if re == nil && excludeRe == nil {
 			from = max(from, to-int64(limit)+1)
-			err = readRange(from, to, func(sl streamLine) bool {
+			err = readRange(from, to, func(sl Line) bool {
 				matched = append(matched, sl)
 				return true
 			})
@@ -1031,8 +1038,8 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 				return "", err
 			}
 		} else {
-			var all []streamLine
-			err = readRange(from, to, func(sl streamLine) bool {
+			var all []Line
+			err = readRange(from, to, func(sl Line) bool {
 				if excludeRe != nil && excludeRe.MatchString(sl.Text) {
 					return true
 				}
@@ -1070,8 +1077,8 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 		if to <= 0 || to > total {
 			to = total
 		}
-		var out []streamLine
-		err = readRange(from, to, func(sl streamLine) bool {
+		var out []Line
+		err = readRange(from, to, func(sl Line) bool {
 			if excludeRe != nil && excludeRe.MatchString(sl.Text) {
 				return true
 			}
@@ -1099,16 +1106,16 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 			to = total
 		}
 		type searchHit struct {
-			lines []streamLine
+			lines []Line
 			match int64
 		}
 		var hits []searchHit
 		totalMatches := 0
-		var beforeBuf []streamLine
+		var beforeBuf []Line
 		var activeHit *searchHit
 		afterRemain := 0
 
-		err = readRange(from, to, func(sl streamLine) bool {
+		err = readRange(from, to, func(sl Line) bool {
 			if activeHit != nil && afterRemain > 0 {
 				activeHit.lines = append(activeHit.lines, sl)
 				afterRemain--
@@ -1190,7 +1197,7 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 	}
 }
 
-func formatLinesBounded(lines []streamLine, total int64, spoolTruncated bool, label string) string {
+func formatLinesBounded(lines []Line, total int64, spoolTruncated bool, label string) string {
 	var b strings.Builder
 	first := lines[0].Seq
 	last := lines[len(lines)-1].Seq
@@ -1214,7 +1221,7 @@ func formatLinesBounded(lines []streamLine, total int64, spoolTruncated bool, la
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func scanSpoolFile(path string, index []indexEntry, from, to int64, fn func(streamLine) bool) error {
+func scanSpoolFile(path string, index []indexEntry, from, to int64, fn func(Line) bool) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open spool file: %w", err)
@@ -1242,7 +1249,7 @@ func scanSpoolFile(path string, index []indexEntry, from, to int64, fn func(stre
 		if len(line) > 0 {
 			text := strings.TrimSuffix(line, "\n")
 			if seq >= from {
-				if !fn(streamLine{Seq: seq, Text: text}) {
+				if !fn(Line{Seq: seq, Text: text}) {
 					return nil
 				}
 			}

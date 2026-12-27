@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import tabHost from "../omp-tabs-host.ts";
+import tabHost from "../src/omp-tabs-host.ts";
 
 const cleanup = [];
 afterEach(() => {

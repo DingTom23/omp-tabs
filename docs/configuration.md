@@ -35,6 +35,7 @@ keys:
   pageUp: PageUp
   pageDown: PageDown
   bottom: Ctrl+End
+  find: Ctrl+Shift+F
   settings: Alt+Shift+S
 
 scroll:
@@ -91,7 +92,7 @@ Voice input stays local: capture runs in the source tab's OMP extension and uses
 - `voice.enabled` defaults to `off`. Off leaves the key alone and never opens the microphone.
 - `voice.key` defaults to `Alt+X` and must include Alt, Ctrl or Super. A key already bound by a shortcut (or a shortcut key already used here) is rejected as a conflict; with voice disabled a shortcut may use that key, but enabling voice then fails validation until one is changed.
 - `voice.trigger` is `both` (default), `tap` or `hold`. With `both`, releasing before about 350 ms toggles recording and holding longer ends on release. Hold requires key-release events (Windows console records); terminals without them fall back to tap-to-toggle.
-- `voice.model` is `whisper-large-v3-turbo` (default, ~600 MB, 99 languages), `whisper-small` (~190 MB) or `whisper-base` (~60 MB). Models never download automatically. The Voice tab shows cache status, path, actual disk usage, download progress and cancel; the inference device follows OMP's local model settings and can fall back to CPU.
+- `voice.model` is `whisper-large-v3-turbo` (default, ~727 MiB, 99 languages), `whisper-small` (~190 MB) or `whisper-base` (~60 MB). Models never download automatically. The Voice tab shows cache status, path, actual disk usage, download progress and cancel; the inference device follows OMP's local model settings and can fall back to CPU.
 - `voice.language` is `zh` (default), `auto` or `en`. Supplying the language is usually more stable on short phrases than auto detection.
 - `voice.preview` (`on` by default) shows the waveform, confirmed text and dimmed volatile preview above the composer while recording.
 - `voice.autoSend` defaults to `off`. Finished text is inserted into the parent composer or the bound subsession draft, never sent automatically unless enabled. Even when on, it submits only if the target view is still in front; otherwise the draft is kept. The target is fixed when recording starts, so switching tabs or views never reroutes text.
@@ -137,10 +138,20 @@ keys:
 | `jump` | Go straight to a tab, together with 1 to 9. Takes modifiers only | |
 | `pageUp`, `pageDown` | Page through the transcript or a paged detail | Page through the composer |
 | `bottom` | Return from history to the latest output | Taken only while viewing history |
+| `find` | Search the current tab's scrollback and screen | Nothing by default (OMP doesn't bind Ctrl+Shift+F). While the bar is open it owns every key |
 
 On full-screen pages such as `/model` and `/tree`, **Alt+Left / Right and Alt+B** go to OMP automatically.
 
 Keys are written as in `keybindings.yml`, in any letter case. Modifiers are `Ctrl`, `Alt`, `Shift` and `Super`. Other key names are `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete` and `F1` to `F12`. A key that types text needs Ctrl, Alt or Super. Ctrl+C can't be reassigned.
+
+### Searching history
+
+**Ctrl+Shift+F** (or your `keys.find` binding) opens a compact search bar under the tab bar for the current tab. Typing scans the full 4,096-line scrollback and the visible screen as plain text, ignoring ANSI styles. All visible matches are highlighted: the focused match uses a bright colour and the rest a dimmer one. The counter shows its position, such as `3/17`, or `0/0` when nothing matches. Chinese and other wide characters are aligned by display column.
+
+- **Enter** / **F3** jumps to the next match and **Shift+Enter** / **Shift+F3** to the previous one, wrapping at the ends and scrolling the match into a clear part of the pane.
+- **Alt+C** toggles case-sensitive matching and **Alt+R** toggles regular expressions. An invalid pattern shows a short notice and `0/0` instead of failing.
+- **Backspace** deletes the last character, **Ctrl+U** clears the query and **Esc** closes the bar while keeping the current scroll position.
+- While the bar is open it owns every key, so nothing typed while searching reaches OMP. Switching or closing the searched tab closes the bar; resizing or new output rescans without out-of-range rows or stale highlights.
 
 ## Terminal forwarding
 

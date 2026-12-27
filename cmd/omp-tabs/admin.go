@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"charm.land/cvt"
+	"github.com/DingTom23/omp-tabs/internal/stream"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -79,12 +80,12 @@ type adminStatus struct {
 }
 
 type adminReply struct {
-	Status        *adminStatus `json:"status,omitempty"`
-	Session       string       `json:"session,omitempty"` // the terminal an open created or a close found gone
-	Text          string       `json:"text"`
-	Error         bool         `json:"error,omitempty"`
-	Events        []watchEvent `json:"events,omitempty"`
-	ActiveWatches int          `json:"active_watches,omitempty"`
+	Status        *adminStatus   `json:"status,omitempty"`
+	Session       string         `json:"session,omitempty"` // the terminal an open created or a close found gone
+	Text          string         `json:"text"`
+	Error         bool           `json:"error,omitempty"`
+	Events        []stream.Event `json:"events,omitempty"`
+	ActiveWatches int            `json:"active_watches,omitempty"`
 }
 
 // terminalID names an Administrator terminal. A random name keeps an agent
@@ -191,8 +192,8 @@ func toolCatalog(admin bool) []map[string]any {
 				"exclude":   prop("string", "Go regular expression for lines to exclude."),
 				"from_line": limit(prop("integer", "1-based start line number (0 means start of stream)."), 0, 1000000000),
 				"to_line":   limit(prop("integer", "1-based end line number (0 means end of stream)."), 0, 1000000000),
-				"limit":     limit(prop("integer", "Max lines or matches to return (1..500). Default 50 (tail/slice) or 30 (search)."), 1, streamMaxQueryLimit),
-				"context":   limit(prop("integer", "Context lines before and after each search match (0..10)."), 0, streamMaxContext),
+				"limit":     limit(prop("integer", "Max lines or matches to return (1..500). Default 50 (tail/slice) or 30 (search)."), 1, stream.MaxQueryLimit),
+				"context":   limit(prop("integer", "Context lines before and after each search match (0..10)."), 0, stream.MaxContext),
 			}, "id"),
 		},
 		{
@@ -209,9 +210,9 @@ func toolCatalog(admin bool) []map[string]any {
 				"on_exit":        prop("boolean", "Trigger when the terminal process exits."),
 				"mode":           map[string]any{"type": "string", "enum": []string{"once", "continuous"}, "description": "once (default) disarms after firing; continuous coalesces hits during cooldown_ms."},
 				"wake":           map[string]any{"type": "string", "enum": []string{"turn", "passive"}, "description": "turn (default) wakes the agent; passive only notifies the UI and logs to /watches."},
-				"context_before": limit(prop("integer", "Lines of context before match (0..10). Default 2."), 0, streamMaxContext),
-				"context_after":  limit(prop("integer", "Lines of context after match (0..10). Default 2."), 0, streamMaxContext),
-				"cooldown_ms":    limit(prop("integer", "Coalescing window in ms for continuous mode (200..60000). Default 1500."), streamMinCoolMs, streamMaxCoolMs),
+				"context_before": limit(prop("integer", "Lines of context before match (0..10). Default 2."), 0, stream.MaxContext),
+				"context_after":  limit(prop("integer", "Lines of context after match (0..10). Default 2."), 0, stream.MaxContext),
+				"cooldown_ms":    limit(prop("integer", "Coalescing window in ms for continuous mode (200..60000). Default 1500."), stream.MinCoolMs, stream.MaxCoolMs),
 			}, "id"),
 		},
 		{
@@ -375,11 +376,11 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 		if mode == "search" && a.Pattern == "" {
 			return r, errors.New("pattern is required for search mode")
 		}
-		if a.Limit < 0 || a.Limit > streamMaxQueryLimit {
-			return r, fmt.Errorf("limit must be between 1 and %d", streamMaxQueryLimit)
+		if a.Limit < 0 || a.Limit > stream.MaxQueryLimit {
+			return r, fmt.Errorf("limit must be between 1 and %d", stream.MaxQueryLimit)
 		}
-		if a.Context < 0 || a.Context > streamMaxContext {
-			return r, fmt.Errorf("context must be between 0 and %d", streamMaxContext)
+		if a.Context < 0 || a.Context > stream.MaxContext {
+			return r, fmt.Errorf("context must be between 0 and %d", stream.MaxContext)
 		}
 		if a.FromLine < 0 || a.ToLine < 0 {
 			return r, errors.New("from_line and to_line cannot be negative")
@@ -436,11 +437,11 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 			if a.ContextAfter != nil {
 				ca = *a.ContextAfter
 			}
-			if cb < 0 || cb > streamMaxContext || ca < 0 || ca > streamMaxContext {
-				return r, fmt.Errorf("context_before and context_after must be between 0 and %d", streamMaxContext)
+			if cb < 0 || cb > stream.MaxContext || ca < 0 || ca > stream.MaxContext {
+				return r, fmt.Errorf("context_before and context_after must be between 0 and %d", stream.MaxContext)
 			}
-			if a.CooldownMs != 0 && (a.CooldownMs < streamMinCoolMs || a.CooldownMs > streamMaxCoolMs) {
-				return r, fmt.Errorf("cooldown_ms must be between %d and %d", streamMinCoolMs, streamMaxCoolMs)
+			if a.CooldownMs != 0 && (a.CooldownMs < stream.MinCoolMs || a.CooldownMs > stream.MaxCoolMs) {
+				return r, fmt.Errorf("cooldown_ms must be between %d and %d", stream.MinCoolMs, stream.MaxCoolMs)
 			}
 			r.Label = a.Label
 			r.Pattern = a.Pattern
@@ -1105,7 +1106,7 @@ func adminMain(args []string) (bool, error) {
 		call, stop := adminClient(bypass, private)
 		defer stop()
 		srv := &mcpServer{admin: call, private: private, cwd: cwd, out: os.Stdout}
-		local, closeLocal := localTerminals(func(ev watchEvent) { srv.notify("omp-tabs/watch_event", ev) })
+		local, closeLocal := localTerminals(func(ev stream.Event) { srv.notify("omp-tabs/watch_event", ev) })
 		defer closeLocal()
 		srv.local = local
 		return true, srv.serve(os.Stdin)
@@ -1120,7 +1121,7 @@ func adminMain(args []string) (bool, error) {
 		}
 		cwd, _ := os.Getwd()
 		srv := &mcpServer{private: private, cwd: cwd, out: os.Stdout}
-		local, closeLocal := localTerminals(func(ev watchEvent) { srv.notify("omp-tabs/watch_event", ev) })
+		local, closeLocal := localTerminals(func(ev stream.Event) { srv.notify("omp-tabs/watch_event", ev) })
 		defer closeLocal()
 		srv.local = local
 		return true, srv.serve(os.Stdin)
