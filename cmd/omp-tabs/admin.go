@@ -153,7 +153,7 @@ func toolCatalog(admin bool) []map[string]any {
 		"command":     prop("string", "A program command line to run in the terminal instead of a shell, for example: "+exampleCommands),
 		"cwd":         prop("string", "Working directory. Defaults to the agent's working directory."),
 		"timeout_sec": limit(prop("integer", "Longest wait for the first output. Default 30."), 1, maxShellWait),
-		"spool_file":  prop("string", "Optional file path to save the ANSI-stripped, line-numbered stream log and keep it after shell_close (local non-admin terminals only)."),
+		"spool_file":  prop("string", "Optional new file path (must not exist) to save the ANSI-stripped, line-numbered stream log and keep it after shell_close (local non-admin terminals only)."),
 	}
 	open := "Open an interactive terminal, either a shell or a program such as " + examples + ", and return its id and first screen. " +
 		"Use it for programs that wait for input or keep running; use your ordinary shell tool for one-off commands. " +
@@ -182,7 +182,7 @@ func toolCatalog(admin bool) []map[string]any {
 		},
 		{
 			"name": "shell_query",
-			"description": "Query the terminal's lossless, ANSI-stripped, line-numbered output stream without blocking or consuming shell_read deltas. " +
+			"description": "Query the terminal's ANSI-stripped, line-numbered output stream without blocking or consuming shell_read deltas. " +
 				"Use mode=tail for recent lines, slice for a line range [from_line, to_line], search for Go regex matches with context, or stats for stream/watch status.",
 			"inputSchema": object(map[string]any{
 				"id":        idProp,
@@ -493,7 +493,8 @@ type mcpServer struct {
 	wg         sync.WaitGroup
 	pollMu     sync.Mutex
 	pollCancel context.CancelFunc
-	pollActive bool
+	pollAgain  bool
+	pollClosed bool
 }
 
 type rpcMessage struct {
@@ -529,7 +530,7 @@ func (s *mcpServer) serve(in io.Reader) error {
 		s.handle(json.RawMessage(line))
 	}
 	s.live.Range(func(_, v any) bool { v.(*liveRequest).cancel(); return true })
-	s.stopAdminWatchPoll()
+	s.stopAdminWatchPoll(true)
 	s.wg.Wait()
 	return sc.Err()
 }
@@ -550,27 +551,22 @@ func (s *mcpServer) ensureAdminWatchPoll() {
 		return
 	}
 	s.pollMu.Lock()
-	if s.pollActive {
-		s.pollMu.Unlock()
+	defer s.pollMu.Unlock()
+	if s.pollClosed {
+		return
+	}
+	if s.pollCancel != nil {
+		// An in-flight poll may have taken its snapshot before this add.
+		s.pollAgain = true
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.pollCancel = cancel
-	s.pollActive = true
-	s.pollMu.Unlock()
-
+	s.pollAgain = false
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer func() {
-			s.pollMu.Lock()
-			if s.pollActive {
-				s.pollActive = false
-				s.pollCancel = nil
-			}
-			s.pollMu.Unlock()
-			cancel()
-		}()
+		defer cancel()
 		for ctx.Err() == nil {
 			out := s.admin(ctx, adminRequest{
 				ID:      fmt.Sprintf("%d-poll-%d", os.Getpid(), s.seq.Add(1)),
@@ -583,21 +579,30 @@ func (s *mcpServer) ensureAdminWatchPoll() {
 			for _, ev := range out.Events {
 				s.notify("omp-tabs/watch_event", ev)
 			}
-			if out.Error || (out.ActiveWatches == 0 && len(out.Events) == 0) {
+			s.pollMu.Lock()
+			if ctx.Err() != nil {
+				// Revoked. A newer poll might already own pollCancel.
+				s.pollMu.Unlock()
 				return
 			}
+			if !s.pollAgain && (out.Error || (out.ActiveWatches == 0 && len(out.Events) == 0)) {
+				s.pollCancel = nil
+				s.pollMu.Unlock()
+				return
+			}
+			s.pollAgain = false
+			s.pollMu.Unlock()
 		}
 	}()
 }
 
-func (s *mcpServer) stopAdminWatchPoll() {
+func (s *mcpServer) stopAdminWatchPoll(closing bool) {
 	s.pollMu.Lock()
-	cancel := s.pollCancel
-	s.pollCancel = nil
-	s.pollActive = false
-	s.pollMu.Unlock()
-	if cancel != nil {
-		cancel()
+	defer s.pollMu.Unlock()
+	s.pollClosed = s.pollClosed || closing
+	if s.pollCancel != nil {
+		s.pollCancel()
+		s.pollCancel = nil
 	}
 }
 
@@ -698,7 +703,7 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.stopAdminWatchPoll()
+			s.stopAdminWatchPoll(false)
 			if s.admin != nil {
 				s.admin(context.Background(), adminRequest{ID: fmt.Sprintf("%d-%d", os.Getpid(), s.seq.Add(1)), Op: "revoke"})
 			}
@@ -793,10 +798,10 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 			case r.Op == "open" && out.Session != "" && !out.Error:
 				s.owners.Store(out.Session, side)
 			case r.Op == "watch" && side == "admin" && !out.Error:
-				if out.ActiveWatches > 0 {
+				// A once watch can fire before the add reply. Drain its
+				// queued event even if the active count already reached zero.
+				if r.WatchAction == "add" || out.ActiveWatches > 0 {
 					s.ensureAdminWatchPoll()
-				} else {
-					s.stopAdminWatchPoll()
 				}
 			case r.Op == "close" && out.Session != "" && out.Session == terminalKey(r.Session):
 				// Forget a terminal only once its side no longer has it. After a

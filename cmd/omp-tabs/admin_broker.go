@@ -492,6 +492,9 @@ func (s *session) poke() {
 }
 
 func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
+	if r.SpoolFile != "" && !b.local {
+		return failed("spool_file is only supported on normal (non-admin) terminals")
+	}
 	b.mu.Lock()
 	full := len(b.sessions) >= maxSessions
 	b.mu.Unlock()
@@ -523,15 +526,6 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 		_ = p.Close()
 		return failed("pseudo console: %v", err)
 	}
-	start := time.Now()
-	c, err := startOnPty(ctx, l, r.Cwd, b.childEnv(), p)
-	if err != nil {
-		_ = p.Close()
-		return failed("could not start terminal: %v", err)
-	}
-	if r.SpoolFile != "" && !b.local {
-		return failed("spool_file is only supported on normal (non-admin) terminals")
-	}
 	spoolPath := ""
 	keepSpool := false
 	if r.SpoolFile != "" && b.local {
@@ -545,26 +539,32 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 		}
 		keepSpool = true
 	}
-	s := &session{title: title, p: p, job: c.job, log: newScreenLog(sessionColumns, sessionRows), wake: make(chan struct{}, 1), exited: make(chan struct{})}
+	// Reserve the output file before executing anything. A rejected log
+	// path must not leave a command running or cause side effects on retry.
+	id := terminalID()
+	st, err := newStreamLog(id, spoolPath, keepSpool, b.local, b.emitEvent)
+	if err != nil {
+		_ = p.Close()
+		return failed("could not initialize stream log: %v", err)
+	}
+	start := time.Now()
+	c, err := startOnPty(ctx, l, r.Cwd, b.childEnv(), p)
+	if err != nil {
+		st.Close()
+		_ = p.Close()
+		return failed("could not start terminal: %v", err)
+	}
+	s := &session{id: id, stream: st, title: title, p: p, job: c.job, log: newScreenLog(sessionColumns, sessionRows), wake: make(chan struct{}, 1), exited: make(chan struct{})}
 	b.mu.Lock()
 	if len(b.sessions) >= maxSessions || ctx.Err() != nil {
 		b.mu.Unlock()
 		_ = s.stop()
 		return failed("terminal opening cancelled or limit reached")
 	}
-	for {
+	for b.sessions[s.id] != nil {
 		s.id = terminalID()
-		if b.sessions[s.id] == nil {
-			break
-		}
+		st.sessionID = s.id
 	}
-	st, err := newStreamLog(s.id, spoolPath, keepSpool, b.local, b.emitEvent)
-	if err != nil {
-		b.mu.Unlock()
-		_ = s.stop()
-		return failed("could not initialize stream log: %v", err)
-	}
-	s.stream = st
 	b.sessions[s.id] = s
 	b.mu.Unlock()
 

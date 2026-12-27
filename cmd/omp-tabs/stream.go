@@ -175,7 +175,7 @@ func newStreamLog(sessionID, spoolPath string, keepSpool, exposeSpool bool, onEv
 				return nil, fmt.Errorf("create spool directory: %w", err)
 			}
 		}
-		f, err = os.OpenFile(actualPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		f, err = os.OpenFile(actualPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 		if err != nil {
 			return nil, fmt.Errorf("open spool file: %w", err)
 		}
@@ -663,6 +663,18 @@ func (s *streamLog) AddWatch(req watchAddReq) (watchSummary, error) {
 	return watchSummaryOf(w), nil
 }
 
+// A match waiting for context is still cancellable, even for a once watch
+// that has already disarmed itself. An empty id withdraws all pending matches.
+func (s *streamLog) cancelPendingLocked(id string) {
+	for _, pm := range s.pending {
+		if id == "" || pm.event.WatchID == id {
+			pm.done = true
+			pm.timer.Stop()
+		}
+	}
+	s.prunePendingLocked()
+}
+
 func (s *streamLog) RemoveWatch(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -677,6 +689,7 @@ func (s *streamLog) RemoveWatch(id string) bool {
 	}
 	w.cooldownGen++
 	w.coalesced = 0
+	s.cancelPendingLocked(w.id)
 	delete(s.watches, w.id)
 	return true
 }
@@ -684,6 +697,7 @@ func (s *streamLog) RemoveWatch(id string) bool {
 func (s *streamLog) ClearWatches() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cancelPendingLocked("")
 	n := len(s.watches)
 	for _, w := range s.watches {
 		w.active = false
@@ -811,12 +825,7 @@ func (s *streamLog) Close() {
 	}
 	s.closed = true
 	s.stopFlushLocked()
-	for _, pm := range s.pending {
-		pm.done = true
-		if pm.timer != nil {
-			pm.timer.Stop()
-		}
-	}
+	s.cancelPendingLocked("")
 	s.pending = nil
 	for _, w := range s.watches {
 		w.active = false
@@ -940,31 +949,24 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 		if to <= 0 || to > total {
 			to = total
 		}
-		if len(ringCopy) > 0 && from >= ringFirst {
-			for seq := from; seq <= to; seq++ {
-				idx := int(seq - ringFirst)
-				if idx >= 0 && idx < len(ringCopy) {
-					if !fn(ringCopy[idx]) {
-						return nil
-					}
-				}
+		// Read only evicted lines from disk. The spool may have stopped
+		// growing while newer lines are still available in memory.
+		if from < ringFirst && spoolPath != "" {
+			more := true
+			err := scanSpoolFile(spoolPath, indexCopy, from, min(to, ringFirst-1), func(sl streamLine) bool {
+				more = fn(sl)
+				return more
+			})
+			if err != nil || !more {
+				return err
 			}
-			return nil
 		}
-		if spoolPath == "" {
-			// Fallback to available ring lines.
-			start := max(from, ringFirst)
-			for seq := start; seq <= to; seq++ {
-				idx := int(seq - ringFirst)
-				if idx >= 0 && idx < len(ringCopy) {
-					if !fn(ringCopy[idx]) {
-						return nil
-					}
-				}
+		for seq := max(from, ringFirst); seq <= to; seq++ {
+			if !fn(ringCopy[seq-ringFirst]) {
+				break
 			}
-			return nil
 		}
-		return scanSpoolFile(spoolPath, indexCopy, from, to, fn)
+		return nil
 	}
 
 	switch mode {
@@ -1015,9 +1017,13 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 			return "(empty stream)", nil
 		}
 		var matched []streamLine
+		from, to := max(int64(1), req.FromLine), req.ToLine
+		if to <= 0 || to > total {
+			to = total
+		}
 		if re == nil && excludeRe == nil {
-			from := max(int64(1), total-int64(limit)+1)
-			err = readRange(from, total, func(sl streamLine) bool {
+			from = max(from, to-int64(limit)+1)
+			err = readRange(from, to, func(sl streamLine) bool {
 				matched = append(matched, sl)
 				return true
 			})
@@ -1025,16 +1031,7 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 				return "", err
 			}
 		} else {
-			// Scan backward from ring first, or full range if needed.
 			var all []streamLine
-			from := req.FromLine
-			if from < 1 {
-				from = max(int64(1), ringFirst)
-			}
-			to := req.ToLine
-			if to <= 0 || to > total {
-				to = total
-			}
 			err = readRange(from, to, func(sl streamLine) bool {
 				if excludeRe != nil && excludeRe.MatchString(sl.Text) {
 					return true
@@ -1123,7 +1120,7 @@ func (s *streamLog) Query(req streamQueryReq) (string, error) {
 			isMatch := re.MatchString(sl.Text) && (excludeRe == nil || !excludeRe.MatchString(sl.Text))
 			if isMatch {
 				totalMatches++
-				if len(hits)+(map[bool]int{true: 1}[activeHit != nil]) < limit {
+				if totalMatches <= limit {
 					if activeHit != nil {
 						hits = append(hits, *activeHit)
 						activeHit = nil

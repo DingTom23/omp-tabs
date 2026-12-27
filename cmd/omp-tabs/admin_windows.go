@@ -99,9 +99,8 @@ func (c *brokerClient) call(ctx context.Context, r adminRequest) adminReply {
 	}
 	if r.Op == "watch_poll" {
 		// Never start or restart the helper just to poll watch events.
-		if !c.mu.TryLock() {
-			return adminReply{}
-		}
+		// Contention with another request does not mean all watches ended.
+		c.mu.Lock()
 		pipe, pid := c.pipe, c.pid
 		var alive bool
 		if c.proc != 0 {

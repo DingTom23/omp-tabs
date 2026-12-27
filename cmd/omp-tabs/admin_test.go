@@ -338,6 +338,33 @@ func TestToolCatalog(t *testing.T) {
 	}
 }
 
+func TestAdminWatchAddedDuringLastPoll(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	srv := &mcpServer{admin: func(ctx context.Context, r adminRequest) adminReply {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return adminReply{}
+	}}
+	srv.ensureAdminWatchPoll()
+	<-started
+	srv.ensureAdminWatchPoll()
+	close(release)
+	srv.wg.Wait()
+	if calls.Load() != 2 {
+		t.Fatalf("new watch was stranded after %d poll(s)", calls.Load())
+	}
+	srv.stopAdminWatchPoll(true)
+	srv.ensureAdminWatchPoll()
+	srv.wg.Wait()
+	if calls.Load() != 2 {
+		t.Fatal("late watch restarted polling after shutdown")
+	}
+}
+
 func TestMCPWatchNotifications(t *testing.T) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
@@ -350,7 +377,8 @@ func TestMCPWatchNotifications(t *testing.T) {
 			case "open":
 				return adminReply{Session: "adm10001", Text: "Administrator terminal adm10001 started: cmd"}
 			case "watch":
-				return adminReply{Text: "Watch w1 added on adm10001: HIT", ActiveWatches: 1}
+				// The once watch fired before add returned.
+				return adminReply{Text: "Watch w1 added on adm10001: HIT", ActiveWatches: 0}
 			case "watch_poll":
 				if polled.Add(1) == 1 {
 					return adminReply{

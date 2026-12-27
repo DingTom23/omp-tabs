@@ -104,6 +104,16 @@ func TestStreamRingSpoolSliceSearchStats(t *testing.T) {
 		t.Fatalf("unexpected search:\n%s", sr)
 	}
 
+	for _, q := range []streamQueryReq{
+		{Mode: "tail", FromLine: 10, ToLine: 15, Limit: 1},
+		{Mode: "tail", Pattern: "NEEDLE_EARLY"},
+	} {
+		out, err := st.Query(q)
+		if err != nil || !strings.Contains(out, "L15: NEEDLE_EARLY") {
+			t.Fatalf("tail lost older match: %s %v", out, err)
+		}
+	}
+
 	// Stats exposes spool path when exposeSpool=true.
 	stats, err := st.Query(streamQueryReq{Mode: "stats"})
 	if err != nil {
@@ -237,6 +247,65 @@ func TestStreamWatchOnceContinuousAndExit(t *testing.T) {
 	}
 	if !sawExit {
 		t.Fatalf("expected exit watch event with code 42, got %+v", events)
+	}
+}
+
+func TestStreamPreservesExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "output.log")
+	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := newStreamLog("test", path, true, true, nil); err == nil {
+		st.Close()
+		t.Error("opened an existing file as a fresh spool")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "keep" {
+		t.Fatalf("original file changed: %q, %v", b, err)
+	}
+}
+
+func TestStreamWithdrawPendingMatch(t *testing.T) {
+	for _, action := range []string{"remove", "clear"} {
+		t.Run(action, func(t *testing.T) {
+			events := make(chan watchEvent, 2)
+			st, err := newStreamLog("test", "", false, false, func(ev watchEvent) { events <- ev })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			w, err := st.AddWatch(watchAddReq{Pattern: "hit", ContextAfter: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Write([]byte("hit\n"))
+			if action == "clear" {
+				st.ClearWatches()
+			} else if !st.RemoveWatch(w.ID) {
+				t.Fatal("could not remove pending watch")
+			}
+			st.Write([]byte("after\nmore\n"))
+			st.NotifyExit(0)
+			select {
+			case ev := <-events:
+				t.Fatalf("removed watch still fired: %s", ev.WatchID)
+			default:
+			}
+		})
+	}
+}
+
+func TestStreamSearchAfterSpoolLimit(t *testing.T) {
+	st, err := newStreamLog("test", "", false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.Write([]byte("needle old\n"))
+	st.spoolOffset = streamMaxSpoolBytes
+	st.Write([]byte(strings.Repeat("other\n", streamRingCap) + "needle new\n"))
+	out, err := st.Query(streamQueryReq{Mode: "search", Pattern: "needle"})
+	if err != nil || !strings.Contains(out, "2 match(es)") || !strings.Contains(out, "needle new") {
+		t.Fatalf("search lost recent matches: %v %s", err, out)
 	}
 }
 
