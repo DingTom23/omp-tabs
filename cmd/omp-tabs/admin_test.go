@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -290,10 +291,10 @@ func TestToolCatalog(t *testing.T) {
 		return nil
 	}
 	plain, admin := toolCatalog(false), toolCatalog(true)
-	if got := strings.Join(names(plain), " "); got != "shell_open shell_send shell_read shell_close" {
+	if got := strings.Join(names(plain), " "); got != "shell_open shell_send shell_read shell_query shell_watch shell_close" {
 		t.Fatalf("terminals only: %s", got)
 	}
-	if got := strings.Join(names(admin), " "); got != "admin_run shell_open shell_send shell_read shell_close" {
+	if got := strings.Join(names(admin), " "); got != "admin_run shell_open shell_send shell_read shell_query shell_watch shell_close" {
 		t.Fatalf("with admin: %s", got)
 	}
 	if _, ok := openProps(plain)["admin"]; ok {
@@ -301,6 +302,9 @@ func TestToolCatalog(t *testing.T) {
 	}
 	if _, ok := openProps(admin)["admin"]; !ok {
 		t.Fatal("shell_open lacks admin with Administrator tools")
+	}
+	if _, ok := openProps(plain)["spool_file"]; !ok {
+		t.Fatal("shell_open lacks spool_file")
 	}
 	for _, tool := range append(plain, admin...) {
 		if strings.Contains(tool["description"].(string), "admin_shell") {
@@ -310,6 +314,96 @@ func TestToolCatalog(t *testing.T) {
 	r, err := toolRequest("shell_open", json.RawMessage(`{"admin":true,"command":"python"}`))
 	if err != nil || r.Op != "open" || !r.Admin || r.Command != "python" {
 		t.Fatalf("shell_open: %+v %v", r, err)
+	}
+	if _, err := toolRequest("shell_open", json.RawMessage(`{"admin":true,"spool_file":"a.log"}`)); err == nil {
+		t.Fatal("expected spool_file on admin terminal to be rejected")
+	}
+	if r, err := toolRequest("shell_open", json.RawMessage(`{"spool_file":"logs/a.log"}`)); err != nil || r.SpoolFile != "logs/a.log" {
+		t.Fatalf("shell_open spool_file: %+v %v", r, err)
+	}
+	if _, err := toolRequest("shell_query", json.RawMessage(`{"id":"abcd","mode":"search"}`)); err == nil {
+		t.Fatal("expected search without pattern to be rejected")
+	}
+	if r, err := toolRequest("shell_query", json.RawMessage(`{"id":"abcd","mode":"slice","from_line":5,"to_line":20,"limit":10}`)); err != nil || r.Op != "query" || r.QueryMode != "slice" || r.FromLine != 5 {
+		t.Fatalf("shell_query: %+v %v", r, err)
+	}
+	if _, err := toolRequest("shell_watch", json.RawMessage(`{"id":"abcd","action":"add"}`)); err == nil {
+		t.Fatal("expected add without pattern or on_exit to be rejected")
+	}
+	if _, err := toolRequest("shell_watch", json.RawMessage(`{"id":"abcd","action":"remove"}`)); err == nil {
+		t.Fatal("expected remove without watch_id to be rejected")
+	}
+	if r, err := toolRequest("shell_watch", json.RawMessage(`{"id":"abcd","pattern":"ERR","mode":"continuous","wake":"passive","cooldown_ms":500}`)); err != nil || r.Op != "watch" || r.WatchAction != "add" || r.WatchMode != "continuous" || r.Wake != "passive" {
+		t.Fatalf("shell_watch: %+v %v", r, err)
+	}
+}
+
+func TestMCPWatchNotifications(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var polled atomic.Int32
+	srv := &mcpServer{
+		private: true,
+		out:     outW,
+		admin: func(ctx context.Context, r adminRequest) adminReply {
+			switch r.Op {
+			case "open":
+				return adminReply{Session: "adm10001", Text: "Administrator terminal adm10001 started: cmd"}
+			case "watch":
+				return adminReply{Text: "Watch w1 added on adm10001: HIT", ActiveWatches: 1}
+			case "watch_poll":
+				if polled.Add(1) == 1 {
+					return adminReply{
+						Events:        []watchEvent{{WatchID: "w1", Session: "adm10001", Kind: "match", Seq: 3, Line: "HIT", Wake: "turn"}},
+						ActiveWatches: 0,
+					}
+				}
+				return adminReply{ActiveWatches: 0}
+			}
+			return adminReply{}
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.serve(inR)
+		_ = outW.Close()
+	}()
+	send := func(s string) { _, _ = io.WriteString(inW, s+"\n") }
+	dec := json.NewDecoder(outR)
+	var seenNotify map[string]any
+	readUntil := func(match func(map[string]any) bool) map[string]any {
+		for {
+			var m map[string]any
+			if err := dec.Decode(&m); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if m["method"] == "omp-tabs/watch_event" {
+				seenNotify = m
+			}
+			if match(m) {
+				return m
+			}
+		}
+	}
+	send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell_open","arguments":{"admin":true,"command":"cmd"}}}`)
+	readUntil(func(m map[string]any) bool { return m["id"] == float64(1) })
+	send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell_watch","arguments":{"id":"adm10001","pattern":"HIT"}}}`)
+	readUntil(func(m map[string]any) bool { return m["id"] == float64(2) })
+	if seenNotify == nil {
+		readUntil(func(m map[string]any) bool { return m["method"] == "omp-tabs/watch_event" })
+	}
+	params := seenNotify["params"].(map[string]any)
+	if params["line"] != "HIT" || params["session"] != "adm10001" {
+		t.Fatalf("unexpected notification: %+v", seenNotify)
+	}
+	// Direct local notification path (run async because io.Pipe is unbuffered).
+	go srv.notify("omp-tabs/watch_event", watchEvent{WatchID: "w2", Session: "loc10001", Kind: "match", Line: "LOCAL_HIT"})
+	readUntil(func(m map[string]any) bool {
+		return m["method"] == "omp-tabs/watch_event" && m["params"].(map[string]any)["line"] == "LOCAL_HIT"
+	})
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

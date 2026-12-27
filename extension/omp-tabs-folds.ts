@@ -1,7 +1,17 @@
 // Display only: events reference OMP's records. Closing a detail clears
 // its wrapped text cache. Neither session data nor tool execution changes.
 import { appearance, attachLook, cut, elapsed } from "./omp-tabs-look.ts";
-import { concealed, elevated, privateInput, readReceipt, sendLabel, sessionVerbs, terminalHistory } from "./omp-tabs-terminals.ts";
+import {
+  concealed,
+  elevated,
+  privateInput,
+  queryLabel,
+  readReceipt,
+  sendLabel,
+  sessionVerbs,
+  terminalHistory,
+  watchLabel,
+} from "./omp-tabs-terminals.ts";
 import { readWriteDiffs } from "./omp-tabs-writes.ts";
 
 const families = new Map([
@@ -188,7 +198,7 @@ function recordCard(block, en) {
   // rather than folding them into generic background-job notices.
   if (block.type === "message") {
     const message = block.message;
-    if (message?.customType === "omp-tabs-subsession-message") return;
+    if (message?.customType === "omp-tabs-subsession-message" || message?.customType === "omp-tabs-watch-event") return;
     if (message?.customType === "async-result") {
       const jobs = message.details?.jobs ?? [message.details];
       if (Array.isArray(jobs) && jobs.some((job) => typeof job?.label === "string" && job.label.startsWith("Subsession · "))) return;
@@ -751,6 +761,8 @@ function terminalDetail(entry, put, en) {
   const role = t?.admin === undefined ? "" : t.admin ? (en ? "Admin" : "管理员") : en ? "User" : "普通用户";
   put([entry.name, role, t?.id].filter(Boolean).join(" · "), muted);
   if (entry.name === "shell_open") put("$ " + (args.command || shellName(entry)), muted);
+  if (entry.name === "shell_query") put(queryLabel(entry), muted);
+  if (entry.name === "shell_watch") put(watchLabel(entry), muted);
   if (entry.name === "shell_send") {
     if (concealed(entry)) {
       put((en ? "Input and echo hidden · " : "输入和回显已隐藏 · ") + sendLabel(entry), muted);
@@ -1077,6 +1089,8 @@ function lookSpans(entry, live) {
         const n = entry.receipt.output.split("\n").length;
         sub = n + (en ? " new lines" : " 行新输出");
       }
+      if (entry.name === "shell_query") sub = queryLabel(entry);
+      if (entry.name === "shell_watch") sub = watchLabel(entry);
       if (sub) spans.push({ t: "  " + sub, c: "dim", give: 1 });
     }
   } else if (shellLike(entry.name)) {

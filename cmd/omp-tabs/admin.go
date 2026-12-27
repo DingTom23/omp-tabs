@@ -37,20 +37,37 @@ import (
 
 // adminRequest travels from the MCP server to the broker, one per pipe connection.
 type adminRequest struct {
-	ID      string `json:"id"`
-	Op      string `json:"op"` // run, open, send, read, close, cancel
-	Client  string `json:"client,omitempty"`
-	Command string `json:"command,omitempty"`
-	Shell   string `json:"shell,omitempty"`
-	Cwd     string `json:"cwd,omitempty"`
-	Timeout int    `json:"timeout,omitempty"` // seconds
-	Session string `json:"session,omitempty"`
-	Input   string `json:"input,omitempty"`
-	Enter   bool   `json:"enter,omitempty"`
-	CtrlC   bool   `json:"ctrl_c,omitempty"`
-	WaitFor string `json:"wait_for,omitempty"`
-	IdleMs  int    `json:"idle_ms,omitempty"`
-	Admin   bool   `json:"-"` // shell_open as Administrator; decides the side, never sent
+	ID            string `json:"id"`
+	Op            string `json:"op"` // run, open, send, read, close, cancel
+	Client        string `json:"client,omitempty"`
+	Command       string `json:"command,omitempty"`
+	Shell         string `json:"shell,omitempty"`
+	Cwd           string `json:"cwd,omitempty"`
+	Timeout       int    `json:"timeout,omitempty"` // seconds
+	Session       string `json:"session,omitempty"`
+	Input         string `json:"input,omitempty"`
+	Enter         bool   `json:"enter,omitempty"`
+	CtrlC         bool   `json:"ctrl_c,omitempty"`
+	WaitFor       string `json:"wait_for,omitempty"`
+	IdleMs        int    `json:"idle_ms,omitempty"`
+	SpoolFile     string `json:"spool_file,omitempty"`
+	QueryMode     string `json:"query_mode,omitempty"`
+	Pattern       string `json:"pattern,omitempty"`
+	Exclude       string `json:"exclude,omitempty"`
+	FromLine      int64  `json:"from_line,omitempty"`
+	ToLine        int64  `json:"to_line,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+	Context       int    `json:"context,omitempty"`
+	WatchAction   string `json:"watch_action,omitempty"`
+	WatchID       string `json:"watch_id,omitempty"`
+	Label         string `json:"label,omitempty"`
+	OnExit        bool   `json:"on_exit,omitempty"`
+	WatchMode     string `json:"watch_mode,omitempty"`
+	Wake          string `json:"wake,omitempty"`
+	ContextBefore int    `json:"context_before,omitempty"`
+	ContextAfter  int    `json:"context_after,omitempty"`
+	CooldownMs    int    `json:"cooldown_ms,omitempty"`
+	Admin         bool   `json:"-"` // shell_open as Administrator; decides the side, never sent
 }
 
 // Control data is returned only to the private extension, outside the transcript.
@@ -62,10 +79,12 @@ type adminStatus struct {
 }
 
 type adminReply struct {
-	Status  *adminStatus `json:"status,omitempty"`
-	Session string       `json:"session,omitempty"` // the terminal an open created or a close found gone
-	Text    string       `json:"text"`
-	Error   bool         `json:"error,omitempty"`
+	Status        *adminStatus `json:"status,omitempty"`
+	Session       string       `json:"session,omitempty"` // the terminal an open created or a close found gone
+	Text          string       `json:"text"`
+	Error         bool         `json:"error,omitempty"`
+	Events        []watchEvent `json:"events,omitempty"`
+	ActiveWatches int          `json:"active_watches,omitempty"`
 }
 
 // terminalID names an Administrator terminal. A random name keeps an agent
@@ -134,10 +153,11 @@ func toolCatalog(admin bool) []map[string]any {
 		"command":     prop("string", "A program command line to run in the terminal instead of a shell, for example: "+exampleCommands),
 		"cwd":         prop("string", "Working directory. Defaults to the agent's working directory."),
 		"timeout_sec": limit(prop("integer", "Longest wait for the first output. Default 30."), 1, maxShellWait),
+		"spool_file":  prop("string", "Optional file path to save the ANSI-stripped, line-numbered stream log and keep it after shell_close (local non-admin terminals only)."),
 	}
 	open := "Open an interactive terminal, either a shell or a program such as " + examples + ", and return its id and first screen. " +
 		"Use it for programs that wait for input or keep running; use your ordinary shell tool for one-off commands. " +
-		"Type into it with shell_send, collect later output with shell_read and end it with shell_close. It also ends when the server serving you stops."
+		"Type into it with shell_send, collect later output with shell_read, inspect history without consuming screen deltas using shell_query, attach async regex/exit triggers with shell_watch, and end it with shell_close. It also ends when the server serving you stops."
 	if admin {
 		openProps["admin"] = prop("boolean", "Run the terminal as "+adminName+". Default false.")
 		open += " It runs with your normal privileges unless admin is true. Opening a terminal as " + adminName + " and typing into it may require user approval."
@@ -159,6 +179,40 @@ func toolCatalog(admin bool) []map[string]any {
 			"name":        "shell_read",
 			"description": "Return new output from a terminal without typing. It waits the same way as shell_send.",
 			"inputSchema": object(waitProps(nil), "id"),
+		},
+		{
+			"name": "shell_query",
+			"description": "Query the terminal's lossless, ANSI-stripped, line-numbered output stream without blocking or consuming shell_read deltas. " +
+				"Use mode=tail for recent lines, slice for a line range [from_line, to_line], search for Go regex matches with context, or stats for stream/watch status.",
+			"inputSchema": object(map[string]any{
+				"id":        idProp,
+				"mode":      map[string]any{"type": "string", "enum": []string{"tail", "slice", "search", "stats"}, "description": "Query mode. Default tail."},
+				"pattern":   prop("string", "Go regular expression to match (required for search, optional filter for tail)."),
+				"exclude":   prop("string", "Go regular expression for lines to exclude."),
+				"from_line": limit(prop("integer", "1-based start line number (0 means start of stream)."), 0, 1000000000),
+				"to_line":   limit(prop("integer", "1-based end line number (0 means end of stream)."), 0, 1000000000),
+				"limit":     limit(prop("integer", "Max lines or matches to return (1..500). Default 50 (tail/slice) or 30 (search)."), 1, streamMaxQueryLimit),
+				"context":   limit(prop("integer", "Context lines before and after each search match (0..10)."), 0, streamMaxContext),
+			}, "id"),
+		},
+		{
+			"name": "shell_watch",
+			"description": "Manage async event triggers on a terminal's output stream (e.g. debugger breakpoints, Frida send() events, tshark matches, or process exit). " +
+				"When wake=turn (default), matching events wake the conversation asynchronously with line context; wake=passive records and notifies without starting a turn.",
+			"inputSchema": object(map[string]any{
+				"id":             idProp,
+				"action":         map[string]any{"type": "string", "enum": []string{"add", "list", "remove", "clear"}, "description": "Action to perform. Defaults to add if pattern or on_exit is set, else list."},
+				"watch_id":       prop("string", "Watch id to remove (required when action=remove)."),
+				"label":          prop("string", "Short human-readable label for the trigger."),
+				"pattern":        prop("string", "Go regular expression to trigger on."),
+				"exclude":        prop("string", "Go regular expression for lines to ignore."),
+				"on_exit":        prop("boolean", "Trigger when the terminal process exits."),
+				"mode":           map[string]any{"type": "string", "enum": []string{"once", "continuous"}, "description": "once (default) disarms after firing; continuous coalesces hits during cooldown_ms."},
+				"wake":           map[string]any{"type": "string", "enum": []string{"turn", "passive"}, "description": "turn (default) wakes the agent; passive only notifies the UI and logs to /watches."},
+				"context_before": limit(prop("integer", "Lines of context before match (0..10). Default 2."), 0, streamMaxContext),
+				"context_after":  limit(prop("integer", "Lines of context after match (0..10). Default 2."), 0, streamMaxContext),
+				"cooldown_ms":    limit(prop("integer", "Coalescing window in ms for continuous mode (200..60000). Default 1500."), streamMinCoolMs, streamMaxCoolMs),
+			}, "id"),
 		},
 		{
 			"name":        "shell_close",
@@ -217,17 +271,33 @@ func object(props map[string]any, required ...string) map[string]any {
 // toolRequest checks the agent's arguments before anything is elevated.
 func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 	var a struct {
-		Command    string  `json:"command"`
-		Shell      string  `json:"shell"`
-		Cwd        string  `json:"cwd"`
-		TimeoutSec int     `json:"timeout_sec"`
-		ID         string  `json:"id"`
-		Input      *string `json:"input"`
-		Enter      *bool   `json:"enter"`
-		CtrlC      bool    `json:"ctrl_c"`
-		WaitFor    string  `json:"wait_for"`
-		IdleMs     int     `json:"idle_ms"`
-		Admin      bool    `json:"admin"`
+		Command       string  `json:"command"`
+		Shell         string  `json:"shell"`
+		Cwd           string  `json:"cwd"`
+		TimeoutSec    int     `json:"timeout_sec"`
+		ID            string  `json:"id"`
+		Input         *string `json:"input"`
+		Enter         *bool   `json:"enter"`
+		CtrlC         bool    `json:"ctrl_c"`
+		WaitFor       string  `json:"wait_for"`
+		IdleMs        int     `json:"idle_ms"`
+		Admin         bool    `json:"admin"`
+		SpoolFile     string  `json:"spool_file"`
+		Mode          string  `json:"mode"`
+		Pattern       string  `json:"pattern"`
+		Exclude       string  `json:"exclude"`
+		FromLine      int64   `json:"from_line"`
+		ToLine        int64   `json:"to_line"`
+		Limit         int     `json:"limit"`
+		Context       int     `json:"context"`
+		Action        string  `json:"action"`
+		WatchID       string  `json:"watch_id"`
+		Label         string  `json:"label"`
+		OnExit        bool    `json:"on_exit"`
+		Wake          string  `json:"wake"`
+		ContextBefore *int    `json:"context_before"`
+		ContextAfter  *int    `json:"context_after"`
+		CooldownMs    int     `json:"cooldown_ms"`
 	}
 	if len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -237,8 +307,8 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 	if a.Shell != "" && !slices.Contains(shellNames, a.Shell) {
 		return adminRequest{}, fmt.Errorf("shell must be one of %s", strings.Join(shellNames, ", "))
 	}
-	if strings.ContainsAny(a.Command+a.Cwd, "\x00") || a.Input != nil && strings.ContainsRune(*a.Input, 0) {
-		return adminRequest{}, errors.New("NUL is not allowed in a command, directory or input")
+	if strings.ContainsAny(a.Command+a.Cwd+a.SpoolFile, "\x00") || a.Input != nil && strings.ContainsRune(*a.Input, 0) {
+		return adminRequest{}, errors.New("NUL is not allowed in a command, directory, spool_file or input")
 	}
 	if a.IdleMs > 600000 {
 		return adminRequest{}, errors.New("idle_ms exceeds 600000")
@@ -263,6 +333,10 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 	case "shell_open":
 		r.Op = "open"
 		r.Admin = a.Admin
+		r.SpoolFile = strings.TrimSpace(a.SpoolFile)
+		if r.SpoolFile != "" && r.Admin {
+			return r, errors.New("spool_file is only supported on normal (non-admin) terminals; use shell_query to inspect elevated terminal streams")
+		}
 		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
 	case "shell_send":
 		r.Op = "send"
@@ -286,6 +360,103 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 		r.Op = "read"
 		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
 		return r, needID()
+	case "shell_query":
+		r.Op = "query"
+		if err := needID(); err != nil {
+			return r, err
+		}
+		mode := a.Mode
+		if mode == "" {
+			mode = "tail"
+		}
+		if !slices.Contains([]string{"tail", "slice", "search", "stats"}, mode) {
+			return r, fmt.Errorf("mode must be one of tail, slice, search, stats")
+		}
+		if mode == "search" && a.Pattern == "" {
+			return r, errors.New("pattern is required for search mode")
+		}
+		if a.Limit < 0 || a.Limit > streamMaxQueryLimit {
+			return r, fmt.Errorf("limit must be between 1 and %d", streamMaxQueryLimit)
+		}
+		if a.Context < 0 || a.Context > streamMaxContext {
+			return r, fmt.Errorf("context must be between 0 and %d", streamMaxContext)
+		}
+		if a.FromLine < 0 || a.ToLine < 0 {
+			return r, errors.New("from_line and to_line cannot be negative")
+		}
+		r.QueryMode = mode
+		r.Pattern = a.Pattern
+		r.Exclude = a.Exclude
+		r.FromLine = a.FromLine
+		r.ToLine = a.ToLine
+		r.Limit = a.Limit
+		r.Context = a.Context
+		return r, nil
+	case "shell_watch":
+		r.Op = "watch"
+		if err := needID(); err != nil {
+			return r, err
+		}
+		action := a.Action
+		if action == "" {
+			if a.Pattern != "" || a.OnExit {
+				action = "add"
+			} else {
+				action = "list"
+			}
+		}
+		if !slices.Contains([]string{"add", "list", "remove", "clear"}, action) {
+			return r, fmt.Errorf("action must be one of add, list, remove, clear")
+		}
+		r.WatchAction = action
+		r.WatchID = strings.TrimSpace(a.WatchID)
+		switch action {
+		case "add":
+			if a.Pattern == "" && !a.OnExit {
+				return r, errors.New("pattern or on_exit is required when action=add")
+			}
+			mode := a.Mode
+			if mode == "" {
+				mode = "once"
+			}
+			if mode != "once" && mode != "continuous" {
+				return r, errors.New("mode must be once or continuous")
+			}
+			wake := a.Wake
+			if wake == "" {
+				wake = "turn"
+			}
+			if wake != "turn" && wake != "passive" {
+				return r, errors.New("wake must be turn or passive")
+			}
+			cb, ca := 2, 2
+			if a.ContextBefore != nil {
+				cb = *a.ContextBefore
+			}
+			if a.ContextAfter != nil {
+				ca = *a.ContextAfter
+			}
+			if cb < 0 || cb > streamMaxContext || ca < 0 || ca > streamMaxContext {
+				return r, fmt.Errorf("context_before and context_after must be between 0 and %d", streamMaxContext)
+			}
+			if a.CooldownMs != 0 && (a.CooldownMs < streamMinCoolMs || a.CooldownMs > streamMaxCoolMs) {
+				return r, fmt.Errorf("cooldown_ms must be between %d and %d", streamMinCoolMs, streamMaxCoolMs)
+			}
+			r.Label = a.Label
+			r.Pattern = a.Pattern
+			r.Exclude = a.Exclude
+			r.OnExit = a.OnExit
+			r.WatchMode = mode
+			r.Wake = wake
+			r.ContextBefore = cb
+			r.ContextAfter = ca
+			r.CooldownMs = a.CooldownMs
+		case "remove":
+			if r.WatchID == "" {
+				return r, errors.New("watch_id is required when action=remove")
+			}
+		}
+		return r, nil
 	case "shell_close":
 		r.Op = "close"
 		return r, needID()
@@ -309,17 +480,20 @@ type adminCaller func(ctx context.Context, r adminRequest) adminReply
 type liveRequest struct{ cancel context.CancelFunc }
 
 type mcpServer struct {
-	private bool
-	admin   adminCaller // the elevated helper; nil when the elevated tools are off
-	local   adminCaller // terminals at the caller's own privilege
-	owners  sync.Map    // terminal id -> "admin" or "local"
-	cwd     string
-	client  atomic.Value // string
-	mu      sync.Mutex
-	out     io.Writer
-	seq     atomic.Int64
-	live    sync.Map // canonical JSON-RPC id -> *liveRequest
-	wg      sync.WaitGroup
+	private    bool
+	admin      adminCaller // the elevated helper; nil when the elevated tools are off
+	local      adminCaller // terminals at the caller's own privilege
+	owners     sync.Map    // terminal id -> "admin" or "local"
+	cwd        string
+	client     atomic.Value // string
+	mu         sync.Mutex
+	out        io.Writer
+	seq        atomic.Int64
+	live       sync.Map // canonical JSON-RPC id -> *liveRequest
+	wg         sync.WaitGroup
+	pollMu     sync.Mutex
+	pollCancel context.CancelFunc
+	pollActive bool
 }
 
 type rpcMessage struct {
@@ -355,8 +529,76 @@ func (s *mcpServer) serve(in io.Reader) error {
 		s.handle(json.RawMessage(line))
 	}
 	s.live.Range(func(_, v any) bool { v.(*liveRequest).cancel(); return true })
+	s.stopAdminWatchPoll()
 	s.wg.Wait()
 	return sc.Err()
+}
+
+func (s *mcpServer) notify(method string, params any) {
+	msg := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.out.Write(append(b, '\n'))
+}
+
+func (s *mcpServer) ensureAdminWatchPoll() {
+	if s.admin == nil {
+		return
+	}
+	s.pollMu.Lock()
+	if s.pollActive {
+		s.pollMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.pollCancel = cancel
+	s.pollActive = true
+	s.pollMu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.pollMu.Lock()
+			if s.pollActive {
+				s.pollActive = false
+				s.pollCancel = nil
+			}
+			s.pollMu.Unlock()
+			cancel()
+		}()
+		for ctx.Err() == nil {
+			out := s.admin(ctx, adminRequest{
+				ID:      fmt.Sprintf("%d-poll-%d", os.Getpid(), s.seq.Add(1)),
+				Op:      "watch_poll",
+				Timeout: 20,
+			})
+			if ctx.Err() != nil {
+				return
+			}
+			for _, ev := range out.Events {
+				s.notify("omp-tabs/watch_event", ev)
+			}
+			if out.Error || (out.ActiveWatches == 0 && len(out.Events) == 0) {
+				return
+			}
+		}
+	}()
+}
+
+func (s *mcpServer) stopAdminWatchPoll() {
+	s.pollMu.Lock()
+	cancel := s.pollCancel
+	s.pollCancel = nil
+	s.pollActive = false
+	s.pollMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 type rpcError struct {
@@ -456,6 +698,7 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			s.stopAdminWatchPoll()
 			if s.admin != nil {
 				s.admin(context.Background(), adminRequest{ID: fmt.Sprintf("%d-%d", os.Getpid(), s.seq.Add(1)), Op: "revoke"})
 			}
@@ -549,6 +792,12 @@ func (s *mcpServer) handle(raw json.RawMessage) {
 			switch {
 			case r.Op == "open" && out.Session != "" && !out.Error:
 				s.owners.Store(out.Session, side)
+			case r.Op == "watch" && side == "admin" && !out.Error:
+				if out.ActiveWatches > 0 {
+					s.ensureAdminWatchPoll()
+				} else {
+					s.stopAdminWatchPoll()
+				}
 			case r.Op == "close" && out.Session != "" && out.Session == terminalKey(r.Session):
 				// Forget a terminal only once its side no longer has it. After a
 				// denied, cancelled or failed close it still runs and stays reachable.
@@ -850,9 +1099,10 @@ func adminMain(args []string) (bool, error) {
 		cwd, _ := os.Getwd()
 		call, stop := adminClient(bypass, private)
 		defer stop()
-		local, closeLocal := localTerminals()
+		srv := &mcpServer{admin: call, private: private, cwd: cwd, out: os.Stdout}
+		local, closeLocal := localTerminals(func(ev watchEvent) { srv.notify("omp-tabs/watch_event", ev) })
 		defer closeLocal()
-		srv := &mcpServer{admin: call, local: local, private: private, cwd: cwd, out: os.Stdout}
+		srv.local = local
 		return true, srv.serve(os.Stdin)
 	case "shell-mcp":
 		// Interactive terminals at the caller's own privilege, nothing elevated.
@@ -864,9 +1114,10 @@ func adminMain(args []string) (bool, error) {
 			private = true
 		}
 		cwd, _ := os.Getwd()
-		local, closeLocal := localTerminals()
+		srv := &mcpServer{private: private, cwd: cwd, out: os.Stdout}
+		local, closeLocal := localTerminals(func(ev watchEvent) { srv.notify("omp-tabs/watch_event", ev) })
 		defer closeLocal()
-		srv := &mcpServer{local: local, private: private, cwd: cwd, out: os.Stdout}
+		srv.local = local
 		return true, srv.serve(os.Stdin)
 	case "admin-broker":
 		return true, adminBroker(args[1:])

@@ -17,7 +17,7 @@ func adminClient(bool, bool) (adminCaller, func()) {
 
 func adminBroker([]string) error { return errors.New("admin-broker runs on Windows and Linux only") }
 
-func localTerminals() (adminCaller, func()) {
+func localTerminals(func(watchEvent)) (adminCaller, func()) {
 	return func(context.Context, adminRequest) adminReply {
 		return failed("interactive terminals work on Windows and Linux only for now")
 	}, func() {}

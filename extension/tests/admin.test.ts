@@ -6,6 +6,8 @@ import { installAdmin, serverArgs } from "../omp-tabs-admin.ts";
 const shellTools = [
   { name: "shell_open", description: "open", inputSchema: { type: "object" } },
   { name: "shell_read", description: "read", inputSchema: { type: "object" } },
+  { name: "shell_query", description: "query", inputSchema: { type: "object" } },
+  { name: "shell_watch", description: "watch", inputSchema: { type: "object" } },
   { name: "shell_send", description: "send", inputSchema: { type: "object" } },
 ];
 const tools = [{ name: "admin_run", description: "run", inputSchema: { type: "object" } }, ...shellTools];
@@ -60,29 +62,43 @@ function fakeServer(log) {
 
 let sessions = 0;
 function session(log, agent = { kind: "main", id: "Main" }, mode = "ask", list = tools) {
-  const commands = new Map(), notices = [];
+  const commands = new Map(), notices = [], sentMessages = [], widgets = new Map(), renderers = new Map();
   const handlers = new Map(),
     registered = new Map();
   const pi = {
     on: (event, fn) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
     registerTool: (tool) => registered.set(tool.name, tool),
     registerCommand: (key, value) => commands.set(key, value),
+    registerMessageRenderer: (type, fn) => renderers.set(type, fn),
+    sendMessage: (msg, opts) => sentMessages.push({ msg, opts }),
     typebox: { Type: { Unsafe: (schema) => ({ unsafe: schema }) } },
   };
   installAdmin(pi, { exe: "omp-tabs.exe", mode, tools: list, start: (cwd, rule) => (log.modes.push(rule), log.cwds.push(cwd), fakeServer(log)) });
   let id = "11111111-" + ++sessions,
     name = "Fix the printer";
+  const ui = {
+    notify: (s) => notices.push(s),
+    setWidget: (key, lines) => (lines ? widgets.set(key, lines) : widgets.delete(key)),
+    custom: async (fn) => {
+      const done = [];
+      fn(null, null, null, (v) => done.push(v));
+      return done;
+    },
+  };
   const ctx = () => ({
     cwd: "D:\\project",
     agent,
+    mode: "tui",
+    ui,
     sessionManager: { getSessionId: () => id, getSessionName: () => name },
   });
   return {
-    registered, notices,
+    registered, notices, sentMessages, widgets, renderers,
     changeId: (value) => (id = value),
     command: (args, select) => commands.get("admin").handler(args, {
-      ...ctx(), mode: "tui", ui: { notify: (s) => notices.push(s), select },
+      ...ctx(), mode: "tui", ui: { ...ui, select },
     }),
+    watchesCommand: (args) => commands.get("watches").handler(args, ctx()),
     fire: (event, data = {}) => (handlers.get(event) ?? []).forEach((fn) => fn(data, ctx())),
     rename: (next) => (name = next),
     call: async (tool, args = {}, signal) => {
@@ -98,7 +114,7 @@ const revokes = (log) => log.messages.filter((m) => m.method === "omp-tabs/revok
 
 test("tools come from the binary's catalog and stay top-level", () => {
   const s = session(newLog());
-  expect([...s.registered.keys()]).toEqual(["admin_run", "shell_open", "shell_read", "shell_send"]);
+  expect([...s.registered.keys()]).toEqual(["admin_run", "shell_open", "shell_read", "shell_query", "shell_watch", "shell_send"]);
   const run = s.registered.get("admin_run");
   expect(run.loadMode).toBe("essential");
   expect(run.approval).toBe("exec");
@@ -107,6 +123,8 @@ test("tools come from the binary's catalog and stay top-level", () => {
   expect(s.registered.get("shell_open").label).toBe("Shell open");
   expect(s.registered.get("shell_open").approval).toBe("exec");
   expect(s.registered.get("shell_read").approval).toBe("read");
+  expect(s.registered.get("shell_query").approval).toBe("read");
+  expect(s.registered.get("shell_watch").approval).toBe("read");
 });
 
 test("terminals need no admin.mode, and the server matches the mode", async () => {
@@ -114,7 +132,7 @@ test("terminals need no admin.mode, and the server matches the mode", async () =
   expect(serverArgs(true, "bypass")).toEqual(["admin-mcp", "--private", "--mode=bypass"]);
   const log = newLog();
   const off = session(log, undefined, "off", shellTools);
-  expect([...off.registered.keys()]).toEqual(["shell_open", "shell_read", "shell_send"]);
+  expect([...off.registered.keys()]).toEqual(["shell_open", "shell_read", "shell_query", "shell_watch", "shell_send"]);
   expect((await off.call("shell_open", {})).text).toBe("server 1 call 1");
   expect(log.modes).toEqual(["off"]);
   expect(calls(log)[0].params.arguments.cwd).toBe("D:\\project");
@@ -324,4 +342,73 @@ test("a request in flight fails when the conversation changes, and a crashed ser
   await s.call("admin_run", { command: "x" });
   log.started.at(-1).emit("exit", 3);
   expect((await s.call("admin_run", { command: "x" })).text).toBe("server 3 call 1");
+});
+
+test("watch notifications wake turns, notify passive events, manage /watches, and clear on switch", async () => {
+  const log = newLog();
+  const s = session(log);
+  await s.call("shell_open", { command: "gdb" });
+  const child = log.started.at(-1);
+  expect(s.renderers.has("omp-tabs-watch-event")).toBe(true);
+
+  child.stdout.write(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "omp-tabs/watch_event",
+    params: {
+      watch_id: "w1",
+      label: "bp",
+      session: "abcd1234",
+      kind: "match",
+      seq: 12,
+      line: "Breakpoint 1 hit",
+      before: [{ seq: 11, text: "Continuing." }],
+      after: [{ seq: 13, text: "(gdb)" }],
+      wake: "turn",
+      total_lines: 13,
+      remaining_active: 1,
+      timestamp: Date.now(),
+    },
+  }) + "\n");
+  await Bun.sleep(10);
+  expect(s.sentMessages.length).toBe(1);
+  expect(s.sentMessages[0].opts).toEqual({ deliverAs: "aside", triggerTurn: true });
+  expect(s.sentMessages[0].msg.customType).toBe("omp-tabs-watch-event");
+  expect(s.sentMessages[0].msg.content).toContain("Breakpoint 1 hit");
+  expect(s.widgets.has("omp-tabs-watches")).toBe(true);
+  const rendered = s.renderers.get("omp-tabs-watch-event")(s.sentMessages[0].msg).join("\n");
+  expect(rendered).toContain("Breakpoint 1 hit");
+
+  // Passive event notifies without triggering a turn.
+  child.stdout.write(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "omp-tabs/watch_event",
+    params: {
+      watch_id: "w2",
+      label: "frida",
+      session: "abcd1234",
+      kind: "match",
+      seq: 20,
+      line: "FRIDA: ping",
+      wake: "passive",
+      coalesced: 3,
+      total_lines: 20,
+      remaining_active: 1,
+      timestamp: Date.now(),
+    },
+  }) + "\n");
+  await Bun.sleep(10);
+  expect(s.sentMessages.length).toBe(1);
+  expect(s.notices.at(-1)).toContain("FRIDA: ping");
+
+  // /watches hide, show, and clear.
+  await s.watchesCommand("hide");
+  expect(s.widgets.has("omp-tabs-watches")).toBe(false);
+  await s.watchesCommand("show");
+  expect(s.widgets.has("omp-tabs-watches")).toBe(true);
+  await s.watchesCommand("clear");
+  expect(s.widgets.has("omp-tabs-watches")).toBe(false);
+
+  // Switching session clears active watches and widget.
+  s.fire("session_switch");
+  expect(s.widgets.has("omp-tabs-watches")).toBe(false);
 });

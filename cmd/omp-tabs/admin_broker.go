@@ -39,6 +39,85 @@ type broker struct {
 	sessions  map[string]*session
 	audit     sync.Mutex
 	auditSink func([]byte) error // tests use an isolated sink
+	onEvent   func(watchEvent)
+	eventMu   sync.Mutex
+	events    []watchEvent
+	eventWake chan struct{}
+}
+
+func (b *broker) emitEvent(ev watchEvent) {
+	if b.onEvent != nil {
+		b.onEvent(ev)
+		return
+	}
+	b.eventMu.Lock()
+	if b.eventWake == nil {
+		b.eventWake = make(chan struct{}, 1)
+	}
+	b.events = append(b.events, ev)
+	if len(b.events) > streamMaxPendingEv {
+		cut := len(b.events) - streamMaxPendingEv
+		b.events = append([]watchEvent(nil), b.events[cut:]...)
+	}
+	wake := b.eventWake
+	b.eventMu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func (b *broker) drainEvents() []watchEvent {
+	b.eventMu.Lock()
+	defer b.eventMu.Unlock()
+	if len(b.events) == 0 {
+		return nil
+	}
+	out := b.events
+	b.events = nil
+	return out
+}
+
+func (b *broker) pollEvents(ctx context.Context, timeout time.Duration) []watchEvent {
+	b.eventMu.Lock()
+	if b.eventWake == nil {
+		b.eventWake = make(chan struct{}, 1)
+	}
+	wake := b.eventWake
+	if len(b.events) > 0 {
+		out := b.events
+		b.events = nil
+		b.eventMu.Unlock()
+		return out
+	}
+	b.eventMu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-wake:
+		return b.drainEvents()
+	case <-timer.C:
+		return b.drainEvents()
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func (b *broker) activeWatchCount() int {
+	b.mu.Lock()
+	list := make([]*session, 0, len(b.sessions))
+	for _, s := range b.sessions {
+		list = append(list, s)
+	}
+	b.mu.Unlock()
+	total := 0
+	for _, s := range list {
+		if s.stream != nil {
+			total += s.stream.ActiveWatchCount()
+		}
+	}
+	return total
 }
 
 // A cancellation can arrive on its own pipe before the original request.
@@ -54,6 +133,22 @@ func (b *broker) dispatch(r adminRequest) (reply adminReply) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		return adminReply{Status: &adminStatus{Active: true, Granted: b.granted.Load(), Terminals: len(b.sessions)}}
+	}
+	if r.Op == "watch_poll" {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		slot := &cancelSlot{cancel}
+		if r.ID != "" {
+			if old, exists := b.cancels.LoadOrStore(r.ID, slot); exists {
+				if old.(*cancelSlot).cancel == nil {
+					return adminReply{ActiveWatches: b.activeWatchCount()}
+				}
+			} else {
+				defer b.cancels.CompareAndDelete(r.ID, slot)
+			}
+		}
+		events := b.pollEvents(ctx, time.Duration(clampSeconds(r.Timeout, 20, 30))*time.Second)
+		return adminReply{Events: events, ActiveWatches: b.activeWatchCount()}
 	}
 	if r.Op == "cancel" {
 		slot := &cancelSlot{}
@@ -97,6 +192,10 @@ func (b *broker) dispatch(r adminRequest) (reply adminReply) {
 		return b.open(ctx, r)
 	case "send", "read":
 		return b.talk(ctx, r)
+	case "query":
+		return b.query(ctx, r)
+	case "watch":
+		return b.watch(ctx, r)
 	case "close":
 		if err := b.authorize(ctx, r, fmt.Sprintf(local("关闭%s终端？", "Close %s terminal?"), adminLabel()), r.Session); err != nil {
 			return refusal(err)
@@ -115,8 +214,8 @@ func (b *broker) authorize(ctx context.Context, r adminRequest, instruction, det
 	}
 	var err error
 	decision := "private"
-	// A private read or close touches only this conversation's own terminals.
-	if !b.private || r.Op != "read" && r.Op != "close" {
+	// A private read, query, watch or close touches only this conversation's own terminals.
+	if !b.private || r.Op != "read" && r.Op != "close" && r.Op != "query" && r.Op != "watch" {
 		decision, err = b.approve(ctx, r, instruction, detail)
 	}
 	if e := b.record(r, decision); e != nil {
@@ -375,6 +474,7 @@ type session struct {
 	job       jobHandle
 	mu        sync.Mutex // guards log and last
 	log       *screenLog
+	stream    *streamLog
 	last      time.Time
 	wake      chan struct{}
 	exited    chan struct{}
@@ -429,6 +529,22 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 		_ = p.Close()
 		return failed("could not start terminal: %v", err)
 	}
+	if r.SpoolFile != "" && !b.local {
+		return failed("spool_file is only supported on normal (non-admin) terminals")
+	}
+	spoolPath := ""
+	keepSpool := false
+	if r.SpoolFile != "" && b.local {
+		spoolPath = r.SpoolFile
+		if !filepath.IsAbs(spoolPath) {
+			if r.Cwd != "" {
+				spoolPath = filepath.Join(r.Cwd, spoolPath)
+			} else if cwd, err := os.Getwd(); err == nil {
+				spoolPath = filepath.Join(cwd, spoolPath)
+			}
+		}
+		keepSpool = true
+	}
 	s := &session{title: title, p: p, job: c.job, log: newScreenLog(sessionColumns, sessionRows), wake: make(chan struct{}, 1), exited: make(chan struct{})}
 	b.mu.Lock()
 	if len(b.sessions) >= maxSessions || ctx.Err() != nil {
@@ -442,6 +558,13 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 			break
 		}
 	}
+	st, err := newStreamLog(s.id, spoolPath, keepSpool, b.local, b.emitEvent)
+	if err != nil {
+		b.mu.Unlock()
+		_ = s.stop()
+		return failed("could not initialize stream log: %v", err)
+	}
+	s.stream = st
 	b.sessions[s.id] = s
 	b.mu.Unlock()
 
@@ -466,6 +589,9 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 				_, _ = s.log.vt.Write(buf[:n])
 				s.last = time.Now()
 				s.mu.Unlock()
+				if s.stream != nil {
+					_, _ = s.stream.Write(buf[:n])
+				}
 				s.poke()
 			}
 			if err != nil {
@@ -480,6 +606,9 @@ func (b *broker) open(ctx context.Context, r adminRequest) adminReply {
 			s.code = -1
 		}
 		time.Sleep(200 * time.Millisecond) // let the last output arrive
+		if s.stream != nil {
+			s.stream.NotifyExit(s.code)
+		}
 		close(s.exited)
 		s.poke()
 	}()
@@ -636,10 +765,122 @@ func (s *session) collect(ctx context.Context, plan waitPlan, since time.Time) s
 	}
 }
 
+func (b *broker) query(ctx context.Context, r adminRequest) adminReply {
+	s := b.find(r.Session)
+	if s == nil {
+		return failed("no %s %q; open one with shell_open", b.noun(), r.Session)
+	}
+	if err := b.authorize(ctx, r, fmt.Sprintf(local("检索%s终端流？", "Query %s terminal stream?"), adminLabel()), s.id); err != nil {
+		return refusal(err)
+	}
+	if s.stream == nil {
+		return failed("stream log unavailable for %s", s.id)
+	}
+	text, err := s.stream.Query(streamQueryReq{
+		Mode:     r.QueryMode,
+		Pattern:  r.Pattern,
+		Exclude:  r.Exclude,
+		FromLine: r.FromLine,
+		ToLine:   r.ToLine,
+		Limit:    r.Limit,
+		Context:  r.Context,
+	})
+	if err != nil {
+		return failed("%v", err)
+	}
+	return adminReply{Text: text}
+}
+
+func (b *broker) watch(ctx context.Context, r adminRequest) adminReply {
+	s := b.find(r.Session)
+	if s == nil {
+		return failed("no %s %q; open one with shell_open", b.noun(), r.Session)
+	}
+	if err := b.authorize(ctx, r, fmt.Sprintf(local("管理%s终端监控？", "Manage %s terminal watches?"), adminLabel()), s.id); err != nil {
+		return refusal(err)
+	}
+	if s.stream == nil {
+		return failed("stream log unavailable for %s", s.id)
+	}
+	action := r.WatchAction
+	if action == "" {
+		action = "list"
+	}
+	switch action {
+	case "add":
+		w, err := s.stream.AddWatch(watchAddReq{
+			Label:         r.Label,
+			Pattern:       r.Pattern,
+			Exclude:       r.Exclude,
+			OnExit:        r.OnExit,
+			Mode:          r.WatchMode,
+			Wake:          r.Wake,
+			ContextBefore: r.ContextBefore,
+			ContextAfter:  r.ContextAfter,
+			CooldownMs:    r.CooldownMs,
+		})
+		if err != nil {
+			return failed("%v", err)
+		}
+		target := w.Pattern
+		if target == "" && w.OnExit {
+			target = "on_exit"
+		} else if w.OnExit {
+			target += " + on_exit"
+		}
+		labelPart := ""
+		if w.Label != "" {
+			labelPart = " (" + w.Label + ")"
+		}
+		return adminReply{
+			Text:          fmt.Sprintf("Watch %s added on %s%s: %s [mode=%s, wake=%s, before=%d, after=%d, cooldown=%dms]", w.ID, s.id, labelPart, target, w.Mode, w.Wake, w.ContextBefore, w.ContextAfter, w.CooldownMs),
+			ActiveWatches: b.activeWatchCount(),
+		}
+	case "list":
+		list := s.stream.ListWatches()
+		if len(list) == 0 {
+			return adminReply{Text: fmt.Sprintf("No watches on %s.", s.id), ActiveWatches: b.activeWatchCount()}
+		}
+		var out strings.Builder
+		fmt.Fprintf(&out, "Watches on %s:\n", s.id)
+		for _, w := range list {
+			state := "done"
+			if w.Active {
+				state = "active"
+			}
+			desc := w.Pattern
+			if desc == "" && w.OnExit {
+				desc = "on_exit"
+			} else if w.OnExit {
+				desc += " + on_exit"
+			}
+			label := ""
+			if w.Label != "" {
+				label = " (" + w.Label + ")"
+			}
+			fmt.Fprintf(&out, "- %s [%s · %s · wake=%s · hits=%d]%s %s\n", w.ID, state, w.Mode, w.Wake, w.Hits, label, desc)
+		}
+		return adminReply{Text: strings.TrimRight(out.String(), "\n"), ActiveWatches: b.activeWatchCount()}
+	case "remove":
+		if !s.stream.RemoveWatch(r.WatchID) {
+			return adminReply{Text: fmt.Sprintf("no watch %q on %s", r.WatchID, s.id), Error: true, ActiveWatches: b.activeWatchCount()}
+		}
+		return adminReply{Text: fmt.Sprintf("Watch %s removed from %s.", r.WatchID, s.id), ActiveWatches: b.activeWatchCount()}
+	case "clear":
+		n := s.stream.ClearWatches()
+		return adminReply{Text: fmt.Sprintf("Cleared %d watch(es) from %s.", n, s.id), ActiveWatches: b.activeWatchCount()}
+	default:
+		return failed("unknown watch action %q", action)
+	}
+}
+
 func (s *session) stop() error {
 	s.closing.Do(func() {
 		s.stopErr = endTerminal(s.job, s.p)
 		_ = s.log.vt.Close()
+		if s.stream != nil {
+			s.stream.Close()
+		}
 	})
 	return s.stopErr
 }
@@ -675,8 +916,8 @@ func (b *broker) closeAll() {
 // localTerminals serves interactive terminals at the caller's own privilege,
 // in this process: the same sessions as the elevated helper, without
 // approvals, audit or elevation.
-func localTerminals() (adminCaller, func()) {
-	b := &broker{local: true, private: true, sessions: map[string]*session{}}
+func localTerminals(onEvent func(watchEvent)) (adminCaller, func()) {
+	b := &broker{local: true, private: true, sessions: map[string]*session{}, onEvent: onEvent}
 	stopOnSignal(b.closeAll)
 	return func(ctx context.Context, r adminRequest) adminReply {
 		done := make(chan adminReply, 1)

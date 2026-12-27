@@ -253,3 +253,19 @@ test("collapsing a group hides the input even when its details reopen automatica
   expect(view).toContain("显示输入");
   s.stop();
 });
+
+test("shell_query and shell_watch bind to terminal short names and show concise labels", async () => {
+  const s = await setup();
+  s.start("a", "shell_open", { command: "gdb" });
+  s.end("a", "Terminal abcdef00 started: gdb");
+  s.start("b", "shell_query", { id: "abcdef00", mode: "search", pattern: "Breakpoint" });
+  s.end("b", "1 match(es) for \"Breakpoint\"\n> L5: Breakpoint 1");
+  s.start("c", "shell_watch", { id: "abcdef00", action: "add", label: "bp", pattern: "Breakpoint", wake: "passive" });
+  s.end("c", "Watch w1 added on abcdef00 (bp): Breakpoint");
+  const rows = s.rows("a", "shell_open").join("\n");
+  expect(rows).toContain("T1  检索终端流  search · Breakpoint");
+  expect(rows).toContain("T1  监控终端流  add · bp · passive");
+  s.toggle("1.2");
+  expect(s.rows("a", "shell_open").join("\n")).toContain("search · Breakpoint");
+  s.stop();
+});

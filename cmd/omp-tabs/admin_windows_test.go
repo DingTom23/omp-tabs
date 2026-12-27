@@ -286,7 +286,7 @@ func TestElevateHeader(t *testing.T) {
 // Terminals at the user's own privilege: no dialog, no audit, and replies
 // that don't claim Administrator.
 func TestLocalTerminals(t *testing.T) {
-	call, stop := localTerminals()
+	call, stop := localTerminals(nil)
 	defer stop()
 	ctx := context.Background()
 	open := call(ctx, adminRequest{ID: "1", Op: "open", Shell: "cmd", Cwd: t.TempDir(), Timeout: 10})
@@ -306,6 +306,69 @@ func TestLocalTerminals(t *testing.T) {
 	}
 	if out = call(ctx, adminRequest{ID: "4", Op: "read", Session: open.Session}); !out.Error || strings.Contains(out.Text, "Administrator") {
 		t.Fatalf("closed terminal: %+v", out)
+	}
+}
+
+func TestLocalTerminalStreamAndWatch(t *testing.T) {
+	evCh := make(chan watchEvent, 8)
+	call, stop := localTerminals(func(ev watchEvent) {
+		select {
+		case evCh <- ev:
+		default:
+		}
+	})
+	defer stop()
+	ctx := context.Background()
+	dir := t.TempDir()
+	spool := filepath.Join(dir, "capture.log")
+	open := call(ctx, adminRequest{ID: "1", Op: "open", Shell: "cmd", Cwd: dir, SpoolFile: spool, Timeout: 10})
+	if open.Error || open.Session == "" {
+		t.Fatalf("open: %+v", open)
+	}
+	w := call(ctx, adminRequest{
+		ID:            "2",
+		Op:            "watch",
+		Session:       open.Session,
+		WatchAction:   "add",
+		Label:         "hit",
+		Pattern:       "STREAM_WATCH_MARKER",
+		WatchMode:     "once",
+		Wake:          "turn",
+		ContextBefore: 1,
+		ContextAfter:  1,
+	})
+	if w.Error || w.ActiveWatches != 1 {
+		t.Fatalf("watch add: %+v", w)
+	}
+	send := call(ctx, adminRequest{ID: "3", Op: "send", Session: open.Session, Input: "echo STREAM_WATCH_MARKER", Enter: true, Timeout: 10})
+	if send.Error {
+		t.Fatalf("send: %+v", send)
+	}
+	select {
+	case ev := <-evCh:
+		if ev.Session != open.Session || ev.Kind != "match" || !strings.Contains(ev.Line, "STREAM_WATCH_MARKER") {
+			t.Fatalf("unexpected watch event: %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for watch event")
+	}
+	sr := call(ctx, adminRequest{ID: "4", Op: "query", Session: open.Session, QueryMode: "search", Pattern: "STREAM_WATCH_MARKER", Limit: 10})
+	if sr.Error || !strings.Contains(sr.Text, "STREAM_WATCH_MARKER") {
+		t.Fatalf("query search: %+v", sr)
+	}
+	stats := call(ctx, adminRequest{ID: "5", Op: "query", Session: open.Session, QueryMode: "stats"})
+	if stats.Error || !strings.Contains(stats.Text, spool) {
+		t.Fatalf("query stats: %+v", stats)
+	}
+	if cl := call(ctx, adminRequest{ID: "6", Op: "close", Session: open.Session}); cl.Error {
+		t.Fatalf("close: %+v", cl)
+	}
+	data, err := os.ReadFile(spool)
+	if err != nil {
+		t.Fatalf("expected spool file to persist after close: %v", err)
+	}
+	if !strings.Contains(string(data), "STREAM_WATCH_MARKER") {
+		t.Fatalf("spool file missing marker: %q", string(data))
 	}
 }
 
@@ -546,7 +609,7 @@ func TestLockImage(t *testing.T) {
 // The same in a real terminal: the echoed command line holds the pattern
 // long before the command prints it.
 func TestLocalTerminalWaitForSkipsEcho(t *testing.T) {
-	call, stop := localTerminals()
+	call, stop := localTerminals(nil)
 	defer stop()
 	ctx := context.Background()
 	open := call(ctx, adminRequest{ID: "1", Op: "open", Shell: "cmd", Cwd: t.TempDir(), Timeout: 10})

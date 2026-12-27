@@ -191,3 +191,33 @@ func TestAdminWaitForSkipsEcho(t *testing.T) {
 		t.Fatalf("after %s: %q", elapsed, got)
 	}
 }
+
+func TestBrokerWatchPollQueueAndCancel(t *testing.T) {
+	b := &broker{private: true, sessions: map[string]*session{}}
+	ev := watchEvent{WatchID: "w1", Session: "abc12345", Kind: "match", Seq: 7, Line: "HIT", Wake: "turn"}
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		b.emitEvent(ev)
+	}()
+	reply := b.dispatch(adminRequest{ID: "poll-1", Op: "watch_poll", Timeout: 2})
+	if len(reply.Events) != 1 || reply.Events[0].Line != "HIT" {
+		t.Fatalf("expected queued watch event, got %+v", reply)
+	}
+
+	// Cancel stops a blocking watch_poll cleanly.
+	done := make(chan adminReply, 1)
+	go func() {
+		done <- b.dispatch(adminRequest{ID: "poll-2", Op: "watch_poll", Timeout: 10})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	b.dispatch(adminRequest{ID: "poll-2", Op: "cancel"})
+	select {
+	case out := <-done:
+		if len(out.Events) != 0 {
+			t.Fatalf("expected empty cancelled poll, got %+v", out)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch_poll did not exit on cancel")
+	}
+}

@@ -166,7 +166,37 @@ func (c *adminConversation) handle(f frame) {
 			cancel()
 		}
 		c.mu.Unlock()
-	case "run", "open", "send", "read", "close":
+	case "watch_poll":
+		c.mu.Lock()
+		h := c.helper
+		c.mu.Unlock()
+		if h == nil || !h.link.alive() {
+			go func() { reply(adminReply{}) }()
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		c.mu.Lock()
+		c.requests[r.ID] = cancel
+		c.mu.Unlock()
+		go func() {
+			defer func() {
+				cancel()
+				c.mu.Lock()
+				delete(c.requests, r.ID)
+				c.mu.Unlock()
+			}()
+			out, err := h.link.call(ctx, r)
+			if ctx.Err() != nil {
+				reply(adminReply{})
+				return
+			}
+			if err != nil {
+				reply(failed("the root helper stopped answering: %v", err))
+				return
+			}
+			reply(out)
+		}()
+	case "run", "open", "send", "read", "query", "watch", "close":
 		ctx, cancel := context.WithCancel(context.Background())
 		c.mu.Lock()
 		c.requests[r.ID] = cancel

@@ -62,7 +62,7 @@ func (c *launcherClient) connect() (*link, error) {
 }
 
 func (c *launcherClient) call(ctx context.Context, r adminRequest) adminReply {
-	if r.Op == "status" || r.Op == "revoke" {
+	if r.Op == "status" || r.Op == "revoke" || r.Op == "watch_poll" {
 		// Neither starts anything.
 		c.mu.Lock()
 		if r.Op == "revoke" {
@@ -71,6 +71,9 @@ func (c *launcherClient) call(ctx context.Context, r adminRequest) adminReply {
 		l := c.link
 		c.mu.Unlock()
 		if l == nil || !l.alive() {
+			if r.Op == "watch_poll" {
+				return adminReply{}
+			}
 			return adminReply{Status: &adminStatus{}, Text: "revoked"}
 		}
 		out, err := l.call(ctx, r)

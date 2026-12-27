@@ -97,6 +97,41 @@ func (c *brokerClient) call(ctx context.Context, r adminRequest) adminReply {
 		}
 		return out
 	}
+	if r.Op == "watch_poll" {
+		// Never start or restart the helper just to poll watch events.
+		if !c.mu.TryLock() {
+			return adminReply{}
+		}
+		pipe, pid := c.pipe, c.pid
+		var alive bool
+		if c.proc != 0 {
+			ev, err := windows.WaitForSingleObject(c.proc, 0)
+			alive = err == nil && ev == uint32(windows.WAIT_TIMEOUT)
+		}
+		c.mu.Unlock()
+		if !alive {
+			return adminReply{}
+		}
+		done := make(chan adminReply, 1)
+		go func() {
+			if ctx.Err() != nil {
+				done <- adminReply{}
+				return
+			}
+			out, err := exchange(pipe, pid, r)
+			if err != nil {
+				out = failed("the elevated helper stopped answering: %v", err)
+			}
+			done <- out
+		}()
+		select {
+		case out := <-done:
+			return out
+		case <-ctx.Done():
+			_, _ = exchange(pipe, pid, adminRequest{ID: r.ID, Op: "cancel"})
+			return adminReply{}
+		}
+	}
 	pipe, pid, err := c.ensure(ctx)
 	if err != nil {
 		return failed("%v", err)

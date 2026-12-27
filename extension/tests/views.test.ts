@@ -163,6 +163,23 @@ test("read-only transcript renders compaction, branch summary, handoff, advisor,
       display: true,
       details: { reports: [{ id: "watch", lines: ["hit line"], omitted: 1, stopped: true }] },
     },
+    {
+      type: "custom_message",
+      id: "we1",
+      parentId: "an1",
+      customType: "omp-tabs-watch-event",
+      display: true,
+      details: {
+        short: "T1",
+        label: "bp",
+        kind: "match",
+        seq: 12,
+        line: "Breakpoint 1 hit",
+        before: [{ seq: 11, text: "Continuing." }],
+        after: [{ seq: 13, text: "(gdb)" }],
+        coalesced: 2,
+      },
+    },
   ];
   const shown = JSON.stringify(transcript(entries, "s3", true));
   expect(shown).toContain("Compaction summary");
@@ -181,4 +198,6 @@ test("read-only transcript renders compaction, branch summary, handoff, advisor,
   expect(shown).toContain("hit line");
   expect(shown).toContain("1 more lines omitted");
   expect(shown).toContain("Matched too often");
+  expect(shown).toContain("⚡ T1 · bp · L12 (+2)");
+  expect(shown).toContain("> L12: Breakpoint 1 hit");
 });

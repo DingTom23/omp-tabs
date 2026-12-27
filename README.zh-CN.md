@@ -41,7 +41,7 @@
 
 **管理员命令和交互终端** 与普通命令按顺序排在一起。`admin_run` 计入命令数，琥珀色的 **管理员** 标明请求身份。收起组后仍会提示含管理员请求。耗时和失败状态在标题行，展开后可切换 **原始回执**，查看退出码、执行身份和清理信息。超时、取消、拒绝、清理未确认会单独标注。审批流程不变。
 
-`shell_open`、`shell_send`、`shell_read` 和 `shell_close` 通过 **T1**、**T2** 等短编号关联。点开查看完整终端 ID。恢复历史时会按记录重建编号，不会重新连接终端。**显示输入** 会同时显示该次输入和返回的回显，**复制输入** 只复制输入文本。收起该行或命令组会再次隐藏。这个显示选项不修改 OMP 保存的记录，也不遮盖原生详情、独立的读取结果或其他工具输出。
+`shell_open`、`shell_send`、`shell_read`、`shell_query`、`shell_watch` 和 `shell_close` 通过 **T1**、**T2** 等短编号关联。点开查看完整终端 ID。恢复历史时会按记录重建编号，不会重新连接终端。**显示输入** 会同时显示该次输入和返回的回显，**复制输入** 只复制输入文本。收起该行或命令组会再次隐藏。这个显示选项不修改 OMP 保存的记录，也不遮盖原生详情、独立的读取结果或其他工具输出。
 
 **扩展** 工具按 OMP 注册的来源识别，显示工具名和参数数量，展开后沿用 MCP 的参数树和结果布局。没有来源信息的未知工具保留原生展示。
 
@@ -230,6 +230,8 @@ OMP 提示词里没有的标题：加在最后。标题下面什么都不写，�
 ## 交互式终端和管理员命令（Windows 和 Linux）
 
 每个对话都有交互式终端，用来运行要等输入或一直运行的程序，比如 python、ssh、调试器或 shell。`shell_open` 打开一个终端，返回它的编号和第一屏输出。`shell_send` 往里输入，等程序停在提示符、出现指定内容、输出静下来或超时后，返回这期间的新输出。`shell_read` 不输入，只取后来的输出。`shell_close` 结束终端和它启动的所有进程。终端以你的普通权限运行，不需要设置，也不弹框，和 agent 自己的 shell 命令一样。对话结束时终端随之结束。在 OMP Tabs 之外，任何 MCP 客户端都可以通过 `omp-tabs shell-mcp` 使用同一套工具。
+
+每个终端还会维护一份剥离 ANSI 与控制字符、带 1-based 行号的流日志（4,096 行内存环形缓冲加磁盘落盘，单会话上限 128 MiB）。在 `shell_open` 传入 `spool_file`（仅限普通非管理员终端）会把流日志写入指定路径并在 `shell_close` 后保留。`shell_query` 可在不阻塞终端、也不消费 `shell_read` 增量的前提下检索流，支持 `tail`、`slice`、`search`（Go 正则、可选 `exclude` 与 `context`）以及 `stats`。`shell_watch` 支持添加异步触发器（`add`、`list`、`remove`、`clear`），可匹配 Go 正则与/或 `on_exit`，支持 `once`（默认，触发即撤防）和 `continuous`（按 `cooldown_ms` 聚合突发命中），并附带 `context_before` 与 `context_after`。设为 `wake: "turn"`（默认）时会异步唤醒对话并渲染紧凑事件卡片；设为 `wake: "passive"` 时只更新监控栏并记录提示，不打断当前回合。输入 `/watches` 打开可滚动的监控阅读器，也支持 `/watches hide`、`/watches show` 和 `/watches clear`。
 
 agent 没法给自己所在的终端提权，用 `Start-Process -Verb RunAs` 又会另开一个窗口，输出它看不到。在 Linux 上，它也没法回答 sudo 的密码提示。OMP Tabs 可以给每个对话配一套自己的管理员工具：`admin_run`，以及 `admin` 设为 true 打开的终端，在 Linux 上它们以 root 身份运行。在[设置](docs/configuration.zh-CN.md)里打开：
 

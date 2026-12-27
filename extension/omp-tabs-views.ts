@@ -226,6 +226,25 @@ export function transcript(entries, id, en) {
         for (const l of safe(body).split("\n")) lines.push(["  " + l]);
         continue;
       }
+      if (m.customType === "omp-tabs-watch-event") {
+        const target = safe(d.short || d.session || "?");
+        const label = safe(d.label || d.pattern || d.watch_id || (d.kind === "exit" ? "exit" : "watch"));
+        const head =
+          d.kind === "exit"
+            ? `⚡ ${target} · ${label} · ${en ? "exit" : "退出"} ${d.exit_code ?? "?"}`
+            : `⚡ ${target} · ${label}${d.seq ? ` · L${d.seq}` : ""}${d.coalesced > 0 ? ` (+${d.coalesced})` : ""}`;
+        lines.push([""], [head, d.kind === "exit" && d.exit_code ? "error" : "warning"]);
+        for (const l of Array.isArray(d.before) ? d.before : []) {
+          lines.push([`  L${l.seq}: ${safe(l.text)}`, "dim"]);
+        }
+        if (d.kind !== "exit" && d.line) {
+          lines.push([`> L${d.seq}: ${safe(d.line)}`]);
+        }
+        for (const l of Array.isArray(d.after) ? d.after : []) {
+          lines.push([`  L${l.seq}: ${safe(l.text)}`, "dim"]);
+        }
+        continue;
+      }
       if (ircTypes.has(m.customType)) {
         const main = en ? "main" : "主会话";
         const from = m.customType === "irc:workpool" ? `pool:${safe(d.pool || d.from || "?")}` : safe(d.fromLabel || d.from || "?");

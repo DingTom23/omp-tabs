@@ -1,4 +1,14 @@
 import { execFileSync, spawn } from "node:child_process";
+import {
+  WATCH_EVENT_TYPE,
+  WATCH_WIDGET_KEY,
+  formatWatchCardLines,
+  formatWatchEventMessage,
+  formatWatchReaderLines,
+  formatWatchSummary,
+  formatWatchWidgetLines,
+} from "./omp-tabs-terminals.ts";
+import { reader } from "./omp-tabs-views.ts";
 
 // Interactive terminals and Administrator tools, one private channel per
 // conversation. On Linux, Administrator means root.
@@ -60,7 +70,7 @@ function startServer(exe, admin, policy, cwd) {
 }
 
 // connect speaks newline-delimited JSON-RPC (MCP) to one private server.
-export function connect(child, client) {
+export function connect(child, client, onNotify?) {
   const waiting = new Map();
   let killTimer;
   let seq = 0,
@@ -98,6 +108,10 @@ export function connect(child, client) {
       } catch {
         disconnect(new Error("Invalid terminal channel response"));
         return;
+      }
+      if (message.method && message.id === undefined) {
+        onNotify?.(message.method, message.params);
+        continue;
       }
       const w = waiting.get(message.id);
       if (!w) continue;
@@ -187,10 +201,92 @@ function label(ctx) {
 export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => startServer(exe, mode === "ask" || mode === "bypass", policy, cwd) }) {
   const enabled = mode === "ask" || mode === "bypass";
   tools ??= exe ? toolCatalog(exe, enabled) : null;
-  let channel, owner, shared;
+  let channel, owner, shared, ownerCtx;
   let policy = mode;
   let generation = 0;
+  let watchEvents = [];
+  const activeWatches = new Map();
+  const terminalShorts = new Map();
+  let terminalSerial = 0;
+  let watchHidden = false;
+  let watchWidgetShown = false;
+  let watchWidgetText = "";
+  const en = !zh;
   const subagent = (ctx) => ctx?.agent?.kind === "sub";
+  function renderWatchWidget(force = false) {
+    const ui = ownerCtx?.ui;
+    if (!ui?.setWidget) return;
+    if (watchHidden || (!activeWatches.size && !watchEvents.length)) {
+      if (watchWidgetShown || force) {
+        try {
+          ui.setWidget(WATCH_WIDGET_KEY, undefined);
+        } catch {}
+        watchWidgetShown = false;
+        watchWidgetText = "";
+      }
+      return;
+    }
+    const lines = formatWatchWidgetLines([...activeWatches.values()], watchEvents, en);
+    const key = lines.join("\n");
+    if (!force && key === watchWidgetText) return;
+    watchWidgetText = key;
+    try {
+      ui.setWidget(WATCH_WIDGET_KEY, lines, { placement: "aboveEditor" });
+      watchWidgetShown = true;
+    } catch {}
+  }
+  function clearWatchesState() {
+    watchEvents = [];
+    activeWatches.clear();
+    terminalShorts.clear();
+    terminalSerial = 0;
+    renderWatchWidget(true);
+  }
+  function handleWatchEvent(gen, ev) {
+    if (gen !== generation || !ev || typeof ev !== "object") return;
+    const sessionId = String(ev.session ?? "").trim().replace(/^#/, "");
+    const short = terminalShorts.get(sessionId) || sessionId || "?";
+    const entry = { ...ev, session: sessionId, short };
+    watchEvents.push(entry);
+    if (watchEvents.length > 80) watchEvents = watchEvents.slice(-80);
+    if (entry.kind === "exit") {
+      for (const [k, w] of activeWatches) {
+        if (w.session === sessionId) activeWatches.delete(k);
+      }
+    } else if (entry.watch_id) {
+      const key = `${sessionId}:${entry.watch_id}`;
+      const existing = activeWatches.get(key);
+      if (existing) {
+        existing.hits = (existing.hits || 0) + 1 + (Number(entry.coalesced) || 0);
+        if (existing.mode === "once" || entry.remaining_active === 0) activeWatches.delete(key);
+      }
+    }
+    renderWatchWidget();
+    if (entry.wake === "passive") {
+      ownerCtx?.ui?.notify?.(
+        (en ? "Watch: " : "监控触发：") + formatWatchSummary(entry, short, en),
+        entry.kind === "exit" && entry.exit_code ? "warning" : "info",
+      );
+      return;
+    }
+    if (typeof pi.sendMessage === "function") {
+      pi.sendMessage(
+        {
+          customType: WATCH_EVENT_TYPE,
+          content: formatWatchEventMessage(entry, short, en),
+          display: true,
+          attribution: "agent",
+          details: entry,
+        },
+        { deliverAs: "aside", triggerTurn: true },
+      );
+    } else {
+      ownerCtx?.ui?.notify?.(
+        (en ? "Watch: " : "监控触发：") + formatWatchSummary(entry, short, en),
+        "info",
+      );
+    }
+  }
   // The main conversation this session belongs to. A subagent joins the one
   // that is current when it first needs it.
   const group = (ctx) => {
@@ -208,6 +304,7 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
     channel = undefined;
     owner = undefined;
     shared?.subagents.delete(revokeHelper);
+    clearWatchesState();
   }
   // A manual revoke also overrides configured bypass until the next conversation.
   // Rewinding the tree or clearing context in place must not undo that choice.
@@ -284,8 +381,61 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
       if (choice === action && generation === before && current === channel) await revoke(ctx);
     },
   });
+  pi.registerCommand("watches", {
+    description: zh ? "查看或管理当前会话的终端流监控" : "Inspect or manage terminal stream watches",
+    handler: async (args, ctx) => {
+      ownerCtx = ctx;
+      const op = String(args ?? "").trim().toLowerCase();
+      if (op === "hide") {
+        watchHidden = true;
+        renderWatchWidget(true);
+        ctx.ui?.notify?.(en ? "Watch bar hidden. Run /watches show to restore it." : "已隐藏监控栏，可用 /watches show 恢复。", "info");
+        return;
+      }
+      if (op === "show") {
+        watchHidden = false;
+        renderWatchWidget(true);
+        ctx.ui?.notify?.(en ? "Watch bar shown." : "已显示监控栏。", "info");
+        return;
+      }
+      if (op === "clear") {
+        watchEvents = [];
+        renderWatchWidget(true);
+        ctx.ui?.notify?.(en ? "Cleared watch event history." : "已清空监控事件记录。", "info");
+        return;
+      }
+      if (op) {
+        ctx.ui?.notify?.("/watches · /watches hide · /watches show · /watches clear", "warning");
+        return;
+      }
+      if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
+        const title = en
+          ? `Watches · ${activeWatches.size} active · ${watchEvents.length} events`
+          : `终端流监控 · ${activeWatches.size} 活跃 · ${watchEvents.length} 事件`;
+        await reader(ctx, title, formatWatchReaderLines([...activeWatches.values()], watchEvents, en));
+        return;
+      }
+      ctx.ui?.notify?.(
+        en
+          ? `Watches: ${activeWatches.size} active, ${watchEvents.length} event(s)`
+          : `终端流监控：${activeWatches.size} 活跃，${watchEvents.length} 事件`,
+        "info",
+      );
+    },
+  });
+  if (typeof pi.registerMessageRenderer === "function") {
+    try {
+      pi.registerMessageRenderer(WATCH_EVENT_TYPE, (message) => {
+        const d = message?.details && typeof message.details === "object" ? message.details : {};
+        return formatWatchCardLines(d, d.short, en);
+      });
+    } catch {
+      /* ignore hosts without renderer registry */
+    }
+  }
   if (!tools?.length) return;
   pi.on("session_start", (_event, ctx) => {
+    ownerCtx = ctx;
     if (!subagent(ctx)) group(ctx);
   });
   for (const event of ["session_switch", "session_branch", "session_shutdown"]) pi.on(event, reset);
@@ -302,8 +452,12 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
       description: tool.description,
       parameters: pi.typebox.Type.Unsafe(tool.inputSchema),
       loadMode: "essential",
-      approval: tool.name === "shell_read" ? "read" : "exec",
+      approval:
+        tool.name === "shell_read" || tool.name === "shell_query" || tool.name === "shell_watch"
+          ? "read"
+          : "exec",
       async execute(_id, params, signal, _update, ctx) {
+        ownerCtx = ctx;
         const args = { ...params };
         if ((tool.name === "admin_run" || tool.name === "shell_open") && !args.cwd) args.cwd = ctx.cwd;
         // A helper that crashed is replaced; the new one asks again.
@@ -312,12 +466,58 @@ export function installAdmin(pi, { exe, mode, tools, start = (cwd, policy) => st
         const entry = group(ctx);
         if (!channel || channel.closed) {
           owner = id;
-          channel = connect(start(ctx.cwd, entry.revoked ? "ask" : policy), label(ctx));
+          const gen = generation;
+          channel = connect(start(ctx.cwd, entry.revoked ? "ask" : policy), label(ctx), (method, msgParams) => {
+            if (method === "omp-tabs/watch_event") handleWatchEvent(gen, msgParams);
+          });
           if (subagent(ctx)) entry.subagents.add(revokeHelper);
         }
         const result = await channel.call(tool.name, args, label(ctx), signal);
         const text = (result?.content ?? []).map((c) => c.text ?? "").join("\n") || "(no output)";
-        return { content: [{ type: "text", text }], details: {}, isError: result?.isError === true };
+        const isError = result?.isError === true;
+        if (!isError) {
+          if (tool.name === "shell_open") {
+            const m = /^(?:Terminal|Administrator terminal|Root terminal) ([a-f0-9]{8}) started:/.exec(text);
+            if (m && !terminalShorts.has(m[1])) terminalShorts.set(m[1], "T" + ++terminalSerial);
+          } else if (tool.name === "shell_close") {
+            const m = /^(?:Terminal|Administrator terminal|Root terminal) ([a-f0-9]{8}) closed$/.exec(text);
+            if (m) {
+              for (const [k, w] of activeWatches) {
+                if (w.session === m[1]) activeWatches.delete(k);
+              }
+              renderWatchWidget();
+            }
+          } else if (tool.name === "shell_watch") {
+            const sid = String(args.id ?? "").trim().replace(/^#/, "");
+            const added = /^Watch (w\d+) added on ([a-f0-9]+)/.exec(text);
+            if (added) {
+              const wSession = added[2];
+              const wId = added[1];
+              activeWatches.set(`${wSession}:${wId}`, {
+                session: wSession,
+                short: terminalShorts.get(wSession) || wSession,
+                id: wId,
+                label: args.label || "",
+                pattern: args.pattern || "",
+                onExit: args.on_exit === true,
+                mode: args.mode || "once",
+                wake: args.wake || "turn",
+                hits: 0,
+              });
+              renderWatchWidget();
+            } else if (/^Watch (w\d+) removed from /.test(text)) {
+              const removed = /^Watch (w\d+) removed from ([a-f0-9]+)/.exec(text);
+              if (removed) activeWatches.delete(`${removed[2]}:${removed[1]}`);
+              renderWatchWidget();
+            } else if (/^Cleared \d+ watch/.test(text) && sid) {
+              for (const [k, w] of activeWatches) {
+                if (w.session === sid) activeWatches.delete(k);
+              }
+              renderWatchWidget();
+            }
+          }
+        }
+        return { content: [{ type: "text", text }], details: {}, isError };
       },
     });
   }

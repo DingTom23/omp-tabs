@@ -88,7 +88,7 @@ func readPid(t *testing.T, path string) int {
 // Terminals at the user's own privilege: bash without startup files, input,
 // Ctrl+C, programs, and replies that don't claim root.
 func TestLocalTerminals(t *testing.T) {
-	call, stop := localTerminals()
+	call, stop := localTerminals(nil)
 	defer stop()
 	ctx := context.Background()
 	dir := t.TempDir()
