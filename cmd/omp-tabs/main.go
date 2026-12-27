@@ -1082,6 +1082,14 @@ func resolveOMP(dir string) (string, error) {
 	return "", errors.New(ompName + " not found. Install Oh My Pi, then set OMP_TABS_OMP to its full path or add its directory to PATH")
 }
 
+// Share the startup manifest with the PTY fixtures on Unix.
+var launcherAssets = []string{
+	"omp-tabs.yml", "omp-tabs-host.ts", "omp-tabs-folds.ts", "omp-tabs-writes.ts",
+	"omp-tabs-progress.ts", "omp-tabs-admin.ts", "omp-tabs-library.ts", "omp-tabs-look.ts",
+	"omp-tabs-views.ts", "omp-tabs-terminals.ts", "omp-tabs-subsessions.ts", "omp-tabs-child.ts",
+	"omp-tabs-voice.ts", "omp-tabs-irc.ts",
+}
+
 func run() error {
 	self, err := os.Executable()
 	if err != nil {
@@ -1103,8 +1111,11 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts"), filepath.Join(dir, "omp-tabs-views.ts"), filepath.Join(dir, "omp-tabs-terminals.ts"), filepath.Join(dir, "omp-tabs-subsessions.ts"), filepath.Join(dir, "omp-tabs-child.ts"), filepath.Join(dir, "omp-tabs-voice.ts"), filepath.Join(dir, "omp-tabs-irc.ts")} {
-		if _, err := os.Stat(p); err != nil {
+	if _, err := os.Stat(exe); err != nil {
+		return err
+	}
+	for _, name := range launcherAssets {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			return err
 		}
 	}

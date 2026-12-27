@@ -338,7 +338,7 @@ test("a request in flight fails when the conversation changes, and a crashed ser
   const pending = s.call("admin_run", { command: "x", hang: true });
   await Bun.sleep(10);
   s.fire("session_switch");
-  expect(pending).rejects.toThrow("terminal channel closed");
+  await expect(pending).rejects.toThrow(process.env.OMP_TABS_LANG === "zh" ? "终端通道已关闭" : "terminal channel closed");
   await s.call("admin_run", { command: "x" });
   log.started.at(-1).emit("exit", 3);
   expect((await s.call("admin_run", { command: "x" })).text).toBe("server 3 call 1");

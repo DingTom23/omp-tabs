@@ -72,7 +72,33 @@ func itoaTest(n int) string {
 	return string(b)
 }
 
+func subTestLanguage(t *testing.T, lang string) {
+	t.Helper()
+	previous := uiLanguage
+	t.Cleanup(func() { uiLanguage = previous })
+	uiLanguage = lang
+}
+
+func TestSubsessionEnglishApproval(t *testing.T) {
+	subTestLanguage(t, "en")
+	snap := subFixture()
+	snap.Subs[0].State = "waiting"
+	snap.Subs[0].Prompt = &subPrompt{
+		ID: "ui1", Kind: "select", Title: "Allow tool: bash",
+		Options: []subOption{{Label: "Approve"}, {Label: "Deny"}},
+	}
+	a, front, _ := newSubTab(t, snap)
+	a.openSub(front, "s1")
+	view := ansi.Strip(strings.Join(a.subsessionRows(front), "\n"))
+	for _, want := range []string{"waiting for approval", "[ Approve ]", "[ Deny ]"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("English approval missing %q:\n%s", want, view)
+		}
+	}
+}
+
 func TestSubsessionViewAndComposer(t *testing.T) {
+	subTestLanguage(t, "zh")
 	snap := subFixture()
 	a, front, dir := newSubTab(t, snap)
 	if len(front.subs.data.Subs) != 1 || front.subs.data.Subs[0].Name != "Alpha" {
@@ -99,11 +125,7 @@ func TestSubsessionViewAndComposer(t *testing.T) {
 	}
 	rows := a.subsessionRows(front)
 	view := ansi.Strip(strings.Join(rows, "\n"))
-	summary := "读取 1 个文件，运行 1 条命令"
-	if uiLanguage == "en" {
-		summary = "读取 1 files, 运行 1 commands"
-	}
-	for _, want := range []string{"← 主会话", "Alpha", "Local Probe · auto → low", "任务", "修好登录并补测试", summary, "src/auth.ts", "✓ first", "主会话 → Alpha", "已送达", "你 → Alpha", "下一步边界送达", "暂时结论"} {
+	for _, want := range []string{"← 主会话", "Alpha", "Local Probe · auto → low", "任务", "修好登录并补测试", "读取 1 个文件，运行 1 条命令", "src/auth.ts", "✓ first", "主会话 → Alpha", "已送达", "你 → Alpha", "下一步边界送达", "暂时结论"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("child view missing %q:\n%s", want, view)
 		}
@@ -149,6 +171,7 @@ func TestSubsessionViewAndComposer(t *testing.T) {
 }
 
 func TestSubsessionClicksApprovalAndInput(t *testing.T) {
+	subTestLanguage(t, "zh")
 	snap := subFixture()
 	snap.Subs[0].State = "waiting"
 	snap.Subs[0].Prompt = &subPrompt{
@@ -159,9 +182,7 @@ func TestSubsessionClicksApprovalAndInput(t *testing.T) {
 	a.openSub(front, "s1")
 	rows := a.subsessionRows(front)
 	view := ansi.Strip(strings.Join(rows, "\n"))
-	en := uiLanguage == "en"
-	approve, approveSession, deny := subLocalOption("Approve", en), subLocalOption("Approve bash for this session", en), subLocalOption("Deny", en)
-	for _, want := range []string{"需要你的批准", "Allow tool: bash", "Command: echo hi", "[ " + approve + " ]", "[ " + approveSession + " ]", "[ " + deny + " ]", "等待批准"} {
+	for _, want := range []string{"需要你的批准", "Allow tool: bash", "Command: echo hi", "[ 允许 ]", "[ 本次对话允许 ]", "[ 拒绝 ]", "等待批准"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("approval view missing %q:\n%s", want, view)
 		}
@@ -282,6 +303,7 @@ func TestSubsessionCannotCoverParentApproval(t *testing.T) {
 }
 
 func TestSubsessionSnapshotIsolationAndUnsupportedPrompt(t *testing.T) {
+	subTestLanguage(t, "zh")
 	snap := subFixture()
 	a, front, _ := newSubTab(t, snap)
 	a.openSub(front, "s1")

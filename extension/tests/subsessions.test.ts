@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,16 @@ import {
 } from "../omp-tabs-subsessions.ts";
 
 const cleanup = [];
+// The supervisor assertions below cover the English UI. Keep the host's
+// language out of these fixtures and restore it before the next suite.
+beforeEach(() => {
+  const previous = process.env.OMP_TABS_LANG;
+  process.env.OMP_TABS_LANG = "en";
+  cleanup.push(() => {
+    if (previous === undefined) delete process.env.OMP_TABS_LANG;
+    else process.env.OMP_TABS_LANG = previous;
+  });
+});
 afterEach(() => {
   for (const fn of cleanup.splice(0)) fn();
   children.length = 0;
