@@ -124,7 +124,7 @@ func TestSubsessionBusyParentReceivesReport(t *testing.T) {
 	var onceChild, onceParent sync.Once
 	unlockChild := func() { onceChild.Do(func() { close(childGate) }) }
 	unlockParent := func() { onceParent.Do(func() { close(parentGate) }) }
-	var slowOnce atomic.Bool
+	var slowOnce, parentTimedOut atomic.Bool
 	mock, server := newSubMock(t, func(req subMockRequest) (string, string, any) {
 		if req.Parent {
 			if req.ToolResult {
@@ -141,6 +141,7 @@ func TestSubsessionBusyParentReceivesReport(t *testing.T) {
 				case <-parentGate:
 					return "PARENT_FIRST_PART", "", nil
 				case <-time.After(12 * time.Second):
+					parentTimedOut.Store(true)
 					return "PARENT_TIMEOUT", "", nil
 				}
 			}
@@ -165,55 +166,26 @@ func TestSubsessionBusyParentReceivesReport(t *testing.T) {
 		return strings.Contains(v, "子会话 1") && strings.Contains(v, "BusyChild") && strings.Contains(v, "PARENT_SPAWN_DONE") && !strings.Contains(v, "等待响应")
 	})
 	w.send("busy-parent-turn\r")
-	// Wait until the parent's provider request is in flight.
-	for until := time.Now().Add(8 * time.Second); time.Now().Before(until); time.Sleep(60 * time.Millisecond) {
-		if strings.Contains(w.view(), "等待响应") {
-			break
-		}
-	}
-	if !strings.Contains(w.view(), "等待响应") {
-		t.Fatalf("parent turn did not start\n%s", w.compact())
-	}
-	// Finish the child while the parent is still waiting on its provider.
+	// Synchronize with the provider rather than a transient status label.
+	w.wait("parent provider request in flight", func(string) bool { return slowOnce.Load() })
 	unlockChild()
-	time.Sleep(450 * time.Millisecond)
-	childDoneBeforeParent := false
-	for _, req := range childRequests(mock.requests()) {
-		if strings.Contains(req.Last, "BUSY_CHILD_TASK") {
-			childDoneBeforeParent = true
-		}
-	}
-	unlockParent()
-	w.wait("busy parent processed report at next boundary", func(v string) bool {
-		return strings.Contains(v, "PARENT_AFTER_REPORT") || strings.Contains(v, "PARENT_FIRST_PART")
+	w.wait("child completed while parent provider is blocked", func(v string) bool {
+		return strings.Contains(viewCompletedReports(v), "#s1")
 	})
-	// Find the request where the parent model saw the report inside the same turn.
-	saw := false
-	firstPartSeen := false
+	unlockParent()
+	// PARENT_FIRST_PART can be painted before OMP sends its follow-up
+	// request. Only the request carrying the report earns this final reply.
+	w.has("PARENT_AFTER_REPORT")
+	if parentTimedOut.Load() {
+		t.Fatal("parent provider timed out before the child completed")
+	}
 	for _, req := range parentRequests(mock.requests()) {
-		if strings.Contains(req.Last, "PARENT_FIRST_PART") {
-			firstPartSeen = true
-		}
 		if strings.Contains(req.Last, "CHILD_BUSY_REPORT") {
-			saw = true
-			if !firstPartSeen && !childDoneBeforeParent {
-				t.Logf("report reached parent before first part was recorded: %+v", req)
-			}
+			t.Log("busy parent view:\n" + w.compact())
+			return
 		}
 	}
-	if !saw {
-		t.Fatalf("busy parent never received the report in a model request:\n%s", mockDump(mock))
-	}
-	if strings.Contains(w.view(), "PARENT_FIRST_PART") {
-		t.Logf("unexpected first-part text visible: %s", w.compact())
-	}
-	// The final answer is delivered, and the whole thing happened without any new user message.
-	for _, req := range parentRequests(mock.requests()) {
-		if strings.Contains(req.Last, "busy-parent-turn") && strings.Contains(strings.Join(req.Messages, "\n"), "PARENT_AFTER_REPORT") {
-			// A follow-up request with a rewritten notice can still carry the original prompt; not a failure.
-		}
-	}
-	t.Log("busy parent view:\n" + w.compact())
+	t.Fatalf("busy parent never received the report in a model request:\n%s", mockDump(mock))
 }
 
 func TestSubsessionFailureDeliveredOnce(t *testing.T) {
