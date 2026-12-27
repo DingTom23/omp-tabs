@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -272,6 +272,19 @@ function setup( options = {}) {
   };
   return host;
 }
+
+test("voice polling ignores a command until the launcher publishes it", async () => {
+  const h = setup();
+  const path = h.channel + ".vcmd.0000000002";
+  h.command({ op: "start", id: "v1", model: "whisper-base" });
+  expect(await h.wait(() => h.snapshot()?.capture?.state === "recording")).toBe(true);
+  writeFileSync(path + ".tmp", JSON.stringify({ op: "stop", id: "v1" }));
+  h.poll();
+  expect(existsSync(path + ".tmp")).toBe(true);
+  renameSync(path + ".tmp", path);
+  expect(await h.wait(() => h.snapshot()?.capture?.state === "done")).toBe(true);
+  expect(h.inserted).toHaveLength(1);
+});
 
 const dictionary = [
   { from: "OMP 塔布斯", to: "omp-tabs" },

@@ -144,7 +144,8 @@ func TestVoiceFixtureIntegration(t *testing.T) {
 	w.has("正在听")
 	w.send("\x1b")
 	w.wait("capture cancelled", func(v string) bool {
-		return !strings.Contains(v, "正在听") && strings.Contains(v, "GitHub 最终")
+		return !strings.Contains(strings.Split(v, "\n")[0], "♪") &&
+			!strings.Contains(v, "正在听") && strings.Count(v, "GitHub 最终") == 1
 	})
 	if sent.Load() != 0 {
 		t.Fatalf("cancelled capture sent a request\n%s", w.compact())
@@ -155,7 +156,8 @@ func TestVoiceFixtureIntegration(t *testing.T) {
 	w.has("正在听")
 	w.send("\x1bx")
 	w.wait("appended draft", func(v string) bool {
-		return strings.Count(v, "GitHub 最终") >= 1 && !strings.Contains(v, "正在听")
+		return !strings.Contains(strings.Split(v, "\n")[0], "♪") &&
+			!strings.Contains(v, "正在听") && strings.Count(v, "GitHub 最终") == 2
 	})
 	if sent.Load() != 0 {
 		t.Fatalf("model called before Enter\n%s", w.compact())

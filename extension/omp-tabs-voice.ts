@@ -1067,7 +1067,11 @@ export function installVoice(pi, channel, deps = {}) {
     const prefix = basename(channel) + ".vcmd.";
     let names = [];
     try {
-      names = readdirSync(dir).filter((name) => name.startsWith(prefix)).sort();
+      // writeControl publishes by renaming a .tmp file. Reading or unlinking
+      // that file before the rename can lose a stop or cancel command.
+      names = readdirSync(dir)
+        .filter((name) => name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)))
+        .sort();
     } catch {
       return;
     }
