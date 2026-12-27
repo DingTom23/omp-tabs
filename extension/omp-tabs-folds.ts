@@ -34,6 +34,12 @@ export function isAgentMessage(name, args) {
   const base = raw.split(/[?#]/, 1)[0];
   return !/\/(?:model|effort)\/?$/i.test(base);
 }
+// Outgoing agent://, proc://, and cfg:// writes keep their native OMP cards.
+export function isNativeWrite(name, args) {
+  if (isAgentMessage(name, args)) return true;
+  if (name !== "write" || typeof args?.path !== "string") return false;
+  return /^(?:proc|cfg):\/\//i.test(args.path.trim());
+}
 // A write to agent:// or proc:// (a message, process input, a kill) changes
 // no file, and OMP says so in its result.
 const isFileWrite = (entry) => entry.name === "write" && !entry.result?.details?.touchesNoFiles;
@@ -267,6 +273,105 @@ function recordCard(block, en) {
           if (file.path) put(file.path, blue);
           if (file.summary) put(file.summary, muted);
           for (const line of file.messages ?? []) put(line, file.errored ? red : "text");
+        }
+      },
+    };
+  }
+  if (m.customType === "advisor") {
+    const notes = Array.isArray(d.notes) ? d.notes : [];
+    const blockers = notes.filter((n) => n?.severity === "blocker").length;
+    const warnings = notes.filter((n) => n?.severity === "warning").length;
+    const body = textParts(m);
+    if (!notes.length && !body.length) return;
+    const summaryParts = [];
+    if (notes.length) {
+      summaryParts.push(notes.length + (en ? (notes.length === 1 ? " note" : " notes") : " 条建议"));
+      if (blockers) summaryParts.push(blockers + (en ? (blockers === 1 ? " blocker" : " blockers") : " 条阻塞"));
+    }
+    return {
+      name: en ? "Advisor" : "建议",
+      summary: summaryParts.length ? summaryParts.join(" · ") : clean(body[0], 100),
+      ink: blockers ? red : warnings ? amber : blue,
+      detail(put) {
+        if (notes.length) {
+          for (const note of notes) {
+            const sev = clean(note?.severity || "note", 24);
+            const who = clean(note?.advisor || note?.source || note?.name || "", 40);
+            const head = "[" + sev + "]" + (who ? " " + who : "");
+            put(head, sev === "blocker" ? red : sev === "warning" ? amber : blue);
+            const text = note?.note ?? note?.message ?? note?.text;
+            if (hasText(text)) put(text, "text");
+          }
+        } else {
+          for (const text of body) put(text, "text");
+        }
+      },
+    };
+  }
+  if (m.customType === "launch-completion") {
+    const daemons = Array.isArray(d.daemons) ? d.daemons : [];
+    const body = textParts(m);
+    if (!daemons.length && !body.length) return;
+    const failed = daemons.some((x) => x?.state === "failed" || (x?.exitCode !== undefined && x.exitCode !== 0));
+    const summary = daemons.length
+      ? daemons
+          .map((x) => {
+            const label = clean(x?.key || x?.name || "daemon", 40);
+            return x?.exitCode !== undefined && x.exitCode !== 0 ? `${label} (exit ${x.exitCode})` : label;
+          })
+          .join(", ")
+      : clean(body[0], 100);
+    return {
+      name: en ? "Process" : "后台进程",
+      summary,
+      ink: failed ? red : green,
+      detail(put) {
+        for (const x of daemons) {
+          const isBad = x?.state === "failed" || (x?.exitCode !== undefined && x.exitCode !== 0);
+          const parts = [clean(x?.key || x?.name || "daemon", 60)];
+          if (x?.state) parts.push(clean(x.state, 24));
+          if (x?.exitCode !== undefined) parts.push("exit " + x.exitCode);
+          if (Number.isFinite(x?.startedAt) && Number.isFinite(x?.exitedAt)) parts.push(elapsed(x.exitedAt - x.startedAt));
+          put(parts.join(" · "), isBad ? red : green);
+        }
+        for (const text of body) put(text, failed ? red : "text");
+      },
+    };
+  }
+  if (m.customType === "async-notify") {
+    const reports = Array.isArray(d.reports) ? d.reports : [];
+    const body = textParts(m);
+    if (!reports.length && !body.length) return;
+    const stopped = reports.some((r) => r?.stopped);
+    const totalLines = reports.reduce(
+      (n, r) => n + (Array.isArray(r?.lines) ? r.lines.length : 0) + (Number(r?.omitted) || 0),
+      0,
+    );
+    const ids = reports.map((r) => clean(r?.id || "process", 40)).join(", ");
+    const parts = [];
+    if (ids) parts.push(ids);
+    if (totalLines) parts.push(totalLines + (en ? (totalLines === 1 ? " line" : " lines") : " 行"));
+    if (stopped) parts.push(en ? "notify stopped" : "已停用通知");
+    return {
+      name: en ? "Process" : "进程输出",
+      summary: parts.length ? parts.join(" · ") : clean(body[0], 100),
+      ink: stopped ? amber : blue,
+      detail(put) {
+        if (reports.length) {
+          for (const r of reports) {
+            const lines = Array.isArray(r?.lines) ? r.lines : [];
+            const omitted = Number(r?.omitted) || 0;
+            const count = lines.length + omitted;
+            put(
+              clean(r?.id || "process", 60) + (count ? " · " + count + (en ? (count === 1 ? " line" : " lines") : " 行") : ""),
+              blue,
+            );
+            for (const line of lines) put(String(line), "text");
+            if (omitted > 0) put(en ? `… ${omitted} more lines omitted` : `… 省略 ${omitted} 行`, muted);
+            if (r?.stopped) put(en ? "Matched too often: notify is off for it" : "匹配过于频繁：已关闭该进程的通知", amber);
+          }
+        } else {
+          for (const text of body) put(text, "text");
         }
       },
     };
@@ -1145,7 +1250,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     return tools.get(name);
   }
   const supported = (name, args) => {
-    if (isAgentMessage(name, args) || name === "subsession") return false;
+    if (isNativeWrite(name, args) || name === "subsession") return false;
     return families.has(name) || isMcp(name) ||
       (name !== "ask" && !recordTools.has(name) && toolInfo(name)?.source === "extension");
   };
@@ -1162,6 +1267,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     groups = new Map(),
     notices = new Map(),
     fileCards = new Set(),
+    seenIds = new Set(),
     // Calls that started before their reply's message_end confirmed them.
     early = new Set(),
     noticeKeys = new WeakMap();
@@ -1186,7 +1292,12 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     clearTimeout(timer);
     timer = undefined;
     dirty.clear();
-    owner.ui.refreshTranscript();
+    const ids = new Set(seenIds);
+    for (const id of calls.keys()) ids.add(id);
+    for (const id of fileCards) ids.add(id);
+    for (const item of records.values()) if (item.id) ids.add(item.id);
+    for (const item of calls.values()) if (item.hasFileCards) ids.add(item.id + ":changes");
+    if (ids.size) owner.ui.refreshTranscript([...ids]);
   }
   const drafts = new Set(); // calls still being written, by id
   const dirty = new Set();
@@ -1533,6 +1644,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     records.clear();
     notices.clear();
     todoErrors.clear();
+    seenIds.clear();
     noticeSerial = 0;
     return shown;
   }
@@ -1665,6 +1777,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
   });
   for (const event of ["ttsr_triggered", "todo_reminder"]) on(event, () => { last = undefined; });
+  pi.on("agent_view_changed", () => {
+    if (owner?.ui?.getToolsExpanded) nativeExpanded = Boolean(owner.ui.getToolsExpanded());
+  });
 
   // Message ids are millisecond timestamps and can collide, and OMP rebuilds
   // custom messages as new objects (after a compaction or a settings change).
@@ -1688,16 +1803,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   }
 
   pi.registerTranscriptPresenter((block) => {
-    // Switching between compact/hidden and "full" makes OMP's inline host
-    // replay retired blocks when Ctrl+O toggles toolOutputExpanded.
-    if (nativeExpanded) {
-      if (block.type === "toolCall") {
-        if (calls.has(block.id) || fileCards.has(block.id) || supported(block.toolName, block.args)) return "full";
-        return;
-      }
-      if (block.id && recordCard(block, en)) return "full";
-      return;
-    }
+    if (block?.id) seenIds.add(block.id);
+    // Returning "full" for every seen block flips presentationOf() between
+    // compact/hidden/undefined and "full" so OMP's inline host replays retired
+    // blocks on Ctrl+O even when a session has no folded commands.
+    if (nativeExpanded && block?.id) return "full";
     const card = recordCard(block, en);
     if (card && block.id) {
       if (card.todoError) todoErrors.add(card.todoError);

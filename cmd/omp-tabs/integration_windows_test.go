@@ -510,7 +510,7 @@ func TestProjectTabs(t *testing.T) {
 		t.Logf("inline dock held at %d and composer at %d", meter+1, editor+1)
 		dockStream <- struct{}{}
 		has("Group test finished.")
-		h = 48 // leave space for both full cards during Ctrl+O
+		h = 56 // leave space for full cards during Ctrl+O and reply timestamps on resume
 		if err := pt.Resize(w, h); err != nil {
 			t.Fatal(err)
 		}

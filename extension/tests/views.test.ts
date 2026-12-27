@@ -113,3 +113,72 @@ test("read-only transcript includes persisted IRC and subsession messages", () =
   expect(shown).toContain("patch ready");
   expect(shown).not.toContain("hidden");
 });
+
+test("read-only transcript renders compaction, branch summary, handoff, advisor, exec and process entries", () => {
+  const entries = [
+    { type: "session", id: "s3" },
+    { type: "compaction", id: "c1", parentId: null, summary: "compacted context", tokensBefore: 8000, tokensAfter: 1200 },
+    { type: "branch_summary", id: "bs1", parentId: "c1", summary: "branch notes" },
+    {
+      type: "custom_message",
+      id: "h1",
+      parentId: "bs1",
+      customType: "handoff",
+      display: true,
+      content: "handover text",
+    },
+    {
+      type: "custom_message",
+      id: "a1",
+      parentId: "h1",
+      customType: "advisor",
+      display: true,
+      details: { notes: [{ severity: "warning", note: "check bounds" }] },
+    },
+    {
+      type: "message",
+      id: "b1",
+      parentId: "a1",
+      message: { role: "bashExecution", command: "echo ok", output: "ok", exitCode: 0 },
+    },
+    {
+      type: "message",
+      id: "p1",
+      parentId: "b1",
+      message: { role: "pythonExecution", code: "1/0", output: "ZeroDivisionError", exitCode: 1 },
+    },
+    {
+      type: "custom_message",
+      id: "lc1",
+      parentId: "p1",
+      customType: "launch-completion",
+      display: true,
+      details: { daemons: [{ key: "api", state: "failed", exitCode: 2 }] },
+    },
+    {
+      type: "custom_message",
+      id: "an1",
+      parentId: "lc1",
+      customType: "async-notify",
+      display: true,
+      details: { reports: [{ id: "watch", lines: ["hit line"], omitted: 1, stopped: true }] },
+    },
+  ];
+  const shown = JSON.stringify(transcript(entries, "s3", true));
+  expect(shown).toContain("Compaction summary");
+  expect(shown).toContain("8000 → 1200 tokens");
+  expect(shown).toContain("compacted context");
+  expect(shown).toContain("Branch summary");
+  expect(shown).toContain("branch notes");
+  expect(shown).toContain("Handoff");
+  expect(shown).toContain("handover text");
+  expect(shown).toContain("Advisor");
+  expect(shown).toContain("[warning] check bounds");
+  expect(shown).toContain("$ echo ok");
+  expect(shown).toContain(">>> 1/0 (exit 1)");
+  expect(shown).toContain("ZeroDivisionError");
+  expect(shown).toContain("api · failed · exit 2");
+  expect(shown).toContain("hit line");
+  expect(shown).toContain("1 more lines omitted");
+  expect(shown).toContain("Matched too often");
+});

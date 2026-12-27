@@ -163,6 +163,18 @@ export function transcript(entries, id, en) {
         details: e.details,
         timestamp: e.timestamp,
       });
+    } else if (e.type === "compaction") {
+      branch.push({
+        role: "compactionSummary",
+        summary: e.summary || e.shortSummary || "",
+        tokensBefore: e.tokensBefore,
+        tokensAfter: e.tokensAfter,
+      });
+    } else if (e.type === "branch_summary") {
+      branch.push({
+        role: "branchSummary",
+        summary: e.summary || "",
+      });
     }
     leaf = e.parentId;
   }
@@ -175,6 +187,36 @@ export function transcript(entries, id, en) {
         : "";
   const lines = [];
   for (const m of branch.reverse()) {
+    if (m.role === "compactionSummary") {
+      const suffix = m.tokensBefore > 0 && m.tokensAfter !== undefined
+        ? ` · ${m.tokensBefore} → ${m.tokensAfter} tokens`
+        : "";
+      lines.push([""], [(en ? "— Compaction summary" : "— 上下文压缩摘要") + suffix, "muted"]);
+      if (m.summary) for (const l of safe(m.summary).split("\n")) lines.push(["  " + l]);
+      continue;
+    }
+    if (m.role === "branchSummary") {
+      lines.push([""], [en ? "— Branch summary" : "— 分支摘要", "muted"]);
+      if (m.summary) for (const l of safe(m.summary).split("\n")) lines.push(["  " + l]);
+      continue;
+    }
+    if (m.role === "bashExecution" || m.role === "pythonExecution") {
+      const cmd = String(m.command ?? m.code ?? "");
+      if (m.excludeFromContext === true && !cmd) continue;
+      const prefix = m.role === "bashExecution" ? "$ " : ">>> ";
+      const first = safe(cmd).split("\n")[0] ?? "";
+      const exit = m.exitCode ? ` (exit ${m.exitCode})` : "";
+      lines.push([""], [prefix + first + exit, m.exitCode ? "error" : "accent"]);
+      if (typeof m.output === "string" && m.output.trim()) {
+        const outLines = safe(m.output).split("\n");
+        const shown = outLines.slice(0, 40);
+        for (const l of shown) lines.push(["  " + l, "dim"]);
+        if (outLines.length > shown.length) {
+          lines.push([en ? `  … ${outLines.length - shown.length} more lines` : `  … 还有 ${outLines.length - shown.length} 行`, "dim"]);
+        }
+      }
+      continue;
+    }
     if (m.role === "custom" && m.display !== false) {
       const d = m.details && typeof m.details === "object" ? m.details : {};
       if (m.customType === "omp-tabs-subsession-message") {
@@ -191,6 +233,60 @@ export function transcript(entries, id, en) {
         const body = String((m.customType === "irc:incoming" ? d.message : d.body) ?? d.message ?? d.body ?? textOf(m.content) ?? "");
         lines.push([""], [`◇ ${from} → ${to}`, "accent"]);
         for (const l of safe(body).split("\n")) lines.push(["  " + l]);
+        continue;
+      }
+      if (m.customType === "handoff") {
+        lines.push([""], [en ? "◇ Handoff" : "◇ 会话交接", "accent"]);
+        const body = textOf(m.content);
+        if (body) for (const l of safe(body).split("\n")) lines.push(["  " + l]);
+        continue;
+      }
+      if (m.customType === "advisor") {
+        lines.push([""], [en ? "⚠ Advisor" : "⚠ 建议", "warning"]);
+        const notes = Array.isArray(d.notes) ? d.notes : [];
+        if (notes.length) {
+          for (const note of notes) {
+            const sev = safe(note?.severity || "note");
+            const text = safe(note?.note ?? note?.message ?? note?.text ?? "");
+            for (const l of text.split("\n")) lines.push([`  [${sev}] ${l}`]);
+          }
+        } else {
+          const body = textOf(m.content);
+          if (body) for (const l of safe(body).split("\n")) lines.push(["  " + l]);
+        }
+        continue;
+      }
+      if (m.customType === "launch-completion") {
+        lines.push([""], [en ? "· Process" : "· 后台进程", "muted"]);
+        const daemons = Array.isArray(d.daemons) ? d.daemons : [];
+        if (daemons.length) {
+          for (const x of daemons) {
+            const name = safe(x?.key || x?.name || "daemon");
+            const state = x?.state ? ` · ${safe(x.state)}` : "";
+            const exit = x?.exitCode !== undefined ? ` · exit ${x.exitCode}` : "";
+            lines.push(["  " + name + state + exit, x?.state === "failed" || x?.exitCode ? "error" : "dim"]);
+          }
+        } else {
+          const body = textOf(m.content);
+          if (body) for (const l of safe(body).split("\n")) lines.push(["  " + l]);
+        }
+        continue;
+      }
+      if (m.customType === "async-notify") {
+        lines.push([""], [en ? "· Process output" : "· 进程输出", "muted"]);
+        const reports = Array.isArray(d.reports) ? d.reports : [];
+        if (reports.length) {
+          for (const r of reports) {
+            const idText = safe(r?.id || "process");
+            lines.push(["  " + idText, "accent"]);
+            for (const line of Array.isArray(r?.lines) ? r.lines : []) lines.push(["    " + safe(line), "dim"]);
+            if (r?.omitted > 0) lines.push([en ? `    … ${r.omitted} more lines omitted` : `    … 省略 ${r.omitted} 行`, "dim"]);
+            if (r?.stopped) lines.push([en ? "    Matched too often: notify is off for it" : "    匹配过于频繁：已关闭该进程的通知", "warning"]);
+          }
+        } else {
+          const body = textOf(m.content);
+          if (body) for (const l of safe(body).split("\n")) lines.push(["  " + l]);
+        }
         continue;
       }
     }
