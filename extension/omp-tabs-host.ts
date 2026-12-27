@@ -7,6 +7,7 @@ import { installLibrary } from "./omp-tabs-library.ts";
 import { installWatch } from "./omp-tabs-views.ts";
 import { appearance } from "./omp-tabs-look.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
+import { hiddenChildSessions, installSubsessions } from "./omp-tabs-subsessions.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
 // wrapping have been painted. Keep the transcript and editor untouched.
@@ -277,9 +278,10 @@ function attachWorkspace(pi, channel) {
         "directory"
       );
       const matches = new Map([[cwd, true]]);
+      const ownedWorkers = hiddenChildSessions(sm.getSessionDir());
       const rows = (await listing.complete)
         .filter((s) => {
-          if (!s.id || !s.path || !s.cwd) return false;
+          if (!s.id || !s.path || !s.cwd || ownedWorkers.has(s.id)) return false;
           if (!matches.has(s.cwd)) matches.set(s.cwd, projectKey(s.cwd) === project);
           return matches.get(s.cwd);
         })
@@ -324,6 +326,7 @@ export default function tabHost(pi) {
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
+  const subsessions = installSubsessions(pi, channel);
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =
@@ -349,6 +352,7 @@ export default function tabHost(pi) {
       progress();
       workspace?.();
       library();
+      subsessions.poll();
       const look = channel + ".look";
       if (existsSync(look)) {
         try {

@@ -49,6 +49,8 @@ Questions and approvals remain separate. Opening a detail reads recorded results
 
 **Notices and activity** use separate `#N1`, `#N2` references. Rule hits, Todo reminders and updates, background results, skills and late diagnostics start as a single row. Click for details, paging and copying. Plain hook and extension messages keep their text without the outer frame. Questions, approvals and running agents retain native controls. Rules still apply.
 
+In **Subagents**, click **… N more — expand** or **… show less** to resize the list. Click an agent row to inspect its live conversation and tool calls. Press **Esc** with an empty composer to return to the main session. **Ctrl+O** toggles native tool details and reveals shared context inside an agent. Leave OMP's `tui.mouse` at its default of `false` to keep drag selection and wheel scrolling in OMP Tabs.
+
 ## Quick start
 
 Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and check that `omp` (`omp.exe` on Windows) works on its own. Integration tests use OMP 19.8.14. Extension APIs may change between versions. Choose the matching archive from [Releases](https://github.com/DingTom23/omp-tabs/releases/latest) and **extract it in full**. Keep the TypeScript files, YAML and sounds beside the launcher.
@@ -94,6 +96,7 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | Hold the left button near the top or bottom row | Scroll automatically after a short pause. You can also use the wheel while dragging |
 | **PgUp / PgDn** with a selection | Move the selection endpoint by a page. Reverse direction to shrink it |
 | **Copy** in a detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
+| **Alt+J** | Open the first running or waiting subsession; press again inside a subsession to move to the next one |
 | **Esc** with a selection | Clear the selection and resume the live display |
 | Click **New activity · ↓ Back to bottom**, press **Esc** or **Ctrl+End** | Return from scrollback to the latest output. When idle, pressing Esc twice also opens OMP rewind; at the bottom, Esc goes straight to OMP |
 | **PgUp / PgDn** | Page the focused detail, sidebar or transcript |
@@ -104,6 +107,24 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 Every tab shortcut above can be changed or given back to OMP. See [settings](docs/configuration.md). On full-screen pages such as `/model` and `/tree`, Alt+Left / Right and Alt+B belong to OMP.
 
 **◉** working · **!** waiting · **●** unread activity. Dragging pins the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
+
+## Subsessions
+
+The `subsession` tool lets the main model start named subsessions that work in parallel with their own OMP context. A subsession inherits the main session's model and reasoning effort (including `auto`) unless the caller names an exact `provider/model-id[@upstream]` or an `off`/`low`/…/`max` effort. Unsupported or unavailable combinations fail with a clear error; nothing is substituted. Other extensions are not loaded into a subsession, and it never receives OMP Tabs' Administrator or terminal tools.
+
+While a conversation has subsessions, a quiet list sits above its composer:
+
+```text
+ 子会话 2 · Alt+J
+  ● 修复登录    运行测试 npm test -- auth · 18s       Opus 5.6 · high          #s1 ▸
+  ● 补丁       等待批准 · npm test -- win              Sonnet 5.6 · auto → low  #s2 ▸
+```
+
+Click a row or press **Alt+J** to open that subsession in place of the conversation; the top tab bar is unchanged. Inside it, **■ 停止** cancels only that subsession's current run while keeping its context, and the composer sends a message to it. A running subsession receives the message at its next step boundary without aborting the current tool; a completed, cancelled or failed one resumes the same OMP session and context. Messages from the parent or user appear in the child transcript with their delivery state, and the child can call `send_message` to reach the parent. **Esc** returns to the parent.
+
+When a subsession finishes, its final answer is delivered once to the parent as a report, waking an idle parent or arriving at the next boundary of a busy one; it never copies the child's tool history into the parent context. Continue a finished subsession with `subsession send` or the child composer. `subsession stop` cancels, and `subsession list` gives compact status. Before a conversation creates its first subsession, OMP's native `task` tool and Agent Hub remain available. Once a subsession exists, the main session's native `task` is hidden so only `subsession` handles delegation; it returns when the conversation has no subsessions left, such as after `/clear`, a rewind before their creation, or `/new`. Tool approvals from a subsession appear in its view with Allow / Allow for this session / Deny; HTML form requests are declined with an explanation. The parent session's own Administrator tools and terminals are unaffected.
+
+`/new`, `/clear`, a branch/rewind or closing the tab stops live subsessions and stops their results from entering the new conversation. Completed subsessions are saved with their parent conversation and reappear after restoring it or restarting OMP Tabs; they are hidden from the ordinary project sidebar, and restoring never restarts one until you message it. Cancelling the parent's unstarted turn with **Esc** also cancels its live subsessions, keeping their saved context for a later message.
 
 ## Picking up where you left off
 

@@ -92,12 +92,22 @@ func (t *tab) removeChannel() {
 	for _, suffix := range []string{".peek", ".peek.tmp", ".query", ".query.tmp", ".answer", ".answer.tmp", ".look", ".look.tmp", ".look.read"} {
 		_ = os.Remove(t.channel + suffix)
 	}
+	if dir := filepath.Dir(t.channel); dir != "" && dir != "." {
+		if entries, err := os.ReadDir(dir); err == nil {
+			prefix := filepath.Base(t.channel) + ".subcmd."
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), prefix) {
+					_ = os.Remove(filepath.Join(dir, entry.Name()))
+				}
+			}
+		}
+	}
 	_ = os.Remove(t.channel)
 	_ = os.Remove(t.channel + ".cue")
 	_ = os.Remove(t.channel + ".cue.tmp")
 	_ = os.Remove(t.channel + ".fold")
 	_ = os.Remove(t.channel + ".fold.read")
-	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list", ".watch", ".activity", ".catalog", ".library", ".library.tmp", ".insert", ".insert.read", ".role", ".role.tmp"} {
+	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list", ".watch", ".activity", ".catalog", ".library", ".library.tmp", ".insert", ".insert.read", ".role", ".role.tmp", ".subs", ".subs.tmp"} {
 		_ = os.Remove(t.channel + suffix)
 	}
 }

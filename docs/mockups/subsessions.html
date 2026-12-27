@@ -1,0 +1,990 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OMP Tabs · Subsession 交互样机</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0a0a0a;
+    --surface: #111317;
+    --surface-2: #161a20;
+    --hover: #171b21;
+    --sidebar: #1c1c1f;
+    --selected: #31353e;
+    --text: #d7e1ed;
+    --bright: #f8f8f8;
+    --muted: #898989;
+    --dim: #5d6877;
+    --accent: #84baf1;
+    --blue: #8cc1fe;
+    --green: #83cda2;
+    --amber: #f0bb6b;
+    --red: #f28580;
+    --hair: #1c222a;
+    --mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas,
+      "Microsoft YaHei UI", "PingFang SC", "Noto Sans Mono CJK SC", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: #050608;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 14px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+  button:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+  .shell {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 18px 22px 28px;
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .demo-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 0 4px;
+  }
+  .demo-title { color: var(--text); font-weight: 600; letter-spacing: .02em; }
+  .demo-title span { color: var(--accent); font-weight: 400; margin-left: 8px; }
+  .demo-hint { flex: 1 1 320px; min-width: 220px; }
+  .demo-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .demo-btn {
+    padding: 3px 9px;
+    border: 1px solid #252c36;
+    border-radius: 4px;
+    color: #aab6c5;
+    background: #0d1014;
+  }
+  .demo-btn:hover { background: #151a21; color: var(--bright); border-color: #34404d; }
+  .terminal {
+    flex: 1;
+    min-height: 620px;
+    max-height: calc(100vh - 110px);
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    border: 1px solid #202630;
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 24px 70px rgba(0,0,0,.45);
+  }
+  .tabbar {
+    display: flex;
+    align-items: stretch;
+    height: 34px;
+    flex: 0 0 34px;
+    background: var(--bg);
+    color: var(--muted);
+    white-space: nowrap;
+    user-select: none;
+  }
+  .tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 10px 0 12px;
+    max-width: 280px;
+    min-width: 0;
+  }
+  .tab.active { background: #16181b; color: var(--bright); font-weight: 600; }
+  .tab .dot { font-size: 10px; color: #69717c; }
+  .tab.active .dot { color: #bcbec3; }
+  .tab .close { color: var(--muted); font-weight: 400; margin-left: 8px; }
+  .tab-add { padding: 0 12px; color: #d6dbe2; display: inline-flex; align-items: center; }
+  .tabbar .spacer { flex: 1; }
+  .tabbar .bar-tail { display: flex; align-items: center; padding-right: 12px; color: var(--muted); font-size: 12px; }
+  .screen {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 20px 6px;
+    scrollbar-width: thin;
+    scrollbar-color: #2a323c transparent;
+  }
+  .scroll::-webkit-scrollbar { width: 8px; }
+  .scroll::-webkit-scrollbar-thumb { background: #232b35; border-radius: 8px; }
+  .row { position: relative; display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .dotcol { flex: 0 0 1.2em; display: inline-flex; justify-content: center; align-items: center; font-size: 10px; transform: translateY(-1px); }
+  .dot { display: inline-block; width: .9em; text-align: center; }
+  .dot.run { color: var(--accent); animation: breathe 1.9s ease-in-out infinite; }
+  .dot.work { color: var(--amber); animation: breathe 1.9s ease-in-out infinite; }
+  .dot.done { color: var(--green); animation: flashDone .6s ease-out 1; }
+  .dot.fail { color: var(--red); animation: flashDoneRed .6s ease-out 1; }
+  .dot.quiet { color: var(--dim); }
+  .dot.amber { color: var(--amber); }
+  .dot.blue { color: var(--accent); }
+  @keyframes breathe { 0%,100% { opacity: .45; } 50% { opacity: 1; } }
+  @keyframes flashDone { 0% { color: #fff; opacity: 1; } 100% { color: var(--green); } }
+  @keyframes flashDoneRed { 0% { color: #fff; opacity: 1; } 100% { color: var(--red); } }
+  .block { padding: 3px 0; }
+  .block.gap { margin-top: 8px; }
+  .muted { color: var(--muted); }
+  .dim { color: var(--dim); }
+  .accent { color: var(--accent); }
+  .green { color: var(--green); }
+  .amber { color: var(--amber); }
+  .red { color: var(--red); }
+  .bright { color: var(--bright); }
+  .small { font-size: 12px; }
+  .prose { line-height: 1.7; color: var(--text); }
+  .prose strong { color: var(--bright); font-weight: 600; }
+  .prose code, .rail-body code, .report-body code { color: #c5d7ec; background: #12171d; padding: 0 4px; border-radius: 3px; font-family: inherit; }
+  .prose .who { color: var(--muted); margin-right: 6px; font-size: 12px; }
+  .user-block {
+    display: flex;
+    gap: 8px;
+    margin: 6px 0 4px;
+    padding-left: 2px;
+  }
+  .user-rail { flex: 0 0 auto; color: var(--accent); }
+  .user-body { color: var(--bright); white-space: pre-wrap; }
+  .rail {
+    margin: 5px 0 5px 2px;
+    padding: 2px 0 2px 10px;
+    border-left: 2px solid #33414f;
+  }
+  .rail.inbox { border-left-color: var(--accent); }
+  .rail.outbox { border-left-color: #6f7f93; }
+  .rail.note { border-left-color: var(--dim); }
+  .rail.report { border-left-color: var(--green); }
+  .rail.cancel { border-left-color: var(--dim); }
+  .rail-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 8px; font-size: 12px; }
+  .rail-route { color: var(--muted); }
+  .rail-route b { color: var(--bright); font-weight: 600; }
+  .rail-route .arrow { color: var(--dim); padding: 0 2px; }
+  .rail-meta { color: var(--dim); margin-left: auto; white-space: nowrap; }
+  .rail-body { color: var(--text); margin-top: 2px; white-space: pre-wrap; }
+  .rail.outbox .rail-body { color: #b8c5d4; }
+  .report-head { cursor: pointer; }
+  .report-head:hover .rail-route b { color: var(--accent); }
+  .group { margin: 4px 0 5px; }
+  .group-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .group-btn { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; text-align: left; color: var(--text); }
+  .group-btn:hover .group-summary { color: var(--bright); }
+  .group-ref { margin-left: auto; color: var(--dim); font-size: 12px; padding-left: 10px; white-space: nowrap; }
+  .group-btn:hover .group-ref { color: var(--muted); }
+  .group-body { margin-left: 1.55em; padding-top: 2px; }
+  .tree-row { display: flex; align-items: baseline; gap: 7px; padding: 1px 0; min-width: 0; }
+  .tree-mark { color: #3f4b59; flex: 0 0 1em; }
+  .tree-dot { flex: 0 0 1em; justify-content: center; display: inline-flex; font-size: 9px; }
+  .tree-label { color: var(--muted); white-space: nowrap; }
+  .tree-target { color: #b6c0cc; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tree-extra { color: var(--dim); font-size: 12px; margin-left: auto; padding-left: 12px; white-space: nowrap; }
+  .tree-detail { margin-left: 1.4em; color: var(--muted); font-size: 12.5px; white-space: pre-wrap; padding-bottom: 3px; }
+  .tree-detail .prefix { color: #3f4b59; margin-right: 7px; }
+  .group.tint { background: linear-gradient(90deg, rgba(132,186,241,.055), rgba(132,186,241,0) 80%); margin-left: -8px; margin-right: -8px; padding: 4px 8px 5px; border-radius: 3px; }
+  .report-badge { color: var(--green); font-size: 12px; margin-left: 8px; }
+  .stats-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .stats-line .sep { color: #343e49; }
+  .pin {
+    flex: 0 0 auto;
+    border-top: 1px solid var(--hair);
+    background: #0b0d10;
+    padding: 8px 20px 2px;
+  }
+  .pin-head { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 12px; padding: 0 8px 4px; }
+  .pin-head .count { color: var(--muted); }
+  .pin-hint { margin-left: auto; color: #4d5967; }
+  .sub-row {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1.25em minmax(110px, 170px) minmax(0, 1fr) auto auto;
+    align-items: baseline;
+    column-gap: 9px;
+    padding: 5px 8px;
+    border-radius: 4px;
+    text-align: left;
+  }
+  .sub-row:hover, .sub-row:focus-visible { background: var(--hover); }
+  .sub-name { color: var(--bright); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub-row[data-state="completed"] .sub-name, .sub-row[data-state="cancelled"] .sub-name, .sub-row[data-state="failed"] .sub-name { color: #bcc7d4; font-weight: 500; }
+  .sub-now { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub-row[data-state="waiting"] .sub-now { color: #d9ac67; }
+  .sub-row[data-state="failed"] .sub-now { color: #d9807b; }
+  .sub-model { color: var(--dim); font-size: 12px; white-space: nowrap; }
+  .sub-go { color: var(--dim); font-size: 12px; white-space: nowrap; padding-left: 2px; }
+  .sub-row:hover .sub-go { color: var(--accent); }
+  .child-head { padding: 10px 20px 8px; border-bottom: 1px solid var(--hair); flex: 0 0 auto; }
+  .crumb-line { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .back-btn { color: var(--muted); text-align: left; padding: 2px 4px 2px 0; white-space: nowrap; }
+  .back-btn:hover { color: var(--accent); }
+  .child-title { color: var(--bright); font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .crumb-sep { color: #3f4b59; }
+  .child-status { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; color: var(--muted); }
+  .child-head-right { margin-left: auto; display: flex; align-items: center; gap: 12px; white-space: nowrap; }
+  .child-stop { color: #cdb7b6; padding: 2px 7px; border-radius: 4px; }
+  .child-stop:hover { color: var(--red); background: rgba(242,133,128,.09); }
+  .child-nav { color: var(--dim); display: inline-flex; gap: 4px; align-items: center; }
+  .child-nav button { padding: 0 4px; color: var(--muted); }
+  .child-nav button:hover { color: var(--accent); }
+  .child-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 12px; margin-top: 5px; color: var(--muted); font-size: 12px; padding-left: 2px; }
+  .child-meta .doing { color: #aeb9c6; }
+  .child-meta .meta-model { color: #b4bfcc; }
+  .child-meta .sep { color: #343e49; }
+  .child-context { margin-left: auto; color: var(--dim); white-space: nowrap; }
+  .approval {
+    flex: 0 0 auto;
+    margin: 0 20px 6px;
+    padding: 8px 12px 9px 14px;
+    border-left: 2px solid var(--amber);
+    background: rgba(240,187,107,.055);
+  }
+  .approval-title { color: var(--amber); font-size: 12px; display: flex; gap: 8px; align-items: baseline; }
+  .approval-title .by { color: var(--dim); margin-left: auto; }
+  .approval-what { color: var(--bright); margin-top: 3px; }
+  .approval-cmd { color: var(--muted); font-size: 12.5px; margin-top: 1px; }
+  .approval-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+  .choice { padding: 2px 10px; border-radius: 3px; border: 1px solid #2d3642; color: #cdd7e3; background: #0e1115; font-size: 12.5px; }
+  .choice:hover { border-color: #4a5a6c; color: var(--bright); }
+  .choice.primary { border-color: #42617d; background: #132231; color: #dcecff; }
+  .choice.primary:hover { background: #182c40; }
+  .choice.danger:hover { border-color: #71433f; color: var(--red); background: #221312; }
+  .composer { flex: 0 0 auto; padding: 6px 20px 12px; }
+  .composer-line { display: flex; align-items: baseline; gap: 9px; padding: 6px 10px; border-radius: 4px; background: #101318; border-left: 2px solid #394451; }
+  .composer-line.focus-within { border-left-color: var(--accent); background: #11161d; }
+  .composer-prompt { color: var(--accent); }
+  .composer input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: 0;
+    outline: 0;
+    color: var(--bright);
+    font: inherit;
+    caret-color: var(--accent);
+    padding: 0;
+  }
+  .composer input::placeholder { color: #647080; }
+  .composer-hint { display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 4px; padding: 0 3px; color: #4c5867; font-size: 11.5px; }
+  .composer-hint .right { margin-left: auto; }
+  .child .composer-line { border-left-color: #405b77; }
+  .child .composer-line.focus-within { border-left-color: var(--accent); }
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 20px;
+    max-width: min(460px, calc(100vw - 48px));
+    padding: 8px 12px;
+    background: #171d25;
+    border: 1px solid #2d3a49;
+    border-radius: 6px;
+    color: #d5e0ed;
+    font-size: 12px;
+    box-shadow: 0 12px 34px rgba(0,0,0,.4);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: opacity .18s ease, transform .18s ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .fade-in { animation: fadeIn .22s ease-out; }
+  @keyframes fadeIn { from { opacity: .35; } to { opacity: 1; } }
+  @media (max-width: 820px) {
+    .shell { padding: 10px 10px 16px; }
+    .terminal { max-height: none; min-height: 78vh; }
+    .scroll, .pin, .child-head, .composer { padding-left: 12px; padding-right: 12px; }
+    .approval { margin-left: 12px; margin-right: 12px; }
+    .sub-row { grid-template-columns: 1.1em minmax(86px, 120px) minmax(0, 1fr) auto; }
+    .sub-model { display: none; }
+    .sub-go { font-size: 11px; }
+    .child-stop { padding: 2px 4px; }
+    .child-nav { display: none; }
+    .child-context { display: none; }
+    .tabbar .tab:not(.active), .tabbar .bar-tail { display: none; }
+    .tabbar .tab.active { flex: 1 1 auto; min-width: 0; }
+    .tabbar .tab.active span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
+    .toast { right: 12px; bottom: 76px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="demo-bar">
+    <div class="demo-title">OMP Tabs <span>/ Subsession 交互样机</span></div>
+    <div class="demo-hint">点击子会话进入，或在子会话里直接输入。Esc 返回主会话。</div>
+    <div class="demo-actions">
+      <button class="demo-btn" id="resetBtn" type="button">重置样机</button>
+      <button class="demo-btn" id="busyBtn" type="button">主会话：空闲</button>
+      <button class="demo-btn" id="finishBtn" type="button">让当前子会话完成本轮</button>
+    </div>
+  </div>
+  <section class="terminal" aria-label="OMP Tabs Subsession 样机">
+    <div class="tabbar">
+      <div class="tab active"><span class="dot">●</span><span>登录刷新重构</span><span class="close">×</span></div>
+      <div class="tab"><span class="dot">•</span><span>接口文档</span><span class="close">×</span></div>
+      <div class="tab-add">+ New session</div>
+      <div class="spacer"></div>
+      <div class="bar-tail">OMP Tabs · 样机</div>
+    </div>
+    <div class="screen" id="screen"></div>
+  </section>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmt = (ms) => {
+    const s = Math.max(0, ms) / 1000;
+    if (s < 10) return s.toFixed(1) + "s";
+    if (s < 60) return Math.floor(s) + "s";
+    return Math.floor(s / 60) + "m" + String(Math.floor(s % 60)).padStart(2, "0") + "s";
+  };
+  const clockSince = (ts) => `<span class="clock" data-since="${ts}">${fmt(Date.now() - ts)}</span>`;
+  const now = () => Date.now();
+  let S;
+  let timers = new Set();
+  let gen = 0;
+  let toastTimer = 0;
+
+  const run = (fn, ms, expectedGen = gen) => {
+    const id = setTimeout(() => { timers.delete(id); if (expectedGen === gen) fn(); }, ms);
+    timers.add(id);
+    return id;
+  };
+  const clearTimers = () => { for (const id of timers) clearTimeout(id); timers.clear(); };
+
+  function toast(text) {
+    const el = document.getElementById("toast");
+    el.textContent = text;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
+  }
+
+  const MODELS = { opus: "Claude Opus 5.6", sonnet: "Claude Sonnet 5.6" };
+
+  function initialState() {
+    const t = now();
+    return {
+      view: "parent",
+      parentBusy: false,
+      drafts: {},
+      subs: [
+        {
+          id: "login",
+          name: "修复登录",
+          state: "running",
+          model: MODELS.opus,
+          effort: "high",
+          effortShort: "high",
+          since: t - 18_400,
+          startedAt: t - 18_400,
+          contextCount: 14,
+          activity: "运行测试 npm test -- auth",
+          task: "修复刷新登录时的 token 过期问题，补上并发刷新测试。不要改公共接口；如果需要接口变更，先告诉我。",
+          report: "",
+          reportDelivered: false,
+          finishKey: "login",
+          messages: [],
+          blocks: [
+            { kind: "task", from: "主会话", text: "修复刷新登录时的 token 过期问题，补上并发刷新测试。不要改公共接口；如果需要接口变更，先告诉我。" },
+            { kind: "prose", who: "修复登录", text: "我先看刷新逻辑和现有测试，再复现并发过期的场景。" },
+            { kind: "group", ref: "#1", summary: "读取 2 个文件，运行 1 条命令", open: true, tint: true, items: [
+              { label: "读取", target: "src/auth/session.ts", state: "done" },
+              { label: "读取", target: "src/auth/refresh.test.ts", state: "done" },
+              { label: "运行测试", target: "npm test -- auth", state: "running", since: t - 3100, detail: ["✓ refresh keeps cookie", "… waiting for 2 more files"] }
+            ]},
+            { kind: "inbox", from: "主会话", text: "暂时不要修改公共接口。先确认失败是否来自上游依赖。", meta: "已送达" },
+            { kind: "prose", who: "修复登录", text: "明白。我先只动内部刷新路径，把上游返回的错误也打印出来。" },
+            { kind: "outbox", text: "发现这个问题实际上来自上游依赖：并发刷新时旧 token 会覆盖新 token。你那边先不要修改解析器。", meta: "已送达主会话" }
+          ]
+        },
+        {
+          id: "win",
+          name: "补 Windows 兼容",
+          state: "waiting",
+          model: MODELS.sonnet,
+          effort: "auto",
+          effortShort: "auto → low",
+          since: t - 42_000,
+          startedAt: t - 42_000,
+          contextCount: 9,
+          activity: "等待批准 · 运行 npm test -- win",
+          task: "检查登录模块在 Windows 上的路径与测试兼容性，补必要的修正和测试，不改变公共行为。",
+          report: "",
+          reportDelivered: false,
+          finishKey: "win",
+          approval: {
+            tool: "运行命令",
+            command: "npm test -- win",
+            description: "运行 Windows 兼容性测试套件"
+          },
+          messages: [],
+          blocks: [
+            { kind: "task", from: "主会话", text: "检查登录模块在 Windows 上的路径与测试兼容性，补必要的修正和测试，不改变公共行为。" },
+            { kind: "prose", who: "补 Windows 兼容", text: "先快速定位一下路径拼接和临时目录相关的测试。" },
+            { kind: "group", ref: "#1", summary: "搜索 1 次，读取 1 个文件", open: false, items: [
+              { label: "搜索", target: "path.join | /tmp/ | chmod", state: "done" },
+              { label: "读取", target: "src/auth/paths.ts", state: "done" }
+            ]},
+            { kind: "prose", who: "补 Windows 兼容", text: "有两处直接写死了 POSIX 路径分隔符。我先跑一遍现有 Windows 测试确认基线。" },
+            { kind: "group", ref: "#2", summary: "运行 1 条命令", open: true, tint: true, approval: true, items: [
+              { label: "运行测试", target: "npm test -- win", state: "waiting", detail: ["等待你批准后执行"] }
+            ]}
+          ]
+        },
+        {
+          id: "api",
+          name: "接口调研",
+          state: "completed",
+          model: MODELS.opus,
+          effort: "medium",
+          effortShort: "medium",
+          since: t - 23_600,
+          startedAt: t - 24_800,
+          endedAt: t - 1_200,
+          contextCount: 8,
+          activity: "已完成",
+          task: "调研登录接口最近有哪些不兼容改动，给出结论和建议；只做调研，不改代码。",
+          report: "上游登录接口已改成 cursor 分页；旧 offset 仍兼容一个版本。建议新代码只用 cursor，公共类型暂时不需要改。",
+          reportDelivered: true,
+          finishKey: "api",
+          messages: [],
+          blocks: [
+            { kind: "task", from: "主会话", text: "调研登录接口最近有哪些不兼容改动，给出结论和建议；只做调研，不改代码。" },
+            { kind: "prose", who: "接口调研", text: "我先对比接口文档和当前调用点。" },
+            { kind: "group", ref: "#1", summary: "搜索 2 次，读取 2 个文件", open: false, items: [
+              { label: "搜索", target: "login/refresh | offset | cursor", state: "done" },
+              { label: "读取", target: "docs/api/auth.md", state: "done" },
+              { label: "读取", target: "src/api/login.ts", state: "done" }
+            ]},
+            { kind: "prose", who: "接口调研", text: "结论已经清楚，我把发现整理成最终报告。" },
+            { kind: "report", state: "completed", text: "上游登录接口已改成 cursor 分页；旧 offset 仍兼容一个版本。建议新代码只用 cursor，公共类型暂时不需要改。" }
+          ]
+        }
+      ],
+      parent: {
+        blocks: [
+          { kind: "user", text: "把登录刷新改成单飞，补 Windows 兼容性，并调研接口改动。不要动公共 API。" },
+          { kind: "prose", who: "主会话", text: "我并行拆成三件事，自己整理公共类型和合并，子会话的结果会自动送回来。" },
+          { kind: "group", ref: "#1", summary: "委派 3 个子会话", open: false, items: [
+            { label: "子会话", target: "修复登录 · Opus 5.6 · high", state: "done" },
+            { label: "子会话", target: "补 Windows 兼容 · Sonnet 5.6 · auto → low", state: "done" },
+            { label: "子会话", target: "接口调研 · Opus 5.6 · medium", state: "done" }
+          ]},
+          { kind: "inbox", from: "修复登录", text: "发现这个问题实际上来自上游依赖：并发刷新时旧 token 会覆盖新 token。你那边先不要修改解析器。", meta: "来自子会话" },
+          { kind: "prose", who: "主会话", text: "好，解析器我先不动。你先确认是否是上游 token 刷新问题。" },
+          { kind: "report", state: "completed", from: "接口调研", subId: "api", elapsed: "23.6s", text: "上游登录接口已改成 cursor 分页；旧 offset 仍兼容一个版本。建议新代码只用 cursor，公共类型暂时不需要改。" }
+        ]
+      }
+    };
+  }
+
+  const getSub = (id) => S.subs.find((s) => s.id === id);
+
+  function dotClass(state) {
+    return { running: "run", waiting: "work", completed: "done", failed: "fail", cancelled: "quiet" }[state] || "quiet";
+  }
+  function stateDot(state, cls = "") {
+    const glyph = state === "completed" ? "●" : state === "running" ? "●" : state === "waiting" ? "!" : state === "failed" ? "●" : "○";
+    return `<span class="dot ${dotClass(state)} ${cls}" aria-hidden="true">${glyph}</span>`;
+  }
+  function stateText(sub, { withElapsed = true } = {}) {
+    if (sub.state === "running") return `运行中${withElapsed ? " · " + clockSince(sub.since) : ""}`;
+    if (sub.state === "waiting") return `等待批准${withElapsed ? " · " + clockSince(sub.since) : ""}`;
+    if (sub.state === "completed") return `已完成 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+    if (sub.state === "failed") return `失败 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+    return `已取消 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+  }
+  function currentLine(sub) {
+    if (sub.state === "running") return `${esc(sub.activity)} · ${clockSince(sub.since)}`;
+    if (sub.state === "waiting") return `等待批准 · ${esc(sub.activity.replace(/^等待批准 · /, ""))}`;
+    if (sub.state === "completed") return `已完成 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+    if (sub.state === "failed") return `失败 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+    return `已取消 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+  }
+
+  function renderInline(text) {
+    return esc(text).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+
+  function renderGroup(sub, b, gi, isChild) {
+    const open = !!b.open;
+    const subId = sub.id;
+    const rows = b.items.map((it, i) => {
+      const last = i === b.items.length - 1;
+      const mark = open ? (last ? "└" : "├") : "";
+      const glyph = it.state === "done" ? "●" : it.state === "running" ? "●" : it.state === "waiting" ? "!" : it.state === "failed" ? "●" : "○";
+      const dotCls = it.state === "done" ? "done" : it.state === "running" ? "run" : it.state === "waiting" ? "amber" : it.state === "failed" ? "fail" : "quiet";
+      const extra = it.state === "running" && it.since ? clockSince(it.since) : "";
+      const detail = open && it.detail && it.detail.length
+        ? `<div class="tree-detail"><span class="prefix">⎿</span>${it.detail.map(esc).join("\n" + " ".repeat(2))}</div>` : "";
+      return `<div class="tree-row"><span class="tree-mark">${mark}</span><span class="tree-dot"><span class="dot ${dotCls}">${glyph}</span></span><span class="tree-label">${esc(it.label)}</span><span class="tree-target">${esc(it.target)}</span>${extra ? `<span class="tree-extra">${extra}</span>` : ""}</div>${detail}`;
+    }).join("");
+    return `<div class="block group ${b.tint ? "tint" : ""}" data-group="${subId}:${gi}">
+      <div class="group-line">
+        <button class="group-btn" type="button" data-action="toggle-group" data-sub="${subId}" data-index="${gi}" aria-expanded="${open}">
+          ${stateDot(isChild ? sub.state : "running", "dotcol")}
+          <span class="group-summary">${esc(b.summary)}</span>
+        </button>
+        <span class="group-ref">${esc(b.ref)} ${open ? "▾" : "▸"}</span>
+      </div>
+      ${open ? `<div class="group-body">${rows}</div>` : ""}
+    </div>`;
+  }
+
+  function renderBlock(b, sub, bi, { isChild = false } = {}) {
+    if (b.kind === "user") {
+      return `<div class="block gap user-block"><span class="user-rail">▎</span><span class="user-body">${esc(b.text)}</span></div>`;
+    }
+    if (b.kind === "prose") {
+      return `<div class="block gap prose"><span class="who">${esc(b.who)}</span>${renderInline(b.text)}</div>`;
+    }
+    if (b.kind === "task") {
+      return `<div class="rail inbox task-rail" style="margin-left:2px">
+        <div class="rail-head"><span class="rail-route"><b>${esc(b.from)}</b><span class="arrow">→</span><b>${esc(sub.name)}</b></span><span class="rail-meta">任务</span></div>
+        <div class="rail-body">${esc(b.text)}</div>
+      </div>`;
+    }
+    if (b.kind === "inbox") {
+      const pending = /…$/.test(b.meta || "");
+      return `<div class="rail inbox" style="${pending ? "opacity:.72" : ""}">
+        <div class="rail-head"><span class="rail-route">${esc(b.from)}<span class="arrow">→</span><b>${esc(b.to || sub.name)}</b></span><span class="rail-meta">${esc(b.meta || "")}</span></div>
+        <div class="rail-body">${esc(b.text)}</div>
+      </div>`;
+    }
+    if (b.kind === "outbox") {
+      return `<div class="rail outbox">
+        <div class="rail-head"><span class="rail-route"><b>${esc(sub.name)}</b><span class="arrow">→</span>主会话</span><span class="rail-meta">${esc(b.meta || "已送达主会话")}</span></div>
+        <div class="rail-body">${esc(b.text)}</div>
+      </div>`;
+    }
+    if (b.kind === "note") {
+      return `<div class="rail note"><div class="rail-head"><span class="rail-route">${esc(b.text)}</span></div></div>`;
+    }
+    if (b.kind === "report") {
+      if (isChild) {
+        return `<div class="block gap prose report-shell"><span class="who">${esc(b.who || sub.name)}</span><span class="report-badge">最终报告</span>
+          <div class="report-body" style="margin-top:2px">${renderInline(b.text)}</div></div>`;
+      }
+      const st = b.state || "completed";
+      return `<div class="rail report ${st === "cancelled" ? "cancel" : ""}">
+        <div class="rail-head report-head" data-action="open-sub" data-sub="${b.subId || sub.id}">
+          <span class="rail-route">${stateDot(st)} <b>${esc(b.from)}</b></span>
+          <span class="muted small">${st === "cancelled" ? "已取消" : st === "failed" ? "失败" : "已完成"}${b.elapsed ? " · " + esc(b.elapsed) : ""}</span>
+          <span class="rail-meta accent">查看子会话 ›</span>
+        </div>
+        <div class="rail-body">${renderInline(b.text)}</div>
+      </div>`;
+    }
+    if (b.kind === "group") return renderGroup(sub, b, bi, isChild);
+    return "";
+  }
+
+  function renderParent() {
+    const blocks = S.parent.blocks.map((b, i) => renderBlock(b, { name: "主会话" }, i)).join("");
+    const subs = S.subs;
+    const rows = subs.map((sub, i) => {
+      const doneLike = sub.state === "completed" || sub.state === "cancelled" || sub.state === "failed";
+      const go = sub.state === "waiting" ? "处理 ›" : sub.state === "completed" ? "报告 ›" : "›";
+      return `<button class="sub-row" type="button" data-action="open-sub" data-sub="${sub.id}" data-state="${sub.state}" aria-label="打开子会话 ${esc(sub.name)}，${esc(stateText(sub))}">
+        <span class="dotcol">${stateDot(sub.state)}</span>
+        <span class="sub-name">${esc(sub.name)}</span>
+        <span class="sub-now">${currentLine(sub)}</span>
+        <span class="sub-model">${esc(sub.model.replace("Claude ", ""))} · ${esc(sub.effortShort)}</span>
+        <span class="sub-go">${go}</span>
+      </button>`;
+    }).join("");
+    const pin = subs.length ? `<div class="pin" aria-label="子会话">
+      <div class="pin-head"><span>子会话</span><span class="count">${subs.length}</span><span>· 与当前主会话关联</span><span class="pin-hint">点击查看</span></div>
+      ${rows}
+    </div>` : "";
+    const dock = S.parentBusy ? `<div class="block prose" style="padding:4px 20px 0;color:var(--muted)">
+      <span class="accent">✢</span> 正在整理公共类型 <span class="dim">· 1,208 tokens · ${clockSince(S.parentBusySince)}</span> <span class="dim">· 子会话报告会在此处交付</span>
+    </div>` : "";
+    return `<div class="scroll" id="scroll">${blocks}</div>
+      ${dock}
+      ${pin}
+      <div class="composer">
+        <label class="composer-line"><span class="composer-prompt">❯</span><input id="composer" autocomplete="off" spellcheck="false" placeholder="继续和主会话对话…（样机只做占位演示）" value="${esc(S.drafts.parent || "")}"></label>
+        <div class="composer-hint"><span>主会话 ${S.parentBusy ? "工作中 · 报告会在下一步边界送达" : "空闲 · 子会话报告会自动送达"}</span><span class="right">点上方子会话进入 · 样机不连接真实 OMP</span></div>
+      </div>`;
+  }
+
+  function renderChild(sub) {
+    const idx = S.subs.findIndex((s) => s.id === sub.id);
+    const blocks = sub.blocks.map((b, i) => renderBlock(b, sub, i, { isChild: true })).join("");
+    const status = stateText(sub);
+    const showStop = sub.state === "running" || sub.state === "waiting";
+    const approval = sub.state === "waiting" && sub.approval ? `<div class="approval" role="group" aria-label="待批准操作">
+        <div class="approval-title"><span>! 需要你的批准</span><span class="by">由 ${esc(sub.name)} 请求</span></div>
+        <div class="approval-what">${esc(sub.approval.tool)} · ${esc(sub.approval.description)}</div>
+        <div class="approval-cmd">$ ${esc(sub.approval.command)}</div>
+        <div class="approval-actions">
+          <button class="choice primary" type="button" data-action="approve" data-choice="once">允许</button>
+          <button class="choice" type="button" data-action="approve" data-choice="session">本次对话允许</button>
+          <button class="choice danger" type="button" data-action="approve" data-choice="deny">拒绝</button>
+        </div>
+      </div>` : "";
+    let placeholder, hintLeft;
+    if (sub.state === "running") {
+      placeholder = `发消息给 ${sub.name}（运行中，将在下一步边界送达，不打断当前工具）`;
+      hintLeft = "Enter 发送 · 消息排队后进入子模型上下文";
+    } else if (sub.state === "waiting") {
+      placeholder = `发消息给 ${sub.name}（等待批准；批准后送达）`;
+      hintLeft = "Enter 发送 · 先在上方处理批准";
+    } else if (sub.state === "completed") {
+      placeholder = `继续询问 ${sub.name}（保留上下文）…`;
+      hintLeft = "Enter 发送 · 恢复同一上下文并自动回报结果";
+    } else if (sub.state === "failed") {
+      placeholder = `发消息让 ${sub.name} 继续（保留失败前的上下文）…`;
+      hintLeft = "Enter 发送 · 重新开始一轮并自动回报结果";
+    } else {
+      placeholder = `发消息让 ${sub.name} 继续（保留已完成的上下文）…`;
+      hintLeft = "Enter 发送 · 从取消处继续并自动回报结果";
+    }
+    const nav = idx >= 0 ? `<span class="child-nav" aria-label="切换子会话"><button type="button" data-action="sibling" data-dir="-1" title="上一个子会话" aria-label="上一个子会话">‹</button><span>${idx + 1}/${S.subs.length}</span><button type="button" data-action="sibling" data-dir="1" title="下一个子会话" aria-label="下一个子会话">›</button></span>` : "";
+    const metaEffort = sub.effort === "auto" ? `auto <span class="dim">→ ${esc(effortResolved(sub))}</span>` : esc(sub.effort);
+    let doing;
+    if (sub.state === "running") doing = `${esc(sub.activity)} · ${clockSince(sub.since)}`;
+    else if (sub.state === "waiting") doing = `等待批准：<span class="amber">${esc(sub.approval.command)}</span>`;
+    else if (sub.state === "completed") doing = `已完成 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+    else if (sub.state === "failed") doing = `失败 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+    else doing = `已取消 · ${fmt((sub.endedAt || sub.since) - sub.startedAt)}`;
+    return `<div class="child-head">
+        <div class="crumb-line">
+          <button class="back-btn" type="button" data-action="go-parent">← 主会话</button>
+          <span class="crumb-sep">/</span>
+          <span class="child-title">${esc(sub.name)}</span>
+          <span class="child-head-right">
+            <span class="child-status">${stateDot(sub.state)}<span>${status}</span></span>
+            ${showStop ? `<button class="child-stop" type="button" data-action="stop" data-sub="${sub.id}" title="只停止这个子会话，保留上下文">■ 停止</button>` : ""}
+            ${nav}
+          </span>
+        </div>
+        <div class="child-meta">
+          <span class="meta-model">${esc(sub.model)} · ${metaEffort}</span><span class="sep">·</span>
+          <span class="doing">${doing}</span>
+          <span class="child-context">上下文 ${sub.contextCount} 条 · 仅本子会话可见</span>
+        </div>
+      </div>
+      <div class="scroll" id="scroll">${blocks}</div>
+      ${approval}
+      <div class="composer">
+        <label class="composer-line"><span class="composer-prompt">❯</span><input id="composer" autocomplete="off" spellcheck="false" placeholder="${esc(placeholder)}" value="${esc(S.drafts[sub.id] || "")}"></label>
+        <div class="composer-hint"><span>${esc(hintLeft)}</span><span class="right">Esc 返回主会话</span></div>
+      </div>`;
+  }
+
+  function effortResolved(sub) {
+    if (sub.state === "running" && !sub.resolvedEffort) return "low";
+    return sub.resolvedEffort || "low";
+  }
+
+  function render({ focusComposer = false, keepBottom = true } = {}) {
+    const screen = document.getElementById("screen");
+    const sub = S.view !== "parent" ? getSub(S.view) : null;
+    screen.className = "screen" + (sub ? " child" : "");
+    screen.innerHTML = sub ? renderChild(sub) : renderParent();
+    const input = document.getElementById("composer");
+    if (input) {
+      input.addEventListener("input", () => { S.drafts[S.view] = input.value; });
+      if (focusComposer) input.focus();
+    }
+    const scroll = document.getElementById("scroll");
+    if (scroll && keepBottom) scroll.scrollTop = scroll.scrollHeight;
+    document.getElementById("busyBtn").textContent = `主会话：${S.parentBusy ? "工作中" : "空闲"}`;
+  }
+
+  function pushBlock(list, block) { list.push(block); }
+
+  function addParentReport(sub, { state, elapsed, text }) {
+    const block = { kind: "report", state, from: sub.name, subId: sub.id, elapsed, text };
+    S.parent.blocks.push(block);
+    if (state === "completed" && !S.parentBusy) {
+      // A completed report wakes an idle parent. Keep this tiny and quiet.
+      const expected = gen;
+      run(() => {
+        if (S.view !== "parent" && getSub(S.view)?.id === sub.id) return;
+        S.parent.blocks.push({ kind: "prose", who: "主会话", text: parentReplyFor(sub) });
+        if (S.view === "parent") render();
+      }, 900, expected);
+    }
+  }
+  function parentReplyFor(sub) {
+    if (sub.finishKey === "api") return "收到接口调研的结论，公共类型先不改。";
+    if (sub.finishKey === "win") return "Windows 兼容报告已收到，我把修正一起合并。";
+    return "收到修复登录的报告，我来合并刷新逻辑和测试。";
+  }
+
+  function finishSub(id, { silent = false } = {}) {
+    const sub = getSub(id);
+    if (!sub || (sub.state !== "running" && sub.state !== "waiting")) return;
+    const reports = {
+      login: "问题来自上游 token 刷新的竞态。已在 `src/auth/refresh.ts` 增加单飞锁并补 2 个测试；`npm test -- auth` 通过，公共接口未改。",
+      win: "Windows 兼容已完成：修正了路径分隔符，`npm test -- win` 8/8 通过，公共行为未变。",
+      api: "补充完成：分页参数确认保持 `cursor` 与 `limit`，只新增可选 `until`，公共 API 不需要改动。"
+    };
+    const text = reports[sub.finishKey] || "本轮已完成。";
+    sub.state = "completed";
+    sub.endedAt = now();
+    sub.approval = null;
+    sub.activity = "已完成";
+    sub.report = text;
+    sub.reportDelivered = true;
+    sub.blocks = sub.blocks.filter((b) => !(b.kind === "note" && b.transient));
+    sub.blocks.push({ kind: "report", state: "completed", text });
+    if (sub.finishKey === "login") {
+      // settle the open test group
+      const g = sub.blocks.find((b) => b.kind === "group" && b.open && b.tint);
+      if (g) for (const it of g.items) { if (it.state === "running") { it.state = "done"; it.since = null; it.detail = ["Test Files  2 passed (2)", "Tests  6 passed (6)"]; } }
+    }
+    const elapsed = fmt(sub.endedAt - sub.startedAt);
+    addParentReport(sub, { state: "completed", elapsed, text });
+    if (!silent) toast(`最终报告已送达主会话 · ${sub.name} · ${elapsed}`);
+    render({ keepBottom: true });
+  }
+
+  function cancelSub(id) {
+    const sub = getSub(id);
+    if (!sub || (sub.state !== "running" && sub.state !== "waiting")) return;
+    sub.state = "cancelled";
+    sub.endedAt = now();
+    sub.approval = null;
+    sub.activity = "已停止";
+    const text = "已停止当前执行；已完成的改动和上下文都已保留，可以继续发消息。";
+    sub.report = text;
+    sub.reportDelivered = true;
+    for (const b of sub.blocks) {
+      if (b.kind === "group" && b.open) for (const it of b.items) if (it.state === "running" || it.state === "waiting") { it.state = "quiet"; it.since = null; it.detail = ["已停止"]; }
+    }
+    sub.blocks.push({ kind: "note", text: "已由你停止 · 上下文保留，可继续发消息" });
+    const elapsed = fmt(sub.endedAt - sub.startedAt);
+    addParentReport(sub, { state: "cancelled", elapsed, text });
+    toast(`已停止 ${sub.name} · 上下文保留`);
+    render({ keepBottom: true });
+  }
+
+  function approveSub(choice) {
+    const sub = getSub(S.view);
+    if (!sub || sub.state !== "waiting" || !sub.approval) return;
+    sub.approval = null;
+    sub.approvalChoice = choice;
+    const group = sub.blocks.find((b) => b.kind === "group" && b.approval);
+    const item = group && group.items[0];
+    if (group) group.approval = false;
+    const pending = sub.blocks.filter((b) => b.kind === "inbox" && /…$/.test(b.meta || ""));
+    if (choice === "deny") {
+      if (item) { item.state = "failed"; item.detail = ["已拒绝 · 未运行"]; }
+      sub.state = "running";
+      sub.since = now();
+      sub.activity = "整理未执行的检查";
+      sub.blocks.push({ kind: "prose", who: sub.name, text: "已按你的选择拒绝运行测试。我会把未执行的部分写进最终报告。" });
+      render();
+      run(() => {
+        finishWithReport(sub.id, "未获批准运行 Windows 测试；路径修正已完成，但 `npm test -- win` 未执行，需要你确认后补跑。", "failed");
+      }, 650);
+      return;
+    }
+    // Approve and run.
+    sub.state = "running";
+    sub.since = now();
+    sub.activity = "运行测试 npm test -- win";
+    sub.resolvedEffort = "low";
+    for (const b of pending) b.meta = "已送达";
+    if (item) { item.state = "running"; item.since = sub.since; item.detail = ["› running npm test -- win"]; }
+    sub.blocks.push({ kind: "inbox", from: "用户", to: sub.name, text: choice === "session" ? "允许，并在本次对话中不再询问。" : "允许运行这一次。", meta: "已送达" });
+    render({ keepBottom: true });
+    toast(choice === "session" ? "已允许 · 本次对话内生效" : "已允许运行本次操作");
+    run(() => {
+      if (sub.state !== "running") return;
+      if (item) { item.state = "done"; item.since = null; item.detail = ["Test Files  8 passed (8)", "Tests  31 passed (31)"]; }
+      sub.activity = "整理最终报告";
+      if (S.view === sub.id) render({ keepBottom: true });
+      run(() => finishSub(sub.id, { reportText: undefined }), 550);
+    }, 1350);
+  }
+
+  function finishWithReport(id, text, forcedState) {
+    const sub = getSub(id);
+    if (!sub) return;
+    sub.state = forcedState || "completed";
+    sub.endedAt = now();
+    sub.activity = sub.state === "completed" ? "已完成" : "已失败";
+    sub.report = text;
+    sub.reportDelivered = true;
+    sub.blocks.push({ kind: "report", state: sub.state, text });
+    addParentReport(sub, { state: sub.state, elapsed: fmt(sub.endedAt - sub.startedAt), text });
+    toast(`最终报告已送达主会话 · ${sub.name}`);
+    render({ keepBottom: true });
+  }
+
+  function sendToSub(id, raw) {
+    const sub = getSub(id);
+    const text = raw.trim();
+    if (!sub || !text) return;
+    const expected = gen;
+    S.drafts[id] = "";
+    if (sub.state === "running" || sub.state === "waiting") {
+      const waiting = sub.state === "waiting";
+      sub.blocks.push({ kind: "inbox", from: "你", to: sub.name, text, meta: waiting ? "等待批准结束后送达…" : "下一步边界送达…" });
+      sub.messages.push(text);
+      render({ keepBottom: true, focusComposer: true });
+      run(() => {
+        const b = [...sub.blocks].reverse().find((x) => x.kind === "inbox" && x.text === text);
+        if (!b) return;
+        if (sub.state === "waiting") { toast("子会话正在等待批准，消息已排队"); render(); return; }
+        if (sub.state !== "running") return;
+        b.meta = "已送达";
+        sub.contextCount += 1;
+        sub.blocks.push({ kind: "prose", who: sub.name, text: reactionFor(sub, text) });
+        sub.activity = sub.activity.includes("测试") ? sub.activity : "按新消息调整执行";
+        if (S.view === sub.id) render({ keepBottom: true });
+        toast(`${sub.name} 已在下一步边界收到消息`);
+      }, 700, expected);
+      return;
+    }
+    // Completed / cancelled / failed: resume the same context with a new turn.
+    const from = sub.state;
+    sub.state = "running";
+    sub.startedAt = now();
+    sub.since = sub.startedAt;
+    sub.endedAt = null;
+    sub.approval = null;
+    sub.resolvedEffort = sub.effort === "auto" ? "low" : undefined;
+    sub.activity = "恢复上下文并继续";
+    sub.messages.push(text);
+    sub.contextCount += 2;
+    sub.blocks.push({ kind: "inbox", from: "你", to: sub.name, text, meta: from === "completed" ? "已送达 · 保留原有上下文" : "已送达 · 从保留的上下文继续" });
+    sub.blocks.push({ kind: "note", text: `已在同一会话中恢复${from === "cancelled" ? "（此前被取消）" : ""} · 完成后自动回报`, transient: true });
+    render({ keepBottom: true, focusComposer: true });
+    toast(`正在恢复 ${sub.name} 的上下文`);
+    const reply = followUpReport(sub, text);
+    run(() => {
+      if (sub.state !== "running") return;
+      sub.blocks = sub.blocks.filter((b) => !b.transient);
+      sub.blocks.push({ kind: "prose", who: sub.name, text: "收到，沿用之前的上下文继续处理。" });
+      sub.activity = "整理最终报告";
+      if (S.view === sub.id) render({ keepBottom: true });
+      run(() => {
+        if (sub.state !== "running") return;
+        finishWithReport(sub.id, reply, "completed");
+      }, 800, expected);
+    }, 1100, expected);
+  }
+
+  function reactionFor(sub, text) {
+    if (/windows/i.test(text)) return "收到，我会一并检查 Windows 上的路径和测试，不改变现有范围。";
+    if (/不要|先别|暂停/.test(text)) return "明白，先不继续改动；我会按你的要求处理并在报告里说明。";
+    return "收到。我会在下一步按这个要求调整，最终结果会自动回报给主会话。";
+  }
+  function followUpReport(sub, text) {
+    if (sub.id === "api") return "补充确认：分页参数保持 `cursor` 与 `limit`，只新增可选 `until`；公共 API 不需要改动。";
+    if (sub.id === "win") return "继续处理完成：Windows 路径兼容与测试均通过（8/8），未改变公共行为。";
+    return "继续处理完成：已按你的新消息补充检查，`npm test -- auth` 通过，公共接口未改。";
+  }
+
+  function sendToParent(raw) {
+    const text = raw.trim();
+    if (!text) return;
+    const expected = gen;
+    S.drafts.parent = "";
+    S.parent.blocks.push({ kind: "user", text });
+    render({ keepBottom: true, focusComposer: true });
+    run(() => {
+      if (S.parentBusy) S.parent.blocks.push({ kind: "note", text: "主会话工作中 · 这条消息会在下一步边界进入模型上下文" });
+      else S.parent.blocks.push({ kind: "prose", who: "主会话", text: "收到。样机不运行主模型；真实界面里这条消息会直接进入主会话。" });
+      if (S.view === "parent") render({ keepBottom: true, focusComposer: true });
+    }, 420, expected);
+  }
+
+  // --- events -------------------------------------------------------------
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-action]");
+    if (!el) return;
+    const action = el.dataset.action;
+    if (action === "open-sub") {
+      S.view = el.dataset.sub;
+      const sub = getSub(S.view);
+      if (sub && sub.state === "completed" && !sub.reportDelivered) sub.reportDelivered = true;
+      render({ focusComposer: true });
+    } else if (action === "go-parent") {
+      S.view = "parent";
+      render({ keepBottom: false });
+    } else if (action === "sibling") {
+      const idx = S.subs.findIndex((s) => s.id === S.view);
+      const next = (idx + Number(el.dataset.dir) + S.subs.length) % S.subs.length;
+      S.view = S.subs[next].id;
+      render({ focusComposer: true });
+    } else if (action === "toggle-group") {
+      const sub = getSub(el.dataset.sub);
+      const block = sub && sub.blocks[Number(el.dataset.index)];
+      if (block) { block.open = !block.open; render({ keepBottom: false }); }
+    } else if (action === "stop") {
+      cancelSub(el.dataset.sub);
+    } else if (action === "approve") {
+      approveSub(el.dataset.choice);
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const input = document.getElementById("composer");
+    if (e.key === "Enter" && document.activeElement === input) {
+      e.preventDefault();
+      if (S.view === "parent") sendToParent(input.value); else sendToSub(S.view, input.value);
+      return;
+    }
+    if (e.key === "Escape" && S.view !== "parent") {
+      e.preventDefault();
+      S.view = "parent";
+      render({ keepBottom: false });
+    }
+  });
+
+  document.getElementById("resetBtn").addEventListener("click", () => {
+    gen += 1; clearTimers(); S = initialState(); S.parentBusySince = now();
+    render(); toast("样机已重置");
+  });
+  document.getElementById("busyBtn").addEventListener("click", () => {
+    S.parentBusy = !S.parentBusy;
+    if (S.parentBusy) S.parentBusySince = now();
+    render({ keepBottom: false });
+    toast(S.parentBusy ? "主会话工作中：报告会在下一步边界送达" : "主会话空闲：完成的报告会自动唤醒它");
+  });
+  document.getElementById("finishBtn").addEventListener("click", () => {
+    if (S.view !== "parent") {
+      const sub = getSub(S.view);
+      if (sub && sub.state === "waiting") {
+        toast("这个子会话正在等待批准，请先在上方处理批准");
+      } else if (sub && sub.state === "completed" || (sub && (sub.state === "cancelled" || sub.state === "failed"))) {
+        toast("这个子会话当前没有运行中的回合，可以在下方发消息继续");
+      } else if (sub) finishSub(S.view);
+      return;
+    }
+    const next = S.subs.find((s) => s.state === "running");
+    if (next) finishSub(next.id); else toast("当前没有运行中的子会话");
+  });
+
+  S = initialState();
+  S.parentBusySince = now();
+  render({ keepBottom: true });
+  setInterval(() => { document.querySelectorAll(".clock").forEach((el) => { el.textContent = fmt(Date.now() - Number(el.dataset.since)); }); }, 200);
+})();
+</script>
+</body>
+</html>

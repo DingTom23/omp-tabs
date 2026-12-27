@@ -1,12 +1,83 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/charmbracelet/x/ansi"
 )
+
+func TestAgentClickAfterDockMoves(t *testing.T) {
+	a := livePane(t, 90, 17, countedRows("old", 1, 26)+strings.Repeat("\r\n", 4)+
+		" Subagents · 4 running     Alt+A\r\n  ├─ ⟳ Apple\r\n  │  └ read: apple.txt\r\n  └─ ⟳ Berry\r\n  … 2 more — expand\r\n\r\n  ⎋ 420 tokens · 7s\r\nstatus\r\ndraft")
+	tab := a.active
+	tab.busy = true
+	lines := a.repaint(t)
+	if tab.fill == 0 || tab.dock.shift == 0 {
+		t.Fatal("test requires both shifts", lines)
+	}
+	for _, s := range []string{"Apple", "read:", "more — expand"} {
+		find := func(row string) bool { return strings.Contains(row, s) }
+		shown := slices.IndexFunc(lines, find)
+		native := slices.IndexFunc(strings.Split(tab.vt.Render(), "\n"), find)
+		for _, up := range []bool{false, true} {
+			a.pointer(pointer{0, 5, shown + 2, up})
+			if !up && len(tab.out) != 0 {
+				t.Fatal("clicked before release")
+			}
+		}
+		want := fmt.Sprintf("\x1b[<0;5;%dM\x1b[<0;5;%dm", native+1, native+1)
+		if len(tab.out) != 1 || string(<-tab.out) != want {
+			t.Fatal("wrong position", s, shown, native)
+		}
+	}
+}
+
+func TestAgentClickIgnoresStaleRowsAndDrags(t *testing.T) {
+	a := livePane(t, 70, 6, " Subagents · 1 running\r\n  └─ ⟳ Apple\r\n\r\n  … 3 more — expand\r\nstatus\r\ndraft")
+	a.repaint(t)
+	down, up := pointer{0, 8, 3, false}, pointer{0, 8, 3, true}
+	a.pointer(down)
+	a.pointer(pointer{32, 11, 3, false})
+	a.pointer(pointer{32, 8, 3, false})
+	a.pointer(up)
+	a.pointer(pointer{0, 6, 5, false})
+	a.pointer(pointer{0, 6, 5, true})
+	a.pointer(down)
+	_, _ = a.active.vt.Write([]byte("\x1b[2;1H  └─ ⟳ Berry"))
+	a.pointer(up) // changed in the emulator, but not yet painted
+	a.repaint(t)
+	a.pointer(down)
+	_, _ = a.active.vt.Write([]byte("\x1b[2;1H  └─ ⟳ Apple"))
+	a.repaint(t)
+	a.pointer(up)
+	if len(a.active.out) != 0 {
+		t.Fatal("stale click or drag forwarded")
+	}
+}
+
+func TestNativeDetailsWhileReadingHistory(t *testing.T) {
+	for _, key := range []string{"\x0f", "\x1b[111;5u"} {
+		a, _ := selectionViewport(t, 6)
+		tab := a.active
+		tab.foldView = &foldAnchor{ref: "1.1"}
+		tab.detailFocus = "1.1"
+		a.foldDown = tab
+		a.typeIn([]byte(key))
+		if tab.scroll != 6 || tab.foldView != nil || tab.detailFocus != "" || a.foldDown != nil {
+			t.Fatal("Ctrl+O moved the viewport or left a stale fold target", key)
+		}
+		if len(tab.out) != 1 || string(<-tab.out) != "\x0f" {
+			t.Fatal("Ctrl+O did not reach OMP", key)
+		}
+		a.typeIn([]byte("a"))
+		if tab.scroll != 0 {
+			t.Fatal("typing should still return to the composer")
+		}
+	}
+}
 
 func TestDockFollowsTranscriptAcrossToolAndThinking(t *testing.T) {
 	const work = "  ⎋ 55,722 tokens · 24m32s · Checking files"

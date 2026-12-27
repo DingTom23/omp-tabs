@@ -169,6 +169,16 @@ function todoSummary(result, failed, en) {
 }
 
 function recordCard(block, en) {
+  // Subsession traffic has its own compact rows and renders its reports itself,
+  // rather than folding them into generic background-job notices.
+  if (block.type === "message") {
+    const message = block.message;
+    if (message?.customType === "omp-tabs-subsession-message") return;
+    if (message?.customType === "async-result") {
+      const jobs = message.details?.jobs ?? [message.details];
+      if (Array.isArray(jobs) && jobs.some((job) => typeof job?.label === "string" && job.label.startsWith("Subsession · "))) return;
+    }
+  }
   if (block.type === "event") {
     const event = block.event;
     if (event?.type === "ttsr_triggered" && event.rules?.length) {

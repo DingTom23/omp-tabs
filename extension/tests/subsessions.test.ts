@@ -1,0 +1,741 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ANCHOR_TYPE,
+  MESSAGE_TYPE,
+  STATE_DIR,
+  buildWidgetLines,
+  canonicalModel,
+  cleanSubName,
+  hiddenChildSessions,
+  installSubsessions,
+  normalizeEffort,
+  parentEffort,
+  splitModelSelector,
+} from "../omp-tabs-subsessions.ts";
+
+const cleanup = [];
+afterEach(() => {
+  for (const fn of cleanup.splice(0)) fn();
+  children.length = 0;
+});
+async function until(check, ms = 2000) {
+  for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(10)) if (check()) return true;
+  return check();
+}
+
+const children = [];
+class FakeChild {
+  constructor(config) {
+    this.config = config;
+    this.args = config.args;
+    this.env = config.env;
+    const flag = (name) => {
+      const at = this.args.indexOf(name);
+      return at >= 0 ? this.args[at + 1] : undefined;
+    };
+    this.model = flag("--model");
+    this.effort = flag("--thinking");
+    this.sessionId = flag("--session-id");
+    this.requests = [];
+    this.sent = [];
+    this.disposed = false;
+    this.waiters = new Map();
+    this.onEvent = () => {};
+    this.onExit = () => {};
+    this.stderr = "";
+    this.ready = Promise.resolve().then(() => {
+      if (String(this.model).includes("missing")) {
+        this.stderr = `Model "${this.model}" not found.`;
+        throw new Error("OMP exited (code 1)");
+      }
+      return { type: "ready" };
+    });
+    this.ready.catch(() => {});
+    cleanup.push(() => rmSync(this.env.OMP_TABS_CHILD_DIR, { recursive: true, force: true }));
+    children.push(this);
+  }
+  async request(frame) {
+    this.requests.push(frame);
+    if (frame.type === "get_state") {
+      const [provider, rest] = String(this.model).split("/");
+      const id = rest.split("@")[0];
+      const levels = id === "beta" ? ["off", "auto", "low", "high"] : ["off", "auto", "low", "medium", "high"];
+      const configured = this.effort ?? "high";
+      const effective = configured === "auto" ? "high" : configured;
+      return {
+        type: "response",
+        id: frame.id,
+        success: true,
+        data: {
+          model: { provider, id, name: id === "beta" ? "Beta Model" : "Model M" },
+          thinkingLevel: effective,
+          configuredThinkingLevel: configured,
+          thinkingLevels: levels,
+          messageCount: this.requests.filter((r) => r.type === "prompt").length * 2,
+          sessionFile: `/tmp/${this.sessionId}.jsonl`,
+        },
+      };
+    }
+    if (frame.type === "prompt") {
+      this.current = frame.id;
+      return { type: "response", id: frame.id, success: true };
+    }
+    return { type: "response", id: frame.id, success: true };
+  }
+  waitPrompt(id) {
+    return new Promise((resolve) => this.waiters.set(id, resolve));
+  }
+  cancelWait(id) {
+    this.waiters.delete(id);
+  }
+  write(frame) {
+    this.sent.push(frame);
+  }
+  send(frame) {
+    this.sent.push(frame);
+    return true;
+  }
+  async dispose() {
+    this.disposed = true;
+  }
+  emit(frame) {
+    this.onEvent(frame);
+  }
+  finish(text, status = "completed") {
+    const id = this.current;
+    if (text != null && status === "completed") {
+      this.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } });
+    }
+    const resolve = this.waiters.get(id);
+    this.waiters.delete(id);
+    resolve?.({
+      type: "prompt_result",
+      id,
+      status,
+      ...(status === "failed" ? { error: { message: text || "failed", httpStatus: 400 } } : {}),
+    });
+  }
+  emitUser(text) {
+    this.emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+  }
+}
+
+function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", model, branch, createChild } = {}) {
+  dir ??= mkdtempSync(join(tmpdir(), "omp-subs-test-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const channel = join(dir, "1.close");
+  const handlers = new Map();
+  const tools = new Map();
+  const renderers = new Map();
+  const messages = [];
+  const jobs = [];
+  const widgets = new Map();
+  const piBranch = branch ?? [{ type: "model_change", model: "p/m" }];
+  let activeTools = ["task", "read", "bash"];
+  let seq = 0;
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main", id: "Main" },
+    cwd: dir,
+    model: model ?? { provider: "p", id: "m", name: "Model M" },
+    ui: {
+      setWidget(key, value) {
+        if (value === undefined) widgets.delete(key);
+        else widgets.set(key, value);
+      },
+      notify() {},
+    },
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getSessionDir: () => dir,
+      getBranch: () => piBranch,
+      getCwd: () => dir,
+    },
+    startAsyncJob(label, run, options) {
+      const id = "job" + ++seq;
+      const ac = new AbortController();
+      const job = { jobId: id, signal: ac.signal, isShutdown: () => false, reportProgress: async () => {} };
+      const entry = { id, label, options, ac, aborted: false };
+      entry.done = Promise.resolve()
+        .then(() => run(job))
+        .then((value) => {
+          entry.value = value;
+          return value;
+        })
+        .catch((error) => {
+          entry.error = error;
+        });
+      jobs.push(entry);
+      return id;
+    },
+  };
+  const pi = {
+    typebox: {
+      Type: { Object: (x) => x, Optional: (x) => x, String: () => ({}), Union: (x) => x, Literal: (x) => ({}) },
+    },
+    on(event, fn) {
+      handlers.set(event, [...(handlers.get(event) ?? []), fn]);
+    },
+    registerTool(tool) {
+      tools.set(tool.name, tool);
+    },
+    registerMessageRenderer(type, fn) {
+      renderers.set(type, fn);
+    },
+    getActiveTools: () => [...activeTools],
+    async setActiveTools(names) {
+      activeTools = [...names];
+    },
+    sendMessage(message, options) {
+      messages.push({ message, options });
+    },
+    appendEntry(type, data) {
+      piBranch.push({ type: "custom", id: "e" + (piBranch.length + 1), customType: type, data });
+    },
+    pi: {},
+  };
+  const supervisor = installSubsessions(pi, channel, {
+    exe: "omp.exe",
+    bridgePath: "/bridge/omp-tabs-child.ts",
+    createChild(config) {
+      const c = createChild ? createChild(config) : new FakeChild(config);
+      return c;
+    },
+  });
+  function fire(event, payload = {}, c = ctx) {
+    for (const fn of handlers.get(event) ?? []) fn({ type: event, ...payload }, c);
+  }
+  async function call(params) {
+    const result = await tools.get("subsession").execute("call", params, undefined, undefined, ctx);
+    return result.content[0].text;
+  }
+  function snap() {
+    const path = channel + ".subs";
+    return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
+  }
+  const dirState = () => join(dir, STATE_DIR, sessionId + ".json");
+  const readState = () => JSON.parse(readFileSync(dirState(), "utf8"));
+  return { dir, channel, pi, ctx, supervisor, tools, renderers, messages, jobs, widgets, piBranch, fire, call, snap, dirState, readState, get activeTools() { return activeTools; }, setCtxModel(m) { ctx.model = m; } };
+}
+
+test("model identity keeps provider, id and aggregator pin", () => {
+  expect(canonicalModel({ provider: "openrouter", id: "z-ai/glm" })).toBe("openrouter/z-ai/glm");
+  expect(
+    canonicalModel({ provider: "openrouter", id: "z-ai/glm", compat: { openRouterRouting: { only: ["cerebras"] } } }),
+  ).toBe("openrouter/z-ai/glm@cerebras");
+  expect(
+    canonicalModel({ provider: "openrouter", id: "z-ai/glm", compat: { openRouterRouting: { only: ["a", "b"] } } }),
+  ).toBe("openrouter/z-ai/glm");
+  expect(
+    canonicalModel({ provider: "vercel-ai-gateway", id: "x", baseUrl: "https://ai-gateway.vercel.sh/v1", compat: { vercelGatewayRouting: { only: ["one"] } } }),
+  ).toBe("vercel-ai-gateway/x@one");
+  expect(splitModelSelector("openrouter/z-ai/glm@cerebras")).toEqual({
+    provider: "openrouter",
+    id: "z-ai/glm",
+    base: "openrouter/z-ai/glm",
+    pin: "cerebras",
+  });
+  expect(splitModelSelector("missing-provider")).toBeUndefined();
+  expect(normalizeEffort(" AUTO ")).toBe("auto");
+  expect(normalizeEffort("inherit")).toBe("");
+  expect(() => normalizeEffort("ludicrous")).toThrow("low");
+  expect(cleanSubName("  修复\n 登录 ")).toBe("修复 登录");
+});
+
+test("parent effort preserves auto from the branch and leaves unknown defaults to OMP", () => {
+  const ctx = (entries) => ({ sessionManager: { getBranch: () => entries } });
+  expect(parentEffort(ctx([{ type: "thinking_level_change", thinkingLevel: "high", configured: "auto" }]))).toBe("auto");
+  expect(parentEffort(ctx([{ type: "thinking_level_change", thinkingLevel: "low", configured: null }]))).toBe("low");
+  expect(parentEffort(ctx([{ type: "thinking_level_change", thinkingLevel: "auto", configured: "auto" }]))).toBe("auto");
+  expect(parentEffort(ctx([]))).toBeUndefined();
+});
+
+test("widget lines are compact and end with clickable markers", () => {
+  const lines = buildWidgetLines(
+    [
+      { ref: 1, name: "修复登录", state: "running", model: "Claude Opus 5.6", effort: "high", activity: "运行测试", activeSince: 1000, startedAt: 1000 },
+      { ref: 2, name: "补丁", state: "waiting", model: "Sonnet", effort: "auto", effective: "low", prompt: { title: "Allow tool" } },
+      { ref: 3, name: "调研", state: "completed", model: "Opus", effort: "medium", startedAt: 1000, endedAt: 4000, report: "ok" },
+    ],
+    false,
+    5000,
+  );
+  expect(lines[0]).toContain("子会话 3");
+  expect(lines[1].replace(/\x1b\[[0-9;]*m/g, "")).toMatch(/#s1 ▸$/);
+  expect(lines[2].replace(/\x1b\[[0-9;]*m/g, "")).toContain("auto → low");
+  expect(lines[2].replace(/\x1b\[[0-9;]*m/g, "")).toMatch(/#s2 ▸$/);
+  expect(lines[3].replace(/\x1b\[[0-9;]*m/g, "")).toMatch(/#s3 ▸$/);
+  expect(buildWidgetLines([], false)).toEqual([]);
+});
+
+test("spawn inherits model/effort, isolates env, validates, reports once and continues in context", async () => {
+  const h = harness();
+  h.fire("session_start");
+  expect(h.activeTools).toContain("subsession");
+  expect(h.activeTools).toContain("task"); // native task stays until a subsession exists
+  expect(await h.call({ action: "list" })).toContain("No subsessions");
+
+  const spawned = await h.call({ action: "spawn", name: "Alpha", prompt: "do the work" });
+  expect(h.activeTools).toContain("subsession");
+  expect(h.activeTools).not.toContain("task");
+  expect(spawned).toContain("s1");
+  expect(spawned).toContain("Model M");
+  expect(spawned).toContain("high");
+  expect(children).toHaveLength(1);
+  const child = children[0];
+  const flag = (n) => {
+    const at = child.args.indexOf(n);
+    return at >= 0 ? child.args[at + 1] : undefined;
+  };
+  expect(child.args).toContain("--mode");
+  expect(flag("--mode")).toBe("rpc");
+  expect(flag("--model")).toBe("p/m");
+  expect(flag("--thinking")).toBeUndefined(); // unresolved parent default stays OMP's own
+  expect(child.args).toContain("--no-extensions");
+  expect(child.args).toContain("--extension");
+  expect(child.args).toContain("--no-title");
+  expect(child.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(child.env.OMP_TABS_CHILD_DIR).toBeTruthy();
+  expect(child.env.OMP_TABS_ACTIVE).toBeUndefined();
+  if (process.env.OMP_TABS_CHANNEL) expect(child.env.OMP_TABS_CHANNEL).toBeUndefined();
+
+  let snap = h.snap();
+  expect(snap.session).toBe(h.ctx.sessionManager.getSessionId());
+  expect(snap.subs[0]).toMatchObject({ id: "s1", name: "Alpha", state: "running", model: "Model M", effort: "high" });
+  expect(h.jobs).toHaveLength(1);
+  expect(h.jobs[0].label).toBe("Subsession · Alpha");
+  expect(h.widgets.get("omp-tabs-subsessions")?.[1]).toContain("#s1");
+
+  // Assistant text arrives through the event stream; the final one becomes the report.
+  child.emit({ type: "message_update", assistantMessageEvent: JSON.stringify({ type: "text_delta", delta: "Working" }) });
+  h.supervisor.poll();
+  expect(h.snap().subs[0].stream).toBe("Working");
+  child.finish("All done: fixed it", "completed");
+  expect(await h.jobs[0].done).toBe("All done: fixed it");
+  h.supervisor.poll();
+  snap = h.snap();
+  expect(snap.subs[0].state).toBe("completed");
+  expect(snap.subs[0].report).toBe("All done: fixed it");
+  expect(snap.subs[0].blocks.at(-1)).toMatchObject({ k: "say", text: "All done: fixed it", report: true });
+  expect(h.readState().subs[0].report).toBe("All done: fixed it");
+  // The message renderer draws a compact report line with a clickable ref.
+  const rendered = h.renderers.get("async-result")({ details: { jobs: [{ jobId: "job1", agentId: "ignored", status: "completed" }] } });
+  expect(rendered.join("\n")).toContain("All done: fixed it");
+  expect(rendered[0].replace(/\x1b\[[0-9;]*m/g, "")).toMatch(/#s1 ▸$/);
+
+  // Continue in the same process and session, preserving the queued/delivered state.
+  const again = await h.call({ action: "send", id: "s1", message: "and check tests" });
+  expect(again).toContain("Resumed");
+  expect(children).toHaveLength(1);
+  expect(h.jobs).toHaveLength(2);
+  const prompt = child.requests.filter((r) => r.type === "prompt").at(-1);
+  expect(prompt.message).toContain("and check tests");
+  expect(prompt.message).toContain("parent session");
+  child.emitUser(prompt.message);
+  h.supervisor.poll();
+  expect(h.snap().subs[0].blocks.find((b) => b.k === "msg")).toMatchObject({ state: "delivered", text: "and check tests" });
+  child.finish("Second report", "completed");
+  expect(await h.jobs[1].done).toBe("Second report");
+  h.supervisor.poll();
+  expect(h.snap().subs[0].report).toBe("Second report");
+  expect(h.snap().subs[0].blocks.at(-1)).toMatchObject({ k: "say", text: "Second report", report: true });
+});
+
+test("explicit model and effort are validated; invalid requests never fall back or create a row", async () => {
+  const h = harness();
+  h.fire("session_start");
+  let error;
+  try {
+    await h.call({ action: "spawn", name: "Bad", prompt: "x", model: "p/beta", reasoning_effort: "xhigh" });
+  } catch (e) {
+    error = e;
+  }
+  expect(existsSync(children.at(-1).env.OMP_TABS_CHILD_DIR)).toBe(false);
+  expect(String(error)).toContain("xhigh");
+  expect(String(error)).toContain("low, high");
+  expect(h.snap().subs).toEqual([]);
+  expect(h.widgets.has("omp-tabs-subsessions")).toBe(false);
+  const rejected = children.at(-1);
+  expect(rejected.args[rejected.args.indexOf("--model") + 1]).toBe("p/beta");
+  expect(rejected.args[rejected.args.indexOf("--thinking") + 1]).toBe("xhigh");
+  expect(rejected.disposed).toBe(true);
+
+  error = undefined;
+  try {
+    await h.call({ action: "spawn", name: "Missing", prompt: "x", model: "p/missing" });
+  } catch (e) {
+    error = e;
+  }
+  expect(String(error)).toContain("p/missing");
+  expect(String(error)).toContain("not found");
+  expect(h.snap().subs).toEqual([]);
+
+  // Both parameters together, then auto.
+  const both = await h.call({ action: "spawn", name: "Both", prompt: "x", model: "p/beta", reasoning_effort: "low" });
+  expect(both).toContain("Beta Model");
+  expect(both).toContain("low");
+  const beta = children.at(-1);
+  expect(beta.args[beta.args.indexOf("--model") + 1]).toBe("p/beta");
+  expect(beta.args[beta.args.indexOf("--thinking") + 1]).toBe("low");
+  beta.finish("ok");
+  await h.jobs.at(-1).done;
+
+  const automatic = await h.call({
+    action: "spawn",
+    name: "Auto",
+    prompt: "x",
+    model: "p/m",
+    reasoning_effort: "auto",
+  });
+  expect(automatic).toContain("auto → high");
+  const autoChild = children.at(-1);
+  expect(autoChild.args[autoChild.args.indexOf("--thinking") + 1]).toBe("auto");
+  const auto = h.snap().subs.find((s) => s.name === "Auto");
+  expect(auto).toMatchObject({ effort: "auto", effective: "high" });
+  autoChild.finish("ok");
+  await h.jobs.at(-1).done;
+
+  error = undefined;
+  try {
+    await h.call({ action: "spawn", name: "BadFormat", prompt: "x", model: "just-a-name" });
+  } catch (e) {
+    error = e;
+  }
+  expect(String(error)).toContain("provider/model-id");
+});
+
+test("spawn inherits an auto effort recorded on the parent branch instead of the resolved value", async () => {
+  const h = harness({
+    branch: [
+      { type: "model_change", model: "p/m" },
+      { type: "thinking_level_change", thinkingLevel: "low", configured: "auto" },
+    ],
+  });
+  h.fire("session_start");
+  const result = await h.call({ action: "spawn", name: "AutoInherit", prompt: "x" });
+  expect(result).toContain("auto → high");
+  const child = children.at(-1);
+  expect(child.args[child.args.indexOf("--thinking") + 1]).toBe("auto");
+  expect(h.snap().subs[0]).toMatchObject({ effort: "auto", effective: "high" });
+});
+
+test("running messages steer, child messages reach the parent once, and stop cancels with a report", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Talk", prompt: "start" });
+  const child = children.at(-1);
+  const promptId = child.current;
+
+  // Steering while running: no abort, queued block until the user message arrives.
+  const queued = await h.call({ action: "send", id: "s1", message: "change of plan" });
+  expect(queued).toContain("next step boundary");
+  expect(child.requests.some((r) => r.type === "steer" && r.message.includes("change of plan"))).toBe(true);
+  expect(child.requests.some((r) => r.type === "abort")).toBe(false);
+  expect(h.snap().subs[0].blocks.find((b) => b.k === "msg")).toMatchObject({ state: "queued" });
+  child.emitUser("Message from the parent session (s1):\nchange of plan");
+  h.supervisor.poll();
+  expect(h.snap().subs[0].blocks.find((b) => b.k === "msg").state).toBe("delivered");
+
+  // Tool rows are grouped and send_message is not duplicated as a tool row.
+  child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "a.ts" } });
+  h.supervisor.poll();
+  expect(h.snap().subs[0].blocks.at(-1)).toMatchObject({ k: "group" });
+  expect(h.snap().subs[0].activity).toContain("a.ts");
+  child.emit({ type: "tool_execution_end", toolCallId: "t1", toolName: "read", result: { content: [{ type: "text", text: "line one\nline two" }] }, isError: false });
+  h.supervisor.poll();
+  expect(h.snap().subs[0].blocks.at(-1).rows[0]).toMatchObject({ state: "done", lines: ["line one", "line two"] });
+  child.emit({ type: "tool_execution_start", toolCallId: "t2", toolName: "send_message", args: { message: "x" } });
+  h.supervisor.poll();
+  expect(h.snap().subs[0].blocks.at(-1).rows).toHaveLength(1);
+
+  // Child -> parent message through the private outbox.
+  const bridgeDir = child.env.OMP_TABS_CHILD_DIR;
+  writeFileSync(join(bridgeDir, "outbox", "m1.json"), JSON.stringify({ id: "m1", text: "upstream dependency changed", at: Date.now() }));
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+  expect(h.messages[0].message.customType).toBe(MESSAGE_TYPE);
+  expect(h.messages[0].message.content).toContain("upstream dependency changed");
+  expect(h.messages[0].message.content).toContain("Talk");
+  expect(h.messages[0].options).toEqual({ deliverAs: "aside", triggerTurn: true });
+  expect(JSON.parse(readFileSync(join(bridgeDir, "ack", "m1.json"), "utf8"))).toEqual({ ok: true });
+  expect(h.snap().subs[0].blocks.at(-1)).toMatchObject({ k: "out", text: "upstream dependency changed", state: "delivered" });
+  // A second poll never delivers the same message twice.
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+  const rendered = h.renderers.get(MESSAGE_TYPE)(h.messages[0].message);
+  expect(rendered.join("\n")).toContain("upstream dependency changed");
+
+  // Stop sends RPC abort; the aborted result is returned once as the turn text.
+  const stop = await h.call({ action: "stop", id: "s1" });
+  expect(stop).toContain("Stopping");
+  expect(child.requests.some((r) => r.type === "abort")).toBe(true);
+  expect(h.snap().subs[0].prompt).toBeNull();
+  child.finish(null, "aborted");
+  const cancelled = await h.jobs.at(-1).done;
+  expect(cancelled).toContain("stopped");
+  expect(cancelled).toContain("context is kept");
+  h.supervisor.poll();
+  const snap = h.snap();
+  expect(snap.subs[0].state).toBe("cancelled");
+  expect(snap.subs[0].report).toBe(cancelled);
+
+  // Continuing after cancel reuses the same OMP session and keeps prior context.
+  await h.call({ action: "send", id: "s1", message: "carry on" });
+  expect(children).toHaveLength(1);
+  expect(child.requests.filter((r) => r.type === "prompt")).toHaveLength(2);
+  child.finish("Continued report", "completed");
+  expect(await h.jobs.at(-1).done).toBe("Continued report");
+  h.supervisor.poll();
+  expect(h.snap().subs[0].state).toBe("completed");
+});
+
+test("failure and process exit are reported, approvals answer the RPC dialog, and unknown ids fail", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Approve", prompt: "run a command" });
+  const child = children.at(-1);
+  expect(() => h.call({ action: "send", id: "nope", message: "x" })).toThrow;
+  let error;
+  try {
+    await h.call({ action: "send", id: "nope", message: "x" });
+  } catch (e) {
+    error = e;
+  }
+  expect(String(error)).toContain("nope");
+
+  // Approval select pops a prompt and pauses the run.
+  child.emit({
+    type: "extension_ui_request",
+    id: "ui1",
+    method: "select",
+    title: "Allow tool: bash\nCommand: echo hi",
+    options: ["Approve", "Approve bash for this session", "Deny"],
+    approval: true,
+  });
+  expect(h.snap().subs[0].state).toBe("waiting");
+  expect(h.snap().subs[0].prompt).toMatchObject({ id: "ui1", kind: "select", title: "Allow tool: bash\nCommand: echo hi" });
+  expect(h.snap().subs[0].prompt.options.map((o) => o.label)).toEqual(["Approve", "Approve bash for this session", "Deny"]);
+  // A launcher command file answers with the selected option index.
+  writeFileSync(h.channel + ".subcmd.1", JSON.stringify({ owner: h.snap().owner, op: "answer", sub: "s1", request: "ui1", index: 1 }));
+  h.supervisor.poll();
+  expect(await until(() => child.sent.some((f) => f.type === "extension_ui_response"))).toBe(true);
+  expect(child.sent.find((f) => f.type === "extension_ui_response")).toEqual({
+    type: "extension_ui_response",
+    id: "ui1",
+    value: "Approve bash for this session",
+  });
+  expect(h.snap().subs[0].prompt).toBeNull();
+  expect(h.snap().subs[0].state).toBe("running");
+
+  // Input dialog and unsupported form: input replies text, form is declined.
+  child.emit({ type: "extension_ui_request", id: "ui2", method: "input", title: "Token?", placeholder: "paste", secret: true });
+  expect(h.snap().subs[0].prompt.kind).toBe("input");
+  await h.call({ action: "list" });
+  writeFileSync(h.channel + ".subcmd.2", JSON.stringify({ owner: h.snap().owner, op: "answer", sub: "s1", request: "ui2", value: "sekret" }));
+  h.supervisor.poll();
+  await until(() => child.sent.some((f) => f.id === "ui2"));
+  expect(child.sent.find((f) => f.id === "ui2")).toEqual({ type: "extension_ui_response", id: "ui2", value: "sekret" });
+  child.emit({ type: "extension_ui_request", id: "ui3", method: "form", html: "<form></form>" });
+  expect(h.snap().subs[0].prompt.kind).toBe("unsupported");
+  writeFileSync(h.channel + ".subcmd.3", JSON.stringify({ owner: h.snap().owner, op: "answer", sub: "s1", request: "ui3", cancelled: true }));
+  h.supervisor.poll();
+  await until(() => child.sent.some((f) => f.id === "ui3"));
+  expect(child.sent.find((f) => f.id === "ui3")).toEqual({ type: "extension_ui_response", id: "ui3", cancelled: true });
+
+  // Failure rejects the wrapper (so OMP delivers a failed job) and marks the row failed.
+  child.finish("boom", "failed");
+  expect(await h.jobs.at(-1).done).toBeUndefined();
+  expect(h.jobs.at(-1).error.message).toBe("boom");
+  expect(h.snap().subs[0]).toMatchObject({ state: "failed", error: "boom", report: "boom" });
+});
+
+test("session switch clears widgets and stops children; resume reloads anchors after reset boundaries", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Keep", prompt: "first" });
+  const firstChild = children.at(-1);
+  firstChild.finish("kept report");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+  const anchorCount = h.piBranch.filter((e) => e.customType === ANCHOR_TYPE).length;
+  expect(anchorCount).toBe(1);
+  expect(h.widgets.has("omp-tabs-subsessions")).toBe(true);
+
+  // Switch away and back to the same session/branch. Completed history reloads,
+  // and the child session is hidden from the ordinary project history.
+  // Another extension can cancel the switch to present a read-only view.
+  h.fire("session_before_switch");
+  expect(firstChild.disposed).toBe(false);
+  expect(h.widgets.has("omp-tabs-subsessions")).toBe(true);
+  h.fire("session_switch", { reason: "resume" });
+  expect(firstChild.disposed).toBe(true);
+  expect(h.snap().subs).toHaveLength(1);
+  expect(h.snap().subs[0]).toMatchObject({ id: "s1", name: "Keep", state: "completed", report: "kept report" });
+  expect(hiddenChildSessions(h.dir).has(firstChild.sessionId)).toBe(true);
+
+  // Continuing a resumed, idle history entry starts a fresh RPC process with
+  // the saved session id and shows the message immediately.
+  await h.call({ action: "send", id: "s1", message: "after resume" });
+  expect(children).toHaveLength(2);
+  expect(children[1].sessionId).toBe(firstChild.sessionId);
+  expect(children[1].args[children[1].args.indexOf("--model") + 1]).toBe("p/m");
+  expect(await until(() => children[1].current)).toBe(true);
+  children[1].finish("resumed report");
+  await h.jobs.at(-1).done;
+
+  // /clear appends a reset boundary in place: older anchors stop counting.
+  h.piBranch.push({ type: "reset_boundary", id: "rb1" });
+  h.fire("session_clear");
+  expect(h.snap().subs).toEqual([]);
+  expect(h.widgets.has("omp-tabs-subsessions")).toBe(false);
+  expect(h.activeTools).toContain("task"); // no subsessions left: native task returns
+  await h.call({ action: "list" });
+  expect(h.snap().subs).toEqual([]);
+
+  // A new child after /clear gets a fresh ref that cannot collide with saved history.
+  await h.call({ action: "spawn", name: "Fresh", prompt: "new" });
+  expect(h.snap().subs.map((s) => s.id)).toEqual(["s2"]);
+  const fresh = children.at(-1);
+  fresh.finish("fresh report");
+  await h.jobs.at(-1).done;
+
+  // Switching to another session starts empty and leaves the old snapshot file alone.
+  const other = {
+    ...h.ctx,
+    sessionManager: {
+      ...h.ctx.sessionManager,
+      getSessionId: () => "22222222-2222-4222-8222-222222222222",
+      getBranch: () => [],
+    },
+  };
+  h.fire("session_before_switch");
+  h.fire("session_switch", { reason: "new" }, other);
+  expect(h.snap().subs).toEqual([]);
+  expect(h.snap().session).toBe("22222222-2222-4222-8222-222222222222");
+  expect(existsSync(join(h.dir, STATE_DIR, "22222222-2222-4222-8222-222222222222.json"))).toBe(false);
+  expect(readdirSync(join(h.dir, STATE_DIR)).some((name) => name.endsWith(".json"))).toBe(true);
+  // Shutdown removes the widget and disposes any child process.
+  await h.call({ action: "spawn", name: "Doomed", prompt: "x" });
+  const doomed = children.at(-1);
+  h.fire("session_shutdown");
+  expect(doomed.disposed).toBe(true);
+  expect(h.widgets.has("omp-tabs-subsessions")).toBe(false);
+});
+
+test("an interrupted running child is marked failed on resume and can still be continued", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-subs-resume-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const h = harness({ dir });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Running", prompt: "work" });
+  const old = children.at(-1);
+  // Simulate an abnormal parent exit without a clean leave: persisted state is still running.
+  const state = h.readState();
+  expect(state.subs[0].state).toBe("running");
+  // A fresh extension instance loads the anchor and state file, as a resumed parent would.
+  const fresh = harness({ dir });
+  fresh.piBranch.push({ type: "custom", customType: ANCHOR_TYPE, data: { id: "s1", ref: 1, name: "Running", sessionId: old.sessionId, modelKey: "p/m", model: "Model M", effort: "high", createdAt: Date.now() } });
+  fresh.fire("session_start");
+  const snap = fresh.snap();
+  expect(snap.subs[0]).toMatchObject({ id: "s1", state: "failed", activity: "Interrupted" });
+  expect(snap.subs[0].error).toContain("before this run finished");
+  expect(snap.subs[0].blocks.at(-1)).toMatchObject({ k: "note", tone: "error" });
+  expect(children).toHaveLength(1); // resume itself never restarts a child
+  // Explicit follow-up resumes from the saved session file.
+  await fresh.call({ action: "send", id: "s1", message: "try again" });
+  expect(children).toHaveLength(2);
+  expect(children[1].sessionId).toBe(old.sessionId);
+  expect(await until(() => children[1].current)).toBe(true);
+  children[1].finish("recovered");
+  await fresh.jobs.at(-1).done;
+  fresh.supervisor.poll();
+  expect(fresh.snap().subs[0].state).toBe("completed");
+});
+
+test("renderer registration is optional and a host without widgets or typebox does not crash", () => {
+  expect(typeof installSubsessions({}, "/tmp/x", {}).poll).toBe("function");
+  const h = harness();
+  // Re-install with a minimal ExtensionAPI that has no message renderer hook.
+  const tools = new Map();
+  const handlers = new Map();
+  const pi = {
+    typebox: h.pi.typebox,
+    on: (event, fn) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
+    registerTool: (tool) => tools.set(tool.name, tool),
+    getActiveTools: () => ["task"],
+    setActiveTools: async () => {},
+    sendMessage() {},
+    appendEntry() {},
+  };
+  const noRenderer = installSubsessions(pi, join(tmpdir(), "omp-no-renderer.close"), { exe: "omp", bridgePath: "/x.ts" });
+  expect(typeof noRenderer.poll).toBe("function");
+  expect(tools.has("subsession")).toBe(true);
+  for (const fn of handlers.get("session_start") ?? []) fn({ type: "session_start" }, { ...h.ctx, ui: {}, agent: { kind: "main" } });
+});
+
+test("simultaneous spawns allocate separate handles and route to the requested child", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await Promise.all(["A", "B"].map(name => h.call({ action: "spawn", name, prompt: name })));
+  const subs = h.snap().subs;
+  expect(subs.map(s => s.id).sort()).toEqual(["s1", "s2"]);
+  const target = subs.find(s => s.name === "B");
+  await h.call({ action: "send", id: target.id, message: "only B" });
+  expect(children[0].requests.some(r => r.type === "steer")).toBe(false);
+  expect(children[1].requests.some(r => r.type === "steer")).toBe(true);
+});
+
+test("outbox retries acknowledge a message once and stop suppresses late messages", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "A", prompt: "work" });
+  const dir = children[0].env.OMP_TABS_CHILD_DIR;
+  function deliver(id) {
+    writeFileSync(join(dir, "outbox", id + ".json"), JSON.stringify({ id, text: "news" }));
+    h.supervisor.poll();
+  }
+  deliver("first");
+  deliver("first");
+  expect(h.messages).toHaveLength(1);
+  await h.call({ action: "stop", id: "s1" });
+  deliver("late");
+  expect(h.messages).toHaveLength(1);
+});
+
+test("launcher commands target the current parent visit, ignore temp files and respect numeric order", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "A", prompt: "work" });
+  const old = h.snap().owner;
+  h.fire("session_switch");
+  const current = h.snap().owner;
+  expect(current).toBeTruthy();
+  expect(current).not.toBe(old);
+  const send = (index, owner) => writeFileSync(h.channel + ".subcmd." + index, JSON.stringify({
+    op: "send", sub: "s1", owner, text: "message " + index,
+  }));
+  send("8", old);
+  send("9", current);
+  send("10", current);
+  send("11.tmp", current);
+  h.supervisor.poll();
+  await until(() => { h.supervisor.poll(); return children.at(-1).requests.some(r => r.type === "steer"); });
+  expect(children.at(-1).requests.filter(r => r.message).map(r => r.message)).toEqual(["message 9", "message 10"]);
+  expect(existsSync(h.channel + ".subcmd.11.tmp")).toBe(true);
+});
+
+test("a new turn does not rewrite earlier reports", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "A", prompt: "work" });
+  children[0].finish("first report");
+  await h.jobs[0].done;
+  await h.call({ action: "send", id: "s1", message: "follow-up" });
+  children[0].finish("next report");
+  await h.jobs[1].done;
+  const old = h.renderers.get("async-result")({details:{jobs:[{jobId:"job1",status:"completed"}]}});
+  expect(old.join("\n")).toContain("first report");
+});

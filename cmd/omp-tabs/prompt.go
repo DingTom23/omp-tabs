@@ -89,6 +89,9 @@ func wrapped(s string, w int) []string {
 }
 
 func (a *app) addPrompt(p *prompt) {
+	// Administrator requests belong to the parent. Show that conversation
+	// before arming its prompt, leaving the child's draft intact.
+	p.t.subs.closeView()
 	p.pressed = -1
 	a.prompts = append(a.prompts, p)
 	a.promptsChanged()

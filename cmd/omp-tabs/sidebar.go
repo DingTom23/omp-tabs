@@ -71,6 +71,9 @@ func (a *app) panelOffset() int {
 func (a *app) togglePanel() {
 	s := &a.side
 	a.closeSettings()
+	if !s.open && a.total < 82 && a.active != nil {
+		a.active.subs.closeView()
+	}
 	s.open = !s.open
 	s.focus = s.open
 	s.cursor = a.current
@@ -99,6 +102,7 @@ func (a *app) requestHistory() {
 	a.barDirty = true
 }
 func (a *app) pollPanel() {
+	a.pollSubsessions()
 	if a.side.loading && time.Now().After(a.side.deadline) {
 		a.side.loading = false
 		a.side.failed = true

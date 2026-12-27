@@ -219,6 +219,9 @@ func (a *app) selectionMouse(p pointer) bool {
 			}
 			if p.release {
 				a.deselect()
+				if !s.kept && !s.pinned && p.code == 0 && (a.subWidgetClick(p, s.lines) || a.clickAgentRow(s.lines, p)) {
+					return true
+				}
 			}
 			return false
 		}

@@ -42,6 +42,7 @@ type tab struct {
 	detailFocus             string
 	foldView                *foldAnchor
 	dock                    dockLayout
+	subs                    subsState
 	fill                    int // scrollback rows shown above the live screen at the bottom
 	scroll                  int
 	rebuild                 []markRow // end of the history OMP cleared to replay while the user reads
@@ -80,6 +81,7 @@ type app struct {
 	copiedUntil               time.Time
 	controlDir                string
 	serial                    int
+	subSerial                 int
 	closeDown                 *tab
 	foldDown                  *tab
 	foldID                    string
@@ -224,7 +226,7 @@ func (a *app) startTab(t *tab) error {
 		name, _, _ := strings.Cut(pair, "=")
 		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ADMIN_SOCKET") || strings.EqualFold(name, "OMP_TABS_ROLE") || strings.EqualFold(name, "OMP_TABS_APPEARANCE")
 	})
-	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
+	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OMP="+a.exe, "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
 	if a.chimes != nil {
 		cmd.Env = append(cmd.Env, "OMP_TABS_CHIMES=1")
 	}
@@ -313,6 +315,9 @@ func (a *app) selectTab(i int) {
 	a.closeSettings()
 	if a.active != nil {
 		a.active.scrollEsc = time.Time{}
+		if a.active != a.tabs[i] {
+			a.active.subs.closeView()
+		}
 	}
 	if a.active != nil && a.active != a.tabs[i] {
 		a.focus(false)
@@ -404,6 +409,12 @@ func (a *app) owns(c chord) bool {
 func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 
 func (a *app) typeKey(k press) {
+	if a.subKey(k) {
+		return
+	}
+	if a.subKeyParent(k) {
+		return
+	}
 	if a.promptKey(k) {
 		return
 	}
@@ -487,7 +498,11 @@ func (a *app) typeKey(k press) {
 		a.scrollBy(-a.settings.scrolling.page(a.h))
 		return
 	}
-	if t.scroll != 0 {
+	if c, ok := readChord(k.seq); ok && c == (chord{'o', ctrlMod}) && !a.pasting {
+		// Ctrl+O redraws the transcript in place. Let history tracking keep
+		// our scroll position, without following a now-hidden compact fold.
+		t.foldView, t.detailFocus, a.foldDown = nil, "", nil
+	} else if t.scroll != 0 {
 		a.backToBottom()
 	}
 	if isEsc(k.seq) && !t.scrollEsc.IsZero() {
@@ -582,6 +597,10 @@ func (a *app) pasteMode(on bool) {
 			a.pasteThrough = false
 		}
 		a.pastePrompt = p
+		if a.page == nil && a.subviewActive(a.active) && !(a.side.open && a.side.width == a.total) {
+			a.pasteThrough = false
+			a.pastePrompt = nil
+		}
 	} else {
 		a.pastePrompt = nil
 	}
@@ -632,6 +651,9 @@ func (a *app) pointer(p pointer) {
 		return
 	}
 	if a.activityMouse(p) {
+		return
+	}
+	if a.subMouse(p) {
 		return
 	}
 	if a.selectionMouse(p) {
@@ -860,12 +882,16 @@ func (a *app) paint() {
 		a.notice = ""
 		a.barDirty = true
 	}
+	subview := a.active != nil && a.subviewActive(a.active)
+	if subview && time.Since(a.active.subs.lastPaint) >= 200*time.Millisecond {
+		a.dirty = true
+	}
 	if !a.barDirty && !a.dirty {
 		return
 	}
 	t := a.active
 	var lines []string
-	if a.dirty {
+	if a.dirty && !subview {
 		lines = strings.Split(t.vt.Render(), "\n")
 		dock, fill := t.layoutDock(lines, a.w), 0
 		if !t.vt.IsAltScreen() {
@@ -887,16 +913,18 @@ func (a *app) paint() {
 		}
 		t.dock = dock
 	}
-	if t.vt.IsAltScreen() {
-		t.bottom()
-	} else {
-		// Until a replay brings back the rows being read, the shorter
-		// history must not pull the reading position down for good.
-		if !t.rebuilding(time.Now()) {
-			t.scroll = min(t.scroll, max(0, t.vt.ScrollbackLen()-t.fill))
-		}
-		if t.scroll == 0 && t.watch != "" {
+	if !subview {
+		if t.vt.IsAltScreen() {
 			t.bottom()
+		} else {
+			// Until a replay brings back the rows being read, the shorter
+			// history must not pull the reading position down for good.
+			if !t.rebuilding(time.Now()) {
+				t.scroll = min(t.scroll, max(0, t.vt.ScrollbackLen()-t.fill))
+			}
+			if t.scroll == 0 && t.watch != "" {
+				t.bottom()
+			}
 		}
 	}
 	var out strings.Builder
@@ -947,7 +975,7 @@ func (a *app) paint() {
 	visibleHistory := t.scroll + t.fill
 	// Until a replay reaches the rows being read, keep the previous frame
 	// and its targets. Only a rebuild leaves the view above the history.
-	waiting := a.frames != nil && visibleHistory > t.vt.ScrollbackLen()
+	waiting := !subview && a.frames != nil && visibleHistory > t.vt.ScrollbackLen()
 	if a.dirty && !waiting {
 		if a.frames == nil {
 			a.frames = make([]string, a.h)
@@ -957,28 +985,36 @@ func (a *app) paint() {
 		}
 		overlay := a.promptOverlay()
 		page := a.settingsRows()
+		var subRows []string
+		if subview && page == nil {
+			subRows = a.subsessionRows(t)
+		}
 		for y := 0; y < a.h; y++ {
 			line := ""
-			if y < visibleHistory {
+			if subRows != nil {
+				line = subRows[y]
+			} else if y < visibleHistory && !subview {
 				row := t.vt.Scrollback().Line(t.vt.ScrollbackLen() - visibleHistory + y)
 				line = cut(row.Render(), a.w)
-			} else if y-visibleHistory < len(lines) {
+			} else if !subview && y-visibleHistory < len(lines) {
 				line = strings.TrimSuffix(lines[y-visibleHistory], "\r")
 			}
-			if !t.painted && time.Since(t.started) < 2*time.Second && y == 1 {
+			if !t.painted && time.Since(t.started) < 2*time.Second && y == 1 && subRows == nil {
 				line = muted + "  Starting omp…" + reset
 			}
-			if a.sel.visible() {
+			if subRows == nil && !subview && a.sel.visible() {
 				line = a.sel.line(a.sel.top+y, a.w, true)
 			}
-			if y == a.h-1 {
+			if subRows == nil && !subview && y == a.h-1 {
 				line = a.activityRow(line)
 			}
 			if page != nil {
 				line = page[y]
 			}
-			if i := y - a.h + len(overlay); i >= 0 {
-				line = overlay[i]
+			if subRows == nil {
+				if i := y - a.h + len(overlay); i >= 0 {
+					line = overlay[i]
+				}
 			}
 			if a.frames[y] != line {
 				if offset == 0 {
@@ -990,6 +1026,10 @@ func (a *app) paint() {
 			}
 		}
 		a.dirty = false
+	}
+	if subview {
+		fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
+		return
 	}
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
@@ -1045,7 +1085,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts"), filepath.Join(dir, "omp-tabs-views.ts"), filepath.Join(dir, "omp-tabs-terminals.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts"), filepath.Join(dir, "omp-tabs-views.ts"), filepath.Join(dir, "omp-tabs-terminals.ts"), filepath.Join(dir, "omp-tabs-subsessions.ts"), filepath.Join(dir, "omp-tabs-child.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}

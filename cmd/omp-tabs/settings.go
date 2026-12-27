@@ -87,6 +87,9 @@ func (a *app) toggleSettings() {
 	a.deselect()
 	a.foldDown = nil
 	a.side.focus = false
+	if a.active != nil {
+		a.active.subs.closeView()
+	}
 	a.page = &settingsPage{}
 	a.dirty, a.barDirty = true, true
 	a.settingsCheck = time.Time{}

@@ -131,3 +131,50 @@ func (t *tab) layoutDock(lines []string, width int) dockLayout {
 	}
 	return packDock(lines, width)
 }
+
+var agentHeading = regexp.MustCompile(`^Subagents\s*[·•⋅.]\s*[1-9][0-9]* running(?:\s|$)`)
+var agentItem = regexp.MustCompile(`^(?:[│ ]*(?:├|└|⎿|↳)|… (?:[1-9][0-9]* more — expand|show less)$)`)
+
+// OMP keeps the native hit boxes for the jump list even with tui.mouse off.
+// Relay just an unambiguous click after selection has ruled out a drag. Let
+// OMP resolve the actual agent (including nested agents and preview rows).
+func (a *app) clickAgentRow(pressed []string, p pointer) bool {
+	t := a.active
+	y := p.y - 2
+	top := t.scroll + t.fill
+	if p.code != 0 || y <= top || y >= len(a.frames) || len(pressed) != len(a.frames) ||
+		t.vt.IsAltScreen() || t.modes[1000] || t.modes[1002] || t.modes[1003] ||
+		a.clickBar || a.closeDown != nil || a.foldDown != nil || a.page != nil || a.shown != nil {
+		return false
+	}
+	line := strings.TrimRight(ansi.Strip(a.frames[y]), " \r\t")
+	if !agentItem.MatchString(strings.TrimSpace(line)) || p.x < 1 || p.x > ansi.StringWidth(line) ||
+		line != strings.TrimRight(ansi.Strip(pressed[y]), " \r\t") {
+		return false
+	}
+	// Never turn a row from the scrollback or a different panel into input.
+	for i := y - 1; i >= top; i-- {
+		head := strings.TrimSpace(ansi.Strip(a.frames[i]))
+		if !agentHeading.MatchString(head) {
+			if head == "" {
+				break
+			}
+			continue
+		}
+		row := t.dock.sourceY(y - top)
+		// Bytes can arrive between paint ticks. Don't focus the neighbour if
+		// an agent finished or the dock moved since the last painted frame.
+		raw := strings.Split(t.vt.Render(), "\n")
+		if row < 0 || row >= len(raw) || strings.TrimSpace(ansi.Strip(pressed[i])) != head ||
+			strings.TrimSpace(ansi.Strip(raw[row])) != strings.TrimSpace(line) {
+			return false
+		}
+		a.backToBottom()
+		p.y = row + 2
+		up := p.sequence()
+		p.release = false
+		t.send(append(p.sequence(), up...))
+		return true
+	}
+	return false
+}
