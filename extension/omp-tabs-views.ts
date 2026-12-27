@@ -154,10 +154,46 @@ export function transcript(entries, id, en) {
     const e = byID.get(leaf);
     byID.delete(leaf);
     if (e.type === "message" && e.message) branch.push(e.message);
+    else if (e.type === "custom_message") {
+      branch.push({
+        role: "custom",
+        customType: e.customType,
+        content: e.content,
+        display: e.display,
+        details: e.details,
+        timestamp: e.timestamp,
+      });
+    }
     leaf = e.parentId;
   }
+  const ircTypes = new Set(["irc:incoming", "irc:autoreply", "irc:relay", "irc:workpool"]);
+  const textOf = (content) =>
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content.map((p) => (p?.type === "text" && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("\n")
+        : "";
   const lines = [];
   for (const m of branch.reverse()) {
+    if (m.role === "custom" && m.display !== false) {
+      const d = m.details && typeof m.details === "object" ? m.details : {};
+      if (m.customType === "omp-tabs-subsession-message") {
+        const from = safe(d.name || "subsession");
+        const body = String(d.text ?? textOf(m.content) ?? "");
+        lines.push([""], [`◇ ${from} → ${en ? "main" : "主会话"}`, "accent"]);
+        for (const l of safe(body).split("\n")) lines.push(["  " + l]);
+        continue;
+      }
+      if (ircTypes.has(m.customType)) {
+        const main = en ? "main" : "主会话";
+        const from = m.customType === "irc:workpool" ? `pool:${safe(d.pool || d.from || "?")}` : safe(d.fromLabel || d.from || "?");
+        const to = m.customType === "irc:incoming" ? safe(d.to || main) : safe(d.toLabel || d.to || main);
+        const body = String((m.customType === "irc:incoming" ? d.message : d.body) ?? d.message ?? d.body ?? textOf(m.content) ?? "");
+        lines.push([""], [`◇ ${from} → ${to}`, "accent"]);
+        for (const l of safe(body).split("\n")) lines.push(["  " + l]);
+        continue;
+      }
+    }
     if (m.role === "toolResult") {
       lines.push([(m.isError ? "× " : "✓ ") + (m.toolName ?? "tool"), m.isError ? "error" : "dim"]);
       continue;

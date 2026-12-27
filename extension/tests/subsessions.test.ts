@@ -739,3 +739,48 @@ test("a new turn does not rewrite earlier reports", async () => {
   const old = h.renderers.get("async-result")({details:{jobs:[{jobId:"job1",status:"completed"}]}});
   expect(old.join("\n")).toContain("first report");
 });
+
+test("subsession tool renders spawn, send, stop and captures irc_message frames", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Worker", prompt: "investigate bug" });
+  const subTool = h.tools.get("subsession");
+  const renderCall = subTool.renderCall;
+  const renderResult = subTool.renderResult;
+  expect(typeof renderCall).toBe("function");
+  expect(typeof renderResult).toBe("function");
+
+  const spawnLines = Bun.stripANSI(renderCall({ action: "spawn", name: "Worker", prompt: "line 1\nline 2" }, { expanded: false }).render(80).join("\n"));
+  expect(spawnLines).toContain("Worker");
+  expect(spawnLines).toContain("line 1");
+
+  const sendLines = Bun.stripANSI(renderCall({ action: "send", id: "s1", message: "check tests" }, { expanded: false }).render(80).join("\n"));
+  expect(sendLines).toContain("Worker (s1)");
+  expect(sendLines).toContain("check tests");
+
+  const stopLines = Bun.stripANSI(renderCall({ action: "stop", id: "s1" }, { expanded: false }).render(80).join("\n"));
+  expect(stopLines).toContain("Worker (s1)");
+
+  const errLines = Bun.stripANSI(renderResult({ isError: true, content: [{ type: "text", text: "boom" }] }, { expanded: false }).render(80).join("\n"));
+  expect(errLines).toContain("boom");
+
+  // Long line truncation must keep ANSI sequences balanced and not cut mid-escape.
+  const longLines = renderCall({ action: "spawn", name: "W".repeat(40), prompt: "x".repeat(120) }, { expanded: false }).render(20);
+  expect(longLines[0]).toContain("\x1b[0m");
+
+  children[0].onEvent({
+    type: "irc_message",
+    message: {
+      role: "custom",
+      customType: "irc:incoming",
+      details: { fromLabel: "Peer A", message: "heads up from peer" },
+    },
+  });
+  await until(() => {
+    h.supervisor.poll();
+    return h.snap()?.subs[0]?.blocks.some((b) => b.k === "msg" && b.from === "Peer A");
+  });
+  const msgBlock = h.snap().subs[0].blocks.find((b) => b.k === "msg" && b.from === "Peer A");
+  expect(msgBlock.text).toBe("heads up from peer");
+  expect(msgBlock.state).toBe("delivered");
+});

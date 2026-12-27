@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { appearance } from "../omp-tabs-look.ts";
 import { EOL } from "node:os";
-import { commandSteps, duplicateTodoWarning, installFolds, requestNoted } from "../omp-tabs-folds.ts";
+import { commandSteps, duplicateTodoWarning, installFolds, isAgentMessage, requestNoted } from "../omp-tabs-folds.ts";
 
 function setup(lang = "zh", session = {}, tools = [], copyText?) {
   const events = new Map();
@@ -870,7 +870,7 @@ test("a write that settles while its reply streams keeps the reply's later calls
 });
 
 test("a write that touches no file neither ends the run nor reads as a file", () => {
-  const message = { type: "toolCall", id: "m", name: "write", arguments: { path: "agent://reviewer_0", content: "Go on" } };
+  const message = { type: "toolCall", id: "m", name: "write", arguments: { path: "proc://1/stdin", content: "Go on" } };
   const messages = [
     { role: "assistant", content: [run(["a"]).content[0], message] },
     ran("a"),
@@ -884,7 +884,117 @@ test("a write that touches no file neither ends the run nor reads as a file", ()
   expect(heads(live.show, ids)).toEqual(expected);
   const restored = restore(messages);
   expect(heads(restored.show, ids)).toEqual(expected);
-  expect(labelText(restored.show("bash", "a"))).not.toContain("agent://");
+  expect(labelText(restored.show("bash", "a"))).not.toContain("proc://");
+});
+
+test("outgoing agent:// IRC messages and subsession stay unfolded while model/effort controls still fold", () => {
+  expect(isAgentMessage("write", { path: "agent://reviewer_0" })).toBe(true);
+  expect(isAgentMessage("write", { path: "agent://12345" })).toBe(true);
+  expect(isAgentMessage("write", { path: "agent://all?foo=1" })).toBe(true);
+  expect(isAgentMessage("write", { path: "agent://reviewer_0/model" })).toBe(false);
+  expect(isAgentMessage("write", { path: "agent://reviewer_0/effort" })).toBe(false);
+  expect(isAgentMessage("write", { path: "agent://reviewer_0/model?x=1" })).toBe(false);
+  expect(isAgentMessage("write", { path: "proc://1/stdin" })).toBe(false);
+
+  const tools = [{ name: "subsession", sourceInfo: { source: "extension" } }];
+  const live = setup("en", {}, tools);
+  live.fire("tool_execution_start", { toolCallId: "a", toolName: "bash", args: { command: "echo a" } });
+  live.fire("tool_execution_end", { toolCallId: "a", result: { text: "a" } });
+  live.fire("tool_execution_start", { toolCallId: "msg", toolName: "write", args: { path: "agent://reviewer_0", content: "hi" } });
+  live.fire("tool_execution_end", { toolCallId: "msg", result: { text: "Sent", details: { touchesNoFiles: true } } });
+  live.fire("tool_execution_start", { toolCallId: "ctrl", toolName: "write", args: { path: "agent://reviewer_0/effort", content: "high" } });
+  live.fire("tool_execution_end", { toolCallId: "ctrl", result: { text: "ok", details: { touchesNoFiles: true } } });
+  live.fire("tool_execution_start", { toolCallId: "sub", toolName: "subsession", args: { action: "send", id: "s1", message: "ping" } });
+  live.fire("tool_execution_end", { toolCallId: "sub", result: { text: "queued" } });
+  live.fire("tool_execution_start", { toolCallId: "b", toolName: "bash", args: { command: "echo b" } });
+  live.fire("tool_execution_end", { toolCallId: "b", result: { text: "b" } });
+
+  expect(live.show("write", "msg", { args: { path: "agent://reviewer_0", content: "hi" } })).toBeUndefined();
+  expect(live.show("subsession", "sub", { args: { action: "send", id: "s1" } })).toBeUndefined();
+  expect(heads(live.show, ["ctrl", "b"])).toEqual(["▸ #2.1 ✓", "▸ #3.1 ✓"]);
+  live.fire("session_shutdown");
+});
+
+test("Ctrl+O switches presenter output between compact/hidden and full and refreshes transcript", async () => {
+  let expanded = false;
+  let inputHandler;
+  const refreshed = [];
+  const events = new Map();
+  let draw;
+  const toggle = installFolds(
+    {
+      on: (name, fn) => events.set(name, fn),
+      getAllTools: () => [],
+      registerTranscriptPresenter: (fn) => {
+        draw = fn;
+      },
+    },
+    "en",
+  );
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => [] },
+    ui: {
+      getToolsExpanded: () => expanded,
+      refreshTranscript: (ids) => refreshed.push(ids ?? "ALL"),
+      onTerminalInput: (fn) => {
+        inputHandler = fn;
+        return () => {
+          inputHandler = undefined;
+        };
+      },
+    },
+  };
+  const fire = (name, ev = {}) => events.get(name)?.(ev, ctx);
+  await fire("session_start");
+  fire("tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "echo hi" } });
+  fire("tool_execution_end", {
+    toolCallId: "b1",
+    result: {
+      content: [{ type: "text", text: "hi" }],
+      details: { changes: [{ tool: "write", args: { path: "a.txt", content: "x\n" } }] },
+    },
+  });
+  fire("message_end", { message: { role: "assistant", content: [] } });
+  const noticeBlock = {
+    type: "message",
+    id: "n1",
+    message: { role: "custom", customType: "skill-prompt", display: true, content: "skill body", details: { name: "demo" } },
+  };
+  expect(draw({ type: "toolCall", toolName: "bash", id: "b1" })?.compact).toBeTruthy();
+  expect(draw({ type: "toolCall", toolName: "write", id: "b1:change:0" })).toBe("hidden");
+  expect(draw(noticeBlock)?.compact).toBeTruthy();
+
+  refreshed.length = 0;
+  expanded = true;
+  inputHandler("\x0f");
+  await new Promise((r) => setTimeout(r, 30));
+  expect(refreshed).toContain("ALL");
+  expect(draw({ type: "toolCall", toolName: "bash", id: "b1" })).toBe("full");
+  expect(draw({ type: "toolCall", toolName: "write", id: "b1:change:0" })).toBe("full");
+  expect(draw(noticeBlock)).toBe("full");
+
+  refreshed.length = 0;
+  // Live updates are suppressed while native cards are expanded.
+  fire("tool_execution_start", { toolCallId: "b2", toolName: "bash", args: { command: "echo 2" } });
+  await new Promise((r) => setTimeout(r, 35));
+  expect(refreshed).toEqual([]);
+
+  expanded = false;
+  toggle.syncExpanded();
+  expect(refreshed).toEqual(["ALL"]);
+  expect(draw({ type: "toolCall", toolName: "bash", id: "b1" })?.compact).toBeTruthy();
+  expect(draw({ type: "toolCall", toolName: "write", id: "b1:change:0" })).toBe("hidden");
+  expect(draw(noticeBlock)?.compact).toBeTruthy();
+
+  // Also works with CSI-u Ctrl+O sequence.
+  expanded = true;
+  inputHandler("\x1b[111;5u");
+  await new Promise((r) => setTimeout(r, 30));
+  expect(draw({ type: "toolCall", toolName: "bash", id: "b1" })).toBe("full");
+  fire("session_shutdown");
+  expect(inputHandler).toBeUndefined();
 });
 
 test("full command stays collapsible across pages and restores the output position", async () => {

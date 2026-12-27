@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -76,6 +77,27 @@ func TestNativeDetailsWhileReadingHistory(t *testing.T) {
 		if tab.scroll != 0 {
 			t.Fatal("typing should still return to the composer")
 		}
+	}
+}
+
+func TestCtrlOReplayReleasesHoldQuickly(t *testing.T) {
+	a := livePane(t, 40, 6, countedRows("line", 1, 150)+"prompt")
+	tab := a.active
+	tab.scroll = 20
+	// Simulate Ctrl+O arming ctrlOReplay before OMP replays a shorter unmatched history.
+	now := time.Now()
+	tab.ctrlOReplay = now.Add(rebuildWait)
+	if err := tab.output([]byte(replay+countedRows("wide", 1, 40)+"prompt"), now); err != nil {
+		t.Fatal(err)
+	}
+	if !tab.rebuilding(now.Add(50 * time.Millisecond)) {
+		t.Fatal("should still hold briefly while replay output may arrive")
+	}
+	if tab.rebuilding(now.Add(ctrlORebuildQuiet + time.Millisecond)) {
+		t.Fatal("Ctrl+O replay held the view for 2s instead of releasing after quiet period")
+	}
+	if !tab.ctrlOReplay.IsZero() || !tab.rebuildAt.IsZero() {
+		t.Fatal("rebuild timers were not cleared after releasing Ctrl+O hold")
 	}
 }
 

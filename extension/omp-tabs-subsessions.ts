@@ -1130,6 +1130,17 @@ export function installSubsessions(pi, channel, options = {}) {
     if (!frame || sub.child !== child || !S.subs.includes(sub)) return;
     const type = frame.type;
     if (type === "extension_ui_request") return handleUiRequest(sub, frame);
+    if (type === "irc_message") {
+      const msg = parseMaybe(frame.message);
+      const details = msg?.details && typeof msg.details === "object" ? msg.details : {};
+      const body = String(details.message ?? details.body ?? contentText(msg?.content) ?? "").trim();
+      if (!body) return;
+      const sender = plain(details.fromLabel || details.from || "IRC", 40) || "IRC";
+      sub.blocks.push({ k: "msg", from: sender, text: body, state: "delivered" });
+      pruneBlocks(sub);
+      sync(sub, { persist: true });
+      return;
+    }
     if (type === "thinking_level_changed") {
       if (frame.thinkingLevel) sub.effective = String(frame.thinkingLevel);
       if (frame.configured) sub.effort = String(frame.configured);
@@ -1903,6 +1914,77 @@ export function installSubsessions(pi, channel, options = {}) {
       }
       if (action === "list") return { content: [{ type: "text", text: listText(params?.id) }] };
       throw new Error("action must be one of: spawn, send, stop, list.");
+    },
+    renderCall(args, options) {
+      const action = String(args?.action || "");
+      const expanded = Boolean(options?.expanded);
+      const mainLabel = en ? "main" : "主会话";
+      const rows = [];
+      const bodyRows = (text, limit) =>
+        String(text ?? "")
+          .replace(/\r\n?/g, "\n")
+          .split("\n")
+          .slice(0, limit)
+          .map((line) => ({ text: "  " + line.replace(/[\p{Cc}\p{Cf}]/gu, " "), color: "" }));
+      if (action === "spawn") {
+        const name = plain(args?.name || (en ? "subsession" : "子会话"), 40);
+        rows.push({
+          text: `◇ ${mainLabel} → ${name}`,
+          suffix: `  ${en ? "spawn subsession" : "启动子会话"}`,
+          color: C.accent,
+        });
+        if (args?.prompt) rows.push(...bodyRows(args.prompt, expanded ? 24 : 4));
+      } else if (action === "send") {
+        const sub = findSub(args?.id);
+        const target = sub ? `${plain(sub.name, 40)} (${sub.id})` : plain(args?.id || "?", 40);
+        rows.push({ text: `◇ ${mainLabel} → ${target}`, color: C.accent });
+        if (args?.message) rows.push(...bodyRows(args.message, expanded ? 24 : 6));
+      } else if (action === "stop") {
+        const sub = findSub(args?.id);
+        const target = sub ? `${plain(sub.name, 40)} (${sub.id})` : plain(args?.id || "?", 40);
+        rows.push({ text: `■ ${en ? "Stop subsession" : "停止子会话"} ${target}`, color: C.amber });
+      } else if (action === "list") {
+        const id = plain(args?.id || "", 40);
+        rows.push({ text: `◇ ${en ? "List subsessions" : "查看子会话"}${id ? ` (${id})` : ""}`, color: C.dim });
+      } else {
+        rows.push({ text: `◇ subsession ${plain(action, 24)}`, color: C.dim });
+      }
+      return {
+        render(width) {
+          const w = Math.max(10, Number(width) || 80);
+          return rows.map((row) => {
+            if (!row.suffix) {
+              const body = cutWidth(row.text, w);
+              return row.color ? `${row.color}${body}${C.reset}` : body;
+            }
+            const head = cutWidth(row.text, w);
+            const left = Math.max(0, w - Bun.stringWidth(head));
+            const tail = left > 2 ? cutWidth(row.suffix, left) : "";
+            return `${row.color}${head}${C.reset}${tail ? `${C.dim}${tail}${C.reset}` : ""}`;
+          });
+        },
+        invalidate() {},
+      };
+    },
+    renderResult(result, options) {
+      const text = contentText(result?.content).trim();
+      const isError = Boolean(result?.isError);
+      const expanded = Boolean(options?.expanded);
+      if (!isError && !expanded && !text) {
+        return { render: () => [], invalidate() {} };
+      }
+      const rawLines = text
+        ? text.replace(/\r\n?/g, "\n").split("\n").slice(0, expanded ? 24 : isError ? 6 : 2)
+        : [];
+      const color = isError ? C.red : C.dim;
+      const lines = rawLines.map((line) => "  " + line.replace(/[\p{Cc}\p{Cf}]/gu, " "));
+      return {
+        render(width) {
+          const w = Math.max(10, Number(width) || 80);
+          return lines.map((line) => `${color}${cutWidth(line, w)}${C.reset}`);
+        },
+        invalidate() {},
+      };
     },
   });
 

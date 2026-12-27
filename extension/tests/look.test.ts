@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { groupLook, installFolds } from "../omp-tabs-folds.ts";
-import { appearance, cut, elapsed, paintRows } from "../omp-tabs-look.ts";
+import { appearance, cut, elapsed, paintLabel, paintRows } from "../omp-tabs-look.ts";
 import { workRow } from "../omp-tabs-progress.ts";
 
 const theme = {
@@ -310,4 +310,13 @@ test("an open row grows a rail under its dot and keeps the branch beside it", as
     "  └ ● 第二条  echo b  #1.2 ▸", "      ⎿ end",
   ]);
   s.fire("session_shutdown");
+});
+
+test("paintLabel skips compact look rows when a tool node is expanded", () => {
+  const look = { rows: [{ dot: "done", spans: [{ t: "compact", c: "text" }] }] };
+  const expanded = { props: () => ({ target: [{ t: "compact", look }], term: { expanded: true } }) };
+  const compact = { props: () => ({ target: [{ t: "compact", look }], term: { expanded: true, compact: "label" } }) };
+  expect(paintLabel(() => {}, expanded, { width: 80, theme, now: () => 0, reduceMotion: true })).toBeUndefined();
+  paintLabel.truncate = (s) => s;
+  expect(paintLabel(() => {}, compact, { width: 80, theme, now: () => 0, reduceMotion: true }).rows[0]).toContain("compact");
 });

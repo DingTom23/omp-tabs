@@ -8,6 +8,8 @@ import { installWatch } from "./omp-tabs-views.ts";
 import { appearance } from "./omp-tabs-look.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
 import { hiddenChildSessions, installSubsessions } from "./omp-tabs-subsessions.ts";
+import { installIrc } from "./omp-tabs-irc.ts";
+import { installVoice } from "./omp-tabs-voice.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
 // wrapping have been painted. Keep the transcript and editor untouched.
@@ -327,6 +329,8 @@ export default function tabHost(pi) {
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
   const subsessions = installSubsessions(pi, channel);
+  installIrc(pi);
+  const voice = installVoice(pi, channel);
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =
@@ -353,6 +357,7 @@ export default function tabHost(pi) {
       workspace?.();
       library();
       subsessions.poll();
+      voice.poll();
       const look = channel + ".look";
       if (existsSync(look)) {
         try {
@@ -367,6 +372,7 @@ export default function tabHost(pi) {
         }
       }
       toggle?.resize();
+      toggle?.syncExpanded?.();
       if (toggle && existsSync(foldPath)) {
         try {
           const packet = foldPath + ".read";

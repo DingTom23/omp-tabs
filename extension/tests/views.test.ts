@@ -71,3 +71,45 @@ test("the reader follows new lines only at the bottom and renders terminal contr
   h.key("G");
   expect(h.show()).toContain("six");
 });
+
+test("read-only transcript includes persisted IRC and subsession messages", () => {
+  const entries = [
+    { type: "session", id: "s2" },
+    { type: "message", id: "m1", parentId: null, message: { role: "user", content: "start" } },
+    {
+      type: "custom_message",
+      id: "m2",
+      parentId: "m1",
+      customType: "irc:incoming",
+      display: true,
+      content: "raw",
+      details: { fromLabel: "Worker A", message: "found offset" },
+    },
+    {
+      type: "message",
+      id: "m3",
+      parentId: "m2",
+      message: {
+        role: "custom",
+        customType: "omp-tabs-subsession-message",
+        display: true,
+        details: { name: "Audit", text: "patch ready" },
+      },
+    },
+    {
+      type: "custom_message",
+      id: "m4",
+      parentId: "m3",
+      customType: "irc:incoming",
+      display: false,
+      content: "hidden irc",
+      details: { fromLabel: "Secret", message: "hidden" },
+    },
+  ];
+  const shown = JSON.stringify(transcript(entries, "s2", true));
+  expect(shown).toContain("Worker A → main");
+  expect(shown).toContain("found offset");
+  expect(shown).toContain("Audit → main");
+  expect(shown).toContain("patch ready");
+  expect(shown).not.toContain("hidden");
+});

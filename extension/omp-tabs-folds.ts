@@ -25,6 +25,15 @@ const families = new Map([
   ["web_search", "搜索"],
 ]);
 const isMcp = (name) => typeof name === "string" && name.startsWith("mcp__");
+// Outgoing agent:// peer messages (not /model or /effort controls) keep their
+// native IRC card so inter-session communication stays visible on the main page.
+export function isAgentMessage(name, args) {
+  if (name !== "write" || typeof args?.path !== "string") return false;
+  const raw = args.path.trim();
+  if (!/^agent:\/\//i.test(raw)) return false;
+  const base = raw.split(/[?#]/, 1)[0];
+  return !/\/(?:model|effort)\/?$/i.test(base);
+}
 // A write to agent:// or proc:// (a message, process input, a kill) changes
 // no file, and OMP says so in its result.
 const isFileWrite = (entry) => entry.name === "write" && !entry.result?.details?.touchesNoFiles;
@@ -1135,8 +1144,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     return tools.get(name);
   }
-  const supported = (name) => families.has(name) || isMcp(name) ||
-    (name !== "ask" && !recordTools.has(name) && toolInfo(name)?.source === "extension");
+  const supported = (name, args) => {
+    if (isAgentMessage(name, args) || name === "subsession") return false;
+    return families.has(name) || isMcp(name) ||
+      (name !== "ask" && !recordTools.has(name) && toolInfo(name)?.source === "extension");
+  };
   const category = (entry) => {
     const key = toolKind(entry);
     if (key === "MCP") return key;
@@ -1162,7 +1174,20 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     front, // the newest group: open by itself until something follows it
     busy = false, // a run is under way
     replied, // timestamp of the last reply that ended
-    timer;
+    timer,
+    nativeExpanded = false,
+    unlistenInput;
+  const expandKey = /\x0f|\x1b\[(?:111|79);(?:5|6|13|14)(?::[12])?u|\x1b\[79;\d+;\d+;1;[^_]*_/;
+  function syncExpanded() {
+    if (!owner?.ui?.getToolsExpanded) return;
+    const next = Boolean(owner.ui.getToolsExpanded());
+    if (next === nativeExpanded) return;
+    nativeExpanded = next;
+    clearTimeout(timer);
+    timer = undefined;
+    dirty.clear();
+    owner.ui.refreshTranscript();
+  }
   const drafts = new Set(); // calls still being written, by id
   const dirty = new Set();
   const owns = (group) => (typeof group.seq === "number" ? groups : notices).get(group.seq) === group;
@@ -1216,7 +1241,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     writeTimer.unref?.();
   }
   function refresh(group) {
-    if (!owner || !group?.items.length) return;
+    if (!owner || !group?.items.length || nativeExpanded) return;
     dirty.add(group);
     timer ??= setTimeout(() => {
       timer = undefined;
@@ -1255,7 +1280,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     return !!tail?.done && (isFileWrite(tail) || tail.name === "edit" || !!tail.result?.details?.changesOmitted);
   }
   function add(id, name, args, started = false) {
-    if (!id || !supported(name)) {
+    if (!id || !supported(name, args)) {
       last = undefined;
       // Its card goes below the newest group.
       if (started && front && !front.buried) {
@@ -1515,6 +1540,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     clearCommands();
     const shown = keepNotices ? [] : clearNotices();
     owner = ctx;
+    nativeExpanded = Boolean(ctx?.ui?.getToolsExpanded?.());
     // Rebuild on /resume and /chats, including old sessions made before
     // this extension. No session files or model-visible messages are edited.
     for (const entry of ctx.sessionManager.getBranch()) {
@@ -1539,6 +1565,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   let restoreWarnings;
   on("session_start", async (_ev, ctx) => {
     load(ctx);
+    unlistenInput ??= ctx.ui?.onTerminalInput?.((data) => {
+      if (expandKey.test(data)) {
+        queueMicrotask(syncExpanded);
+        setTimeout(syncExpanded, 16).unref?.();
+      }
+      return undefined;
+    });
     try {
       look ??= await attach();
     } catch {
@@ -1547,6 +1580,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     restoreWarnings ??= await foldTodoWarnings(todoErrors);
   });
   on("session_shutdown", () => {
+    unlistenInput?.();
+    unlistenInput = undefined;
+    nativeExpanded = false;
     restoreWarnings?.();
     restoreWarnings = undefined;
     look?.dispose();
@@ -1652,6 +1688,16 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   }
 
   pi.registerTranscriptPresenter((block) => {
+    // Switching between compact/hidden and "full" makes OMP's inline host
+    // replay retired blocks when Ctrl+O toggles toolOutputExpanded.
+    if (nativeExpanded) {
+      if (block.type === "toolCall") {
+        if (calls.has(block.id) || fileCards.has(block.id) || supported(block.toolName, block.args)) return "full";
+        return;
+      }
+      if (block.id && recordCard(block, en)) return "full";
+      return;
+    }
     const card = recordCard(block, en);
     if (card && block.id) {
       if (card.todoError) todoErrors.add(card.todoError);
@@ -1690,7 +1736,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     if (block.type !== "toolCall") return;
     if (fileCards.has(block.id) && !calls.has(block.id)) return "hidden";
-    if (!calls.has(block.id) && !supported(block.toolName)) return;
+    if (!calls.has(block.id) && !supported(block.toolName, block.args)) return;
     const item = calls.get(block.id),
       g = item?.group;
     if (!g) {
@@ -1856,5 +1902,6 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     for (const g of [...groups.values(), ...notices.values()])
       if ((g.open || g.auto || g.items.length === 1) && g.items.some((x) => x.open)) refresh(g);
   };
+  toggle.syncExpanded = syncExpanded;
   return toggle;
 }

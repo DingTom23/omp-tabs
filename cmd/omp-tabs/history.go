@@ -19,6 +19,10 @@ const markRows = 4
 // A replay that never brings back the old end stops holding the view.
 const rebuildWait = 2 * time.Second
 
+// After Ctrl+O toggles tool expansion, OMP replays an unmatched transcript.
+// Release the hold quickly once output goes quiet instead of freezing for 2s.
+const ctrlORebuildQuiet = 120 * time.Millisecond
+
 type markRow struct{ text, styled string }
 
 func (t *tab) historyMark() []markRow {
@@ -59,8 +63,15 @@ func (t *tab) findMark(mark []markRow, last, first int) int {
 }
 
 func (t *tab) rebuilding(now time.Time) bool {
-	if t.rebuild != nil && now.After(t.rebuildUntil) {
-		t.rebuild = nil
+	if !t.ctrlOReplay.IsZero() && now.After(t.ctrlOReplay) {
+		t.ctrlOReplay = time.Time{}
+	}
+	if t.rebuild != nil {
+		if now.After(t.rebuildUntil) || (!t.ctrlOReplay.IsZero() && !t.rebuildAt.IsZero() && now.Sub(t.rebuildAt) >= ctrlORebuildQuiet) {
+			t.rebuild = nil
+			t.rebuildAt = time.Time{}
+			t.ctrlOReplay = time.Time{}
+		}
 	}
 	return t.rebuild != nil
 }
@@ -70,6 +81,8 @@ func (t *tab) rebuilding(now time.Time) bool {
 func (t *tab) output(data []byte, now time.Time) error {
 	if t.scroll == 0 || t.foldView != nil {
 		t.rebuild = nil
+		t.rebuildAt = time.Time{}
+		t.ctrlOReplay = time.Time{}
 		_, err := t.vt.Write(data)
 		return err
 	}
@@ -92,9 +105,11 @@ func (t *tab) output(data []byte, now time.Time) error {
 		if !rebuilding {
 			t.rebuild, t.rebuildUntil = mark, now.Add(rebuildWait)
 		}
+		t.rebuildAt = now
 		rebuilding = true
 	}
 	if rebuilding {
+		t.rebuildAt = now
 		// Only rows after the old end are new. It can only be among the
 		// rows this write added, unless they couldn't be told apart.
 		first := size - pushed
@@ -106,6 +121,8 @@ func (t *tab) output(data []byte, now time.Time) error {
 			return nil
 		}
 		t.rebuild = nil
+		t.rebuildAt = time.Time{}
+		t.ctrlOReplay = time.Time{}
 		pushed = size - 1 - end
 	}
 	t.scroll += pushed

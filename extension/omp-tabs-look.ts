@@ -221,8 +221,10 @@ const lookOf = (props) => {
     if (Array.isArray(label) && label[0]?.look) return label[0].look;
 };
 
-function paintLabel(next, node, cx) {
-  const look = lookOf(node.props());
+export function paintLabel(next, node, cx) {
+  const props = node.props();
+  if (props?.term?.expanded === true && !props?.term?.compact) return;
+  const look = lookOf(props);
   if (!look) return;
   const { truncate } = paintLabel;
   const rows = paintRows(look, cx.width, cx.theme, (fast) => cx.now(fast), Date.now(), cx.reduceMotion ? "off" : appearance.motion).map((row) =>

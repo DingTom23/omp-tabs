@@ -99,7 +99,11 @@ func TestSubsessionViewAndComposer(t *testing.T) {
 	}
 	rows := a.subsessionRows(front)
 	view := ansi.Strip(strings.Join(rows, "\n"))
-	for _, want := range []string{"← 主会话", "Alpha", "Local Probe · auto → low", "任务", "修好登录并补测试", "读取 1 个文件，运行 1 条命令", "src/auth.ts", "✓ first", "主会话 → Alpha", "已送达", "你 → Alpha", "下一步边界送达", "暂时结论"} {
+	summary := "读取 1 个文件，运行 1 条命令"
+	if uiLanguage == "en" {
+		summary = "读取 1 files, 运行 1 commands"
+	}
+	for _, want := range []string{"← 主会话", "Alpha", "Local Probe · auto → low", "任务", "修好登录并补测试", summary, "src/auth.ts", "✓ first", "主会话 → Alpha", "已送达", "你 → Alpha", "下一步边界送达", "暂时结论"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("child view missing %q:\n%s", want, view)
 		}
@@ -155,7 +159,9 @@ func TestSubsessionClicksApprovalAndInput(t *testing.T) {
 	a.openSub(front, "s1")
 	rows := a.subsessionRows(front)
 	view := ansi.Strip(strings.Join(rows, "\n"))
-	for _, want := range []string{"需要你的批准", "Allow tool: bash", "Command: echo hi", "[ 允许 ]", "[ 本次对话允许 ]", "[ 拒绝 ]", "等待批准"} {
+	en := uiLanguage == "en"
+	approve, approveSession, deny := subLocalOption("Approve", en), subLocalOption("Approve bash for this session", en), subLocalOption("Deny", en)
+	for _, want := range []string{"需要你的批准", "Allow tool: bash", "Command: echo hi", "[ " + approve + " ]", "[ " + approveSession + " ]", "[ " + deny + " ]", "等待批准"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("approval view missing %q:\n%s", want, view)
 		}

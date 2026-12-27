@@ -103,6 +103,7 @@ func (a *app) requestHistory() {
 }
 func (a *app) pollPanel() {
 	a.pollSubsessions()
+	a.pollVoices()
 	if a.side.loading && time.Now().After(a.side.deadline) {
 		a.side.loading = false
 		a.side.failed = true

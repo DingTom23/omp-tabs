@@ -87,7 +87,8 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | Input | Action |
 | --- | --- |
 | **+** or **Alt+T** | Open a session in the directory where the launcher started |
-| **Alt+Shift+S**, **Settings** in the sidebar or **/tabs settings** | Adjust wheel speed, detail size, sidebar width, motion, chimes and shortcuts. Changes save automatically |
+| **Alt+Shift+S**, **Settings** in the sidebar or **/tabs settings** | Adjust wheel speed, detail size, sidebar width, motion, chimes, shortcuts and local voice input. Changes save automatically |
+| **Alt+X** (voice shortcut) | Local voice input when enabled under Settings → Voice: short press toggles, hold to talk, **Esc** cancels. Off by default |
 | **Ctrl+Q** | Jump to the last active session. Press repeatedly to cycle through recent tabs. With a single tab, show the project sidebar |
 | **Alt+B**, click **[Alt+B]**, or **/tabs** | Toggle the project sidebar. Use ↑ / ↓ and Enter when it opens, or click a session |
 | Click a tab or **Alt+1…9** | Switch without pausing other sessions |
@@ -127,6 +128,20 @@ Click a row or press **Alt+J** to open that subsession in place of the conversat
 When a subsession finishes, its final answer is delivered once to the parent as a report, waking an idle parent or arriving at the next boundary of a busy one; it never copies the child's tool history into the parent context. Continue a finished subsession with `subsession send` or the child composer. `subsession stop` cancels, and `subsession list` gives compact status. Before a conversation creates its first subsession, OMP's native `task` tool and Agent Hub remain available. Once a subsession exists, the main session's native `task` is hidden so only `subsession` handles delegation; it returns when the conversation has no subsessions left, such as after `/clear`, a rewind before their creation, or `/new`. Tool approvals from a subsession appear in its view with Allow / Allow for this session / Deny; HTML form requests are declined with an explanation. The parent session's own Administrator tools and terminals are unaffected.
 
 `/new`, `/clear`, a branch/rewind or closing the tab stops live subsessions and stops their results from entering the new conversation. Completed subsessions are saved with their parent conversation and reappear after restoring it or restarting OMP Tabs; they are hidden from the ordinary project sidebar, and restoring never restarts one until you message it. Cancelling the parent's unstarted turn with **Esc** also cancels its live subsessions, keeping their saved context for a later message.
+
+## Voice input
+
+Voice input is **off by default**. Enable it under **Settings → Voice**. Capture runs inside the source tab's OMP extension and sends audio to OMP's local speech worker through a private `SttClient` that is released when the recording or download ends, so the worker can idle out normally. Recognition stays on this machine; there is no cloud fallback. OMP's own dictation settings and keybindings are untouched.
+
+- **Alt+X** (configurable in the Voice tab, conflicts rejected) starts capture on press. On Windows, where key releases are reported, releasing before about 350 ms leaves toggle recording running, while holding longer switches to hold-to-talk and ends on release. You can select tap-only or hold-only too. Terminals without key-release events fall back to tap-to-toggle. **Esc** cancels and leaves the draft untouched.
+- A compact bar above the composer shows **Listening / Transcribing**, elapsed time, a waveform, the confirmed text in normal color and the unconfirmed preview dimmed. In the parent view this is an OMP widget; in a subsession view the launcher draws it. Turn **Live preview** off to hide text while keeping the waveform.
+- The destination is fixed when recording starts: the parent composer or the open subsession's draft. Switching tabs or views never reroutes text; the origin tab shows **♪**. Closing that tab, switching its conversation, or removing the target subsession cancels the capture. One capture runs per window, and typing into the bound input is paused until it settles.
+- Finished text is inserted at the cursor in the parent composer, or appended to the bound subsession draft with a separating space only between Latin words. It is **never sent automatically** by default. If **Auto-send** is enabled, it submits only when the target view is still in front; background targets just keep the draft.
+- **Dictionary** entries replace fixed phrases after recognition, not through an LLM and without acoustic hotword bias: matching is ASCII case-insensitive, whitespace-normalized, longest phrase first, in one pass. Edit rules in the Voice tab.
+- **Local model** choices are multilingual Whisper Base (~60 MB), Small (~190 MB) and Large V3 Turbo (~600 MB). Nothing downloads automatically: press **Download model** to see progress and cancel. Model status shows the cache path and actual disk usage; the inference device follows OMP's local model settings (CPU by default, with CPU fallback).
+- **Microphone test** records for about five seconds and shows the dictionary-applied result next to the raw recognition without touching any composer or sending anything.
+
+Voice input requires an OMP build that exports `@oh-my-pi/pi-coding-agent/stt` and `AudioCapture` (verified with OMP 19.8.14). Otherwise it reports that local speech input is unavailable. Configuration lives under `voice:` in [settings](docs/configuration.md).
 
 ## Picking up where you left off
 

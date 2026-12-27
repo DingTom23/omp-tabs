@@ -6,6 +6,8 @@
 
 在快捷键分组中按 **Enter** 或点击一行，再按新快捷键，可以替换第一个绑定。其他绑定保留。**Del** 清空这一项，**Esc** 取消录入。与启动器已有按键冲突时会提示重选。
 
+语音输入分组里，用 **←→** 调整选项，按 **Enter** 修改语音快捷键，或开始下载模型、打开术语词典编辑器和麦克风测试。词典编辑器里按 **n** 新增、**Enter** 编辑、**Del** 删除、**Esc** 返回；改动立即保存。
+
 改动自动保存到下面的用户配置文件。没有这个文件时使用默认值，第一次改动时创建。
 
 | 系统 | 位置 |
@@ -44,6 +46,16 @@ sound:
   chimes: on
   after: 5
 
+voice:
+  enabled: off
+  key: Alt+X
+  trigger: both
+  model: whisper-large-v3-turbo
+  language: zh
+  preview: on
+  autoSend: off
+  dictionary: {}
+
 appearance:
   motion: subtle
   liveGroup: auto
@@ -71,6 +83,30 @@ admin:
 - `appearance.detailRows` 默认 `auto`，随窗口高度调整。也可以设置 3 到 40 行，窗口放不下时会缩短。命令摘要单独显示。
 - `appearance.sidebarWidth` 默认 `auto`，也可以设置 20 到 80 列。并排显示时至少给对话留 40 列，窗口窄于 82 列时侧边栏全屏显示。
 - `sound.chimes` 可选 `on` 或 `off`。`sound.after` 设置最短回合时长，范围 0 到 600 秒，设为 0 时短回合也会响。环境变量 `OMP_TABS_SOUND=off` 或 `PI_NOTIFICATIONS=off` 优先。
+
+## 语音输入
+
+语音输入始终在本机处理：录音在来源标签的 OMP 扩展里完成，交给 OMP 的本地语音 worker，不会回退到云端。它不修改 OMP 自己的 `stt`、`modelRoles.dictation` 或 `keybindings.yml`；扩展为每次录音、下载使用独立客户端并在结束后释放，让共享 worker 可以正常空闲退出。需要导出 `@oh-my-pi/pi-coding-agent/stt` 和 `AudioCapture` 的 OMP 版本（已用 OMP 19.8.14 验证）。
+
+- `voice.enabled` 默认 `off`。关闭时不占用按键，也不会打开麦克风。
+- `voice.key` 默认 `Alt+X`，必须带 Alt、Ctrl 或 Super。与快捷键冲突时会被拒绝；语音关闭时快捷键可以使用该键，但之后启用语音会校验失败，需要先改掉其中一个。
+- `voice.trigger` 可选 `both`（默认）、`tap` 或 `hold`。`both` 下约 350 毫秒内松开保持切换式录音，按得更久则松开结束。按住说话需要按键释放事件（Windows 控制台会提供）；没有释放事件的终端自动回退为短按切换。
+- `voice.model` 可选 `whisper-large-v3-turbo`（默认，约 600 MB，99 种语言）、`whisper-small`（约 190 MB）或 `whisper-base`（约 60 MB）。不会自动下载模型；语音页显示缓存状态、路径、实际磁盘占用、下载进度和取消。推理设备跟随 OMP 的本地模型设置，需要时会回退到 CPU。
+- `voice.language` 可选 `zh`（默认）、`auto` 或 `en`。短句里指定语言通常比自动检测更稳定。
+- `voice.preview` 默认 `on`，录音时在输入框上方显示波形、已确认文本和变暗的未确认预览。
+- `voice.autoSend` 默认 `off`。识别结果只插入主会话输入框或绑定的子会话草稿；打开后也只在目标视图仍在前台时提交，否则保留草稿。目标在开始录音时固定，切换标签或视图不会改变投递位置。
+- `voice.dictionary` 把识别文本按固定规则替换。它是识别后的确定性文本替换，不经过模型改写，也不影响声学热词。匹配不区分 ASCII 大小写，连续空白按一个空格处理，长词优先，只替换一次，不会对替换结果再次套用规则。替换为 `""` 可删除该短语。编辑器保留 YAML 映射里的顺序。
+
+```yaml
+voice:
+  enabled: on
+  dictionary:
+    OMP 塔布斯: omp-tabs
+    M C P: MCP
+    Git Hub: GitHub
+```
+
+**Esc** 取消正在进行的采集或关闭错误提示，不改动草稿。语音页里的**麦克风测试**录制约五秒，同时显示原始识别和词典处理后的结果，不会写入任何输入框。错误使用稳定状态码，例如 `model_missing`、`mic_unavailable`、`mic_denied`、`worker_unavailable`、`no_speech`、`session_changed`、`unsupported_host` 和 `decode_failed`。
 
 ## 动效和命令组
 

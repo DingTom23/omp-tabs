@@ -43,10 +43,13 @@ type tab struct {
 	foldView                *foldAnchor
 	dock                    dockLayout
 	subs                    subsState
+	voice                   voiceTabState
 	fill                    int // scrollback rows shown above the live screen at the bottom
 	scroll                  int
 	rebuild                 []markRow // end of the history OMP cleared to replay while the user reads
 	rebuildUntil            time.Time
+	rebuildAt               time.Time
+	ctrlOReplay             time.Time
 	scrollEsc               time.Time
 	watch                   string
 	fresh                   bool
@@ -82,6 +85,8 @@ type app struct {
 	controlDir                string
 	serial                    int
 	subSerial                 int
+	voiceSerial               int
+	voice                     voiceRuntime
 	closeDown                 *tab
 	foldDown                  *tab
 	foldID                    string
@@ -263,6 +268,7 @@ func (a *app) startTab(t *tab) error {
 	t.started = time.Now()
 	t.dormant, t.failed = false, false
 	t.channel = channel
+	t.voice = voiceTabState{}
 	t.vt.SetScrollbackSize(4096)
 	t.vt.SetCallbacks(cvt.Callbacks{
 		Bell: func() {
@@ -409,6 +415,9 @@ func (a *app) owns(c chord) bool {
 func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 
 func (a *app) typeKey(k press) {
+	if a.voiceKey(k) {
+		return
+	}
 	if a.subKey(k) {
 		return
 	}
@@ -502,6 +511,7 @@ func (a *app) typeKey(k press) {
 		// Ctrl+O redraws the transcript in place. Let history tracking keep
 		// our scroll position, without following a now-hidden compact fold.
 		t.foldView, t.detailFocus, a.foldDown = nil, "", nil
+		t.ctrlOReplay = time.Now().Add(rebuildWait)
 	} else if t.scroll != 0 {
 		a.backToBottom()
 	}
@@ -535,6 +545,9 @@ func (a *app) deliver(t *tab, k press) {
 // A release goes only where its press went. OMP needs it to end
 // push-to-talk. Releases never move the view or clear a selection.
 func (a *app) keyUp(vk int, record []byte) {
+	if a.voiceKeyUp(vk) {
+		return
+	}
 	if t := a.held[vk]; t != nil {
 		delete(a.held, vk)
 		t.send(record)
@@ -776,6 +789,7 @@ func (a *app) exited(t *tab, err error) {
 		a.remove(t, err)
 		return
 	}
+	a.voiceDropTab(t)
 	t.removeChannel()
 	_ = t.vt.Close()
 	parked := &tab{id: t.id, dormant: true, failed: true, visited: t.visited, caption: t.caption, role: t.role, label: t.label}
@@ -803,6 +817,7 @@ func (a *app) remove(t *tab, err error) {
 	if idx < 0 {
 		return
 	}
+	a.voiceDropTab(t)
 	if !t.dormant {
 		t.removeChannel()
 		_ = t.vt.Close()
@@ -935,6 +950,9 @@ func (a *app) paint() {
 			labels[i] = s.label
 			if labels[i].name == "" {
 				labels[i].name = s.caption
+			}
+			if a.voiceMarkFor(s) {
+				labels[i].voice = true
 			}
 		}
 		bw := a.total
@@ -1085,7 +1103,7 @@ func run() error {
 		return err
 	}
 	config := filepath.Join(dir, "omp-tabs.yml")
-	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts"), filepath.Join(dir, "omp-tabs-views.ts"), filepath.Join(dir, "omp-tabs-terminals.ts"), filepath.Join(dir, "omp-tabs-subsessions.ts"), filepath.Join(dir, "omp-tabs-child.ts")} {
+	for _, p := range []string{exe, config, filepath.Join(dir, "omp-tabs-host.ts"), filepath.Join(dir, "omp-tabs-folds.ts"), filepath.Join(dir, "omp-tabs-writes.ts"), filepath.Join(dir, "omp-tabs-progress.ts"), filepath.Join(dir, "omp-tabs-admin.ts"), filepath.Join(dir, "omp-tabs-library.ts"), filepath.Join(dir, "omp-tabs-look.ts"), filepath.Join(dir, "omp-tabs-views.ts"), filepath.Join(dir, "omp-tabs-terminals.ts"), filepath.Join(dir, "omp-tabs-subsessions.ts"), filepath.Join(dir, "omp-tabs-child.ts"), filepath.Join(dir, "omp-tabs-voice.ts"), filepath.Join(dir, "omp-tabs-irc.ts")} {
 		if _, err := os.Stat(p); err != nil {
 			return err
 		}
@@ -1191,6 +1209,7 @@ func run() error {
 			keys.keys = a.keys
 			keys.flush(a)
 			a.selectionTick(now)
+			a.voiceTick(now)
 			if now.Sub(last) > 120*time.Millisecond {
 				a.resize()
 				a.checkClose(now)

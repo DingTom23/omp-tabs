@@ -6,6 +6,8 @@ Press **Alt+Shift+S**, click **Settings** at the bottom of the sidebar or type `
 
 Under Shortcuts, press **Enter** or click a row, then press the new shortcut. This replaces the first binding and keeps the others. **Del** clears all bindings for that action. **Esc** cancels capture. The launcher checks for conflicts with its other bindings.
 
+Under Voice, use **←→** to change choices and **Enter** to rebind the voice shortcut or activate Download model, the dictionary editor or Microphone test. The dictionary editor uses **n** to add, **Enter** to edit, **Del** to remove and **Esc** to go back; edits save immediately.
+
 Changes save automatically to the user file below. If it doesn't exist, the defaults apply until you make your first change.
 
 | System | Location |
@@ -44,6 +46,16 @@ sound:
   chimes: on
   after: 5
 
+voice:
+  enabled: off
+  key: Alt+X
+  trigger: both
+  model: whisper-large-v3-turbo
+  language: zh
+  preview: on
+  autoSend: off
+  dictionary: {}
+
 appearance:
   motion: subtle
   liveGroup: auto
@@ -71,6 +83,30 @@ admin:
 - `appearance.detailRows` follows the window height by default (`auto`). Set it to 3–40 for a fixed page size, limited by window height. The command summary sits above the output.
 - `appearance.sidebarWidth` accepts `auto` or 20–80 columns. Chat keeps at least 40 columns when shown alongside the sidebar. Below 82 columns the sidebar uses the whole screen.
 - `sound.chimes` accepts `on` or `off`. Set `sound.after` to 0–600 seconds to mute shorter turns. Zero allows turns of any length. The environment variables `OMP_TABS_SOUND=off` and `PI_NOTIFICATIONS=off` take priority.
+
+## Voice input
+
+Voice input stays local: capture runs in the source tab's OMP extension and uses OMP's local speech worker, with no cloud fallback. It never edits OMP's own `stt`, `modelRoles.dictation` or `keybindings.yml`; the tab extension's private client is released after each recording or download so the shared worker can idle out. Requires an OMP version exporting `@oh-my-pi/pi-coding-agent/stt` and `AudioCapture` (tested with OMP 19.8.14).
+
+- `voice.enabled` defaults to `off`. Off leaves the key alone and never opens the microphone.
+- `voice.key` defaults to `Alt+X` and must include Alt, Ctrl or Super. A key already bound by a shortcut (or a shortcut key already used here) is rejected as a conflict; with voice disabled a shortcut may use that key, but enabling voice then fails validation until one is changed.
+- `voice.trigger` is `both` (default), `tap` or `hold`. With `both`, releasing before about 350 ms toggles recording and holding longer ends on release. Hold requires key-release events (Windows console records); terminals without them fall back to tap-to-toggle.
+- `voice.model` is `whisper-large-v3-turbo` (default, ~600 MB, 99 languages), `whisper-small` (~190 MB) or `whisper-base` (~60 MB). Models never download automatically. The Voice tab shows cache status, path, actual disk usage, download progress and cancel; the inference device follows OMP's local model settings and can fall back to CPU.
+- `voice.language` is `zh` (default), `auto` or `en`. Supplying the language is usually more stable on short phrases than auto detection.
+- `voice.preview` (`on` by default) shows the waveform, confirmed text and dimmed volatile preview above the composer while recording.
+- `voice.autoSend` defaults to `off`. Finished text is inserted into the parent composer or the bound subsession draft, never sent automatically unless enabled. Even when on, it submits only if the target view is still in front; otherwise the draft is kept. The target is fixed when recording starts, so switching tabs or views never reroutes text.
+- `voice.dictionary` maps recognized phrases to fixed replacements. It is deterministic post-recognition text replacement, not an LLM rewrite, and OMP's STT protocol has no acoustic hotword bias. Matching is ASCII case-insensitive, collapses runs of whitespace, prefers the longest source phrase, and runs in one pass without re-replacing results. A replacement of `""` removes the phrase. YAML mapping order is preserved by the editor.
+
+```yaml
+voice:
+  enabled: on
+  dictionary:
+    OMP 塔布斯: omp-tabs
+    M C P: MCP
+    Git Hub: GitHub
+```
+
+**Esc** cancels an active capture or dismisses an error without touching the draft. The **Microphone test** in the Voice tab records for about five seconds and displays the raw and dictionary-processed results without writing to any composer. Errors use stable states such as `model_missing`, `mic_unavailable`, `mic_denied`, `worker_unavailable`, `no_speech`, `session_changed`, `unsupported_host` and `decode_failed`.
 
 ## Motion and command groups
 
