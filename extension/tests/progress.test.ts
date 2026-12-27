@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createMeter, meterLabel } from "../omp-tabs-progress.ts";
+import { createMeter, meterLabel, replyTime, replyEnd } from "../omp-tabs-progress.ts";
 
 test("Waiting, estimated increments, silence and recovery are separate states", () => {
   let clock = 0;
@@ -90,4 +90,23 @@ test("A provider that reports output only at the end still shows the stream, and
   m.update({ type: "text_delta", delta: "y".repeat(400) }, { output: 1 });
   m.finish({ output: 1 }, "aborted");
   expect(m.sample()).toMatchObject({ count: 740, approx: true });
+});
+
+test("reply clocks use local calendar days, including midnight and New Year", () => {
+  const now = new Date(2026, 11, 27, 0, 2);
+  expect(replyTime(new Date(2026, 11, 27, 0, 1), now)).toBe("00:01");
+  expect(replyTime(new Date(2026, 11, 26, 23, 59), now)).toBe("12月26日 23:59");
+  expect(replyTime(new Date(2025, 2, 7, 9, 4), now)).toBe("2025年3月7日 09:04");
+  expect(replyTime(NaN, now)).toBe("");
+});
+
+test("only a finished answer gets its completion clock", () => {
+  const m = { role: "assistant", stopReason: "stop", timestamp: 1000, content: [{type: "text", text: "reply"}] };
+  expect(replyEnd({...m, completedAt: 1800, duration: 700}, 2000)).toBe(1800);
+  expect(replyEnd({...m, duration: 700}, 2000)).toBe(1700);
+  expect(replyEnd(m, 2000)).toBe(2000);
+  for (const stopReason of ["toolUse", "aborted", "error", undefined])
+    expect(replyEnd({...m, stopReason}, 2000)).toBeUndefined();
+  expect(replyEnd({...m, content: [...m.content, {type: "toolCall"}]}, 2000)).toBeUndefined();
+  expect(replyEnd({...m, content: [{type: "thinking"}]}, 2000)).toBeUndefined();
 });

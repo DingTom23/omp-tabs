@@ -193,7 +193,8 @@ func TestReopenProject(t *testing.T) {
 	start := func() *testWindow { t.Helper(); return project.start(121, 29) }
 	w := start()
 	w.send("alpha-request\r")
-	w.has("alpha-completed")
+	clock := regexp.MustCompile(`(?m)alpha-completed[ \t]*\r?\n +((?:\d{4}年)?(?:\d+月\d+日 )?\d\d:\d\d)[ \t]*\r?$`)
+	w.wait("completion time below live reply", clock.MatchString)
 	w.has("▎ alpha-request")
 	w.send("\x1bt")
 	w.wait("second tab", func(v string) bool {
@@ -222,7 +223,7 @@ func TestReopenProject(t *testing.T) {
 	}
 	w.stop()
 	w = start()
-	w.has("alpha-completed")
+	w.wait("completion time after reopening", clock.MatchString)
 	w.has("▎ alpha-request")
 	w.has("演示 project")
 	if !strings.Contains(strings.Split(w.view(), "\n")[0], "×") {

@@ -164,19 +164,49 @@ export function workRow(label, doing, key, quiet, cx, motion = appearance.motion
   );
 }
 
-// Attach to the two live UI roles only. The assistant owns the pulse and
-// the dock owns the initial wait, text streams and tool calls.
-async function decorate(en) {
+export function replyTime(at, now = new Date()) {
+  const d = new Date(at);
+  if (!Number.isFinite(d.getTime())) return "";
+  const clock = [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
+  const sameYear = d.getFullYear() === now.getFullYear();
+  if (sameYear && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return clock;
+  return (sameYear ? "" : d.getFullYear() + "年") + (d.getMonth() + 1) + "月" + d.getDate() + "日 " + clock;
+}
+
+// The node's "at" identifies the start of a response. The clock belongs to
+// its end, including on replay when the provider didn't record completedAt.
+export function replyEnd(m, recordedAt) {
+  if (m?.role !== "assistant" || !Number.isFinite(m.timestamp) || !["stop", "length"].includes(m.stopReason)) return;
+  if (!Array.isArray(m.content) || m.content.some((p) => p.type === "toolCall") ||
+      !m.content.some((p) => p.type === "text" && p.text?.trim())) return;
+  if (Number.isFinite(m.completedAt) && m.completedAt >= m.timestamp) return m.completedAt;
+  if (Number.isFinite(m.duration) && m.duration > 0) return m.timestamp + m.duration;
+  return Number.isFinite(recordedAt) ? recordedAt : m.timestamp;
+}
+
+async function decorate(en, replies) {
   const { stripEscapes } = await import("@oh-my-pi/pi-tui/text/ansi");
   const { sliceColumns, visibleWidth, truncate } = await import("@oh-my-pi/pi-tui/text/width");
   const { signal } = await import("@oh-my-pi/pi-tui");
   const reading = signal(undefined);
   const restore = [];
+  const revision = signal(0);
+  let version = 0;
+  await wrap("col", "omp.assistant", (block, _term, cx, { at, interrupted }) => {
+    if (interrupted || !at || !block.rows.length) return block;
+    revision(); // the final paint can precede agent_end
+    const end = replies.get(at);
+    if (!end || block.rows.length >= cx.height) return block;
+    const label = replyTime(end);
+    if (!label || visibleWidth(label) + 2 > cx.width) return block;
+    return { ...block, rows: [...block.rows, "  " + cx.theme.fg("dim", label)] };
+  });
   async function wrap(kind, role, apply) {
     const off = await wrapPainter(kind, role, (next, node, cx) => {
       const block = next(node, cx);
       try {
-        return apply(block, node.props().term, cx) ?? block;
+        const props = node.props();
+        return apply(block, props.term, cx, props) ?? block;
       } catch {
         return block;
       }
@@ -227,7 +257,7 @@ async function decorate(en) {
     );
     return { ...block, rows };
   });
-  return { set: (value) => reading.set(value), dispose: () => restore.forEach((fn) => fn()) };
+  return { set: (value) => reading.set(value), redraw: () => revision.set(++version), dispose: () => restore.forEach((fn) => fn()) };
 }
 
 export function installProgress(pi, channel) {
@@ -261,10 +291,22 @@ export function installProgress(pi, channel) {
   function activity() {
     activityAt = Date.now();
   }
+  const replies = new Map();
+  function restoreReplies(_, ctx) {
+    replies.clear();
+    for (const entry of ctx.sessionManager?.getBranch?.() ?? []) {
+      if (entry.type !== "message") continue;
+      const end = replyEnd(entry.message, Date.parse(entry.timestamp));
+      if (end) replies.set(entry.message.timestamp, end);
+    }
+    ui?.redraw();
+  }
+  for (const name of ["session_start", "session_switch", "session_clear", "session_branch", "session_tree", "session_compact"])
+    on(name, restoreReplies);
   on("session_start", async () => {
     if (ui) return;
     try {
-      ui = await decorate(process.env.OMP_TABS_LANG === "en");
+      ui = await decorate(process.env.OMP_TABS_LANG === "en", replies);
     } catch {
       /* native UI on other versions */
     }
@@ -303,7 +345,15 @@ export function installProgress(pi, channel) {
     }
   });
   for (const event of ["tool_execution_start", "tool_execution_end"]) on(event, activity);
-  on("agent_end", () => {
+  on("agent_end", (ev) => {
+    if (!ev.willContinue) {
+      const reply = ev.messages?.findLast((m) => m.role === "assistant");
+      const end = replyEnd(reply, Date.now());
+      if (end) {
+        replies.set(reply.timestamp, end);
+        ui?.redraw();
+      }
+    }
     activity();
     active = false;
     reset();
