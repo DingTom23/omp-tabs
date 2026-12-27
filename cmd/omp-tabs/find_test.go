@@ -85,6 +85,14 @@ func TestFindMatcherColumnsCaseAndRegex(t *testing.T) {
 	if _, err := newFindMatcher("(", false, true); err == nil {
 		t.Fatal("invalid regex compiled")
 	}
+	// An unbalanced query can't close the case-folding group early.
+	if _, err := newFindMatcher("a)|(b", false, true); err == nil {
+		t.Fatal("unbalanced regex compiled")
+	}
+	got = findSpans(t, "a|b", "A B", false, true)
+	if len(got) != 2 || got[0].col != 0 || got[1].col != 2 {
+		t.Fatalf("folded alternation spans %+v", got)
+	}
 }
 
 func countedFindScreen() string {

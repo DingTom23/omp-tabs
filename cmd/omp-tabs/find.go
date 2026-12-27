@@ -59,7 +59,9 @@ func newFindMatcher(query string, caseSensitive, isRegex bool) (*findMatcher, er
 	if isRegex {
 		pattern := query
 		if !caseSensitive {
-			pattern = "(?i:" + query + ")"
+			// A leading flag covers the whole pattern. A (?i:...) group
+			// could be closed early by an unbalanced query like "a)|(b".
+			pattern = "(?i)" + query
 		}
 		re, err := regexp.Compile(pattern)
 		if err != nil {
@@ -212,7 +214,9 @@ func findScanLines(t *tab) []string {
 		rows = make([]string, 0, n+1)
 		for i := 0; i < n; i++ {
 			if line := sb.Line(i); line != nil {
-				rows = append(rows, line.String())
+				// Trim like screen rows and painted rows, so a hit on
+				// trailing styled blanks is never counted but not drawn.
+				rows = append(rows, strings.TrimRight(line.String(), " "))
 			} else {
 				rows = append(rows, "")
 			}
