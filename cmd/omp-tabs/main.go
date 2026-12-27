@@ -45,6 +45,7 @@ type tab struct {
 	subs                    subsState
 	voice                   voiceTabState
 	fill                    int // scrollback rows shown above the live screen at the bottom
+	evicted                 int // scrollback rows dropped from a full ring so far
 	scroll                  int
 	rebuild                 []markRow // end of the history OMP cleared to replay while the user reads
 	rebuildUntil            time.Time
@@ -261,6 +262,7 @@ func (a *app) startTab(t *tab) error {
 	t.process = cmd.Process
 	t.p = p
 	t.vt = cvt.NewEmulator(a.w, a.h)
+	t.evicted = 0
 	t.modes = map[int]bool{}
 	t.keyFlags, t.otherKeys = nil, 0
 	t.windowTitle, t.progress, t.cursor = "", "", ""
@@ -667,10 +669,13 @@ func (a *app) pointer(p pointer) {
 	if a.active != nil && !p.release {
 		a.active.scrollEsc = time.Time{}
 	}
-	// While searching, the pane ignores the pointer except for the tab bar
-	// and an in-progress tab press or drag.
+	// While searching, the pane ignores the pointer except for the tab bar,
+	// an in-progress tab press or drag, and the wheel, which scrolls the
+	// content without disturbing the focused match.
 	if a.find != nil && !a.clickBar && p.y != 1 {
-		return
+		if p.release || (p.code != 64 && p.code != 65) {
+			return
+		}
 	}
 	if a.promptMouse(p) {
 		return

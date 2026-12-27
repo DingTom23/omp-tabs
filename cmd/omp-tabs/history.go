@@ -83,8 +83,7 @@ func (t *tab) output(data []byte, now time.Time) error {
 		t.rebuild = nil
 		t.rebuildAt = time.Time{}
 		t.ctrlOReplay = time.Time{}
-		_, err := t.vt.Write(data)
-		return err
+		return t.writeTracked(data)
 	}
 	n, mark := t.vt.ScrollbackLen(), t.historyMark()
 	if _, err := t.vt.Write(data); err != nil {
@@ -99,7 +98,8 @@ func (t *tab) output(data []byte, now time.Time) error {
 		pushed = size - 1 - end
 	}
 	rebuilding := t.rebuilding(now)
-	if !found && size < n {
+	cleared := !found && size < n
+	if cleared {
 		// OMP cleared the history to replay it. Everything up to the old end
 		// restores what was there, even past the length of a full ring.
 		if !rebuilding {
@@ -124,7 +124,41 @@ func (t *tab) output(data []byte, now time.Time) error {
 		t.rebuildAt = time.Time{}
 		t.ctrlOReplay = time.Time{}
 		pushed = size - 1 - end
+	} else if found {
+		if evicted := n + pushed - size; evicted > 0 {
+			t.evicted += evicted
+		}
 	}
 	t.scroll += pushed
 	return nil
+}
+
+// writeTracked feeds a write that does not move the reading position and
+// records how many rows a full scrollback ring dropped. Search uses this
+// count to keep the same occurrence focused across rescans.
+func (t *tab) writeTracked(data []byte) error {
+	n := t.vt.ScrollbackLen()
+	sb := t.vt.Scrollback()
+	maxLines := 0
+	if sb != nil {
+		maxLines = sb.MaxLines()
+	}
+	full := maxLines > 0 && n >= maxLines
+	var mark []markRow
+	if full {
+		mark = t.historyMark()
+	}
+	_, err := t.vt.Write(data)
+	if !full {
+		return err
+	}
+	size := t.vt.ScrollbackLen()
+	if end := t.findMark(mark, size-1, 0); end >= 0 && size >= n {
+		if pushed := size - 1 - end; pushed > 0 {
+			if evicted := n + pushed - size; evicted > 0 {
+				t.evicted += evicted
+			}
+		}
+	}
+	return err
 }

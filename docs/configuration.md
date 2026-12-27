@@ -151,7 +151,7 @@ Keys are written as in `keybindings.yml`, in any letter case. Modifiers are `Ctr
 - **Enter** / **F3** jumps to the next match and **Shift+Enter** / **Shift+F3** to the previous one, wrapping at the ends and scrolling the match into a clear part of the pane.
 - **Alt+C** toggles case-sensitive matching and **Alt+R** toggles regular expressions. An invalid pattern shows a short notice and `0/0` instead of failing.
 - **Backspace** deletes the last character, **Ctrl+U** clears the query and **Esc** closes the bar while keeping the current scroll position.
-- While the bar is open it owns every key, so nothing typed while searching reaches OMP. Switching or closing the searched tab closes the bar; resizing or new output rescans without out-of-range rows or stale highlights.
+- While the bar is open it owns every key, so nothing typed while searching reaches OMP. The mouse wheel still scrolls the content without changing the focused match; other pointer actions stay with the bar. Switching or closing the searched tab closes the bar; resizing or new output rescans without out-of-range rows or stale highlights, and if a full 4,096-line ring drops rows, the same occurrence stays focused (or the nearest one after it if that row was dropped) without scrolling.
 
 ## Terminal forwarding
 

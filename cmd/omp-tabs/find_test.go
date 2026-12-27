@@ -636,6 +636,224 @@ func TestFindTabSwitchAndClose(t *testing.T) {
 	}
 }
 
+func findRingApp(t *testing.T, capacity, height int) *app {
+	t.Helper()
+	vt := cvt.NewEmulator(40, height)
+	t.Cleanup(func() { vt.Close() })
+	vt.SetScrollbackSize(capacity)
+	front := &tab{vt: vt, channel: filepath.Join(t.TempDir(), "ring"), modes: map[int]bool{}, out: make(chan []byte, 8), painted: true}
+	a := &app{active: front, tabs: []*tab{front}, w: 40, h: height, total: 40}
+	findSetup(t, a)
+	return a
+}
+
+func TestFindKeepsFocusAcrossRingEviction(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		name := "output"
+		if direct {
+			name = "direct"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := findRingApp(t, 10, 5)
+			tab := a.active
+			write := func(s string) {
+				t.Helper()
+				var err error
+				if direct {
+					_, err = tab.vt.Write([]byte(s))
+				} else {
+					err = tab.output([]byte(s), time.Now())
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if a.find != nil && a.find.tab == tab {
+					a.find.stale = true
+				}
+				a.dirty = true
+			}
+			for i := 1; i <= 20; i++ {
+				write(fmt.Sprintf("line %02d error\r\n", i))
+			}
+			a.openFind()
+			a.typeIn([]byte("error"))
+			f := a.find
+			if len(f.matches) != 14 || tab.vt.ScrollbackLen() != 10 {
+				t.Fatalf("initial matches=%d scrollback=%d", len(f.matches), tab.vt.ScrollbackLen())
+			}
+			for f.current > 2 {
+				a.typeIn([]byte("\x1b[13;2u"))
+			}
+			if f.current != 2 || f.matches[2].row != 2 || !strings.Contains(findScanLines(tab)[2], "line 09 error") {
+				t.Fatalf("setup focus current=%d match=%+v", f.current, f.matches[2])
+			}
+			a.repaint(t)
+			if !strings.Contains(ansi.Strip(a.frames[0]), "3/14") {
+				t.Fatalf("counter before %q", ansi.Strip(a.frames[0]))
+			}
+			before := f.matches[f.current]
+
+			// One new non-matching line drops the oldest match. The focused
+			// occurrence stays line 09: its row and ordinal both move back
+			// by one, while the total drops like 3/17 to 2/16.
+			write("line 21 build ok\r\n")
+			a.repaint(t)
+			if len(f.matches) != 13 || f.current != 1 {
+				t.Fatalf("after eviction matches=%d current=%d", len(f.matches), f.current)
+			}
+			moved := f.matches[f.current]
+			if moved.row != before.row-1 || moved.start != before.start || moved.col != before.col || moved.width != before.width {
+				t.Fatalf("focus moved from %+v to %+v", before, moved)
+			}
+			if got := findScanLines(tab)[moved.row]; !strings.Contains(got, "line 09 error") {
+				t.Fatalf("focused row is %q", got)
+			}
+			if !strings.Contains(ansi.Strip(a.frames[0]), "2/13") {
+				t.Fatalf("counter after %q", ansi.Strip(a.frames[0]))
+			}
+			if row, text := findFocusOnScreen(a); row < 1 || !strings.Contains(text, "line 09 error") {
+				t.Fatalf("highlight on row %d %q", row, text)
+			}
+
+			// A rescan with no output keeps the same focus and view.
+			scroll := tab.scroll
+			f.stale = true
+			a.repaint(t)
+			if f.current != 1 || tab.scroll != scroll {
+				t.Fatalf("quiet rescan current=%d scroll=%d want %d", f.current, tab.scroll, scroll)
+			}
+
+			// Two more lines drop the focused row itself. Focus moves to
+			// the nearest match after it (line 10), without scrolling.
+			write("line 22 build ok\r\n")
+			write("line 23 build ok\r\n")
+			a.repaint(t)
+			if f.current != 0 || f.matches[0].row != 0 {
+				t.Fatalf("evicted focus current=%d matches=%+v", f.current, f.matches)
+			}
+			if got := findScanLines(tab)[0]; !strings.Contains(got, "line 10 error") {
+				t.Fatalf("nearest match after eviction is %q", got)
+			}
+			if !strings.Contains(ansi.Strip(a.frames[0]), "1/11") {
+				t.Fatalf("counter after focus eviction %q", ansi.Strip(a.frames[0]))
+			}
+		})
+	}
+}
+
+func TestFindFocusWhenRingFillsDuringSearch(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		name := "output"
+		if direct {
+			name = "direct"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := findRingApp(t, 10, 5)
+			tab := a.active
+			write := func(s string) {
+				t.Helper()
+				if direct {
+					if _, err := tab.vt.Write([]byte(s)); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := tab.output([]byte(s), time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if a.find != nil && a.find.tab == tab {
+					a.find.stale = true
+				}
+				a.dirty = true
+			}
+			for i := 1; i <= 12; i++ {
+				write(fmt.Sprintf("row %02d error\r\n", i))
+			}
+			if tab.vt.ScrollbackLen() != 8 {
+				t.Fatalf("scrollback %d", tab.vt.ScrollbackLen())
+			}
+			a.openFind()
+			a.typeIn([]byte("error"))
+			f := a.find
+			for f.current > 5 {
+				a.typeIn([]byte("\x1b[13;2u"))
+			}
+			if f.current != 5 || !strings.Contains(findScanLines(tab)[f.matches[5].row], "row 06 error") {
+				t.Fatalf("focus setup current=%d", f.current)
+			}
+			a.repaint(t)
+			if !strings.Contains(ansi.Strip(a.frames[0]), "6/12") {
+				t.Fatalf("counter before %q", ansi.Strip(a.frames[0]))
+			}
+			// The ring was not full yet; this single burst fills it and
+			// evicts three oldest rows, growing the scrollback length.
+			write("build 1 ok\r\nbuild 2 ok\r\nbuild 3 ok\r\nbuild 4 ok\r\nbuild 5 ok\r\n")
+			a.repaint(t)
+			if tab.vt.ScrollbackLen() != 10 || len(f.matches) != 9 || f.current != 2 {
+				t.Fatalf("after burst scrollback=%d matches=%d current=%d", tab.vt.ScrollbackLen(), len(f.matches), f.current)
+			}
+			if f.matches[f.current].row != 2 || !strings.Contains(findScanLines(tab)[2], "row 06 error") {
+				t.Fatalf("focus after burst %+v", f.matches[f.current])
+			}
+			if !strings.Contains(ansi.Strip(a.frames[0]), "3/9") {
+				t.Fatalf("counter after %q", ansi.Strip(a.frames[0]))
+			}
+		})
+	}
+}
+
+func TestFindWheelScrollsWithoutChangingFocus(t *testing.T) {
+	a := livePane(t, 40, 8, countedFindScreen())
+	findSetup(t, a)
+	a.openFind()
+	a.typeIn([]byte("needle"))
+	f := a.find
+	a.repaint(t)
+	current := f.current
+	if current != 5 {
+		t.Fatalf("initial current %d", current)
+	}
+	scroll := a.active.scroll
+	a.pointer(pointer{code: 64, x: 10, y: 4})
+	if a.find != f || f.query != "needle" || f.current != current {
+		t.Fatalf("wheel disturbed focus: %+v", f)
+	}
+	if a.active.scroll <= scroll {
+		t.Fatalf("wheel up didn't scroll: %d -> %d", scroll, a.active.scroll)
+	}
+	a.repaint(t)
+	if !strings.Contains(a.frames[0], findBarBG) {
+		t.Fatalf("bar lost after wheel: %q", a.frames[0])
+	}
+	highlighted := false
+	for _, frame := range a.frames[1:] {
+		if strings.Contains(frame, findCurrentStyle) || strings.Contains(frame, findOtherStyle) {
+			highlighted = true
+		}
+	}
+	if !highlighted {
+		t.Fatal("visible matches lost their highlight after wheel")
+	}
+	up := a.active.scroll
+	a.pointer(pointer{code: 65, x: 10, y: 4})
+	if a.active.scroll >= up {
+		t.Fatalf("wheel down didn't scroll: %d -> %d", up, a.active.scroll)
+	}
+	// Clicks and drags stay blocked while searching.
+	a.pointer(pointer{code: 0, x: 5, y: 4})
+	a.pointer(pointer{code: 32, x: 8, y: 5})
+	a.pointer(pointer{code: 0, x: 9, y: 5, release: true})
+	if a.sel != nil {
+		t.Fatal("content click started a selection while searching")
+	}
+	if len(a.active.out) != 0 {
+		t.Fatalf("mouse leaked to the child: %d events", len(a.active.out))
+	}
+	// Enter continues from the focused occurrence, not the scrolled view.
+	a.typeIn([]byte("\r"))
+	if want := (current + 1) % len(f.matches); f.current != want {
+		t.Fatalf("Enter after wheel moved to %d, want %d", f.current, want)
+	}
+}
+
 func TestFindShortcutConfigConflictsAndSettings(t *testing.T) {
 	s, issues := parseSettings(nil)
 	if len(issues) > 0 {

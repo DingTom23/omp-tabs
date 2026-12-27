@@ -24,8 +24,11 @@ type findState struct {
 	matches       []findMatch
 	current       int // index into matches, or -1 when there is none
 	err           string
-	stale         bool // tab content changed; rescan before painting or moving
-	delta         int  // 0 drops the bottom viewport row for the bar, 1 the top
+	stale         bool     // tab content changed; rescan before painting or moving
+	delta         int      // 0 drops the bottom viewport row for the bar, 1 the top
+	rows          []string // plain rows from the last scan, to rebase row shifts
+	base          int      // scrollback length at the last scan
+	evicted       int      // tab.evicted at the last scan
 }
 
 // findMatch is one hit in plain row text. row is an absolute index: a
@@ -292,28 +295,98 @@ func (a *app) closeFind() {
 	a.dirty = true
 }
 
+// overlapRows returns the length of the longest suffix of oldRows that is
+// a prefix of newRows. It uses KMP so a full 4,096-line ring rescan stays
+// linear even when many rows repeat.
+func overlapRows(oldRows, newRows []string) int {
+	if len(oldRows) == 0 || len(newRows) == 0 {
+		return 0
+	}
+	m := min(len(newRows), len(oldRows))
+	pi := make([]int, m)
+	for i := 1; i < m; i++ {
+		j := pi[i-1]
+		for j > 0 && newRows[i] != newRows[j] {
+			j = pi[j-1]
+		}
+		if newRows[i] == newRows[j] {
+			j++
+		}
+		pi[i] = j
+	}
+	j := 0
+	for i := 0; i < len(oldRows); i++ {
+		for j > 0 && oldRows[i] != newRows[j] {
+			j = pi[j-1]
+		}
+		if oldRows[i] == newRows[j] {
+			j++
+		}
+		if j == m {
+			if i == len(oldRows)-1 {
+				return m
+			}
+			j = pi[j-1]
+		}
+	}
+	return j
+}
+
+// findRowShift returns how many rows the top of the old scan was dropped by
+// a full scrollback ring, so old absolute rows map to row-shift now.
+func (f *findState) findRowShift(rows []string, base int, t *tab) int {
+	if len(f.rows) == 0 || t == nil || t.vt == nil || t.vt.IsAltScreen() {
+		return 0
+	}
+	oldBase := f.base
+	if oldBase == 0 {
+		return 0
+	}
+	if delta := t.evicted - f.evicted; delta > 0 && base >= oldBase {
+		return delta
+	}
+	oldHist := f.rows[:min(oldBase, len(f.rows))]
+	newHist := rows[:min(base, len(rows))]
+	return max(0, len(oldHist)-overlapRows(oldHist, newHist))
+}
+
 // findUpdate rebuilds the matcher and matches from the tab's current rows.
 // With pick, the next match at or after the previous current match (or the
-// top of the pane) becomes current; otherwise the ordinal position is kept
-// and clamped. It never scrolls.
+// top of the pane) becomes current. Without pick, the same occurrence stays
+// focused even when a full scrollback ring dropped rows, and if that row
+// itself was dropped, focus moves to the nearest match after it. It never
+// scrolls.
 func (a *app) findUpdate(f *findState, pick bool) {
 	if f == nil || f.tab == nil || f.tab.vt == nil {
 		return
 	}
 	f.stale = false
+	rows := findScanLines(f.tab)
+	base := findBase(f.tab)
+	shift := f.findRowShift(rows, base, f.tab)
+	previous := f.current
+	prev := findMatch{}
+	hasPrev := previous >= 0 && previous < len(f.matches)
+	if hasPrev {
+		prev = f.matches[previous]
+	}
 	anchorRow, anchorStart, hasAnchor := 0, 0, false
 	if pick {
-		if f.current >= 0 && f.current < len(f.matches) {
-			m := f.matches[f.current]
-			anchorRow, anchorStart, hasAnchor = m.row, m.start, true
+		if hasPrev {
+			anchorRow, anchorStart, hasAnchor = prev.row-shift, prev.start, true
+			if prev.row < shift {
+				// The focused row was evicted; the nearest match after it
+				// is now the first surviving one.
+				anchorRow, anchorStart = 0, 0
+			}
 		} else {
 			anchorRow, anchorStart, hasAnchor = a.findTopRow(f.tab), 0, true
 		}
 	}
-	previous := f.current
 	m, err := newFindMatcher(f.query, f.caseSensitive, f.regex)
 	f.matcher = m
 	f.err = ""
+	f.rows, f.base, f.evicted = rows, base, f.tab.evicted
 	if err != nil {
 		f.err = local("正则无效", "invalid regex")
 		f.matches = nil
@@ -326,7 +399,7 @@ func (a *app) findUpdate(f *findState, pick bool) {
 		return
 	}
 	var matches []findMatch
-	for row, text := range findScanLines(f.tab) {
+	for row, text := range rows {
 		for _, sp := range m.spans(text) {
 			matches = append(matches, findMatch{row: row, start: sp.start, end: sp.end, col: sp.col, width: sp.width})
 		}
@@ -336,10 +409,30 @@ func (a *app) findUpdate(f *findState, pick bool) {
 		f.current = -1
 		return
 	}
-	if hasAnchor {
+	if pick && hasAnchor {
 		f.current = len(matches)
 		for i, m := range matches {
 			if m.row > anchorRow || m.row == anchorRow && m.start >= anchorStart {
+				f.current = i
+				break
+			}
+		}
+		if f.current == len(matches) {
+			f.current = 0
+		}
+		return
+	}
+	if hasPrev {
+		if prev.row < shift {
+			// The focused row itself was evicted: move to the nearest match
+			// after it, without moving the view.
+			f.current = 0
+			return
+		}
+		row, start := prev.row-shift, prev.start
+		f.current = len(matches)
+		for i, m := range matches {
+			if m.row > row || m.row == row && m.start >= start {
 				f.current = i
 				break
 			}
