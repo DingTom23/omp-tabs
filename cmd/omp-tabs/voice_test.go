@@ -519,6 +519,28 @@ func TestVoiceParentCompletionAutoSendAndErrors(t *testing.T) {
 	}
 }
 
+func TestVoiceAutoSendNeedsOriginalEditor(t *testing.T) {
+	for _, state := range []string{"changed session", "approval", "sidebar"} {
+		t.Run(state, func(t *testing.T) {
+			a, front, _ := newVoiceApp(t, "  autoSend: on\n")
+			a.typeIn([]byte("\x1bx"))
+			done := voiceCaptureFor(a.voice.id, "parent", "done")
+			done.FinalText, done.Inserted = "hello", true
+			switch state {
+			case "changed session":
+				front.id = "22222222-2222-4222-8222-222222222222"
+			case "approval":
+				a.prompts = append(a.prompts, &prompt{t: front})
+			case "sidebar":
+				a.side.open, a.side.focus = true, true
+			}
+			writeVoiceSnap(t, front, voiceSnapshot{Capture: &done})
+			a.pollVoices()
+			assertNoTabOutput(t, front)
+		})
+	}
+}
+
 func TestVoiceChildTargetBindingDraftAndAutoSend(t *testing.T) {
 	voiceTestLang(t, "en")
 	a, front, dir := newVoiceApp(t, "")

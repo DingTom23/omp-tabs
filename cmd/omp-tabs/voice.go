@@ -270,7 +270,7 @@ func (a *app) voiceStopFromKey(k press) {
 // voiceKey handles the voice shortcut and keeps typing out of the bound tab
 // while a recording is active. It never touches prompts, Settings or editors.
 func (a *app) voiceKey(k press) bool {
-	if a.page != nil || a.pasting || a.shown != nil || a.frontPrompt() != nil {
+	if a.page != nil || a.pasting || a.shown != nil || a.activePrompt() != nil {
 		return false
 	}
 	if a.side.open && a.side.width == a.total {
@@ -484,6 +484,12 @@ func (a *app) voiceInsertChildDraft(t *tab, child, text string) bool {
 
 func (a *app) voiceFinishDictation(t *tab, c *voiceCapture) {
 	id, child := a.voice.id, a.voice.child
+	// A completion snapshot can arrive in the same poll that observes a
+	// session switch, before voiceTick has a chance to cancel the capture.
+	autoSend := a.settings.voice.AutoSend && a.active == t && t.id == a.voice.session &&
+		a.activePrompt() == nil && a.page == nil && a.shown == nil && !a.pasting &&
+		!(a.side.open && (a.side.focus || a.side.width == a.total)) &&
+		!t.waiting && !t.asking && t.vt != nil && !t.vt.IsAltScreen()
 	switch c.Target {
 	case "child":
 		inserted := a.voiceInsertChildDraft(t, child, c.FinalText)
@@ -491,14 +497,13 @@ func (a *app) voiceFinishDictation(t *tab, c *voiceCapture) {
 			a.alert(local("目标子会话已不存在，语音未插入", "The target subsession is gone; voice text was not inserted"))
 			break
 		}
-		if a.settings.voice.AutoSend && a.active == t && t.subs.view == child && t.channel != "" {
+		if autoSend && t.subs.view == child && t.channel != "" {
 			if sub := subByID(t.subs.data, child); sub != nil && sub.Prompt == nil {
 				a.subSubmitDraft(t, sub)
 			}
 		}
 	case "parent":
-		if c.Inserted && a.settings.voice.AutoSend && a.active == t && !a.subviewActive(t) &&
-			!t.waiting && !t.asking && t.vt != nil && !t.vt.IsAltScreen() {
+		if c.Inserted && autoSend && !a.subviewActive(t) {
 			a.deliver(t, press{seq: []byte("\r")})
 		}
 	}
