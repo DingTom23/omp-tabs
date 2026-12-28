@@ -89,12 +89,19 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | **+** or **Alt+T** | Open a session in the directory where the launcher started |
 | **Alt+Shift+S**, **Settings** in the sidebar or **/tabs settings** | Adjust wheel speed, detail size, sidebar width, motion, chimes, shortcuts and local voice input. Changes save automatically |
 | **Alt+X** (voice shortcut) | Local voice input when enabled under Settings → Voice: short press toggles, hold to talk, **Esc** cancels. Off by default |
-| **Ctrl+Q** | Jump to the last active session. Press repeatedly to cycle through recent tabs. With a single tab, show the project sidebar |
+| **Ctrl+Q** | Jump to background tabs that need attention first — waiting approval, failed, new message, then done, newest first — and return to the original tab at the end. With nothing pending, cycle recent tabs. With a single tab, show the project sidebar |
+| **Alt+Shift+R** | Reopen the most recently closed tab in this window (up to 20), restoring its position, pin and custom name. If the session is still open here it switches to it; a session owned by another window or one that fails to start stays on the stack |
+| **Alt+P** | Open the global fuzzy quick switcher. It lists pending events, open tabs, active subsessions, recently closed tabs and history in that order. Type to filter by title, custom name, number or status keywords; ↑↓ / Home / End / PgUp / PgDn move, Enter opens, Alt+Enter previews read-only, Esc closes. While open it owns every key |
+| **Alt+Shift+P** | Pin or unpin the current tab (or use its right-click menu). Pinned tabs stay compact in the left zone and refuse to close until unpinned |
+| Double-click a tab or **Alt+Shift+N** | Rename the tab in place on the top bar. Enter saves, an empty name restores the automatic title, Esc cancels, Ctrl+U clears. Custom names persist across restarts |
+| **Alt+Shift+← / →** | Move the current tab one position within its pinned or normal zone |
 | **Alt+B**, click **[Alt+B]**, or **/tabs** | Toggle the project sidebar. Use ↑ / ↓ and Enter, ← / → or the arrow to fold a subtree, **M** to move a session and **P** to promote a managed subsession; clicking a subsession opens it inside its parent tab |
 | Click a tab or **Alt+1…9** | Switch without pausing other sessions |
 | **Alt+← / →** or wheel over the bar | Previous or next tab |
-| Drag a tab | Reorder visible tabs |
-| **×** or **Alt+W** | Close the chosen tab or the current one. Click again within 4.5 s to discard a draft or interrupt work |
+| Drag a tab | Reorder visible tabs within the same zone; pinned and normal tabs never cross |
+| **×** or **Alt+W** | Close the chosen tab or the current one. Pinned tabs refuse with a notice until unpinned. Click again within 4.5 s to discard a draft or interrupt work |
+| Middle-click a tab | Close that non-pinned tab |
+| Right-click a tab | Menu: Rename, Pin/Unpin, Close others (keeps pinned tabs and this tab), Close right (keeps pinned tabs), Close current. ↑↓ / Ctrl+K/J and Enter work too; Esc or clicking outside closes it |
 | Left-drag, then right-click or **Ctrl+C** | Copy the selected text. With no selection, Ctrl+C reaches OMP |
 | Hold the left button near the top or bottom row | Scroll automatically after a short pause. You can also use the wheel while dragging |
 | **PgUp / PgDn** with a selection | Move the selection endpoint by a page. Reverse direction to shrink it |
@@ -110,7 +117,9 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 
 Every tab shortcut above can be changed or given back to OMP. See [settings](docs/configuration.md). On full-screen pages such as `/model` and `/tree`, Alt+Left / Right and Alt+B belong to OMP.
 
-**◉** working · **!** waiting · **●** unread activity. Dragging pins the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
+The tab bar adapts to the window: short titles keep their natural width, long titles and the active tab receive spare cells, and inactive close buttons are dimmed when room is plentiful and hidden first when space is tight. The active tab keeps its close target and uses a stronger fill, bold text and an underline. Pinned tabs stay compact without a close button. Left and right overflow counters show hidden tabs and borrow the most urgent status colour among them.
+
+Tabs share seven semantic states across the bar, overflow counters and sidebar, with the most urgent one winning: **◉** working (blue) · **!** waiting for approval or input (amber) · **◆** failed in the background (red) · **✉** unread background message (purple) · **●** finished in the background (green) · **○** restored but not started yet (dim) · **·** idle (dim). **♪** marks the tab capturing voice input. Dragging a selection holds the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
 
 ## Subsessions
 
@@ -164,7 +173,7 @@ The sidebar counts each session once and arranges sessions as a tree (subsession
 
 Click **+** for a fresh conversation or **↕** to sort history by title. The wheel scrolls the list. Click the footer to refresh. On narrow screens the list takes the whole viewport until you choose a session. OMP's native **/tree** still navigates branches of the current session.
 
-Layout files store only the format version, ordered session IDs, active ID and panel visibility. Live windows use separate locked slots. Session transcripts stay in OMP. OMP Tabs uses `--session-id` to open a saved conversation, never `--restore` to resume unfinished work. Missing or still-empty sessions may reopen as blank tabs. The first launch cannot infer which tabs were open in an older launcher. The storage roots are `%LOCALAPPDATA%` on Windows, `~/.local/state` on Linux and `~/Library/Application Support` on macOS. Layouts live under `omp-tabs/workspaces` in each root. An absolute `XDG_STATE_HOME` overrides the Unix defaults.
+Layout files store the format version, ordered session IDs, active ID, panel visibility, and optional pinned session IDs and custom tab names. Older layout files without the last two load with no pinned tabs and automatic titles; pin and name data are written only when present. Live windows use separate locked slots. Session transcripts stay in OMP. OMP Tabs uses `--session-id` to open a saved conversation, never `--restore` to resume unfinished work. Missing or still-empty sessions may reopen as blank tabs. The first launch cannot infer which tabs were open in an older launcher. The storage roots are `%LOCALAPPDATA%` on Windows, `~/.local/state` on Linux and `~/Library/Application Support` on macOS. Layouts live under `omp-tabs/workspaces` in each root. An absolute `XDG_STATE_HOME` overrides the Unix defaults.
 
 ## Reading a session without opening a writer
 

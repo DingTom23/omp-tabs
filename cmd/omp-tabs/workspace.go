@@ -19,10 +19,12 @@ import (
 // The lock handle belongs to the launcher and dies with it, including on
 // terminal close, when no final callback or graceful shutdown is guaranteed.
 type checkpoint struct {
-	Version int      `json:"version"`
-	Tabs    []string `json:"tabs"`
-	Active  string   `json:"active"`
-	Sidebar bool     `json:"sidebar"`
+	Version int               `json:"version"`
+	Tabs    []string          `json:"tabs"`
+	Active  string            `json:"active"`
+	Sidebar bool              `json:"sidebar"`
+	Pinned  []string          `json:"pinned,omitempty"`
+	Names   map[string]string `json:"names,omitempty"`
 }
 type workspace struct {
 	file       string
@@ -71,6 +73,35 @@ func loadCheckpoint(file string) checkpoint {
 		}
 	}
 	saved.Tabs = valid
+	if len(saved.Pinned) > 0 {
+		pinned := make([]string, 0, len(saved.Pinned))
+		pinnedSeen := make(map[string]bool)
+		for _, id := range saved.Pinned {
+			if seen[id] && !pinnedSeen[id] {
+				pinned = append(pinned, id)
+				pinnedSeen[id] = true
+			}
+		}
+		if len(pinned) == 0 {
+			pinned = nil
+		}
+		saved.Pinned = pinned
+	}
+	if len(saved.Names) > 0 {
+		names := make(map[string]string)
+		for id, name := range saved.Names {
+			if !seen[id] {
+				continue
+			}
+			if name = normalizeTabName(name); name != "" {
+				names[id] = name
+			}
+		}
+		if len(names) == 0 {
+			names = nil
+		}
+		saved.Names = names
+	}
 	if !seen[saved.Active] && len(valid) > 0 {
 		saved.Active = valid[0]
 	}
@@ -215,14 +246,24 @@ func (a *app) saveLayout(active *tab) {
 		return
 	}
 	s := checkpoint{Version: 1, Sidebar: a.side.open, Tabs: []string{}}
+	names := map[string]string{}
 	for _, t := range a.tabs {
 		if !sessionUUID.MatchString(t.id) {
 			continue
 		}
 		s.Tabs = append(s.Tabs, t.id)
+		if t.pinned {
+			s.Pinned = append(s.Pinned, t.id)
+		}
+		if t.customName != "" {
+			names[t.id] = t.customName
+		}
 		if t == active {
 			s.Active = t.id
 		}
+	}
+	if len(names) > 0 {
+		s.Names = names
 	}
 	if err := a.storage.save(s); err != nil {
 		a.alert(local("会话布局暂时无法保存", "Could not save tab layout"))
@@ -232,11 +273,30 @@ func (a *app) saveLayout(active *tab) {
 func (a *app) restore(saved checkpoint) error {
 	a.booting = true
 	defer func() { a.booting = false; a.checkpoint() }()
+	pinned := make(map[string]bool, len(saved.Pinned))
+	for _, id := range saved.Pinned {
+		pinned[id] = true
+	}
 	for _, id := range saved.Tabs {
 		if a.storage.ownedElsewhere(id) {
 			continue
 		}
-		a.tabs = append(a.tabs, &tab{id: id, dormant: true, label: label{number: len(a.tabs) + 1}})
+		a.tabs = append(a.tabs, &tab{id: id, dormant: true, label: label{
+			number: len(a.tabs) + 1, pinned: pinned[id], customName: saved.Names[id],
+		}})
+	}
+	// Pin zone is always the leftmost partition, even for older layout files.
+	slices.SortStableFunc(a.tabs, func(p, q *tab) int {
+		if p.pinned == q.pinned {
+			return 0
+		}
+		if p.pinned {
+			return -1
+		}
+		return 1
+	})
+	for i, t := range a.tabs {
+		t.number = i + 1
 	}
 	if len(a.tabs) == 0 {
 		return a.spawn()
@@ -254,6 +314,47 @@ func (a *app) switchRecent() {
 	if len(a.tabs) < 2 {
 		a.togglePanel()
 		return
+	}
+	// Background attention states take priority over MRU cycling. Anchor the
+	// tab the user was on when the tour starts, keep that anchor across all
+	// pending jumps, and return to it once every pending tab is handled.
+	if target, reason := a.nextPending(); target != nil {
+		touring := a.attentionAnchor != nil || len(a.attentionVisited) > 0
+		anchor := a.attentionAnchor
+		if !touring {
+			if a.active != nil {
+				anchor = a.active
+			}
+		} else if anchor != nil && !slices.Contains(a.tabs, anchor) {
+			anchor = nil
+		}
+		seq := target.attentionSeq
+		if a.attentionVisited == nil {
+			a.attentionVisited = make(map[*tab]uint64)
+		}
+		if !a.selectAttention(target) {
+			// A failed start/ownership conflict must not block every later
+			// Ctrl+Q press; mark it visited so the tour can move on.
+			a.attentionVisited[target] = seq
+			if !touring {
+				a.attentionAnchor = anchor
+			}
+			return
+		}
+		a.attentionVisited[target] = seq
+		a.attentionAnchor = anchor
+		if text, style := attentionHint(reason); text != "" {
+			a.flashNotice(text, style)
+		}
+		return
+	}
+	if a.attentionAnchor != nil || len(a.attentionVisited) > 0 {
+		anchor := a.attentionAnchor
+		a.clearAttentionTour()
+		if anchor != a.active && slices.Contains(a.tabs, anchor) && a.selectAttention(anchor) {
+			a.flashNotice(local("↩ 回到原标签", "↩ Back to original tab"), accent)
+			return
+		}
 	}
 	now := time.Now()
 	if now.After(a.cycleUntil) || len(a.cycle) != len(a.tabs) {

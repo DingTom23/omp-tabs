@@ -153,7 +153,7 @@ func (a *app) pollPanel() {
 	}
 	for _, entry := range entries {
 		suffix := filepath.Ext(entry.Name())
-		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" && suffix != ".tree" && suffix != ".open" {
+		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" && suffix != ".tree" && suffix != ".open" && suffix != ".state" {
 			continue
 		}
 		path := filepath.Join(a.controlDir, entry.Name())
@@ -181,7 +181,14 @@ func (a *app) pollPanel() {
 			continue
 		}
 		b, err := os.ReadFile(path)
-		if err != nil || os.Remove(path) != nil {
+		if err != nil {
+			continue
+		}
+		if suffix == ".state" {
+			a.applyStateBeacon(t, b)
+			continue
+		}
+		if os.Remove(path) != nil {
 			continue
 		}
 		switch suffix {
@@ -223,6 +230,9 @@ func (a *app) pollPanel() {
 					a.requestHistory()
 				}
 				a.barDirty = true
+				if a.switcher != nil {
+					a.dirty = true
+				}
 			}
 		case ".library":
 			if t == a.active {
@@ -232,6 +242,9 @@ func (a *app) pollPanel() {
 			if role := clean(string(b)); (role == "" || validRoleName(role)) && role != t.role {
 				t.role = role
 				a.barDirty = true
+				if a.switcher != nil {
+					a.dirty = true
+				}
 			}
 		case ".toggle":
 			if t != a.active {
@@ -270,6 +283,9 @@ func (a *app) pollPanel() {
 				a.sortHistory()
 			}
 			a.barDirty = true
+			if a.switcher != nil {
+				a.dirty = true
+			}
 		}
 	}
 	a.refreshTree(false)
@@ -342,29 +358,14 @@ func (a *app) panelNodeItem(n *treeNode, depth int, hasChildren, collapsed bool)
 		return item
 	}
 	if t := n.Tab; t != nil {
-		name := t.name
-		if name == "" {
-			name = t.caption
-		}
+		name := tabTitle(t)
 		if name == "" {
 			name = local("新会话", "New session") + fmt.Sprintf(" %d", t.number)
 		}
 		if t.role != "" {
 			name = t.role + " · " + name
 		}
-		icon, color := "·", muted
-		switch {
-		case t.waiting, t.asking:
-			icon, color = "!", "\x1b[38;2;252;193;98m"
-		case t.busy:
-			icon, color = "◉", accent
-		case t.unread:
-			icon, color = "●", accent
-		case t == a.active:
-			icon, color = "›", accent
-		case t.dormant:
-			icon = "○"
-		}
+		icon, color, _ := statusOf(a.tabLabel(t))
 		item.name, item.icon, item.color = name, icon, color
 		return item
 	}

@@ -59,7 +59,7 @@ function tab(state) {
       getSessionDir: () => dir,
     },
   };
-  const fire = (event) => (handlers.get(event) ?? []).forEach((fn) => fn({}, ctx));
+  const fire = (event, ev = {}) => (handlers.get(event) ?? []).forEach((fn) => fn(ev, ctx));
   cleanup.push(() => {
     fire("session_shutdown");
     rmSync(dir, { recursive: true, force: true });
@@ -73,7 +73,7 @@ function tab(state) {
     rmSync(channel + ".list", { force: true });
     return served;
   };
-  return { calls, fire, read, send, history };
+  return { calls, fire, read, send, history, channel };
 }
 
 test("a confirmed close interrupts a run paused on background work and keeps the tab served", async () => {
@@ -111,4 +111,22 @@ test("a close interrupts only work, never an idle session or a draft", async () 
   t.send("close");
   expect(await until(() => t.calls.length === 2)).toBe(true);
   expect(t.calls).toEqual(["shutdown", "shutdown"]);
+});
+
+test("tab host publishes semantic state without chimes, including short failed turns", async () => {
+  const state = { idle: true, jobs: 0, draft: "" };
+  const t = tab(state);
+  t.fire("session_start");
+  expect(await until(() => existsSync(t.channel + ".state"))).toBe(true);
+  const readState = () => JSON.parse(readFileSync(t.channel + ".state", "utf8"));
+  expect(readState()).toMatchObject({ v: 1, state: "idle", mode: "idle" });
+
+  state.idle = false;
+  t.fire("agent_start");
+  expect(await until(() => readState().state === "working" && readState().mode === "working")).toBe(true);
+
+  state.idle = true;
+  t.fire("agent_end", { messages: [{ role: "assistant", stopReason: "error" }] });
+  expect(await until(() => readState().state === "error" && readState().mode === "idle")).toBe(true);
+  expect(readState().recent.at(-1)).toMatchObject({ state: "error" });
 });

@@ -1,0 +1,228 @@
+package main
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/charmbracelet/x/ansi"
+)
+
+// Context menu for a tab in the top bar (right click).
+type tabMenuState struct {
+	tab     *tab
+	anchorX int
+	index   int
+}
+
+func tabMenuItems(t *tab) []string {
+	pin := local("固定", "Pin")
+	if t != nil && t.pinned {
+		pin = local("取消固定", "Unpin")
+	}
+	return []string{
+		local("重命名", "Rename"),
+		pin,
+		local("关闭其他标签", "Close others"),
+		local("关闭右侧标签", "Close right"),
+		local("关闭当前标签", "Close current"),
+	}
+}
+
+func (a *app) openTabMenu(i, x int) {
+	if i < 0 || i >= len(a.tabs) || a.activePrompt() != nil || a.pasting || a.rename != nil || a.switcher != nil {
+		return
+	}
+	if a.side.open && a.side.width == a.total {
+		a.togglePanel()
+	}
+	a.menu = &tabMenuState{tab: a.tabs[i], anchorX: x}
+	a.barClick, a.barClickAt = nil, a.barClickAt.Add(-doubleClickWindow*2)
+	a.dirty, a.barDirty = true, true
+}
+
+func (a *app) closeTabMenu() {
+	if a.menu == nil {
+		return
+	}
+	a.menu = nil
+	a.dirty, a.barDirty = true, true
+}
+
+func (a *app) tabMenuLayout() (left, width int, items []string) {
+	if a.menu == nil || a.menu.tab == nil {
+		return 0, 0, nil
+	}
+	items = tabMenuItems(a.menu.tab)
+	maxW := 0
+	for _, item := range items {
+		maxW = max(maxW, ansi.StringWidth(item))
+	}
+	width = maxW + 6
+	if width > a.w {
+		width = a.w
+	}
+	left = a.menu.anchorX - 1 - a.panelOffset()
+	if left+width > a.w {
+		left = a.w - width
+	}
+	if left < 0 {
+		left = 0
+	}
+	return left, width, items
+}
+
+func (a *app) tabMenuOverlay() []string {
+	if a.menu == nil || a.h <= 0 || a.w <= 0 {
+		return nil
+	}
+	rows := make([]string, a.h)
+	left, width, items := a.tabMenuLayout()
+	if width < 8 {
+		return nil
+	}
+	inner := width - 2
+	border := panelBG + muted
+	put := func(y int, line string) {
+		if y >= 0 && y < len(rows) {
+			rows[y] = strings.Repeat(" ", left) + line
+		}
+	}
+	put(0, border+"╭"+strings.Repeat("─", inner)+"╮"+reset)
+	labelW := max(0, inner-4)
+	for i, label := range items {
+		style, fg, mark := panelBG, pale, "  "
+		if i == a.menu.index {
+			style, fg, mark = selectedBG, accent+"\x1b[1m", "› "
+		}
+		text := cut(label, labelW)
+		pad := max(0, labelW-ansi.StringWidth(text))
+		line := style + muted + "│" + reset + style + " " + fg + mark + text + reset + style +
+			strings.Repeat(" ", pad) + " " + muted + "│" + reset
+		put(1+i, line)
+	}
+	put(1+len(items), border+"╰"+strings.Repeat("─", inner)+"╯"+reset)
+	return rows
+}
+
+func (a *app) menuMouse(p pointer) {
+	m := a.menu
+	if m == nil {
+		return
+	}
+	if m.tab == nil || !slices.Contains(a.tabs, m.tab) {
+		a.closeTabMenu()
+		return
+	}
+	left, width, items := a.tabMenuLayout()
+	if p.release {
+		return
+	}
+	if p.code == 2 && p.y == 1 {
+		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
+			a.menu = nil
+			a.openTabMenu(i, p.x)
+		} else {
+			a.closeTabMenu()
+		}
+		return
+	}
+	if p.code == 0 {
+		x, y := p.x-1-a.panelOffset(), p.y-2
+		if x >= left && x < left+width && y >= 1 && y <= len(items) {
+			m.index = y - 1
+			a.dirty = true
+			a.runTabMenuItem(y - 1)
+			return
+		}
+		a.closeTabMenu()
+	}
+}
+
+func (a *app) menuKey(k press) bool {
+	m := a.menu
+	if m == nil {
+		return false
+	}
+	if m.tab == nil || !slices.Contains(a.tabs, m.tab) {
+		a.closeTabMenu()
+		return true
+	}
+	seq := k.seq
+	if len(seq) == 0 {
+		return true
+	}
+	if c, ok := readChord(seq); ok {
+		n := len(tabMenuItems(m.tab))
+		switch {
+		case c == (chord{keyEsc, 0}):
+			a.closeTabMenu()
+		case c == (chord{keyUp, 0}) || c == (chord{'k', ctrlMod}):
+			m.index = (m.index + n - 1) % n
+			a.dirty = true
+		case c == (chord{keyDown, 0}) || c == (chord{'j', ctrlMod}):
+			m.index = (m.index + 1) % n
+			a.dirty = true
+		case c.key == keyEnter && c.mods == 0:
+			a.runTabMenuItem(m.index)
+		}
+	}
+	return true
+}
+
+func (a *app) runTabMenuItem(i int) {
+	m := a.menu
+	if m == nil {
+		return
+	}
+	t := m.tab
+	a.menu = nil
+	a.dirty, a.barDirty = true, true
+	if t == nil || !slices.Contains(a.tabs, t) {
+		return
+	}
+	idx := slices.Index(a.tabs, t)
+	switch i {
+	case 0:
+		a.startRename(t)
+	case 1:
+		a.togglePinTab(idx)
+	case 2:
+		a.closeOtherTabs(t)
+	case 3:
+		a.closeTabsRight(t)
+	case 4:
+		a.requestClose(idx)
+	}
+}
+
+func (a *app) closeOtherTabs(keep *tab) {
+	var targets []*tab
+	for _, t := range a.tabs {
+		if t != keep && !t.pinned {
+			targets = append(targets, t)
+		}
+	}
+	for _, t := range targets {
+		if idx := slices.Index(a.tabs, t); idx >= 0 {
+			a.requestClose(idx)
+		}
+	}
+}
+
+func (a *app) closeTabsRight(target *tab) {
+	idx := slices.Index(a.tabs, target)
+	if idx < 0 {
+		return
+	}
+	var targets []*tab
+	for _, t := range a.tabs[idx+1:] {
+		if !t.pinned {
+			targets = append(targets, t)
+		}
+	}
+	for _, t := range targets {
+		if i := slices.Index(a.tabs, t); i >= 0 {
+			a.requestClose(i)
+		}
+	}
+}

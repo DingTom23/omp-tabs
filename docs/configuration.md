@@ -28,6 +28,12 @@ keys:
   newTab: [Alt+T, Alt+Shift+T, Ctrl+Shift+T]
   closeTab: [Alt+W, Alt+Shift+W]
   recent: Ctrl+Q
+  reopenTab: Alt+Shift+R
+  switcher: Alt+P
+  pinTab: Alt+Shift+P
+  renameTab: Alt+Shift+N
+  moveTabLeft: Alt+Shift+Left
+  moveTabRight: Alt+Shift+Right
   prevTab: [Alt+Left, "Alt+,"]
   nextTab: [Alt+Right, Alt+.]
   sidebar: [Alt+B, Alt+Shift+B]
@@ -131,7 +137,12 @@ keys:
 | --- | --- | --- |
 | `newTab` | Open a tab | |
 | `closeTab` | Close the current tab | |
-| `recent` | Switch to the last used tab | Queue a follow-up and approve a tool. Ctrl+Enter also does both in OMP |
+| `recent` | Switch to the last used tab; background tabs needing attention are visited first | Queue a follow-up and approve a tool. Ctrl+Enter also does both in OMP |
+| `reopenTab` | Reopen the most recently closed tab in this window | |
+| `switcher` | Toggle the global fuzzy quick switcher | |
+| `pinTab` | Pin or unpin the current tab | |
+| `renameTab` | Rename the current tab in place | |
+| `moveTabLeft`, `moveTabRight` | Move the current tab left or right within its zone | |
 | `prevTab`, `nextTab` | Switch to the tab on the left or right | Move by word. Ctrl+Left / Right also does this in OMP |
 | `sidebar` | Toggle the sidebar | Move back one word |
 | `settings` | Toggle OMP Tabs settings | |
@@ -143,6 +154,38 @@ keys:
 On full-screen pages such as `/model` and `/tree`, **Alt+Left / Right and Alt+B** go to OMP automatically.
 
 Keys are written as in `keybindings.yml`, in any letter case. Modifiers are `Ctrl`, `Alt`, `Shift` and `Super`. Other key names are `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete` and `F1` to `F12`. A key that types text needs Ctrl, Alt or Super. Ctrl+C can't be reassigned.
+
+### Tab bar and statuses
+
+The top bar adapts to the available width. Short titles keep their natural width; spare cells go to longer titles and the active tab. Inactive close buttons are dimmed when room is plentiful and disappear first when space is tight, while the active tab and close confirmations keep theirs. Pinned tabs stay compact and never show a close button. Left and right overflow counters (`‹N` / `N›`) mark hidden tabs and use the most urgent status colour among them.
+
+The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet (dim) and **·** idle (dim). **♪** marks the tab capturing voice input. The active tab uses a lighter fill, bold text and an underline; close confirmations temporarily replace the tab title in amber.
+
+### Tabs: reopen, pin, rename and reorder
+
+- **Alt+Shift+R** (`keys.reopenTab`) reopens the most recently closed tab in this window. The closed-tab stack lives in memory for the window and keeps up to 20 entries. Reopening restores the tab at its original position inside the matching zone, with its pin and custom name. If that session is already open in this window, the command just switches to it and removes the stack entry. A session held by another window or one that fails to start is reported and stays on the stack.
+- **Alt+Shift+P** (`keys.pinTab`) or the tab's right-click menu pins/unpins a tab. Pinned tabs always occupy the leftmost zone, stay compact, hide their close button and refuse × / Alt+W / middle-click / Close current with a short notice until unpinned. Pin and unpin move the tab to the boundary of its new zone. Keyboard moves (**Alt+Shift+Left / Right**, `keys.moveTabLeft` / `moveTabRight`) and drag reordering never cross between pinned and normal zones. Restoring a layout always groups pinned tabs on the left, including older layouts without pin data.
+- Double-click a tab, press **Alt+Shift+N** (`keys.renameTab`) or choose **Rename** from its menu to edit the title in place on the top bar. **Enter** saves, **Backspace** deletes, **Ctrl+U** clears and **Esc** cancels. Saving an empty value removes the custom name and restores the automatic title. Custom names are limited to 80 characters, are shown in the bar and sidebar, and automatic title updates never overwrite them.
+- Middle-click a tab to close it; pinned tabs refuse as above.
+- Right-click a tab for a compact menu: **Rename**, **Pin/Unpin**, **Close others** (keeps pinned tabs and the clicked tab), **Close right** (keeps pinned tabs) and **Close current**. ↑↓ or Ctrl+K/J select, Enter runs and Esc closes; clicking outside also closes the menu.
+
+### Pending jumps with Ctrl+Q
+
+**Ctrl+Q** (`keys.recent`) checks background tabs for pending attention states before falling back to most-recently-used cycling. It jumps in priority order **! waiting approval → ◆ failed → ✉ new message → ● finished**, and within the same priority the newest event first. A short hint on the right of the tab bar explains each jump, such as `→ ! Waiting approval`, and the first jump remembers the tab you started from. Pressing Ctrl+Q after all pending tabs have been visited returns to that original tab (`↩ Back to original tab`). Selecting or opening a tab manually ends the tour. Selecting a tab clears its latched done/failed/message marker, while a live waiting state remains until the tab itself clears it. Tabs that cannot be started or are owned by another window are skipped for the rest of that tour, and a tab that receives a new event after being visited can be visited again. With one tab open, Ctrl+Q toggles the sidebar instead.
+
+### Quick switcher
+
+**Alt+P** (`keys.switcher`) opens a centered fuzzy quick-switch overlay. In narrow or short windows it falls back to a full-width list. Items are grouped in this order:
+
+1. **Needs attention** — background tabs with pending states, ordered `! > ◆ > ✉ > ●` and newest first.
+2. **Open tabs** — every other open tab in bar order.
+3. **Active subsessions** — running, waiting or input-awaiting subsessions, with their parent tab number.
+4. **Recently closed** — the window's closed-tab stack, newest first.
+5. **History** — saved sessions not open, in the closed stack or active as a subsession.
+
+Type to filter. Matching is a case-insensitive fuzzy subsequence over the title, custom name, tab number (`#2` or `2`), role and status keywords such as `waiting`, `approval`, `failed`, `error`, `pinned`, `running`, `done`, `dormant`, `idle`, `closed`, `history`, `fork` or `subsession`; Chinese equivalents work too. Multiple space-separated terms must all match. **↑ / ↓** wrap through results, **Home / End** jump to the ends, **PgUp / PgDn** move by a page, **Backspace** deletes and **Ctrl+U** clears the query. **Enter** opens the selection: pending/open tabs switch, a subsession opens inside its parent tab, a recently closed tab reopens with its position, pin and name, and history opens or resumes in a tab. **Alt+Enter** opens the read-only preview for that saved session instead of switching. **Esc** or the switcher shortcut closes the overlay.
+
+While open, the switcher owns every key and paste: nothing reaches OMP, and the pointer cannot click through or scroll other panes (the wheel moves the selection). Status, title, history or closed-stack changes repaint the list live. The header shows the filtered/total count when a filter is active.
 
 ### Searching history
 

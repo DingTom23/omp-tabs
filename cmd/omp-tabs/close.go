@@ -17,6 +17,10 @@ func (a *app) requestClose(i int) {
 		return
 	}
 	t := a.tabs[i]
+	if t.pinned {
+		a.alert(local("标签已固定，先取消固定再关闭", "Tab is pinned. Unpin it before closing."))
+		return
+	}
 	if t.dormant {
 		a.remove(t, nil)
 		return

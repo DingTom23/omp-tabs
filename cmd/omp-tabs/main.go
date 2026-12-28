@@ -44,8 +44,11 @@ type tab struct {
 	dock                    dockLayout
 	subs                    subsState
 	voice                   voiceTabState
-	fill                    int // scrollback rows shown above the live screen at the bottom
-	evicted                 int // scrollback rows dropped from a full ring so far
+	stateRaw                string
+	stateSeq                uint64
+	attentionSeq            uint64 // trigger order for Ctrl+Q pending priority
+	fill                    int    // scrollback rows shown above the live screen at the bottom
+	evicted                 int    // scrollback rows dropped from a full ring so far
 	scroll                  int
 	rebuild                 []markRow // end of the history OMP cleared to replay while the user reads
 	rebuildUntil            time.Time
@@ -77,6 +80,10 @@ type app struct {
 	cycle                     []*tab
 	cycleUntil                time.Time
 	visits                    uint64
+	attentionSeq              uint64
+	attentionAnchor           *tab
+	attentionVisited          map[*tab]uint64
+	attentionKeepAnchor       bool
 	side                      sidebar
 	total                     int
 	sel                       *selection
@@ -121,6 +128,15 @@ type app struct {
 	dragMoved                 bool
 	notice                    string
 	until                     time.Time
+	flash                     string
+	flashStyle                string
+	flashUntil                time.Time
+	closed                    []closedTab
+	rename                    *renameState
+	switcher                  *switcherState
+	menu                      *tabMenuState
+	barClick                  *tab
+	barClickAt                time.Time
 }
 
 // Keep both sides of each PTY serviced even when another tab has focus.
@@ -273,11 +289,16 @@ func (a *app) startTab(t *tab) error {
 	t.dormant, t.failed = false, false
 	t.channel = channel
 	t.voice = voiceTabState{}
+	t.stateRaw, t.stateSeq = "", 0
+	t.attentionSeq = 0
+	t.working, t.stateWaiting = false, false
+	t.stateError, t.stateMessage, t.unread = false, false, false
 	t.vt.SetScrollbackSize(4096)
 	t.vt.SetCallbacks(cvt.Callbacks{
 		Bell: func() {
 			if t != a.active {
 				t.unread = true
+				a.touchAttention(t)
 				a.barDirty = true
 			}
 			a.notify(t, "\x07")
@@ -297,14 +318,27 @@ func (a *app) retitle(t *tab, raw string) {
 	if t.name == name && t.busy == busy && t.waiting == wait {
 		return
 	}
-	if a.active != t && ((t.busy && !busy) || wait) {
-		t.unread = true
+	wasWaiting := t.waiting
+	newlyUnread := false
+	if a.active != t && t.stateSeq == 0 && ((t.busy && !busy) || wait) {
+		// Fallback for hosts without a .state beacon; once the beacon has
+		// reported anything, done/error/message come from it exclusively.
+		if !t.unread {
+			t.unread = true
+			newlyUnread = true
+		}
 	}
 	t.name, t.busy, t.waiting = name, busy, wait
+	if (wait && !wasWaiting) || newlyUnread {
+		a.touchAttention(t)
+	}
 	if busy || wait {
 		t.scrollEsc = time.Time{}
 	}
 	a.barDirty = true
+	if a.switcher != nil {
+		a.dirty = true
+	}
 }
 
 func (a *app) selectTab(i int) {
@@ -320,6 +354,11 @@ func (a *app) selectTab(i int) {
 			a.alert(err.Error())
 			return
 		}
+	}
+	keepAnchor := a.attentionKeepAnchor
+	a.attentionKeepAnchor = false
+	if !keepAnchor {
+		a.clearAttentionTour()
 	}
 	a.deselect()
 	a.closeSettings()
@@ -344,6 +383,8 @@ func (a *app) selectTab(i int) {
 	a.current = i
 	a.hits = nil
 	a.active.unread = false
+	a.active.stateError = false
+	a.active.stateMessage = false
 	// Consecutive switches can share a timestamp on Windows VMs.
 	// Count selections for ordering. Time only delimits a burst of Ctrl+Q.
 	a.visits++
@@ -374,6 +415,28 @@ func (a *app) action(i int) {
 	case recentTab:
 		a.switchRecent()
 		return
+	case reopenTabAction:
+		a.reopenClosedTab()
+		return
+	case switcherAction:
+		a.toggleSwitcher()
+		return
+	case pinTabAction:
+		if a.active != nil {
+			if idx := slices.Index(a.tabs, a.active); idx >= 0 {
+				a.togglePinTab(idx)
+			}
+		}
+		return
+	case renameTabAction:
+		a.startRename(a.active)
+		return
+	case moveTabLeftAction:
+		a.moveActiveTab(-1)
+		return
+	case moveTabRightAction:
+		a.moveActiveTab(1)
+		return
 	case closeActive:
 		a.requestClose(a.current)
 		return
@@ -382,6 +445,21 @@ func (a *app) action(i int) {
 	case addTab:
 		if err := a.spawn(); err != nil {
 			a.alert("New tab: " + err.Error())
+		}
+		return
+	case overflowPrev:
+		start, end := a.visibleSpan()
+		if start > 0 {
+			target := max(0, start-max(1, end-start))
+			a.first = target
+			a.selectTab(target)
+		}
+		return
+	case overflowNext:
+		end := a.visibleEnd()
+		if end > 0 && end < len(a.tabs) {
+			a.first = end
+			a.selectTab(end)
 		}
 		return
 	case nextTab:
@@ -394,9 +472,45 @@ func (a *app) action(i int) {
 	}
 }
 func (a *app) alert(s string) {
+	a.flash = ""
+	a.flashStyle = ""
+	a.flashUntil = time.Time{}
 	a.notice = clean(s)
 	a.until = time.Now().Add(4 * time.Second)
 	a.barDirty = true
+}
+
+// visibleSpan returns the inclusive-exclusive range of tabs drawn in the bar.
+func (a *app) visibleSpan() (int, int) {
+	start, end := a.first, a.first
+	found := false
+	for _, h := range a.hits {
+		if h.action < 0 || h.action >= len(a.tabs) {
+			continue
+		}
+		if !found || h.action < start {
+			start = h.action
+		}
+		if !found || h.action+1 > end {
+			end = h.action + 1
+		}
+		found = true
+	}
+	if !found {
+		start = min(max(0, start), len(a.tabs))
+		if start < len(a.tabs) {
+			end = start + 1
+		} else {
+			end = start
+		}
+	}
+	return start, end
+}
+
+// visibleEnd is the first tab index hidden past the right overflow marker.
+func (a *app) visibleEnd() int {
+	_, end := a.visibleSpan()
+	return end
 }
 func (a *app) shortcuts() *keymap {
 	if a.keys != nil {
@@ -416,6 +530,9 @@ func (a *app) scrollKey(seq []byte) int {
 // OMP's full-screen pages use these for their own navigation: the model
 // picker switches kinds with Alt+Left/Right, /tree its graph with Alt+B.
 func (a *app) owns(c chord) bool {
+	if a.rename != nil || a.switcher != nil || a.menu != nil {
+		return true
+	}
 	if a.find != nil {
 		return true
 	}
@@ -431,6 +548,15 @@ func (a *app) owns(c chord) bool {
 func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 
 func (a *app) typeKey(k press) {
+	if a.renameKey(k) {
+		return
+	}
+	if a.switcherKey(k) {
+		return
+	}
+	if a.menuKey(k) {
+		return
+	}
 	if a.findKey(k) {
 		return
 	}
@@ -620,6 +746,14 @@ func (a *app) scrollBy(delta int) {
 	a.dirty = true
 }
 func (a *app) pasteMode(on bool) {
+	if a.rename != nil || a.switcher != nil || a.menu != nil {
+		// Local editors consume pasted input themselves; never send paste
+		// markers to the program in the active tab while they are open.
+		a.pasting = on
+		a.pasteThrough = false
+		a.pastePrompt = nil
+		return
+	}
 	// A paste goes to one place as a whole, markers included.
 	a.pasting = on
 	if on {
@@ -673,6 +807,17 @@ func (a *app) pointer(p pointer) {
 	if a.active != nil && !p.release {
 		a.active.scrollEsc = time.Time{}
 	}
+	if a.rename != nil {
+		return
+	}
+	if a.switcher != nil {
+		a.switcherMouse(p)
+		return
+	}
+	if a.menu != nil {
+		a.menuMouse(p)
+		return
+	}
 	// While searching, the pane ignores the pointer except for the tab bar,
 	// an in-progress tab press or drag, and the wheel, which scrolls the
 	// content without disturbing the focused match.
@@ -680,6 +825,9 @@ func (a *app) pointer(p pointer) {
 		if p.release || (p.code != 64 && p.code != 65) {
 			return
 		}
+	}
+	if p.y == 1 {
+		a.ensureBarHits()
 	}
 	if a.promptMouse(p) {
 		return
@@ -705,6 +853,23 @@ func (a *app) pointer(p pointer) {
 	if a.handleX(p) {
 		return
 	}
+	if p.y == 1 && !p.release && p.code == 1 {
+		a.barClick = nil
+		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
+			a.requestClose(i)
+		}
+		return
+	}
+	if p.y == 1 && !p.release && p.code == 2 {
+		a.barClick = nil
+		a.clickBar = false
+		a.dragSource = nil
+		a.dragMoved = false
+		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
+			a.openTabMenu(i, p.x)
+		}
+		return
+	}
 	if p.y == 1 && p.code == 32 && a.dragSource != nil {
 		a.dragMoved = true
 		return
@@ -713,21 +878,9 @@ func (a *app) pointer(p pointer) {
 		if p.y == 1 && a.dragSource != nil && a.dragMoved {
 			dst := tabAt(a.hits, p.x-1)
 			from := slices.Index(a.tabs, a.dragSource)
-			if dst >= 0 && dst < len(a.tabs) && from >= 0 && dst != from {
-				if from < dst {
-					copy(a.tabs[from:dst], a.tabs[from+1:dst+1])
-				} else {
-					copy(a.tabs[dst+1:from+1], a.tabs[dst:from])
-				}
-				a.tabs[dst] = a.dragSource
-				for i, t := range a.tabs {
-					t.number = i + 1
-				}
-				a.current = dst
-				a.side.cursor = dst
-				a.checkpoint()
-				a.barDirty = true
-				a.hits = nil
+			if dst >= 0 && dst < len(a.tabs) && from >= 0 && dst != from &&
+				a.tabs[dst].pinned == a.tabs[from].pinned && a.moveTabTo(from, dst) {
+				a.tabsChanged()
 			}
 		}
 		a.dragSource = nil
@@ -742,7 +895,14 @@ func (a *app) pointer(p pointer) {
 			a.dragSource = nil
 			a.dragMoved = false
 			if id >= 0 && id < len(a.tabs) {
+				if a.noteBarClick(a.tabs[id], time.Now()) {
+					a.clickBar = false
+					a.startRename(a.tabs[id])
+					return
+				}
 				a.dragSource = a.tabs[id]
+			} else {
+				a.barClick, a.barClickAt = nil, time.Time{}
 			}
 			a.action(id)
 		} else if !p.release && p.code == 64 {
@@ -824,10 +984,28 @@ func (a *app) exited(t *tab, err error) {
 	_ = t.vt.Close()
 	parked := &tab{id: t.id, dormant: true, failed: true, visited: t.visited, caption: t.caption, role: t.role, label: t.label}
 	parked.busy, parked.waiting, parked.asking = false, false, false
+	parked.working, parked.stateWaiting = false, false
+	parked.unread, parked.stateMessage = false, false
+	// A crash parks the session as a failed error tab instead of dropping it.
+	parked.stateError = true
+	if a.attentionAnchor == t {
+		a.attentionAnchor = parked
+	}
+	a.touchAttention(parked)
 	a.tabs[idx] = parked
+	if a.rename != nil && a.rename.tab == t {
+		a.cancelRename()
+	}
+	if a.menu != nil && a.menu.tab == t {
+		a.menu = nil
+		a.dirty, a.barDirty = true, true
+	}
 	a.cycle = nil
 	a.hits = nil
 	a.barDirty = true
+	if a.switcher != nil {
+		a.dirty = true
+	}
 	next := a.active
 	if t == a.active {
 		next = cmp.Or(a.selectAfterExit(idx+1), a.tabs[(idx+1)%len(a.tabs)])
@@ -847,6 +1025,18 @@ func (a *app) remove(t *tab, err error) {
 	if idx < 0 {
 		return
 	}
+	if a.attentionAnchor == t {
+		a.clearAttentionTour()
+	}
+	delete(a.attentionVisited, t)
+	if a.rename != nil && a.rename.tab == t {
+		a.cancelRename()
+	}
+	if a.menu != nil && a.menu.tab == t {
+		a.menu = nil
+		a.dirty, a.barDirty = true, true
+	}
+	a.rememberClosed(t, idx)
 	a.voiceDropTab(t)
 	if a.find != nil && a.find.tab == t {
 		a.closeFind()
@@ -862,6 +1052,9 @@ func (a *app) remove(t *tab, err error) {
 	}
 	a.hits = nil
 	a.barDirty = true
+	if a.switcher != nil {
+		a.dirty = true
+	}
 	if t == a.active {
 		next := a.selectAfterExit(min(idx, len(a.tabs)-1))
 		// A restored tab may now be in use elsewhere. Keep the remaining
@@ -933,6 +1126,11 @@ func (a *app) paint() {
 		a.notice = ""
 		a.barDirty = true
 	}
+	if a.flash != "" && time.Now().After(a.flashUntil) {
+		a.flash, a.flashStyle = "", ""
+		a.flashUntil = time.Time{}
+		a.barDirty = true
+	}
 	subview := a.active != nil && a.subviewActive(a.active)
 	if subview && time.Since(a.active.subs.lastPaint) >= 200*time.Millisecond {
 		a.dirty = true
@@ -988,13 +1186,7 @@ func (a *app) paint() {
 	if a.barDirty || a.frames == nil {
 		labels := make([]label, len(a.tabs))
 		for i, s := range a.tabs {
-			labels[i] = s.label
-			if labels[i].name == "" {
-				labels[i].name = s.caption
-			}
-			if a.voiceMarkFor(s) {
-				labels[i].voice = true
-			}
+			labels[i] = a.tabLabel(s)
 		}
 		bw := a.total
 		button := a.panelButton()
@@ -1005,18 +1197,26 @@ func (a *app) paint() {
 		if !a.copiedUntil.IsZero() && len(hits) > 0 && bw-hits[len(hits)-1].to >= 10 {
 			line = ansi.Cut(line, 0, bw-10) + reset + bg + "\x1b[38;2;131;205;162m" + local("✓ 已复制  ", "✓ Copied  ") + reset
 		}
-		if bw < a.total {
-			style := muted
-			if a.side.open {
-				style = highlight + accent
-			}
-			line += bg + style + button + reset
-			hits = append(hits, hit{bw, a.total, toggleSidebar})
-		}
 		a.first = first
-		if a.notice != "" {
-			line = "\x1b[33m" + cut(a.notice, a.total) + reset
+		if a.rename != nil {
+			line = a.renameBar(a.total)
 			hits = nil
+		} else {
+			if a.flash != "" {
+				line = flashBar(line, bw, a.flash, a.flashStyle)
+			}
+			if bw < a.total {
+				style := muted
+				if a.side.open {
+					style = highlight + accent
+				}
+				line += bg + style + button + reset
+				hits = append(hits, hit{bw, a.total, toggleSidebar})
+			}
+			if a.notice != "" {
+				line = "\x1b[33m" + cut(a.notice, a.total) + reset
+				hits = nil
+			}
 		}
 		a.hits = hits
 		out.WriteString("\x1b[H\x1b[2K" + line)
@@ -1044,6 +1244,12 @@ func (a *app) paint() {
 		}
 		overlay := a.promptOverlay()
 		page := a.settingsRows()
+		var swRows, menuRows []string
+		if a.switcher != nil {
+			swRows = a.switcherOverlay()
+		} else if a.menu != nil {
+			menuRows = a.tabMenuOverlay()
+		}
 		var subRows []string
 		if subview && page == nil {
 			subRows = a.subsessionRows(t)
@@ -1101,6 +1307,12 @@ func (a *app) paint() {
 			if findOn && y == 0 {
 				line = a.findBar()
 			}
+			if swRows != nil && y < len(swRows) && swRows[y] != "" {
+				line = swRows[y]
+			}
+			if menuRows != nil && y < len(menuRows) && menuRows[y] != "" {
+				line = menuRows[y]
+			}
 			if a.frames[y] != line {
 				if offset == 0 {
 					fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", y+2, line, reset)
@@ -1119,7 +1331,7 @@ func (a *app) paint() {
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
 	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
-	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil {
+	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil {
 		out.WriteString("\x1b[?25h")
 	}
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())

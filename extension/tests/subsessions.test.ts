@@ -147,7 +147,7 @@ class FakeChild {
   }
 }
 
-function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", model, branch, createChild, crossInstance = false, irc, listSessions, env } = {}) {
+function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", model, branch, createChild, crossInstance = false, irc, onMessage, listSessions, env } = {}) {
   dir ??= mkdtempSync(join(tmpdir(), "omp-subs-test-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const channel = join(dir, "1.close");
@@ -233,6 +233,7 @@ function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", mode
     bridgePath: "/bridge/omp-tabs-child.ts",
     crossInstance,
     irc,
+    onMessage,
     listSessions,
     env,
     createChild(config) {
@@ -457,6 +458,22 @@ test("spawn inherits an auto effort recorded on the parent branch instead of the
   const child = children.at(-1);
   expect(child.args[child.args.indexOf("--thinking") + 1]).toBe("auto");
   expect(h.snap().subs[0]).toMatchObject({ effort: "auto", effective: "high" });
+});
+
+test("subsession messages signal the parent state beacon once", async () => {
+  const seen = [];
+  const h = harness({ onMessage: (text) => seen.push(text) });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Signal", prompt: "start" });
+  const child = children.at(-1);
+  const bridgeDir = child.env.OMP_TABS_CHILD_DIR;
+  writeFileSync(join(bridgeDir, "outbox", "m1.json"), JSON.stringify({ id: "m1", text: "ping parent", at: Date.now() }));
+  h.supervisor.poll();
+  expect(seen).toEqual(["ping parent"]);
+  h.supervisor.poll();
+  expect(seen).toEqual(["ping parent"]);
+  expect(h.supervisor.waiting()).toBe(false);
+  h.fire("session_shutdown");
 });
 
 test("running messages steer, child messages reach the parent once, and stop cancels with a report", async () => {

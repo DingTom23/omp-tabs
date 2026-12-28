@@ -888,9 +888,9 @@ func TestVoiceParentTargetInChildViewAndTabMark(t *testing.T) {
 	if !strings.Contains(ansi.Strip(line), "♪") {
 		t.Fatalf("voice tab mark missing: %q", ansi.Strip(line))
 	}
-	// An unnamed first tab keeps the voice mark instead of reverting to its number.
+	// An unnamed first tab keeps its number and the voice mark.
 	line, _, _ = bar([]label{{voice: true}}, 0, 40, 0)
-	if plain := ansi.Strip(line); !strings.Contains(plain, "♪") || strings.Contains(plain, " 1 ") {
+	if plain := ansi.Strip(line); !strings.Contains(plain, "♪") || !strings.Contains(plain, " 1 ♪ ") {
 		t.Fatalf("unnamed voice tab mark: %q", plain)
 	}
 }

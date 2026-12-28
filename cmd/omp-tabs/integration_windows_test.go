@@ -407,6 +407,62 @@ func TestProjectTabs(t *testing.T) {
 	has := func(s string) { t.Helper(); wait(s, func() bool { return strings.Contains(view(), s) }) }
 	header := func() string { return strings.Split(view(), "\n")[0] }
 	click := func(x int) { send(fmt.Sprintf("\x1b[<0;%d;1M\x1b[<0;%d;1m", x, x)) }
+	// Locate header controls from the rendered bar so adaptive widths do not
+	// pin the test to fixed tab coordinates.
+	clickClose := func(nth int) {
+		t.Helper()
+		h := header()
+		start, seen := 0, 0
+		for {
+			i := strings.Index(h[start:], "×")
+			if i < 0 {
+				t.Fatalf("close button #%d missing in header %q", nth, h)
+			}
+			pos := start + i
+			start = pos + len("×")
+			// A close hint may itself contain "×" (for example "再点 × 关闭").
+			// The real close segment is followed by spacing or the add button.
+			after := h[start:]
+			if !strings.HasPrefix(after, "  ") && !strings.HasPrefix(after, " +") {
+				continue
+			}
+			seen++
+			if seen == nth {
+				click(ansi.StringWidth(h[:pos]) + 1)
+				return
+			}
+		}
+	}
+	clickTab := func(n int) {
+		t.Helper()
+		h := header()
+		needle := fmt.Sprintf(" %d ", n)
+		start := 0
+		for {
+			i := strings.Index(h[start:], needle)
+			if i < 0 {
+				t.Fatalf("tab %d missing in header %q", n, h)
+			}
+			pos := start + i
+			after := h[pos+len(needle):]
+			for _, icon := range []string{"·", "◉", "!", "●", "○", "♪", "◆", "✉"} {
+				if strings.HasPrefix(after, icon) {
+					click(ansi.StringWidth(h[:pos]) + 2)
+					return
+				}
+			}
+			start = pos + len(needle)
+		}
+	}
+	clickNewTab := func() {
+		t.Helper()
+		h := header()
+		i := strings.LastIndex(h, " + ")
+		if i < 0 {
+			t.Fatalf("new-tab button missing in header %q", h)
+		}
+		click(ansi.StringWidth(h[:i+1]) + 1)
+	}
 	has("Local Probe")
 	time.Sleep(300 * time.Millisecond)
 	t.Log("initial", header())
@@ -906,7 +962,7 @@ func TestProjectTabs(t *testing.T) {
 		send("\x1b[1;5F")
 		has("End of scroll fixture.")
 		t.Logf("scrollback heading held at row %d through four toggles", y)
-		click(31)
+		clickClose(1)
 		select {
 		case err := <-ended:
 			if err != nil {
@@ -994,12 +1050,12 @@ func TestProjectTabs(t *testing.T) {
 	}
 	t.Log("stream", strings.Join(strings.Fields(view()), " "))
 	t.Log("running", header())
-	click(34)
+	clickNewTab()
 	wait("second session", func() bool {
 		return strings.Count(header(), "×") == 2 && strings.Contains(header(), "+ New session") && strings.Contains(view(), "Local Probe") && !strings.Contains(view(), "tab-one-123")
 	})
 	t.Log("new", header())
-	click(31)
+	clickClose(1)
 	has("任务中")
 	wait("still on second tab", func() bool {
 		return strings.Contains(view(), "Local Probe") && !strings.Contains(view(), "tab-one-123") && strings.Count(header(), "×") == 2
@@ -1029,7 +1085,7 @@ func TestProjectTabs(t *testing.T) {
 	if strings.Contains(view(), "Background job finished.") {
 		t.Fatal("leaked output")
 	}
-	click(5)
+	clickTab(1)
 	has("Background job finished.")
 	t.Log("switched", header())
 	send("\x1b2")
@@ -1081,14 +1137,14 @@ func TestProjectTabs(t *testing.T) {
 	screen.Resize(62, 21)
 	time.Sleep(700 * time.Millisecond)
 	t.Log("resized", header())
-	click(5)
+	clickTab(1)
 	has("Background job finished.")
 	if e := pt.Resize(w, h); e != nil {
 		t.Fatal(e)
 	}
 	screen.Resize(w, h)
 	time.Sleep(700 * time.Millisecond)
-	click(38)
+	clickTab(2)
 	has("Tab two received.")
 	// Display of the underlying OMP controls remains usable through the overlay.
 	send("\x1bp")
@@ -1107,12 +1163,12 @@ func TestProjectTabs(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	send("keep-this-draft")
 	has("keep-this-draft")
-	click(95)
+	clickClose(3)
 	has("有草稿")
 	has("keep-this-draft")
-	click(95)
+	clickClose(3)
 	has("Tab two received.")
-	click(63)
+	clickClose(2)
 	has("Background job finished.")
 
 	wait("one tab left", func() bool { return !strings.Contains(header(), "Tab two received") })
@@ -1123,13 +1179,13 @@ func TestProjectTabs(t *testing.T) {
 		wait("waiting sound", func() bool { return cues() == "complete.wav error.wav ask.wav" })
 		t.Log("observed real OMP events", cues())
 		has("Choose the label")
-		click(31)
+		clickClose(1)
 		has("任务中")
 		if cues() != "complete.wav error.wav ask.wav" {
 			t.Fatal("extra cue on close", cues())
 		}
 	}
-	click(31)
+	clickClose(1)
 	select {
 	case e := <-ended:
 		if e != nil {

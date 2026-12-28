@@ -575,9 +575,10 @@ export function installSubsessions(pi, channel, options = {}) {
   const createChild = options.createChild || ((config) => new RpcChild(config));
   const rpcArgs = options.rpcArgs;
   if (!channel || !pi?.registerTool || !pi?.typebox?.Type) {
-    return { poll() {}, resolveName: () => undefined };
+    return { poll() {}, resolveName: () => undefined, busy: () => false, waiting: () => false };
   }
   const ircSink = options.irc ?? null;
+  const onMessage = typeof options.onMessage === "function" ? options.onMessage : undefined;
 
   const S = {
     ctx: null,
@@ -642,6 +643,11 @@ export function installSubsessions(pi, channel, options = {}) {
       },
       { deliverAs: "aside", triggerTurn: true },
     );
+    try {
+      onMessage?.(text);
+    } catch {
+      /* status signalling must never affect message delivery */
+    }
   }
 
   const mainLabel = () => (en ? "main" : "主会话");
@@ -2528,5 +2534,6 @@ export function installSubsessions(pi, channel, options = {}) {
   });
   const busy = () =>
     S.subs.some((sub) => sub.state === "running" || sub.state === "waiting" || sub.starting || Boolean(sub.turn));
-  return { poll, resolveName, busy };
+  const waiting = () => S.subs.some((sub) => sub.state === "waiting" || Boolean(sub.prompt));
+  return { poll, resolveName, busy, waiting };
 }

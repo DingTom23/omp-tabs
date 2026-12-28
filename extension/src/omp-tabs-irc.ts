@@ -222,6 +222,7 @@ export function installIrc(pi, options = {}) {
   const en = (options.lang ?? process.env.OMP_TABS_LANG) !== "zh";
   const wrap = options.wrap ?? wrapPainter;
   const resolve = options.resolveName;
+  const onMessage = typeof options.onMessage === "function" ? options.onMessage : undefined;
   const main = en ? "main" : "主会话";
   let owner = null;
   let entries = [];
@@ -274,7 +275,7 @@ export function installIrc(pi, options = {}) {
     return copy;
   }
 
-  function record(entry, { show = true, defer = false } = {}) {
+  function record(entry, { show = true, defer = false, notify = true } = {}) {
     if (!entry) return false;
     entry = normalizeEntry(entry);
     const ck = contentKey(entry);
@@ -301,6 +302,16 @@ export function installIrc(pi, options = {}) {
     if (show) hidden = false;
     if (defer) scheduleRender();
     else renderWidget();
+    // Outgoing messages written by this tab and automatic replies are not
+    // new mail waiting for the user.
+    const ownOutgoing = (entry.kind === "outgoing" && entry.from === main) || entry.kind === "autoreply";
+    if (notify && onMessage && !ownOutgoing) {
+      try {
+        onMessage(entry);
+      } catch {
+        /* never disrupt message rendering */
+      }
+    }
     return true;
   }
 
@@ -329,7 +340,7 @@ export function installIrc(pi, options = {}) {
             : null;
         if (!msg) continue;
         const extracted = extractIrcFromMessage(msg, en, resolve);
-        if (extracted) record(extracted, { show: true, defer: true });
+        if (extracted) record(extracted, { show: true, defer: true, notify: false });
       }
     } catch {
       /* older host or empty session */

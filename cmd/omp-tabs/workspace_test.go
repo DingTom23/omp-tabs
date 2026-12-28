@@ -173,8 +173,8 @@ func TestFailedTabsStayInLayout(t *testing.T) {
 	if saved := loadCheckpoint(s.file); a.active != second || len(saved.Tabs) != 3 || saved.Active != two {
 		t.Fatalf("a crash must switch to a running tab and keep the layout: %+v", saved)
 	}
-	if !a.tabs[0].dormant || !a.tabs[0].failed || a.tabs[0].id != one {
-		t.Fatal("the crashed tab must stay as a dormant one")
+	if !a.tabs[0].dormant || !a.tabs[0].failed || a.tabs[0].id != one || !a.tabs[0].stateError {
+		t.Fatal("the crashed tab must stay as a dormant error tab")
 	}
 	// The last running tab fails, and the remaining restored one can't start.
 	a.exited(second, errors.New("signal: killed"))

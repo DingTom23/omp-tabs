@@ -117,7 +117,11 @@ func (a *app) dropPrompts(match func(*prompt) bool) {
 
 func (a *app) promptsChanged() {
 	for _, t := range a.tabs {
-		t.asking = slices.ContainsFunc(a.prompts, func(p *prompt) bool { return p.t == t })
+		asking := slices.ContainsFunc(a.prompts, func(p *prompt) bool { return p.t == t })
+		if asking && !t.asking {
+			a.touchAttention(t)
+		}
+		t.asking = asking
 	}
 	a.dirty, a.barDirty = true, true
 }

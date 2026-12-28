@@ -201,11 +201,21 @@ func (a *app) pollSubsessions() {
 				continue
 			}
 		}
+		if a.switcher != nil {
+			a.dirty = true
+		}
 		if a.side.open {
 			a.barDirty = true
 		}
+		wasWorking, wasWaiting := tabSubsState(t)
 		t.subs.raw = raw
 		t.subs.data = snap
+		if nowWorking, nowWaiting := tabSubsState(t); nowWorking != wasWorking || nowWaiting != wasWaiting {
+			a.barDirty = true
+			if nowWaiting && !wasWaiting {
+				a.touchAttention(t)
+			}
+		}
 		if snap.Notice != nil && snap.Notice.At != t.subs.noticeAt {
 			t.subs.noticeAt = snap.Notice.At
 			if t == a.active && snap.Notice.Text != "" {

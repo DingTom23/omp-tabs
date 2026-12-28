@@ -166,6 +166,9 @@ func (a *app) preferences() []preference {
 	case settingsShortcutGroup:
 		labels := map[int]string{
 			addTab: local("新建标签", "New tab"), closeActive: local("关闭标签", "Close tab"), recentTab: local("最近标签", "Recent tab"),
+			reopenTabAction: local("恢复关闭的标签", "Reopen closed tab"), switcherAction: local("快速切换面板", "Quick switcher"),
+			pinTabAction: local("固定/取消固定标签", "Pin/unpin tab"), renameTabAction: local("重命名标签", "Rename tab"),
+			moveTabLeftAction: local("标签左移", "Move tab left"), moveTabRightAction: local("标签右移", "Move tab right"),
 			prevTab: local("上一个标签", "Previous tab"), nextTab: local("下一个标签", "Next tab"), toggleSidebar: local("侧边栏", "Sidebar"),
 			pageUp: local("向上翻页", "Page up"), pageDown: local("向下翻页", "Page down"), toBottom: local("回到底部", "Jump to bottom"), openSettings: local("设置页", "Settings"),
 			findAction: local("搜索历史", "Find in history"),

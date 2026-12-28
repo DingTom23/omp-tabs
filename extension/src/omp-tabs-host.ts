@@ -227,6 +227,184 @@ export function installChimes(pi, emit, now = () => performance.now()) {
   return reset;
 }
 
+// Lightweight semantic state beacon. Live mode is one of idle/working/waiting;
+// done/error/message are one-shot events kept in a short recent log so a fast
+// follow-up transition (for example message -> working) cannot overwrite an
+// event before the launcher's next poll. No prompt, title or message content
+// ever enters this file.
+export function createStateBeacon(emit) {
+  const recent = [];
+  let mode = "idle",
+    seq = 0,
+    started = false;
+  const normalize = (next) => (next === "working" || next === "waiting" ? next : "idle");
+  function publish(state) {
+    seq++;
+    recent.push({ seq, state });
+    if (recent.length > 24) recent.shift();
+    const doc = { v: 1, seq, state, mode, recent: recent.map((entry) => ({ ...entry })) };
+    try {
+      emit(JSON.stringify(doc));
+    } catch {
+      /* the launcher may have exited */
+    }
+  }
+  return {
+    sync(next) {
+      next = normalize(next);
+      if (!started) {
+        started = true;
+        mode = next;
+        publish(mode);
+        return;
+      }
+      if (next === mode) return;
+      mode = next;
+      publish(mode);
+    },
+    event(kind) {
+      if (kind !== "message" && kind !== "done" && kind !== "error") return;
+      if (kind === "done" || kind === "error") mode = "idle";
+      started = true;
+      publish(kind);
+    },
+    reset() {
+      started = true;
+      mode = "idle";
+      publish("idle");
+    },
+    mode: () => mode,
+  };
+}
+
+export function installStateBeacon(pi, emit, options = {}) {
+  const beacon = createStateBeacon(emit);
+  const runtime = typeof options.runtime === "function" ? options.runtime : () => "idle";
+  const waiting = new Set();
+  let retrying = false,
+    paused = false,
+    stopped = false,
+    unlisten;
+  const on = (name, fn) =>
+    pi.on?.(name, (ev, ctx) => {
+      if (ctx?.mode === "tui" && ctx?.agent?.kind === "main") fn(ev ?? {}, ctx);
+    });
+  const sync = () => {
+    if (waiting.size) return beacon.sync("waiting");
+    return beacon.sync(runtime());
+  };
+  const markWaiting = (key) => {
+    waiting.add(key);
+    sync();
+  };
+  const clearWaiting = (key) => {
+    waiting.delete(key);
+    sync();
+  };
+  on("session_start", (_ev, ctx) => {
+    waiting.clear();
+    retrying = paused = stopped = false;
+    if (!unlisten) {
+      unlisten = ctx?.ui?.onTerminalInput?.((data) => {
+        if (paused && escKey.test(data)) stopped = true;
+        return undefined;
+      });
+    }
+    beacon.reset();
+  });
+  for (const name of ["session_switch", "session_clear"])
+    on(name, () => {
+      waiting.clear();
+      retrying = paused = stopped = false;
+      beacon.reset();
+    });
+  for (const name of ["session_branch", "session_tree", "session_compact"])
+    on(name, () => {
+      waiting.clear();
+      retrying = paused = stopped = false;
+      sync();
+    });
+  on("session_shutdown", () => {
+    waiting.clear();
+    retrying = paused = stopped = false;
+    unlisten?.();
+    unlisten = undefined;
+    beacon.sync("idle");
+  });
+  on("agent_start", () => {
+    waiting.clear();
+    retrying = paused = stopped = false;
+    beacon.sync("working");
+  });
+  on("turn_start", () => {
+    if (!waiting.size) beacon.sync("working");
+  });
+  on("message_start", (ev) => {
+    if (ev?.message?.role === "assistant" && !waiting.size) beacon.sync("working");
+  });
+  on("auto_retry_start", () => {
+    retrying = true;
+    if (!waiting.size) beacon.sync("working");
+  });
+  on("auto_retry_end", () => {
+    retrying = false;
+    sync();
+  });
+  on("tool_execution_start", (ev) => {
+    if (ev?.toolName === "ask") {
+      markWaiting("ask-" + (ev.toolCallId ?? ""));
+      return;
+    }
+    if (!waiting.size) beacon.sync("working");
+  });
+  on("tool_execution_end", (ev) => {
+    if (ev?.toolName === "ask") {
+      clearWaiting("ask-" + (ev.toolCallId ?? ""));
+      return;
+    }
+    sync();
+  });
+  on("tool_approval_requested", (ev) => markWaiting("tool-" + (ev?.approvalId ?? "")));
+  on("tool_approval_resolved", (ev) => clearWaiting("tool-" + (ev?.approvalId ?? "")));
+  on("plan_review_requested", (ev) => markWaiting("plan-" + (ev?.reviewId ?? "")));
+  on("plan_review_resolved", (ev) => clearWaiting("plan-" + (ev?.reviewId ?? "")));
+  on("agent_end", (ev) => {
+    if (ev?.willContinue) {
+      paused = true;
+      if (!waiting.size) beacon.sync("working");
+      return;
+    }
+    if (retrying) return;
+    const last = ev?.messages?.findLast?.((message) => message?.role === "assistant");
+    if (waiting.size) {
+      // A run that dies while waiting for an ask/approval never sends its
+      // matching resolved event. Clear that stale wait on fatal/aborted ends
+      // or when the runtime no longer reports any pending approval.
+      const fatal = last?.stopReason === "error" || last?.stopReason === "aborted";
+      if (!fatal && runtime() === "waiting") return;
+      waiting.clear();
+    }
+    const cancelled = stopped;
+    paused = stopped = false;
+    if (!last) {
+      sync();
+      return;
+    }
+    if (last.stopReason === "error") beacon.event("error");
+    else if (cancelled || last.stopReason === "aborted" || last.stopReason === "toolUse") beacon.sync("idle");
+    else beacon.event("done");
+    // A managed subsession or async job may still keep the tab working;
+    // done/working are separate log events, so neither observation is lost.
+    sync();
+  });
+  return {
+    sync,
+    message: () => beacon.event("message"),
+    event: (kind) => beacon.event(kind),
+    waiting: () => waiting.size > 0,
+  };
+}
+
 // On macOS /var and /private/var can refer to the same project. Compare the
 // physical directory without folding distinct names on case-sensitive volumes.
 export function projectKey(p) {
@@ -325,9 +503,43 @@ export default function tabHost(pi) {
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
-  let subsessions;
-  const irc = installIrc(pi, { resolveName: (id) => subsessions?.resolveName?.(id) });
-  subsessions = installSubsessions(pi, channel, { irc });
+  let subsessions, active, timer, confirmUntil = 0;
+  const state = installStateBeacon(
+    pi,
+    (doc) => {
+      try {
+        writeFileSync(channel + ".state.tmp", doc);
+        renameSync(channel + ".state.tmp", channel + ".state");
+      } catch {
+        /* the launcher may have exited */
+      }
+    },
+    {
+      runtime: () => {
+        if (!active) return "idle";
+        if (
+          active.getPendingToolApprovals?.()?.length ||
+          active.getPendingPlanReview?.() ||
+          subsessions?.waiting?.()
+        )
+          return "waiting";
+        const working =
+          !active.isIdle?.() ||
+          Boolean(active.hasPendingMessages?.()) ||
+          Boolean(active.getAsyncJobSnapshot?.()?.running?.length) ||
+          Boolean(subsessions?.busy?.());
+        return working ? "working" : "idle";
+      },
+    },
+  );
+  const irc = installIrc(pi, {
+    resolveName: (id) => subsessions?.resolveName?.(id),
+    onMessage: () => state.message(),
+  });
+  subsessions = installSubsessions(pi, channel, {
+    irc,
+    onMessage: () => state.message(),
+  });
   const voice = installVoice(pi, channel);
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
@@ -342,9 +554,6 @@ export default function tabHost(pi) {
           }
         })
       : undefined;
-  let timer,
-    active,
-    confirmUntil = 0;
   function bind(_event, ctx) {
     if (ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
     active = ctx;
@@ -356,6 +565,7 @@ export default function tabHost(pi) {
       library();
       subsessions.poll();
       voice.poll();
+      state.sync();
       const look = channel + ".look";
       if (existsSync(look)) {
         try {
