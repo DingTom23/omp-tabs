@@ -4,6 +4,7 @@
 // without writing to session JSONL or changing model context.
 import { isAgentMessage } from "./omp-tabs-folds.ts";
 import { cut, wrapPainter } from "./omp-tabs-look.ts";
+import { labelParty } from "./omp-tabs-mesh.ts";
 import { reader } from "./omp-tabs-views.ts";
 
 export const WIDGET_KEY = "omp-tabs-irc";
@@ -50,15 +51,18 @@ function clockTime(ts) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-function contentKey(entry) {
+function bodyHash(entry) {
   const body = String(entry.body ?? "").replace(/\r\n?/g, "\n").trim();
-  const hash = typeof Bun !== "undefined" && Bun.hash ? Bun.hash(body).toString(36) : body.slice(0, 120);
+  return typeof Bun !== "undefined" && Bun.hash ? Bun.hash(body).toString(36) : body.slice(0, 120);
+}
+
+function contentKey(entry) {
   return [
     entry.kind || "relay",
     entry.from || "",
     entry.to || "",
     Math.floor((Number(entry.ts) || 0) / 1000),
-    hash,
+    bodyHash(entry),
   ].join("|");
 }
 
@@ -74,16 +78,17 @@ const kindMap = {
   "irc:workpool": "workpool",
 };
 
-export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !== "zh") {
+export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !== "zh", resolve) {
   if (!message || typeof message !== "object") return null;
   const main = en ? "main" : "主会话";
   if (message.role === "user" && message.parentIrc && typeof message.parentIrc === "object") {
     const p = message.parentIrc;
     const body = String(p.body ?? "").trim();
     if (!body) return null;
+    const from = plain(labelParty(p.from || "parent", resolve, main, en), 40) || "parent";
     return {
       kind: "incoming",
-      from: plain(p.from || "parent", 40) || "parent",
+      from,
       to: main,
       body,
       ts: Number(message.timestamp) || Date.now(),
@@ -96,16 +101,12 @@ export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !=
   const kind = kindMap[type] || "relay";
   const body = String((kind === "incoming" ? d.message : d.body) ?? d.message ?? d.body ?? contentText(message.content) ?? "").trim();
   if (!body) return null;
-  const from = plain(
-    kind === "workpool"
-      ? `pool:${d.pool || d.from || "?"}`
-      : d.fromLabel || d.from || "?",
-    40,
-  ) || "?";
-  const to = plain(
-    kind === "incoming" ? (d.to || main) : (d.toLabel || d.to || main),
-    40,
-  ) || main;
+  // Prefer the readable fromLabel OMP computed from the AgentMesh roster;
+  // otherwise resolve numeric pids through the caller's route map.
+  const rawFrom = kind === "workpool" ? `pool:${d.pool || d.from || "?"}` : d.fromLabel || d.from || "?";
+  const from = plain(kind === "workpool" ? rawFrom : labelParty(rawFrom, resolve, main, en), 40) || "?";
+  const rawTo = kind === "incoming" ? d.to || main : d.toLabel || d.to || main;
+  const to = plain(labelParty(rawTo, resolve, main, en), 40) || main;
   return {
     ...(typeof d.id === "string" && d.id ? { id: d.id } : {}),
     kind,
@@ -118,19 +119,16 @@ export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !=
   };
 }
 
-export function extractIrcFromCard(msg, en = process.env.OMP_TABS_LANG !== "zh") {
+export function extractIrcFromCard(msg, en = process.env.OMP_TABS_LANG !== "zh", resolve) {
   if (!msg || typeof msg !== "object") return null;
   const body = String(msg.body ?? "").trim();
   if (!body) return null;
   const main = en ? "main" : "主会话";
   const kind = msg.kind || "relay";
-  const from = plain(
-    kind === "workpool"
-      ? `pool:${msg.pool || msg.from || "?"}`
-      : msg.from || "?",
-    40,
-  ) || "?";
-  const to = plain(kind === "incoming" ? (msg.to || main) : (msg.to || main), 40) || main;
+  const rawFrom = kind === "workpool" ? `pool:${msg.pool || msg.from || "?"}` : msg.from || "?";
+  const from = plain(kind === "workpool" ? rawFrom : labelParty(rawFrom, resolve, main, en), 40) || "?";
+  const rawTo = msg.toLabel || msg.to || main;
+  const to = plain(labelParty(rawTo, resolve, main, en), 40) || main;
   return {
     ...(typeof msg.id === "string" && msg.id ? { id: msg.id } : {}),
     kind,
@@ -143,14 +141,21 @@ export function extractIrcFromCard(msg, en = process.env.OMP_TABS_LANG !== "zh")
   };
 }
 
-export function extractIrcFromWrite(args, result, isError = false, en = process.env.OMP_TABS_LANG !== "zh", ts = Date.now()) {
+export function extractIrcFromWrite(
+  args,
+  result,
+  isError = false,
+  en = process.env.OMP_TABS_LANG !== "zh",
+  ts = Date.now(),
+  resolve,
+) {
   if (!isAgentMessage("write", args)) return null;
   const body = String(args?.content ?? "").trim();
   if (!body) return null;
   const main = en ? "main" : "主会话";
   const msg = result?.details?.message;
   const target = String(args.path).trim().replace(/^agent:\/\//i, "").split(/[?#]/, 1)[0];
-  const to = plain(msg?.toLabel || msg?.to || target || "?", 40) || "?";
+  const to = plain(labelParty(msg?.toLabel || msg?.to || target || "?", resolve, main, en), 40) || "?";
   const failed = Boolean(isError || result?.isError);
   return {
     kind: "outgoing",
@@ -216,6 +221,8 @@ export function formatIrcReaderLines(entries, en = process.env.OMP_TABS_LANG !==
 export function installIrc(pi, options = {}) {
   const en = (options.lang ?? process.env.OMP_TABS_LANG) !== "zh";
   const wrap = options.wrap ?? wrapPainter;
+  const resolve = options.resolveName;
+  const main = en ? "main" : "主会话";
   let owner = null;
   let entries = [];
   const seenIds = new Set();
@@ -259,11 +266,34 @@ export function installIrc(pi, options = {}) {
     });
   }
 
+  function normalizeEntry(entry) {
+    if (!entry) return entry;
+    const copy = { ...entry };
+    if (typeof copy.from === "string") copy.from = labelParty(copy.from, resolve, main, en);
+    if (typeof copy.to === "string") copy.to = labelParty(copy.to, resolve, main, en);
+    return copy;
+  }
+
   function record(entry, { show = true, defer = false } = {}) {
     if (!entry) return false;
+    entry = normalizeEntry(entry);
     const ck = contentKey(entry);
     if (entry.id && seenIds.has(entry.id)) return false;
     if (seenContent.has(ck)) return false;
+    // The same native IRC delivery can be observed from both endpoints (for
+    // example a child's outgoing write and the parent's irc:incoming card).
+    // Keep one timeline entry when direction, parties, body and time agree.
+    const hash = bodyHash(entry);
+    const ts = Number(entry.ts) || 0;
+    const duplicate = entries.some(
+      (other) =>
+        other.kind !== entry.kind &&
+        other.from === entry.from &&
+        other.to === entry.to &&
+        Math.abs((Number(other.ts) || 0) - ts) <= 4000 &&
+        bodyHash(other) === hash,
+    );
+    if (duplicate) return false;
     if (entry.id) seenIds.add(entry.id);
     seenContent.add(ck);
     entries.push(entry);
@@ -298,7 +328,7 @@ export function installIrc(pi, options = {}) {
               }
             : null;
         if (!msg) continue;
-        const extracted = extractIrcFromMessage(msg, en);
+        const extracted = extractIrcFromMessage(msg, en, resolve);
         if (extracted) record(extracted, { show: true, defer: true });
       }
     } catch {
@@ -317,7 +347,7 @@ export function installIrc(pi, options = {}) {
         (next, node, cx) => {
           try {
             const msg = node?.props?.()?.term?.message;
-            const entry = extractIrcFromCard(msg, en);
+            const entry = extractIrcFromCard(msg, en, resolve);
             if (entry) record(entry, { show: true, defer: true });
           } catch {
             /* never disrupt OMP card painting */
@@ -358,7 +388,7 @@ export function installIrc(pi, options = {}) {
   });
   onMain("message_end", (ev, ctx) => {
     owner = ctx;
-    const entry = extractIrcFromMessage(ev?.message, en);
+    const entry = extractIrcFromMessage(ev?.message, en, resolve);
     if (entry) record(entry, { show: true });
   });
   // Remember args from start so tool_execution_end can extract outgoing agent:// messages
@@ -374,7 +404,7 @@ export function installIrc(pi, options = {}) {
     if (ev?.toolName && ev.toolName !== "write") return;
     const args = ev?.args ?? pendingWrites.get(ev?.toolCallId);
     pendingWrites.delete(ev?.toolCallId);
-    const entry = extractIrcFromWrite(args, ev?.result, ev?.isError, en, Date.now());
+    const entry = extractIrcFromWrite(args, ev?.result, ev?.isError, en, Date.now(), resolve);
     if (entry) record(entry, { show: true });
   });
 
@@ -402,6 +432,14 @@ export function installIrc(pi, options = {}) {
 
   return {
     getEntries: () => entries.slice(),
+    record: (entry, opts) => record(entry, opts),
+    clear: () => {
+      entries = [];
+      seenIds.clear();
+      seenContent.clear();
+      widgetText = "";
+      renderWidget(true);
+    },
     hide: () => {
       hidden = true;
       renderWidget(true);

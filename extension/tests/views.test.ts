@@ -201,3 +201,43 @@ test("read-only transcript renders compaction, branch summary, handoff, advisor,
   expect(shown).toContain("⚡ T1 · bp · L12 (+2)");
   expect(shown).toContain("> L12: Breakpoint 1 hit");
 });
+
+test("read-only transcript shows unified native IRC reports with readable labels", () => {
+  const entries = [
+    { type: "session", id: "s4" },
+    { type: "message", id: "m1", parentId: null, message: { role: "user", content: "start" } },
+    {
+      type: "custom_message",
+      id: "m2",
+      parentId: "m1",
+      customType: "irc:incoming",
+      display: true,
+      content: "<irc>",
+      details: { from: "4242", fromLabel: "Reviewer", message: "audit complete" },
+    },
+    {
+      type: "custom_message",
+      id: "m3",
+      parentId: "m2",
+      customType: "irc:incoming",
+      display: true,
+      content: "<irc>",
+      details: { from: "7777", fromLabel: "Other project", message: "remote ping" },
+    },
+    {
+      type: "custom_message",
+      id: "m4",
+      parentId: "m3",
+      customType: "irc:incoming",
+      display: false,
+      content: "hidden",
+      details: { fromLabel: "Hidden", message: "hidden" },
+    },
+  ];
+  const shown = JSON.stringify(transcript(entries, "s4", true));
+  expect(shown).toContain("Reviewer → main");
+  expect(shown).toContain("Other project → main");
+  expect(shown).toContain("audit complete");
+  expect(shown).toContain("remote ping");
+  expect(shown).not.toContain("hidden");
+});

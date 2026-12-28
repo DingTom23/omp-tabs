@@ -19,6 +19,24 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cut } from "./omp-tabs-look.ts";
+import {
+  clearPendingReport,
+  consumePendingReport,
+  detectCrossInstance,
+  writeJsonAtomic,
+  writePendingReport,
+  writeRoutes,
+} from "./omp-tabs-mesh.ts";
+import {
+  buildHistory,
+  descendantsOf,
+  findSessionTarget,
+  markPromoted,
+  moveSession,
+  readTree,
+  readSubsessionStates,
+} from "./omp-tabs-tree.ts";
+import { extractIrcFromMessage, extractIrcFromWrite } from "./omp-tabs-irc.ts";
 
 export const ANCHOR_TYPE = "omp-tabs-subsession";
 export const MESSAGE_TYPE = "omp-tabs-subsession-message";
@@ -177,6 +195,9 @@ export function hiddenChildSessions(sessionDir) {
 // --- RPC child process -------------------------------------------------------
 
 export class RpcChild {
+  get pid() {
+    return Number(this.p?.pid) || 0;
+  }
   constructor({ exe, args, cwd, env }) {
     this.seq = 0;
     this.pending = new Map();
@@ -488,6 +509,7 @@ export function publicSub(sub) {
     prompt: sub.prompt ? JSON.parse(JSON.stringify(sub.prompt)) : null,
     blocks: serializeBlocks(sub.blocks),
     stream: sub.stream || "",
+    ...(sub.promoted ? { promoted: true } : {}),
   };
 }
 function hydrate(saved) {
@@ -502,6 +524,8 @@ function hydrate(saved) {
     prompt: saved.prompt || null,
     blocks: Array.isArray(saved.blocks) ? saved.blocks : [],
     stream: "",
+    promoted: saved.promoted === true,
+    pid: 0,
     child: null,
     bridgeDir: "",
     turn: null,
@@ -510,6 +534,7 @@ function hydrate(saved) {
     stopRequested: false,
     externAborted: false,
     receipts: new Map(),
+    toolArgs: new Map(),
     groupIndex: -1,
     lastSayIndex: -1,
     lastAssistantText: "",
@@ -549,7 +574,10 @@ export function installSubsessions(pi, channel, options = {}) {
   const bridgePath = options.bridgePath || fileURLToPath(new URL("./omp-tabs-child.ts", import.meta.url));
   const createChild = options.createChild || ((config) => new RpcChild(config));
   const rpcArgs = options.rpcArgs;
-  if (!channel || !pi?.registerTool || !pi?.typebox?.Type) return { poll() {} };
+  if (!channel || !pi?.registerTool || !pi?.typebox?.Type) {
+    return { poll() {}, resolveName: () => undefined };
+  }
+  const ircSink = options.irc ?? null;
 
   const S = {
     ctx: null,
@@ -568,6 +596,7 @@ export function installSubsessions(pi, channel, options = {}) {
     widgetAt: 0,
     turnSeq: 0,
     stateDirty: false,
+    crossInstance: false,
   };
   const wrapperJobs = new Map();
   const dockRestore = [];
@@ -613,6 +642,336 @@ export function installSubsessions(pi, channel, options = {}) {
       },
       { deliverAs: "aside", triggerTurn: true },
     );
+  }
+
+  const mainLabel = () => (en ? "main" : "主会话");
+  const parentStatusFile = () =>
+    S.sessionDir ? join(S.sessionDir, STATE_DIR, `parent-idle-${process.pid}`) : "";
+  const reportSyncFile = () =>
+    S.sessionDir ? join(S.sessionDir, STATE_DIR, `irc-send-sync-${process.pid}`) : "";
+
+  // pid -> readable session/subsession name for IRC cards, child frame logging
+  // and routing updates. Only live state is consulted; stale pids fall through.
+  function resolveName(id) {
+    const raw = String(id ?? "")
+      .trim()
+      .replace(/^agent:\/\//i, "")
+      .split(/[?#]/, 1)[0];
+    if (!raw) return undefined;
+    const head = raw.split("/", 1)[0];
+    const low = head.toLowerCase();
+    if (low === "parent" || low === "main" || head === "主会话") return mainLabel();
+    if (/^\d+$/.test(head)) {
+      const pid = Number(head);
+      if (pid === process.pid) return mainLabel();
+      const sub = S.subs.find((candidate) => Number(candidate.pid || 0) === pid);
+      if (sub) return sub.name;
+    }
+    return undefined;
+  }
+
+  function resolveSubAddress(sub, id) {
+    const raw = String(id ?? "")
+      .trim()
+      .replace(/^agent:\/\//i, "")
+      .split(/[?#]/, 1)[0];
+    if (!raw) return undefined;
+    const head = raw.split("/", 1)[0];
+    const low = head.toLowerCase();
+    if (low === "parent" || low === "main" || head === "主会话") return mainLabel();
+    if (/^\d+$/.test(head)) {
+      const pid = Number(head);
+      if (pid === process.pid) return mainLabel();
+      if (pid === Number(sub.pid || 0)) return sub.name;
+      const sibling = S.subs.find((candidate) => candidate !== sub && Number(candidate.pid || 0) === pid);
+      if (sibling) return sibling.name;
+    }
+    if (head === sub.id || head === sub.sessionId) return sub.name;
+    for (const sibling of S.subs) {
+      if (sibling === sub) continue;
+      if (head === sibling.id || head === sibling.sessionId || (sibling.name && low === String(sibling.name).toLowerCase())) {
+        return sibling.name;
+      }
+    }
+    return undefined;
+  }
+
+  function meshRoutesFor(sub) {
+    const parent = {
+      pid: process.pid,
+      sessionId: S.sessionId,
+      name: mainLabel(),
+    };
+    const siblings = S.subs
+      .filter((candidate) => candidate !== sub && candidate.name)
+      .map((candidate) => ({
+        subId: candidate.id,
+        name: candidate.name,
+        pid: Number(candidate.pid || 0),
+        sessionId: candidate.sessionId,
+      }));
+    return {
+      version: 1,
+      updatedAt: Date.now(),
+      crossInstance: S.crossInstance,
+      autoReport: !sub.promoted,
+      parent,
+      self: { subId: sub.id, name: sub.name, sessionId: sub.sessionId },
+      siblings,
+      ...(S.sessionDir
+        ? { reportSync: reportSyncFile(), parentStatus: parentStatusFile() }
+        : {}),
+    };
+  }
+
+  function writeRoutesFor(sub) {
+    if (!sub?.bridgeDir) return;
+    writeRoutes(sub.bridgeDir, meshRoutesFor(sub));
+  }
+
+  function updateRoutes() {
+    for (const sub of S.subs) writeRoutesFor(sub);
+  }
+
+  // A rejected prompt or dead RPC process may never reach child agent_end.
+  // Only take over an unclaimed marker, never repeat a native delivery.
+  function finishReport(sub, text) {
+    if (!S.crossInstance || sub.externAborted) return;
+    if (sub.turn && !consumePendingReport(sub.bridgeDir)) {
+      processOutbox(sub);
+      return;
+    }
+    try {
+      sendParentMessage(sub, text);
+    } catch (error) {
+      S.notice = { text: errorText(error), at: Date.now() };
+    }
+  }
+
+  let parentStatus = "";
+  function publishParentStatus(force = false) {
+    if (!S.crossInstance || !S.subs.length) return;
+    const file = parentStatusFile();
+    if (!file) return;
+    let idle = true;
+    try {
+      idle = Boolean(S.ctx?.isIdle?.()) && !S.ctx?.hasPendingMessages?.();
+    } catch {
+      idle = true;
+    }
+    const text = idle ? "1" : "0";
+    if (!force && text === parentStatus) return;
+    try {
+      const dir = join(S.sessionDir, STATE_DIR);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(file, text, { mode: 0o600 });
+      parentStatus = text;
+    } catch {}
+  }
+
+  function requestOpenTab(id) {
+    if (!channel || !id) return;
+    try {
+      writeJsonAtomic(channel + ".open", { id, at: Date.now() });
+    } catch {}
+  }
+
+  async function projectSessionList() {
+    if (typeof options.listSessions === "function") return await options.listSessions();
+    try {
+      const sm = S.ctx?.sessionManager;
+      const picker = await pi.pi?.SessionManager?.listForPicker?.(sm.getCwd(), sm.getSessionDir(), undefined, "directory");
+      return picker ? await picker.complete : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function promoteSub(sub, placement = "root") {
+    if (!sub) throw new Error(en ? "Subsession not found." : "找不到子会话。");
+    if (!S.ctx || !S.sessionDir) throw new Error(en ? "No active parent session." : "当前没有可用的主会话。");
+    const generation = S.gen;
+    const choice = String(placement ?? "").trim();
+    const lower = choice.toLowerCase();
+    const sessions = choice && lower !== "root" ? await projectSessionList() : [];
+    // Recheck identity and liveness after the async picker lookup.
+    if (generation !== S.gen || !S.subs.includes(sub)) {
+      throw new Error(en ? "Subsession changed." : "子会话已切换。");
+    }
+    if (sub.state === "running" || sub.state === "waiting" || sub.turn || sub.starting) {
+      throw new Error(
+        en
+          ? `Subsession "${sub.name}" is running a turn. Wait for it to finish or stop it first, then promote.`
+          : `子会话「${sub.name}」正在执行本轮，请等待本轮结束或先停止再提升。`,
+      );
+    }
+    if (sub.prompt) {
+      throw new Error(
+        en
+          ? `Subsession "${sub.name}" is waiting for an answer. Finish it before promoting.`
+          : `子会话「${sub.name}」正在等待处理请求，请先处理后再提升。`,
+      );
+    }
+    let parentId = null;
+    if (!choice || lower === "root") {
+      parentId = null;
+    } else {
+      const rows = buildHistory(sessions, S.sessionDir);
+      if (lower === "up") {
+        const current = rows.find((row) => row.id === sub.sessionId);
+        const parentRow = rows.find((row) => row.id === (current ? current.parentId : S.sessionId));
+        parentId = parentRow?.parentId ?? null;
+      } else {
+        const target = findSessionTarget(rows, choice);
+        if (!target) {
+          throw new Error(en ? `Unknown or ambiguous session "${choice}".` : `找不到会话或名称不唯一：「${choice}」。`);
+        }
+        if (target.id === sub.sessionId) {
+          throw new Error(en ? "Cannot promote a subsession under itself." : "不能把子会话提升到自己下面。");
+        }
+        if (descendantsOf(rows, sub.sessionId).has(target.id)) {
+          throw new Error(en ? "Cannot move a subsession under its own descendant." : "不能移动到自己的后代会话下面。");
+        }
+        parentId = target.id;
+      }
+    }
+    if (!markPromoted(S.sessionDir, sub.sessionId, parentId)) {
+      throw new Error(en ? "Could not write tree.json." : "无法写入 tree.json。");
+    }
+    // Keep a promoted tombstone in the parent's state file so history still
+    // knows this id was a subsession, while loadSession never reattaches it.
+    S.saved.set(sub.id, { ...publicSub(sub), promoted: true });
+    S.subs = S.subs.filter((candidate) => candidate !== sub);
+    if (sub.wrapperJob) {
+      wrapperJobs.delete(String(sub.wrapperJob));
+      for (const [jobId, saved] of [...wrapperJobs.entries()]) {
+        if (saved === sub || saved?.name === sub.name && saved?.ref === sub.ref) wrapperJobs.delete(jobId);
+      }
+    }
+    await disposeChild(sub);
+    if (generation !== S.gen) return sub;
+    updateRoutes();
+    writeState();
+    refreshWidget(true);
+    publish(true);
+    selectSubsessionTools();
+    requestOpenTab(sub.sessionId);
+    return sub;
+  }
+
+  async function runPromoteCommand(tokens, ctx) {
+    const list = S.subs.filter((sub) => !sub.promoted);
+    if (!list.length) throw new Error(en ? "No managed subsessions to promote." : "当前没有可提升的托管子会话。");
+    const token = String(tokens[0] ?? "").trim();
+    const low = token.toLowerCase();
+    let sub;
+    let rest = tokens.slice(1);
+    if (token) {
+      sub = list.find(
+        (candidate) =>
+          candidate.id.toLowerCase() === low ||
+          candidate.sessionId.toLowerCase() === low ||
+          candidate.name.toLowerCase() === low,
+      );
+    }
+    if (!sub) {
+      if (list.length === 1) {
+        sub = list[0];
+        rest = tokens;
+      } else {
+        const ids = list.map((candidate) => `${candidate.id} (${candidate.name})`).join(", ");
+        throw new Error(
+          en
+            ? `Specify a subsession to promote: ${ids}. Usage: /session promote [subId] [root|up|<target>]`
+            : `请指明要提升的子会话：${ids}。用法：/session promote [子会话] [root|up|<目标>]`,
+        );
+      }
+    }
+    const placement = rest.join(" ").trim() || "root";
+    return await promoteSub(sub, placement);
+  }
+
+  async function runSessionCommand(op, tokens, ctx) {
+    if (ctx?.agent?.kind && ctx.agent.kind !== "main") return;
+    const notify = (text, kind = "info") => {
+      try {
+        (ctx?.ui?.notify ?? S.ctx?.ui?.notify)?.(text, kind);
+      } catch {}
+    };
+    try {
+      if (op === "move") {
+        const sm = ctx?.sessionManager ?? S.ctx?.sessionManager;
+        const current = sm?.getSessionId?.() || S.sessionId;
+        const dir = sm?.getSessionDir?.() || S.sessionDir;
+        if (!dir || !current) throw new Error(en ? "No active session." : "当前没有活动会话。");
+        const generation = S.gen;
+        const sessions = await projectSessionList();
+        let destination = tokens.join(" ");
+        if (generation !== S.gen) return;
+        if (!destination && ctx?.ui?.select) {
+          const rows = buildHistory(sessions, dir);
+          const blocked = descendantsOf(rows, current);
+          const choices = new Map([[en ? "Top level" : "顶层", "root"]]);
+          if (rows.some((row) => row.id === current && row.parentId)) {
+            choices.set(en ? "Move up one level" : "上提一级", "up");
+          }
+          for (const row of rows) {
+            if (row.id === current || blocked.has(row.id)) continue;
+            choices.set((choices.size + 1) + ". " + (plain(row.title, 80) || row.id), row.id);
+          }
+          const picked = await ctx.ui.select(en ? "Move session" : "移动会话", [...choices.keys()]);
+          destination = choices.get(picked);
+          if (!destination || generation !== S.gen) return;
+        }
+        const result = moveSession(dir, sessions, current, destination);
+        if (!result.ok) throw new Error(result.error);
+        notify(en ? "Session moved." : "已调整会话层级。");
+        return;
+      }
+      if (op === "promote") {
+        const promoted = await runPromoteCommand(tokens, ctx);
+        notify(
+          en ? `Promoted "${promoted.name}" to a new top-level tab.` : `已提升子会话「${promoted.name}」到独立标签。`,
+        );
+        return;
+      }
+      throw new Error(
+        en
+          ? "Usage: /session move root|up|<target>  ·  /session promote [subId] [root|up|<target>]"
+          : "用法：/session move root|up|<目标>  ·  /session promote [子会话] [root|up|<目标>]",
+      );
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), "error");
+    }
+  }
+
+  function registerSessionCommand() {
+    // OMP 19.8.14 reserves the built-in /session command (info/delete/pin),
+    // so extension commands named "session" are skipped. Intercept only the
+    // move/promote subcommands through the input hook and let the built-in
+    // handle everything else.
+    if (typeof pi.on === "function") {
+      pi.on("input", async (ev, ctx) => {
+        if (ctx?.mode && ctx.mode !== "tui") return;
+        if (ctx?.agent?.kind && ctx.agent.kind !== "main") return;
+        const text = String(ev?.text ?? "").trim();
+        const match = /^\/session\s+(move|promote)(?:\s+([\s\S]*))?$/i.exec(text);
+        if (!match) return;
+        const tokens = String(match[2] ?? "").trim().split(/\s+/).filter(Boolean);
+        await runSessionCommand(match[1].toLowerCase(), tokens, ctx);
+        return { handled: true };
+      });
+    }
+    if (typeof pi.registerCommand !== "function") return;
+    pi.registerCommand("session", {
+      description: en ? "Move or promote sessions in the sidebar tree" : "调整会话树层级或提升子会话",
+      handler: async (args, ctx) => {
+        if (ctx?.mode && ctx.mode !== "tui") return;
+        const tokens = String(args ?? "").trim().split(/\s+/).filter(Boolean);
+        const op = (tokens.shift() ?? "").toLowerCase();
+        await runSessionCommand(op, tokens, ctx);
+      },
+    });
   }
   function registerRenderers() {
     if (typeof pi.registerMessageRenderer !== "function") return;
@@ -750,6 +1109,7 @@ export function installSubsessions(pi, channel, options = {}) {
   function appendAnchor(sub) {
     try {
       pi.appendEntry?.(ANCHOR_TYPE, {
+        parentSessionId: S.sessionId,
         id: sub.id,
         ref: sub.ref,
         name: sub.name,
@@ -814,6 +1174,13 @@ export function installSubsessions(pi, channel, options = {}) {
     const { child, bridgeDir } = sub;
     sub.child = null;
     sub.bridgeDir = "";
+    sub.pid = 0;
+    if (bridgeDir) {
+      try {
+        writeRoutes(bridgeDir, { ...meshRoutesFor(sub), autoReport: false });
+      } catch {}
+      clearPendingReport(bridgeDir);
+    }
     if (child) {
       try { child.send({ type: "abort" }); } catch {}
       await child.dispose().catch(() => {});
@@ -821,6 +1188,7 @@ export function installSubsessions(pi, channel, options = {}) {
     if (bridgeDir) {
       try { rmSync(bridgeDir, { recursive: true, force: true }); } catch {}
     }
+    if (S.subs.length) updateRoutes();
   }
 
   function leaveSession(reason) {
@@ -842,6 +1210,11 @@ export function installSubsessions(pi, channel, options = {}) {
     try {
       oldCtx?.ui?.setWidget?.(WIDGET_KEY, undefined);
     } catch {}
+    if (S.sessionDir && S.crossInstance) {
+      for (const file of [parentStatusFile(), reportSyncFile()]) {
+        try { unlinkSync(file); } catch {}
+      }
+    }
     const oldId = S.sessionId;
     S.ctx = null;
     S.sessionId = "";
@@ -872,6 +1245,9 @@ export function installSubsessions(pi, channel, options = {}) {
       return;
     }
     const dir = ctx?.sessionManager?.getSessionDir?.() || "";
+    // OMP populates AgentRegistry after extension registration.
+    S.crossInstance = typeof options.crossInstance === "boolean"
+      ? options.crossInstance : detectCrossInstance(pi, options.env ?? process.env);
     const saved = readState(dir, id);
     S.ctx = ctx;
     S.sessionId = id;
@@ -881,14 +1257,29 @@ export function installSubsessions(pi, channel, options = {}) {
     S.gen++;
     S.saved = new Map();
     S.nextRef = Math.max(1, saved.nextRef);
+    const tree = readTree(dir);
+    const promotedID = (sessionId) => Boolean(sessionId && tree.overrides[sessionId]?.promoted === true);
     for (const pub of saved.subs) {
       if (!pub?.id) continue;
-      S.saved.set(pub.id, pub);
+      const marked = pub.promoted === true || promotedID(pub.sessionId);
+      const entry = marked ? { ...pub, promoted: true } : pub;
+      S.saved.set(pub.id, entry);
       if (Number(pub.ref) >= S.nextRef) S.nextRef = Number(pub.ref) + 1;
     }
     const active = [];
+    let legacyOwners;
     for (const anchor of anchors(ctx)) {
+      // A fork may copy the custom entries of its source. It must never
+      // acquire the source session's RPC children or reuse their handles.
+      if (anchor.parentSessionId && anchor.parentSessionId !== id) continue;
+      if (!anchor.parentSessionId && anchor.sessionId && !S.saved.has(anchor.id)) {
+        legacyOwners ??= readSubsessionStates(dir);
+        const original = legacyOwners.get(anchor.sessionId)?.parentId;
+        if (original && original !== id) continue;
+      }
+      if (promotedID(anchor.sessionId)) continue;
       const prior = S.saved.get(anchor.id);
+      if (prior?.promoted) continue;
       const merged = {
         ...anchor,
         ...(prior || {}),
@@ -920,6 +1311,8 @@ export function installSubsessions(pi, channel, options = {}) {
     }
     S.subs = active;
     S.notice = null;
+    parentStatus = "";
+    publishParentStatus(true);
     S.widgetText = "";
     refreshWidget(true);
     publish(true);
@@ -997,6 +1390,7 @@ export function installSubsessions(pi, channel, options = {}) {
     if (sub.bridgeDir) void disposeChild(sub);
     if (!S.ctx) throw new Error(en ? "No active parent session." : "当前没有可用的主会话。");
     sub.bridgeDir = makeBridgeDir();
+    writeRoutesFor(sub);
     const args =
       rpcArgs?.(sub) ??
       [
@@ -1014,16 +1408,23 @@ export function installSubsessions(pi, channel, options = {}) {
       ];
     let child;
     try {
+      const env = childEnv(sub.bridgeDir);
+      env.OMP_TABS_SUB_ID = sub.id || "";
+      env.OMP_TABS_SUB_NAME = sub.name || "";
+      env.OMP_TABS_SUB_SESSION = sub.sessionId || "";
+      env.OMP_TABS_LANG = process.env.OMP_TABS_LANG || (en ? "en" : "zh");
       child = createChild({
         exe,
         args,
         cwd: S.ctx.cwd || process.cwd(),
-        env: childEnv(sub.bridgeDir),
+        env,
         sub,
       });
       sub.child = child;
+      sub.pid = Number(child?.pid ?? child?.p?.pid) || 0;
       child.onEvent = (frame) => handleFrame(sub, child, frame);
       child.onExit = (code, signal, message) => handleChildExit(sub, child, code, signal, message);
+      updateRoutes();
       await child.ready;
       const stateResp = await child.request({ type: "get_state" }, 15000);
       const state = stateResp?.data ?? {};
@@ -1042,6 +1443,8 @@ export function installSubsessions(pi, channel, options = {}) {
   function handleChildExit(sub, child, code, signal, message) {
     if (sub.child !== child) return;
     sub.child = null;
+    sub.pid = 0;
+    updateRoutes();
     if (S.gen && S.subs.includes(sub) && sub.state === "waiting" && sub.prompt) {
       sub.prompt = null;
     }
@@ -1136,6 +1539,10 @@ export function installSubsessions(pi, channel, options = {}) {
       const body = String(details.message ?? details.body ?? contentText(msg?.content) ?? "").trim();
       if (!body) return;
       const sender = plain(details.fromLabel || details.from || "IRC", 40) || "IRC";
+      if (S.crossInstance && ircSink?.record) {
+        const entry = extractIrcFromMessage(msg, en, (id) => resolveSubAddress(sub, id));
+        if (entry) ircSink.record({ ...entry, kind: "incoming", to: sub.name || entry.to }, { show: true });
+      }
       sub.blocks.push({ k: "msg", from: sender, text: body, state: "delivered" });
       pruneBlocks(sub);
       sync(sub, { persist: true });
@@ -1192,13 +1599,18 @@ export function installSubsessions(pi, channel, options = {}) {
     }
     if (type === "tool_execution_start") {
       const name = String(frame.toolName || "tool");
+      const callId = String(frame.toolCallId || "");
+      if (callId) {
+        if (!sub.toolArgs) sub.toolArgs = new Map();
+        sub.toolArgs.set(callId, frame.args);
+      }
       if (name === "send_message") return;
       if (sub.groupIndex < 0 || !sub.blocks[sub.groupIndex] || sub.blocks[sub.groupIndex].k !== "group") {
         sub.blocks.push({ k: "group", rows: [] });
         sub.groupIndex = sub.blocks.length - 1;
       }
       const row = {
-        id: String(frame.toolCallId || ""),
+        id: callId,
         name,
         label: toolLabel(name, frame.args, en),
         target: toolTarget(name, frame.args),
@@ -1217,8 +1629,59 @@ export function installSubsessions(pi, channel, options = {}) {
     }
     if (type === "tool_execution_end") {
       const name = String(frame.toolName || "tool");
-      if (name === "send_message") return;
-      const row = toolRow(sub, String(frame.toolCallId || ""));
+      const callId = String(frame.toolCallId || "");
+      const args = parseArgs(frame.args ?? sub.toolArgs?.get(callId));
+      sub.toolArgs?.delete(callId);
+      if (name === "send_message") {
+        if (S.crossInstance && ircSink?.record) {
+          const text = String(args?.message ?? "").trim();
+          if (text) {
+            const requested = String(args?.to ?? "parent").trim();
+            const low = requested.toLowerCase();
+            let to = mainLabel();
+            if (low !== "parent" && low !== "main" && requested !== "主会话") {
+              const direct = resolveSubAddress(sub, requested);
+              if (direct) to = direct;
+              else if (/^\d+$/.test(requested.replace(/^agent:\/\//i, ""))) to = resolveName(requested) ?? requested;
+              else {
+                const sibling = S.subs.find(
+                  (candidate) =>
+                    candidate !== sub &&
+                    (candidate.id === requested ||
+                      candidate.sessionId === requested ||
+                      candidate.name.toLowerCase() === low),
+                );
+                to = sibling?.name ?? requested;
+              }
+            }
+            ircSink.record(
+              {
+                kind: "outgoing",
+                from: sub.name,
+                to,
+                body: text,
+                ...(frame.isError ? { error: true } : {}),
+                ts: Date.now(),
+              },
+              { show: true },
+            );
+            if (to === mainLabel() && S.subs.includes(sub)) {
+              sub.blocks.push({ k: "out", text, state: frame.isError ? "failed" : "delivered" });
+              pruneBlocks(sub);
+              sub.activity = en ? "Messaged the main session" : "已发消息给主会话";
+              sync(sub, { persist: true });
+            }
+          }
+        }
+        return;
+      }
+      if (name === "write" && S.crossInstance && ircSink?.record) {
+        const entry = extractIrcFromWrite(args, frame.result, frame.isError, en, Date.now(), (id) =>
+          resolveSubAddress(sub, id),
+        );
+        if (entry) ircSink.record({ ...entry, from: sub.name || mainLabel() }, { show: true });
+      }
+      const row = toolRow(sub, callId);
       if (!row) return;
       row.state = frame.isError ? "fail" : "done";
       row.since = 0;
@@ -1286,6 +1749,7 @@ export function installSubsessions(pi, channel, options = {}) {
   function failTurnFrame(sub, error, expectedGen) {
     if (expectedGen !== S.gen || !S.subs.includes(sub)) return { status: "failed", error: errorText(error) };
     const text = errorText(error).trim() || (en ? "Subsession failed." : "子会话执行失败。");
+    finishReport(sub, (en ? "Subsession failed: " : "子会话失败：") + text);
     sub.turn = null;
     sub.starting = false;
     sub.prompt = null;
@@ -1305,13 +1769,17 @@ export function installSubsessions(pi, channel, options = {}) {
     if (expectedGen !== S.gen || !S.subs.includes(sub)) {
       return { status: "cancelled", text: "" };
     }
-    sub.turn = null;
+    const finish = (text) => {
+      finishReport(sub, text);
+      sub.turn = null;
+    };
     sub.starting = false;
     sub.prompt = null;
     sub.stream = "";
     const status = String(frame?.status || "").toLowerCase();
     if (status === "completed" && !sub.stopRequested && !sub.externAborted) {
       const text = (sub.lastAssistantText || "").trim() || (en ? "Completed this turn." : "本轮已完成。");
+      finish(text);
       markReport(sub, text);
       sub.state = "completed";
       sub.endedAt = Date.now();
@@ -1332,6 +1800,7 @@ export function installSubsessions(pi, channel, options = {}) {
         return failTurnFrame(sub, frame.error || (en ? "Subsession process exited unexpectedly." : "子会话进程异常退出。"), expectedGen);
       }
       const text = cancellationReport(sub);
+      finish(text);
       sub.state = "cancelled";
       sub.endedAt = Date.now();
       sub.activeSince = 0;
@@ -1372,6 +1841,13 @@ export function installSubsessions(pi, channel, options = {}) {
     sub.lastSayIndex = -1;
     sub.lastAssistantText = "";
     sub.groupIndex = -1;
+    if (S.crossInstance && sub.bridgeDir) {
+      if (!writePendingReport(sub.bridgeDir, { turnId, at: Date.now() })) {
+        child.cancelWait(turnId);
+        sub.turn = null;
+        return failTurnFrame(sub, "Could not prepare subsession report", expectedGen);
+      }
+    }
     try {
       const resp = await child.request({ type: "prompt", id: turnId, message: modelText }, 30000);
       if (resp?.success === false) throw new Error(String(resp.error || "prompt rejected"));
@@ -1392,11 +1868,6 @@ export function installSubsessions(pi, channel, options = {}) {
   async function launchTurn(sub, { modelText, first = false, block = null }) {
     const ctx = S.ctx;
     if (!ctx) throw new Error(en ? "No active parent session." : "当前没有可用的主会话。");
-    if (!ctx.startAsyncJob) {
-      throw new Error(
-        en ? "This OMP version does not expose startAsyncJob; subsessions cannot report back." : "当前 OMP 没有提供 startAsyncJob，无法自动交付子会话结果。",
-      );
-    }
     if (sub.starting || sub.turn) throw new Error(en ? "Subsession is already running a turn." : "子会话已经在运行一个回合。");
     // A later turn reuses the child. Retain only the fields the older
     // report needs when OMP repaints it (not the child's full transcript).
@@ -1423,6 +1894,25 @@ export function installSubsessions(pi, channel, options = {}) {
     sub.activity = first ? (en ? "Starting…" : "正在开始…") : en ? "Continuing…" : "继续处理…";
     if (block && !sub.blocks.includes(block)) sub.blocks.push(block);
     sync(sub, { persist: true, immediate: true });
+    if (S.crossInstance) {
+      // Native IRC: the child bridge reports completion itself, so running
+      // the turn outside startAsyncJob avoids a duplicate async-result card.
+      void (async () => {
+        try {
+          await runTurn(sub, modelText, expectedGen);
+        } catch (error) {
+          if (expectedGen === S.gen && S.subs.includes(sub)) {
+            failTurnFrame(sub, error instanceof Error ? error.message : String(error), expectedGen);
+          }
+        }
+      })();
+      return { id: "", jobId: "" };
+    }
+    if (!ctx.startAsyncJob) {
+      throw new Error(
+        en ? "This OMP version does not expose startAsyncJob; subsessions cannot report back." : "当前 OMP 没有提供 startAsyncJob，无法自动交付子会话结果。",
+      );
+    }
     const label = clipText(`Subsession · ${sub.name}`, 120);
     try {
       const jobId = ctx.startAsyncJob(
@@ -1538,7 +2028,7 @@ export function installSubsessions(pi, channel, options = {}) {
       const text = String(item?.text ?? "").trim();
       const previous = sub.receipts.get(id);
       let reply = previous ?? { ok: false, error: "parent session unavailable" };
-      if (!previous && text && S.subs.includes(sub) && S.ctx && sub.turn && !sub.stopRequested && !sub.externAborted) {
+      if (!previous && text && S.subs.includes(sub) && S.ctx && ((sub.turn && !sub.stopRequested) || item.report === true) && !sub.externAborted) {
         const block = { k: "out", text, state: "queued" };
         sub.blocks.push(block);
         try {
@@ -1630,7 +2120,9 @@ export function installSubsessions(pi, channel, options = {}) {
     sub.ref = S.nextRef++;
     sub.id = "s" + sub.ref;
     S.subs.push(sub);
+    publishParentStatus(true);
     S.saved.set(sub.id, publicSub(sub));
+    updateRoutes();
     try {
       await launchTurn(sub, { modelText: prompt, first: true });
     } catch (error) {
@@ -1800,6 +2292,10 @@ export function installSubsessions(pi, channel, options = {}) {
         const sub = findSub(cmd.sub);
         if (!sub) throw new Error(en ? "Subsession not found." : "找不到子会话。");
         await answerPrompt(sub, cmd.request, cmd);
+      } else if (op === "promote") {
+        const sub = cmd.session ? S.subs.find((candidate) => candidate.sessionId === cmd.session) : findSub(cmd.sub);
+        if (!sub || (cmd.sub && sub.id !== cmd.sub)) throw new Error(en ? "Subsession not found." : "找不到子会话。");
+        await promoteSub(sub, String(cmd.placement ?? cmd.parent ?? "root"));
       }
     };
     run().catch((error) => {
@@ -1840,19 +2336,24 @@ export function installSubsessions(pi, channel, options = {}) {
   }
   function poll() {
     if (!S.ctx || S.ctx.sessionManager.getSessionId() !== S.sessionId) return;
+    publishParentStatus();
     processCommands();
     for (const sub of S.subs) {
-      if (sub.child) processOutbox(sub);
+      if (sub.bridgeDir) processOutbox(sub);
       void flushOutgoing(sub);
     }
     flushState(Date.now());
   }
 
   registerRenderers();
+  registerSessionCommand();
   pi.registerTool({
     name: "subsession",
     label: "Subsession",
     loadMode: "essential",
+    // Control calls (spawn/send/stop) must finish even when an incoming IRC
+    // report interrupts the parent's model streaming.
+    interruptible: false,
     description:
       "Start and coordinate named subsessions that work in parallel with their own context. A subsession keeps its own model session and reports its final answer automatically when each turn finishes, waking you if idle. Use this instead of task for delegated work: spawn returns immediately; send messages a running worker (delivered at its next step boundary without aborting tools) or continues a finished/cancelled worker in its existing context; stop ends the current run but keeps its context; list shows compact status. Do not poll for reports.",
     parameters: pi.typebox.Type.Object({
@@ -1992,6 +2493,12 @@ export function installSubsessions(pi, channel, options = {}) {
     if (S.ctx || S.subs.length) leaveSession(reason);
     loadSession(ctx, true);
   }
+  pi.on("agent_start", () => publishParentStatus(true));
+  pi.on("agent_end", () => {
+    publishParentStatus(true);
+    setTimeout(() => publishParentStatus(true), 30).unref?.();
+  });
+  pi.on("tool_execution_start", () => publishParentStatus(true));
   pi.on("session_start", (_event, ctx) => {
     if (ctx?.agent?.kind !== "main") return;
     loadSession(ctx);
@@ -2019,5 +2526,7 @@ export function installSubsessions(pi, channel, options = {}) {
     dockDecorated = false;
     leaveSession(en ? "The parent session closed." : "父会话已关闭。");
   });
-  return { poll };
+  const busy = () =>
+    S.subs.some((sub) => sub.state === "running" || sub.state === "waiting" || sub.starting || Boolean(sub.turn));
+  return { poll, resolveName, busy };
 }

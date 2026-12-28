@@ -85,7 +85,7 @@ func (w *workspace) others() map[string]sessionOwner {
 	entries, _ := os.ReadDir(dir)
 	for _, entry := range entries {
 		path := filepath.Join(dir, entry.Name())
-		if path == w.file || entry.IsDir() || !strings.HasSuffix(path, ".json") {
+		if path == w.file || entry.IsDir() || !isWindowSlot(entry.Name()) {
 			continue
 		}
 		if f, err := lockSlot(path); err == nil {

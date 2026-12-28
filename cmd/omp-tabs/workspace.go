@@ -88,6 +88,9 @@ func lockSlot(file string) (*os.File, error) {
 	}
 	return f, nil
 }
+func isWindowSlot(name string) bool {
+	return strings.HasPrefix(name, "window-") && strings.HasSuffix(name, ".json")
+}
 func openWorkspace(cwd string) (*workspace, checkpoint, error) {
 	dir, err := workspaceDir(cwd)
 	if err != nil {
@@ -107,7 +110,7 @@ func openWorkspace(cwd string) (*workspace, checkpoint, error) {
 		return nil, checkpoint{}, err
 	}
 	for _, e := range entries {
-		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), ".json") {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !isWindowSlot(e.Name()) {
 			continue
 		}
 		info, err := e.Info()
@@ -178,7 +181,7 @@ func (w *workspace) ownedElsewhere(id string) bool {
 	entries, _ := os.ReadDir(filepath.Dir(w.file))
 	for _, entry := range entries {
 		file := filepath.Join(filepath.Dir(w.file), entry.Name())
-		if file == w.file || !strings.HasSuffix(file, ".json") || entry.IsDir() {
+		if file == w.file || !isWindowSlot(entry.Name()) || entry.IsDir() {
 			continue
 		}
 		if !slices.Contains(loadCheckpoint(file).Tabs, id) {

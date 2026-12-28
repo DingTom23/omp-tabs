@@ -18,7 +18,7 @@ try {
     $out = Join-Path $dist $name
     $assets = @(
         'extension/omp-tabs.yml', 'extension/src/omp-tabs-host.ts', 'extension/src/omp-tabs-folds.ts',
-        'extension/src/omp-tabs-writes.ts', 'extension/src/omp-tabs-progress.ts', 'extension/src/omp-tabs-admin.ts', 'extension/src/omp-tabs-library.ts', 'extension/src/omp-tabs-look.ts', 'extension/src/omp-tabs-views.ts', 'extension/src/omp-tabs-terminals.ts', 'extension/src/omp-tabs-subsessions.ts', 'extension/src/omp-tabs-child.ts', 'extension/src/omp-tabs-voice.ts', 'extension/src/omp-tabs-irc.ts',
+        'extension/src/omp-tabs-writes.ts', 'extension/src/omp-tabs-progress.ts', 'extension/src/omp-tabs-admin.ts', 'extension/src/omp-tabs-library.ts', 'extension/src/omp-tabs-look.ts', 'extension/src/omp-tabs-views.ts', 'extension/src/omp-tabs-terminals.ts', 'extension/src/omp-tabs-subsessions.ts', 'extension/src/omp-tabs-child.ts', 'extension/src/omp-tabs-voice.ts', 'extension/src/omp-tabs-irc.ts', 'extension/src/omp-tabs-tree.ts', 'extension/src/omp-tabs-mesh.ts',
         'sounds/complete.wav', 'sounds/ask.wav', 'sounds/error.wav',
         'README.md', 'README.zh-CN.md', 'docs/configuration.md', 'docs/configuration.zh-CN.md', 'LICENSE', 'licenses/LICENSE-OpenCode.txt', 'licenses/THIRD_PARTY_NOTICES.txt'
     )

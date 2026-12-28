@@ -7,8 +7,9 @@ import { installLibrary } from "./omp-tabs-library.ts";
 import { installWatch } from "./omp-tabs-views.ts";
 import { appearance } from "./omp-tabs-look.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
-import { hiddenChildSessions, installSubsessions } from "./omp-tabs-subsessions.ts";
+import { installSubsessions } from "./omp-tabs-subsessions.ts";
 import { installIrc } from "./omp-tabs-irc.ts";
+import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
 import { installVoice } from "./omp-tabs-voice.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
@@ -256,6 +257,8 @@ function attachWorkspace(pi, channel) {
     if (ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
     current = ctx;
     publish(".id", ctx.sessionManager.getSessionId());
+    const sessionDir = ctx.sessionManager.getSessionDir?.() || "";
+    if (sessionDir) publish(".tree", treeFile(sessionDir));
   }
   for (const name of ["session_start", "session_switch", "session_branch", "session_clear", "agent_end"])
     pi.on(name, bind);
@@ -280,23 +283,17 @@ function attachWorkspace(pi, channel) {
         "directory"
       );
       const matches = new Map([[cwd, true]]);
-      const ownedWorkers = hiddenChildSessions(sm.getSessionDir());
-      const rows = (await listing.complete)
-        .filter((s) => {
-          if (!s.id || !s.path || !s.cwd || ownedWorkers.has(s.id)) return false;
-          if (!matches.has(s.cwd)) matches.set(s.cwd, projectKey(s.cwd) === project);
-          return matches.get(s.cwd);
-        })
-        .map((s) => ({
-          id: s.id,
-          // Match OMP's picker for untitled conversations. Do not put
-          // these temporary display labels in the layout checkpoint.
-          title: String(s.title?.trim() || s.firstMessage || "")
-            .split(/\r?\n/, 1)[0]
-            .slice(0, 80),
-          modified: Number(s.modified) || 0,
-        }));
+      const sessionDir = sm.getSessionDir();
+      const sessions = (await listing.complete).filter((s) => {
+        if (!s.id || !s.path || !s.cwd) return false;
+        if (!matches.has(s.cwd)) matches.set(s.cwd, projectKey(s.cwd) === project);
+        return matches.get(s.cwd);
+      });
+      // Subsession children stay in the list; the tree fields tell the
+      // launcher where to nest them instead of hiding them at the source.
+      const rows = buildHistory(sessions, sessionDir);
       publish(".history", JSON.stringify(rows));
+      if (sessionDir) publish(".tree", treeFile(sessionDir));
     } catch (error) {
       if (process.env.OMP_TABS_RECORD_TEST === "1")
         current.ui.notify("History lookup: " + String(error).slice(0, 180), "error");
@@ -328,8 +325,9 @@ export default function tabHost(pi) {
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
-  const subsessions = installSubsessions(pi, channel);
-  installIrc(pi);
+  let subsessions;
+  const irc = installIrc(pi, { resolveName: (id) => subsessions?.resolveName?.(id) });
+  subsessions = installSubsessions(pi, channel, { irc });
   const voice = installVoice(pi, channel);
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
@@ -393,6 +391,7 @@ export default function tabHost(pi) {
           !active.isIdle() ||
           active.hasPendingMessages() ||
           active.getAsyncJobSnapshot()?.running?.length ||
+          subsessions?.busy?.() ||
           active.getPendingToolApprovals()?.length ||
           active.getPendingPlanReview();
         const draft = active.ui.getEditorText().length > 0;

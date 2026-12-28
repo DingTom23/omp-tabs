@@ -201,6 +201,9 @@ func (a *app) pollSubsessions() {
 				continue
 			}
 		}
+		if a.side.open {
+			a.barDirty = true
+		}
 		t.subs.raw = raw
 		t.subs.data = snap
 		if snap.Notice != nil && snap.Notice.At != t.subs.noticeAt {
@@ -221,6 +224,37 @@ func (a *app) pollSubsessions() {
 		if t == a.active {
 			a.dirty = true
 		}
+	}
+	a.settlePendingSub()
+}
+
+func (a *app) settlePendingSub() {
+	p := a.pendingSub
+	if p == nil {
+		return
+	}
+	if time.Now().After(p.until) {
+		a.pendingSub = nil
+		return
+	}
+	t := p.tab
+	if t == nil || t != a.active || t.subs.data.Session != t.id || t.subs.data.Owner == "" {
+		return
+	}
+	if t.id != p.ownerID {
+		a.pendingSub = nil
+		return
+	}
+	if sub := managedChild(t, p.sessionID); sub != nil {
+		a.pendingSub = nil
+		a.openSub(t, sub.ID)
+		return
+	}
+	// The parent snapshot loaded without this child: resume it as a saved
+	// session instead of leaving the click unanswered.
+	a.pendingSub = nil
+	if err := a.openTab(p.sessionID); err != nil {
+		a.alert(err.Error())
 	}
 }
 

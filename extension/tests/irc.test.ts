@@ -172,3 +172,135 @@ test("extracts and formats all IRC directions and hides/re-shows cleanly", async
   expect(paintHook).toBeUndefined();
   expect(widgets.get(WIDGET_KEY)).toBeUndefined();
 });
+
+test("numeric pids resolve to readable session and subsession names in every IRC direction", () => {
+  const resolve = (id) => (String(id) === "4242" ? "Reviewer" : String(id) === "5151" ? "Tester" : undefined);
+  const incoming = extractIrcFromMessage(
+    {
+      role: "custom",
+      customType: "irc:incoming",
+      details: { id: "m1", from: "4242", message: "found a bug" },
+      timestamp: 1000,
+    },
+    true,
+    resolve,
+  );
+  expect(incoming).toMatchObject({ from: "Reviewer", to: "main", body: "found a bug" });
+  // A readable fromLabel from AgentMesh (for example another project's title)
+  // wins over the raw pid.
+  const remote = extractIrcFromMessage(
+    {
+      role: "custom",
+      customType: "irc:incoming",
+      details: { from: "7777", fromLabel: "Other project", message: "cross project" },
+      timestamp: 1000,
+    },
+    true,
+    resolve,
+  );
+  expect(remote).toMatchObject({ from: "Other project", to: "main" });
+  const card = extractIrcFromCard({ kind: "incoming", from: "5151", body: "relay body" }, false, resolve);
+  expect(card).toMatchObject({ from: "Tester", to: "主会话" });
+  const out = extractIrcFromWrite(
+    { path: "agent://4242", content: "please check auth" },
+    {},
+    false,
+    true,
+    1200,
+    resolve,
+  );
+  expect(out).toMatchObject({ kind: "outgoing", from: "main", to: "Reviewer", body: "please check auth" });
+  const toSelf = extractIrcFromMessage(
+    { role: "user", parentIrc: { from: String(process.pid), body: "steer" }, timestamp: 1000 },
+    true,
+    resolve,
+  );
+  expect(toSelf.from).toBe("main");
+});
+
+test("main IRC card and /irc reader unify child, sibling and cross-project traffic without duplicates", async () => {
+  const events = new Map();
+  const commands = new Map();
+  const widgets = new Map();
+  let customView;
+  let branch = [];
+  const pi = {
+    on: (name, fn) => events.set(name, fn),
+    registerCommand: (name, cmd) => commands.set(name, cmd),
+  };
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => branch },
+    ui: {
+      setWidget: (key, lines) => widgets.set(key, lines),
+      custom: (factory) => {
+        customView = factory({ requestRender() {}, size: () => ({ rows: 30 }) }, { fg: (_, s) => s }, {}, () => {});
+      },
+    },
+  };
+  const irc = installIrc(pi, {
+    lang: "en",
+    resolveName: (id) => (String(id) === "4242" ? "Reviewer" : String(id) === "5151" ? "Tester" : undefined),
+    wrap: async () => () => {},
+  });
+  const fire = (name, ev = {}) => events.get(name)?.(ev, ctx);
+  fire("session_start");
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Parent receives a native IRC completion report from its child pid.
+  fire("message_end", {
+    message: {
+      role: "custom",
+      customType: "irc:incoming",
+      display: true,
+      details: { id: "r1", from: "4242", message: "Reviewer finished the audit" },
+      timestamp: 10_000,
+    },
+  });
+  // The same delivery observed from the child's outgoing frame must collapse.
+  expect(
+    irc.record({ kind: "outgoing", from: "Reviewer", to: "main", body: "Reviewer finished the audit", ts: 10_500 }),
+  ).toBe(false);
+  // Sibling -> sibling traffic captured from the child RPC stream.
+  expect(irc.record({ kind: "incoming", from: "Tester", to: "Reviewer", body: "second opinion", ts: 11_000 })).toBe(true);
+  // Parent -> child write resolves the target pid to Reviewer.
+  fire("tool_execution_start", {
+    toolCallId: "w1",
+    toolName: "write",
+    args: { path: "agent://4242", content: "check the patch" },
+  });
+  fire("tool_execution_end", { toolCallId: "w1", toolName: "write", result: {} });
+  // Cross-project IRC shows the remote title supplied by AgentMesh.
+  fire("message_end", {
+    message: {
+      role: "custom",
+      customType: "irc:incoming",
+      display: true,
+      details: { id: "r2", from: "7777", fromLabel: "Other project", message: "ping from elsewhere" },
+      timestamp: 12_000,
+    },
+  });
+  expect(irc.getEntries()).toHaveLength(4);
+  const text = Bun.stripANSI(widgets.get(WIDGET_KEY).join("\n"));
+  expect(text).toContain("Reviewer → main");
+  expect(text).toContain("Reviewer finished the audit");
+  expect(text).toContain("Tester → Reviewer");
+  expect(text).toContain("main → Reviewer");
+  expect(text).toContain("Other project → main");
+
+  await commands.get("irc").handler("", ctx);
+  const readerText = customView.render(120).join("\n");
+  for (const want of [
+    "Reviewer → main",
+    "Reviewer finished the audit",
+    "Tester → Reviewer",
+    "second opinion",
+    "main → Reviewer",
+    "check the patch",
+    "Other project → main",
+    "ping from elsewhere",
+  ]) {
+    expect(readerText).toContain(want);
+  }
+});

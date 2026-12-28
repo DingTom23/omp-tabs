@@ -109,6 +109,7 @@ type app struct {
 	forward                   forwarding
 	outer                     outerTerminal
 	find                      *findState
+	pendingSub                *pendingSubOpen
 	hits                      []hit
 	current, w, h, first      int
 	frames                    []string
@@ -330,6 +331,9 @@ func (a *app) selectTab(i int) {
 		if a.active != a.tabs[i] {
 			a.active.subs.closeView()
 		}
+	}
+	if a.pendingSub != nil && a.pendingSub.tab != a.tabs[i] {
+		a.pendingSub = nil
 	}
 	if a.active != nil && a.active != a.tabs[i] {
 		a.focus(false)
@@ -1150,7 +1154,7 @@ var launcherAssets = []string{
 	"omp-tabs.yml", "omp-tabs-host.ts", "omp-tabs-folds.ts", "omp-tabs-writes.ts",
 	"omp-tabs-progress.ts", "omp-tabs-admin.ts", "omp-tabs-library.ts", "omp-tabs-look.ts",
 	"omp-tabs-views.ts", "omp-tabs-terminals.ts", "omp-tabs-subsessions.ts", "omp-tabs-child.ts",
-	"omp-tabs-voice.ts", "omp-tabs-irc.ts",
+	"omp-tabs-voice.ts", "omp-tabs-irc.ts", "omp-tabs-tree.ts", "omp-tabs-mesh.ts",
 }
 
 func run() error {

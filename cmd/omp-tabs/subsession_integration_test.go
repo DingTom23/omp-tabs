@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type subMockRequest struct {
@@ -226,5 +228,162 @@ func TestSubsessionFlow(t *testing.T) {
 	w.has("PARENT_ECHO")
 	if !strings.Contains(w.view(), "子会话 1") {
 		t.Fatalf("parent widget missing after returning\n%s", w.compact())
+	}
+}
+
+func TestSubsessionNativeIrc(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY subsession pass")
+	}
+	mock, server := newSubMock(t, func(req subMockRequest) (string, string, any) {
+		if req.Parent {
+			if req.ToolResult {
+				return "PARENT_SPAWN_DONE", "", nil
+			}
+			if strings.Contains(req.Last, "spawn-native-irc") {
+				return "", "subsession", map[string]any{"action": "spawn", "name": "IrcWorker", "prompt": "NATIVE_IRC_TASK run"}
+			}
+			if strings.Contains(req.Last, "IRCHILD_TO_PARENT_MARKER") {
+				return "PARENT_SAW_IRC", "", nil
+			}
+			return "PARENT_ECHO", "", nil
+		}
+		if req.ToolResult {
+			return "IRCHILD_FINAL_REPORT", "", nil
+		}
+		if strings.Contains(req.Last, "NATIVE_IRC_TASK") {
+			return "", "send_message", map[string]any{"message": "IRCHILD_TO_PARENT_MARKER from child"}
+		}
+		return "CHILD_OTHER", "", nil
+	})
+	project := newSubProject(t, "subs-irc", server.URL, "")
+	w := project.start(120, 34)
+	w.send("spawn-native-irc\r")
+	w.wait("native IRC message and completion report reached the parent", func(v string) bool {
+		return strings.Contains(v, "IRCHILD_TO_PARENT_MARKER from child") &&
+			strings.Contains(v, "PARENT_SAW_IRC") &&
+			strings.Contains(v, "IRCHILD_FINAL_REPORT") &&
+			strings.Contains(v, "已完成")
+	})
+	// The native IRC message is shown immediately; the parent model wakes after
+	// OMP's short debounce, so wait for both wake requests before asserting.
+	markerReq, reportReq := 0, 0
+	var markerLast, reportLast string
+	for until := time.Now().Add(12 * time.Second); ; time.Sleep(80 * time.Millisecond) {
+		markerReq, reportReq = 0, 0
+		for _, req := range parentRequests(mock.requests()) {
+			if strings.Contains(req.Last, "IRCHILD_TO_PARENT_MARKER") {
+				markerReq++
+				markerLast = req.Last
+			}
+			if strings.Contains(req.Last, "IRCHILD_FINAL_REPORT") {
+				reportReq++
+				reportLast = req.Last
+			}
+		}
+		if (markerReq > 0 && reportReq > 0) || time.Now().After(until) {
+			break
+		}
+	}
+	if markerReq != 1 || reportReq != 1 {
+		t.Fatalf("native IRC should deliver the message and final report once each: marker=%d report=%d\n%s", markerReq, reportReq, mockDump(mock))
+	}
+	if !strings.Contains(markerLast, "Incoming IRC message") || !strings.Contains(reportLast, "Incoming IRC message") {
+		t.Fatalf("reports were not delivered with native IRC framing:\nmarker=%q\nreport=%q", markerLast, reportLast)
+	}
+	for _, req := range parentRequests(mock.requests()) {
+		if strings.Contains(req.Last, `Message from subsession`) {
+			t.Fatalf("legacy outbox card duplicated the native IRC message:\n%s", req.Last)
+		}
+	}
+	// The child view records its outgoing message and final report too.
+	w.send("\x1bj")
+	w.wait("child view", func(v string) bool {
+		return strings.Contains(v, "← 主会话") && strings.Contains(v, "最终报告") && strings.Contains(v, "IRCHILD_FINAL_REPORT")
+	})
+	if !strings.Contains(w.view(), "IrcWorker → 主会话") && !strings.Contains(w.view(), "已送达主会话") {
+		t.Fatalf("child view missing outgoing message row:\n%s", w.compact())
+	}
+}
+
+func TestSubsessionPromoteToTopLevelTab(t *testing.T) {
+	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
+		t.Skip("run the PTY subsession pass")
+	}
+	mock, server := newSubMock(t, func(req subMockRequest) (string, string, any) {
+		if req.Parent {
+			if req.ToolResult {
+				return "PARENT_SPAWN_DONE", "", nil
+			}
+			if strings.Contains(req.Last, "spawn-promote") {
+				return "", "subsession", map[string]any{"action": "spawn", "name": "Reviewer", "prompt": "PROMOTE_TASK work"}
+			}
+			return "PARENT_ECHO", "", nil
+		}
+		if strings.Contains(req.Last, "PROMOTE_TASK") {
+			return "PROMOTE_REPORT", "", nil
+		}
+		return "CHILD_OTHER", "", nil
+	})
+	project := newSubProject(t, "subs-promote", server.URL, "")
+	w := project.start(124, 36)
+	w.send("spawn-promote\r")
+	w.wait("completed child reported", func(v string) bool {
+		return strings.Contains(v, "Reviewer") && strings.Contains(v, "已完成") && strings.Contains(v, "PROMOTE_REPORT")
+	})
+	time.Sleep(800 * time.Millisecond)
+	w.send("/session promote s1\r")
+	w.wait("promoted session opened in a second tab", func(v string) bool {
+		return strings.Count(strings.Split(v, "\n")[0], "×") == 2
+	})
+	// tree.json records the promotion and the launcher saved two tabs with the
+	// promoted child active.
+	foundTree := false
+	_ = filepath.Walk(project.agent, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() || info.Name() != "tree.json" {
+			return nil
+		}
+		data, e := os.ReadFile(path)
+		if e != nil {
+			return nil
+		}
+		var tree struct {
+			Overrides map[string]map[string]any `json:"overrides"`
+		}
+		if json.Unmarshal(data, &tree) == nil {
+			for _, ov := range tree.Overrides {
+				if ov["promoted"] == true {
+					foundTree = true
+				}
+			}
+		}
+		return nil
+	})
+	if !foundTree {
+		t.Fatalf("tree.json has no promoted override\n%s", mockDump(mock))
+	}
+	slot := filepath.Join(project.localData, "omp-tabs", "workspaces")
+	activeChild := false
+	for until := time.Now().Add(5 * time.Second); time.Now().Before(until) && !activeChild; time.Sleep(80 * time.Millisecond) {
+		_ = filepath.Walk(slot, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info == nil || info.IsDir() || info.Name() != "window-1.json" {
+				return nil
+			}
+			var cp checkpoint
+			if b, e := os.ReadFile(path); e == nil && json.Unmarshal(b, &cp) == nil && len(cp.Tabs) == 2 && cp.Active == cp.Tabs[1] {
+				activeChild = true
+			}
+			return nil
+		})
+	}
+	if !activeChild {
+		t.Fatalf("promoted child was not saved as the active second tab\n%s", w.compact())
+	}
+	// The new top-level tab resumes the exact child session with its history.
+	w.wait("promoted tab resumed child history", func(v string) bool {
+		return strings.Contains(v, "PROMOTE_TASK work") && strings.Contains(v, "PROMOTE_REPORT")
+	})
+	if !strings.Contains(w.view(), "Reviewer") && !strings.Contains(w.view(), "PROMOTE") {
+		t.Fatalf("promoted tab did not show child conversation\n%s", w.compact())
 	}
 }

@@ -23,9 +23,19 @@ const panelBG = "\x1b[48;2;28;28;31m"
 const selectedBG = "\x1b[48;2;49;53;62m"
 
 type historyEntry struct {
-	ID       string
-	Title    string
-	Modified int64
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Modified int64  `json:"modified"`
+	ParentID string `json:"parentId,omitempty"`
+	OwnerID  string `json:"ownerId,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	SubID    string `json:"subId,omitempty"`
+	SubState string `json:"subState,omitempty"`
+	Promoted bool   `json:"promoted,omitempty"`
+}
+type movePick struct {
+	id, name   string
+	prevCursor int
 }
 type sidebar struct {
 	open, focus, alpha, loading, failed bool
@@ -42,12 +52,26 @@ type sidebar struct {
 	hits                                []int
 	deadline                            time.Time
 	held                                bool
+	treeFile                            string
+	tree                                treeState
+	treeStamp                           string
+	collapsed                           map[string]bool
+	moving                              *movePick
 }
 type panelItem struct {
 	name, icon, color, id string
 	tab                   *tab
 	item                  *libraryItem
 	section, note         bool
+	depth                 int
+	hasChildren           bool
+	collapsed             bool
+	arrowCol              int
+	kind                  string
+	ownerID, subState     string
+	promoted              bool
+	parentID              string
+	moveKey               string
 }
 
 func panelWidth(open bool, total, want int) int {
@@ -77,7 +101,14 @@ func (a *app) togglePanel() {
 	}
 	s.open = !s.open
 	s.focus = s.open
+	s.moving = nil
 	s.cursor = a.current
+	if a.active != nil {
+		s.rows = a.panelRows()
+		if idx := a.panelRowIndex(a.active.id); idx >= 0 {
+			s.cursor = idx
+		}
+	}
 	a.fit(a.total, a.h)
 	if s.open {
 		a.requestHistory()
@@ -117,11 +148,12 @@ func (a *app) pollPanel() {
 	}
 	entries, err := os.ReadDir(a.controlDir)
 	if err != nil || len(entries) == 0 {
+		a.refreshTree(false)
 		return
 	}
 	for _, entry := range entries {
 		suffix := filepath.Ext(entry.Name())
-		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" {
+		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" && suffix != ".tree" && suffix != ".open" {
 			continue
 		}
 		path := filepath.Join(a.controlDir, entry.Name())
@@ -135,11 +167,34 @@ func (a *app) pollPanel() {
 		if t == nil {
 			continue
 		}
+		if suffix == ".tree" {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			file := strings.TrimSpace(string(b))
+			if file != "" && file != a.side.treeFile {
+				a.side.treeFile = file
+				a.side.treeStamp = ""
+				a.refreshTree(true)
+			}
+			continue
+		}
 		b, err := os.ReadFile(path)
 		if err != nil || os.Remove(path) != nil {
 			continue
 		}
 		switch suffix {
+		case ".open":
+			var req struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(b, &req) != nil || !sessionUUID.MatchString(req.ID) {
+				continue
+			}
+			if err := a.openTab(req.ID); err != nil {
+				a.alert(err.Error())
+			}
 		case ".query":
 			a.viewRequest(t, b)
 		case ".activity":
@@ -217,6 +272,7 @@ func (a *app) pollPanel() {
 			a.barDirty = true
 		}
 	}
+	a.refreshTree(false)
 }
 func (a *app) sortHistory() {
 	slices.SortStableFunc(a.side.history, func(p, q historyEntry) int {
@@ -255,20 +311,43 @@ func (a *app) panelHint() string {
 	return strings.Join(parts, "  ·  ")
 }
 
-func (a *app) panelRows() []panelItem {
-	if a.side.view == viewLibrary {
-		return a.libraryRows()
+func (a *app) panelNodeItem(n *treeNode, depth int, hasChildren, collapsed bool) panelItem {
+	item := panelItem{
+		id: n.ID, depth: depth, hasChildren: hasChildren, collapsed: collapsed,
+		kind: n.Kind, ownerID: n.OwnerID, subState: n.SubState, promoted: n.Promoted,
+		parentID: n.ParentID, tab: n.Tab,
 	}
-	var rows []panelItem
-	seen := make(map[string]bool, len(a.tabs))
-	for i, t := range a.tabs {
-		seen[t.id] = true
+	if n.Kind == "subsession" && !n.Promoted {
+		name := n.Title
+		if name == "" {
+			name = local("子会话", "Subsession")
+		}
+		icon, color := "○", subDim
+		switch n.SubState {
+		case "running":
+			icon, color = "●", accent
+		case "completed":
+			icon, color = "●", subGreen
+		case "failed":
+			icon, color = "●", subRed
+		}
+		if n.Tab == nil {
+			if owner, ok := a.side.owners[n.ID]; ok {
+				icon = "◌"
+				name = fmt.Sprintf(local("只读 %s·%d  %s", "View %s·%d  %s"), owner.Window, owner.Tab, name)
+				color = muted
+			}
+		}
+		item.name, item.icon, item.color = name, icon, color
+		return item
+	}
+	if t := n.Tab; t != nil {
 		name := t.name
 		if name == "" {
 			name = t.caption
 		}
 		if name == "" {
-			name = local("新会话", "New session") + fmt.Sprintf(" %d", i+1)
+			name = local("新会话", "New session") + fmt.Sprintf(" %d", t.number)
 		}
 		if t.role != "" {
 			name = t.role + " · " + name
@@ -286,34 +365,103 @@ func (a *app) panelRows() []panelItem {
 		case t.dormant:
 			icon = "○"
 		}
-		rows = append(rows, panelItem{name: name, icon: icon, color: color, id: t.id, tab: t})
+		item.name, item.icon, item.color = name, icon, color
+		return item
 	}
-	history := len(rows)
-	// The picker also lists most of the open tabs. Count each session once,
-	// including new tabs that have not yet been written to OMP's journal.
-	a.side.totalSessions = len(seen)
-	for _, e := range a.side.history {
-		if seen[e.ID] {
-			continue
+	name := n.Title
+	if name == "" {
+		name = local("未命名", "Untitled") + "  " + time.UnixMilli(n.Modified).Format("01-02 15:04")
+	}
+	icon := " "
+	if owner, ok := a.side.owners[n.ID]; ok {
+		icon = "◌"
+		name = fmt.Sprintf(local("只读 %s·%d  %s", "View %s·%d  %s"), owner.Window, owner.Tab, name)
+	}
+	item.name, item.icon, item.color = name, icon, muted
+	return item
+}
+
+func (a *app) panelRows() []panelItem {
+	s := &a.side
+	if s.view == viewLibrary {
+		return a.libraryRows()
+	}
+	if s.moving != nil {
+		return a.movePanelRows()
+	}
+	model := a.treeModel()
+	s.totalSessions = len(model.nodes)
+	collapsed := a.drawCollapsed()
+	var rows []panelItem
+	var emit func(n *treeNode, depth int, openView bool)
+	emit = func(n *treeNode, depth int, openView bool) {
+		kids := model.children(n.ID)
+		if openView {
+			var filtered []*treeNode
+			for _, k := range kids {
+				if k.Tab == nil && k.Kind == "subsession" && !k.Promoted {
+					filtered = append(filtered, k)
+				}
+			}
+			kids = filtered
 		}
-		seen[e.ID] = true
-		a.side.totalSessions++
-		if a.side.view == viewOpen {
-			continue
+		a.sortTreeNodes(kids)
+		has := len(kids) > 0
+		isCollapsed := has && collapsed[n.ID]
+		rows = append(rows, a.panelNodeItem(n, depth, has, isCollapsed))
+		if has && !isCollapsed {
+			for _, k := range kids {
+				emit(k, depth+1, openView)
+			}
 		}
-		if len(rows) == history {
+	}
+	if s.view == viewOpen {
+		var roots []*treeNode
+		for _, t := range a.tabs {
+			if t != nil && t.id != "" {
+				if n := model.nodes[t.id]; n != nil {
+					roots = append(roots, n)
+				}
+			}
+		}
+		slices.SortStableFunc(roots, func(p, q *treeNode) int {
+			if p.Tab == nil || q.Tab == nil {
+				return 0
+			}
+			return a.tabPosition(p.Tab) - a.tabPosition(q.Tab)
+		})
+		for _, r := range roots {
+			emit(r, 0, true)
+		}
+		return rows
+	}
+	roots := model.children("")
+	a.sortTreeNodes(roots)
+	section := false
+	for _, r := range roots {
+		if r.Tab == nil && !section {
 			rows = append(rows, panelItem{name: local("历史会话", "History"), section: true})
+			section = true
 		}
-		name := e.Title
-		if name == "" {
-			name = local("未命名", "Untitled") + "  " + time.UnixMilli(e.Modified).Format("01-02 15:04")
+		emit(r, 0, false)
+	}
+	return rows
+}
+
+func (a *app) movePanelRows() []panelItem {
+	s := &a.side
+	if s.moving == nil {
+		return nil
+	}
+	var rows []panelItem
+	for _, target := range a.moveTargets(s.moving.id) {
+		icon, color := "→", muted
+		if target.key == "root" {
+			icon, color = "↑", accent
+		} else if target.key == "up" {
+			icon, color = "↖", accent
 		}
-		icon := " "
-		if owner, ok := a.side.owners[e.ID]; ok {
-			icon = "◌"
-			name = fmt.Sprintf(local("只读 %s·%d  %s", "View %s·%d  %s"), owner.Window, owner.Tab, name)
-		}
-		rows = append(rows, panelItem{name: name, icon: icon, color: muted, id: e.ID})
+		rows = append(rows, panelItem{name: target.name, icon: icon, color: color, moveKey: target.key})
 	}
 	return rows
 }
@@ -323,6 +471,7 @@ func (a *app) panelHeight() int { return max(1, a.h-3) }
 // showView switches between all sessions, open tabs and the library.
 func (a *app) showView(view int) {
 	s := &a.side
+	s.moving = nil
 	s.view = max(viewAll, min(viewLibrary, view))
 	s.focus = true
 	s.cursor = a.current
@@ -425,8 +574,10 @@ func (a *app) paintPanel(out *strings.Builder) {
 				if s.failed {
 					hint = local("点此重新读取历史", "Retry history")
 				}
-				if s.focus && !s.loading && !s.failed {
-					hint = local("↑↓ 选择  Enter 打开  V 只读", "↑↓ Move  Enter Open  V View")
+				if s.moving != nil {
+					hint = local("↑↓ 选择  Enter 移动  Esc 取消", "↑↓ Choose  Enter Move  Esc Cancel")
+				} else if s.focus && !s.loading && !s.failed {
+					hint = local("↑↓ 选择  Enter 打开  M 移动  P 提升  V 只读", "↑↓ Move  Enter Open  M Move  P Promote  V View")
 				}
 			}
 			button := local("设置 ", "Settings ")
@@ -457,11 +608,31 @@ func (a *app) paintPanel(out *strings.Builder) {
 				style = "\x1b[48;2;45;65;85m"
 				fg = pale
 			}
+			d := row.depth
+			if w < 16 {
+				d = 0
+			} else {
+				d = min(d, max(0, (w-14)/2))
+			}
+			arrow := " "
+			if row.hasChildren {
+				if row.collapsed {
+					arrow = "▸"
+				} else {
+					arrow = "∨"
+				}
+			}
+			prefix := " " + strings.Repeat(" ", 2*d) + arrow + " " + row.icon + " "
+			s.rows[i].arrowCol = 2 + 2*d
 			badge := ""
 			if row.tab != nil && w >= 20 {
-				badge = fmt.Sprintf("  #%d", i+1)
+				badge = fmt.Sprintf("  #%d", a.tabPosition(row.tab))
 			}
-			line = style + row.color + " " + row.icon + " " + fg + fillLine(row.name, w-4-len(badge)) + reset + style + muted + badge + " "
+			avail := w - ansi.StringWidth(prefix) - ansi.StringWidth(badge) - 1
+			if avail < 1 {
+				avail = 1
+			}
+			line = style + row.color + prefix + fg + fillLine(row.name, avail) + reset + style + muted + badge + " "
 		}
 		if line != s.frames[y] {
 			fmt.Fprintf(out, "\x1b[%d;1H%s%s%s", y+2, reset, line, reset)
@@ -469,8 +640,151 @@ func (a *app) paintPanel(out *strings.Builder) {
 		}
 	}
 }
-func (a *app) pickPanel(i int) {
+func (a *app) pickPanel(i int) { a.pickPanelAt(i, 0) }
+
+func (a *app) panelRowIndex(id string) int {
+	for i, row := range a.side.rows {
+		if row.id == id && !row.section && !row.note && row.moveKey == "" {
+			return i
+		}
+	}
+	return -1
+}
+
+func (a *app) findHostTab(id string) *tab {
+	for _, t := range a.tabs {
+		if t == nil || t.id == "" || t.subs.data.Session != t.id {
+			continue
+		}
+		for _, sub := range t.subs.data.Subs {
+			if sub.SessionID == id {
+				return t
+			}
+		}
+	}
+	return nil
+}
+
+// Moving a row changes its visual parent only. Local handles such as s1
+// can belong to unrelated sessions, so resolve them from the child UUID.
+func managedChild(host *tab, id string) *subInfo {
+	if host == nil || host.subs.data.Session != host.id || host.subs.data.Owner == "" {
+		return nil
+	}
+	for i := range host.subs.data.Subs {
+		if host.subs.data.Subs[i].SessionID == id {
+			return &host.subs.data.Subs[i]
+		}
+	}
+	return nil
+}
+
+func (a *app) managedHost(row panelItem) *tab {
+	if host := a.findHostTab(row.id); host != nil {
+		return host
+	}
+	for _, t := range a.tabs {
+		if t != nil && t.id != "" && t.id == row.ownerID {
+			return t
+		}
+	}
+	return nil
+}
+
+func (a *app) openManagedSub(row panelItem) {
+	host := a.managedHost(row)
+	if host != nil {
+		if idx := slices.Index(a.tabs, host); idx >= 0 {
+			if a.active != host {
+				a.selectTab(idx)
+			}
+			if sub := managedChild(host, row.id); sub != nil {
+				a.openSub(host, sub.ID)
+				return
+			}
+			// The parent tab is starting or its snapshot has not arrived yet.
+			if host.dormant || host.subs.data.Session != host.id || host.subs.data.Owner == "" || host.subs.raw == "" {
+				a.pendingSub = &pendingSubOpen{tab: host, ownerID: host.id, sessionID: row.id, until: time.Now().Add(6 * time.Second)}
+				a.dirty = true
+				return
+			}
+		}
+	}
+	if row.subState == "running" || a.storage.ownedElsewhere(row.ownerID) {
+		if err := a.viewSession(row.id); err != nil {
+			a.alert(err.Error())
+		}
+		return
+	}
+	if err := a.openTab(row.id); err != nil {
+		a.alert(err.Error())
+	}
+}
+
+func (a *app) promotePanelRow(row panelItem) {
+	if row.kind != "subsession" || row.promoted || row.id == "" {
+		a.alert(local("只有受管子会话可以提升", "Only managed subsessions can be promoted"))
+		return
+	}
+	host := a.managedHost(row)
+	if sub := managedChild(host, row.id); sub != nil {
+		if sub.State == "running" || sub.State == "waiting" {
+			a.alert(local("子会话正在执行本轮，请等本轮结束或先停止再提升", "Subsession is running a turn. Wait or stop it before promoting."))
+			return
+		}
+		a.subCommand(host, map[string]any{"op": "promote", "sub": sub.ID, "session": row.id, "placement": "root"})
+		return
+	}
+	if a.storage.ownedElsewhere(row.ownerID) || a.storage.ownedElsewhere(row.id) {
+		a.alert(local("请在所属窗口提升子会话", "Promote the subsession in its owning window"))
+		return
+	}
+	if row.subState == "running" {
+		a.alert(local("子会话正在执行本轮，请等本轮结束或先停止再提升", "Subsession is running a turn. Wait or stop it before promoting."))
+		return
+	}
+	if host != nil && host.dormant {
+		// A dormant parent has no live RPC wrapper; promote the saved session
+		// directly and open it as an independent tab.
+	} else if host != nil && (host.subs.data.Session != host.id || host.subs.data.Owner == "") {
+		// Parent is starting but has no live snapshot yet: do not race it.
+		a.alert(local("子会话正在启动，请稍后再提升", "Subsession is starting. Try promoting again shortly."))
+		return
+	}
+	if err := a.markPromotedLocal(row.id); err != nil {
+		a.alert(err.Error())
+		return
+	}
+	if err := a.openTab(row.id); err != nil {
+		a.alert(err.Error())
+	}
+}
+
+func (a *app) pickPanelAt(i, x int) {
 	s := &a.side
+	if s.moving != nil {
+		if i < 0 || i >= len(s.rows) || s.rows[i].moveKey == "" {
+			return
+		}
+		moving := s.moving
+		if err := a.applyMove(moving.id, s.rows[i].moveKey); err != nil {
+			a.alert(err.Error())
+			return
+		}
+		s.moving = nil
+		s.focus = true
+		if s.rows = a.panelRows(); len(s.rows) > 0 {
+			if idx := a.panelRowIndex(moving.id); idx >= 0 {
+				s.cursor = idx
+			} else {
+				s.cursor = max(0, min(moving.prevCursor, len(s.rows)-1))
+			}
+			s.top = max(0, min(s.top, max(0, len(s.rows)-a.panelHeight())))
+		}
+		a.barDirty = true
+		a.dirty = true
+		return
+	}
 	switch i {
 	case addTab:
 		a.action(addTab)
@@ -492,18 +806,28 @@ func (a *app) pickPanel(i int) {
 		a.togglePanel()
 		return
 	default:
-		if i < 0 || i >= len(s.rows) || s.rows[i].section {
+		if i < 0 || i >= len(s.rows) || s.rows[i].section || s.rows[i].note {
 			return
 		}
 		row := s.rows[i]
+		if x != 0 && row.hasChildren && x == row.arrowCol {
+			a.toggleTreeCollapse(row.id, !row.collapsed)
+			s.rows = a.panelRows()
+			if s.cursor >= len(s.rows) {
+				s.cursor = max(0, len(s.rows)-1)
+			}
+			return
+		}
 		if row.item != nil {
 			if e := a.useLibrary(row.item); e != nil {
 				a.alert(e.Error())
 				return
 			}
+		} else if row.kind == "subsession" && !row.promoted {
+			a.openManagedSub(row)
 		} else if row.tab != nil {
 			a.selectTab(slices.Index(a.tabs, row.tab))
-		} else if a.storage.ownedElsewhere(row.id) {
+		} else if a.storage != nil && a.storage.ownedElsewhere(row.id) {
 			if e := a.viewSession(row.id); e != nil {
 				a.alert(e.Error())
 				return
@@ -535,9 +859,45 @@ func (a *app) panelKey(key string) bool {
 	case scroll == pageDown:
 		key = "\x1b[6~"
 	}
+	if s.moving != nil {
+		switch key {
+		case "\x1b":
+			s.moving = nil
+			s.rows = a.panelRows()
+			if len(s.rows) > 0 {
+				s.cursor = max(0, min(s.cursor, len(s.rows)-1))
+			}
+			a.barDirty = true
+			a.dirty = true
+		case "\x1b[5~", "\x1b[6~", "\x1b[5;1~", "\x1b[6;1~":
+			if len(s.rows) == 0 {
+				return true
+			}
+			step := 1
+			if strings.HasPrefix(key, "\x1b[5") {
+				step = -1
+			}
+			s.cursor = max(0, min(len(s.rows)-1, s.cursor+step*a.panelHeight()))
+			s.top = max(0, min(max(0, len(s.rows)-a.panelHeight()), s.top+step*a.panelHeight()))
+			a.barDirty = true
+		case "\x1b[A", "\x1b[B":
+			if len(s.rows) == 0 {
+				return true
+			}
+			step := 1
+			if key == "\x1b[A" {
+				step = -1
+			}
+			s.cursor = max(0, min(len(s.rows)-1, s.cursor+step))
+			a.barDirty = true
+		case "\r", "\n":
+			a.pickPanelAt(s.cursor, 0)
+		}
+		return true
+	}
 	switch key {
 	case "v", "V":
-		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || s.rows[s.cursor].section {
+		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || s.rows[s.cursor].section || s.rows[s.cursor].note {
 			return true
 		}
 		if err := a.viewSession(s.rows[s.cursor].id); err != nil {
@@ -552,9 +912,48 @@ func (a *app) panelKey(key string) bool {
 	case "\x1b":
 		a.togglePanel()
 	case "\x1b[D":
+		if i := s.cursor; i >= 0 && i < len(s.rows) && s.view != viewLibrary && s.rows[i].hasChildren {
+			row := s.rows[i]
+			if !row.collapsed {
+				a.toggleTreeCollapse(row.id, true)
+				s.rows = a.panelRows()
+				if s.cursor >= len(s.rows) {
+					s.cursor = max(0, len(s.rows)-1)
+				}
+			} else if parent := a.panelRowIndex(row.parentID); parent >= 0 {
+				s.cursor = parent
+			}
+			a.barDirty = true
+			return true
+		}
 		a.showView(s.view - 1)
 	case "\x1b[C":
+		if i := s.cursor; i >= 0 && i < len(s.rows) && s.view != viewLibrary && s.rows[i].hasChildren {
+			row := s.rows[i]
+			if row.collapsed {
+				a.toggleTreeCollapse(row.id, false)
+				s.rows = a.panelRows()
+			}
+			a.barDirty = true
+			return true
+		}
 		a.showView(s.view + 1)
+	case "m", "M":
+		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || s.rows[s.cursor].section || s.rows[s.cursor].note || s.rows[s.cursor].id == "" {
+			return true
+		}
+		row := s.rows[s.cursor]
+		s.moving = &movePick{id: row.id, name: row.name, prevCursor: s.cursor}
+		s.cursor = 0
+		s.top = 0
+		s.rows = a.movePanelRows()
+		a.barDirty = true
+		a.dirty = true
+	case "p", "P":
+		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || s.rows[s.cursor].section || s.rows[s.cursor].note {
+			return true
+		}
+		a.promotePanelRow(s.rows[s.cursor])
 	case "\x1b[5~", "\x1b[6~", "\x1b[5;1~", "\x1b[6;1~":
 		if len(s.rows) == 0 {
 			return true
@@ -646,7 +1045,7 @@ func (a *app) panelMouse(p *pointer) bool {
 			} else if p.y == a.h+1 && a.h >= 4 && p.x >= s.width-ansi.StringWidth(local("设置 ", "Settings ")) {
 				a.toggleSettings()
 			} else if p.y-2 < len(s.hits) {
-				a.pickPanel(s.hits[p.y-2])
+				a.pickPanelAt(s.hits[p.y-2], p.x)
 			}
 		}
 		return true

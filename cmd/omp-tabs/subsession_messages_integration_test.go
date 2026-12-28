@@ -208,6 +208,14 @@ func TestSubsessionStopAndResume(t *testing.T) {
 }
 
 func TestSubsessionChildMessagesParent(t *testing.T) {
+	testChildMessagesParent(t, "")
+}
+
+func TestSubsessionPrivateMessagesParent(t *testing.T) {
+	testChildMessagesParent(t, "task:\n  crossInstance: false\n")
+}
+
+func testChildMessagesParent(t *testing.T, config string) {
 	if os.Getenv("OMP_TABS_TEST_EXE") == "" || os.Getenv("OMP_TABS_TEST_FOLDS") == "1" {
 		t.Skip("run the PTY subsession pass")
 	}
@@ -232,7 +240,7 @@ func TestSubsessionChildMessagesParent(t *testing.T) {
 		}
 		return "CHILD_OTHER", "", nil
 	})
-	project := newSubProject(t, "subs-ping", server.URL, "")
+	project := newSubProject(t, "subs-ping", server.URL, config)
 	w := project.start(120, 34)
 	w.send("spawn-ping\r")
 	w.wait("child messaged and parent woke", func(v string) bool {
@@ -241,11 +249,29 @@ func TestSubsessionChildMessagesParent(t *testing.T) {
 			strings.Contains(v, "CHILD_PING_FINAL") &&
 			strings.Contains(v, "已完成")
 	})
+	// Native OMP IRC shows an incoming message immediately, then wakes the
+	// model after its short idle debounce; wait for the wake request carrying
+	// the final report before counting deliveries.
+	for until := time.Now().Add(10 * time.Second); ; time.Sleep(60 * time.Millisecond) {
+		found := false
+		for _, req := range parentRequests(mock.requests()) {
+			if strings.Contains(req.Last, "CHILD_PING_FINAL") {
+				found = true
+				break
+			}
+		}
+		if found || time.Now().After(until) {
+			break
+		}
+	}
 	reqs := mock.requests()
 	pingSeen, reportSeen := 0, 0
 	for _, req := range parentRequests(reqs) {
 		if strings.Contains(req.Last, "CHILD_PING_MSG from the child") {
 			pingSeen++
+			if config != "" && !strings.Contains(req.Last, "Message from subsession") {
+				t.Fatalf("private delivery expected when AgentMesh is off: %s", req.Last)
+			}
 		}
 		if strings.Contains(req.Last, "CHILD_PING_FINAL") {
 			reportSeen++

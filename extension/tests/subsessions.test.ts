@@ -15,6 +15,18 @@ import {
   parentEffort,
   splitModelSelector,
 } from "../src/omp-tabs-subsessions.ts";
+import { installChildBridge, meshSystemPrompt } from "../src/omp-tabs-child.ts";
+import {
+  consumePendingReport,
+  detectCrossInstance,
+  pendingReportPath,
+  readRoutes,
+  resolveRouteTarget,
+  routeName,
+  writePendingReport,
+  writeRoutes,
+} from "../src/omp-tabs-mesh.ts";
+import { readTree, treeFile } from "../src/omp-tabs-tree.ts";
 
 const cleanup = [];
 // The supervisor assertions below cover the English UI. Keep the host's
@@ -37,11 +49,13 @@ async function until(check, ms = 2000) {
 }
 
 const children = [];
+let nextChildPid = 41000;
 class FakeChild {
   constructor(config) {
     this.config = config;
     this.args = config.args;
     this.env = config.env;
+    this.pid = config.pid ?? ++nextChildPid;
     const flag = (name) => {
       const at = this.args.indexOf(name);
       return at >= 0 ? this.args[at + 1] : undefined;
@@ -133,7 +147,7 @@ class FakeChild {
   }
 }
 
-function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", model, branch, createChild } = {}) {
+function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", model, branch, createChild, crossInstance = false, irc, listSessions, env } = {}) {
   dir ??= mkdtempSync(join(tmpdir(), "omp-subs-test-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const channel = join(dir, "1.close");
@@ -143,6 +157,8 @@ function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", mode
   const messages = [];
   const jobs = [];
   const widgets = new Map();
+  const commands = new Map();
+  const notices = [];
   const piBranch = branch ?? [{ type: "model_change", model: "p/m" }];
   let activeTools = ["task", "read", "bash"];
   let seq = 0;
@@ -156,7 +172,9 @@ function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", mode
         if (value === undefined) widgets.delete(key);
         else widgets.set(key, value);
       },
-      notify() {},
+      notify(text, level) {
+        notices.push({ text: String(text), level });
+      },
     },
     sessionManager: {
       getSessionId: () => sessionId,
@@ -195,6 +213,9 @@ function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", mode
     registerMessageRenderer(type, fn) {
       renderers.set(type, fn);
     },
+    registerCommand(name, cmd) {
+      commands.set(name, cmd);
+    },
     getActiveTools: () => [...activeTools],
     async setActiveTools(names) {
       activeTools = [...names];
@@ -210,13 +231,19 @@ function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", mode
   const supervisor = installSubsessions(pi, channel, {
     exe: "omp.exe",
     bridgePath: "/bridge/omp-tabs-child.ts",
+    crossInstance,
+    irc,
+    listSessions,
+    env,
     createChild(config) {
       const c = createChild ? createChild(config) : new FakeChild(config);
       return c;
     },
   });
   function fire(event, payload = {}, c = ctx) {
-    for (const fn of handlers.get(event) ?? []) fn({ type: event, ...payload }, c);
+    let last;
+    for (const fn of handlers.get(event) ?? []) last = fn({ type: event, ...payload }, c);
+    return last;
   }
   async function call(params) {
     const result = await tools.get("subsession").execute("call", params, undefined, undefined, ctx);
@@ -228,7 +255,7 @@ function harness({ dir, sessionId = "11111111-1111-4111-8111-111111111111", mode
   }
   const dirState = () => join(dir, STATE_DIR, sessionId + ".json");
   const readState = () => JSON.parse(readFileSync(dirState(), "utf8"));
-  return { dir, channel, pi, ctx, supervisor, tools, renderers, messages, jobs, widgets, piBranch, fire, call, snap, dirState, readState, get activeTools() { return activeTools; }, setCtxModel(m) { ctx.model = m; } };
+  return { dir, channel, pi, ctx, supervisor, tools, renderers, messages, jobs, widgets, commands, notices, piBranch, fire, call, snap, dirState, readState, get activeTools() { return activeTools; }, setCtxModel(m) { ctx.model = m; } };
 }
 
 test("model identity keeps provider, id and aggregator pin", () => {
@@ -574,8 +601,16 @@ test("session switch clears widgets and stops children; resume reloads anchors a
   expect(anchorCount).toBe(1);
   expect(h.widgets.has("omp-tabs-subsessions")).toBe(true);
 
-  // Switch away and back to the same session/branch. Completed history reloads,
-  // and the child session is hidden from the ordinary project history.
+  // Forked history can contain copied anchors. Only the original parent
+  // owns the child, including older anchors without a parent field.
+  const fork = harness({ dir: h.dir, sessionId: "fork", branch: structuredClone(h.piBranch) });
+  fork.fire("session_start");
+  expect(fork.snap().subs).toEqual([]);
+  delete fork.piBranch.find((e) => e.customType === ANCHOR_TYPE).data.parentSessionId;
+  fork.fire("session_switch");
+  expect(fork.snap().subs).toEqual([]);
+
+  // Switch away and back to the same session/branch. Completed history reloads.
   // Another extension can cancel the switch to present a read-only view.
   h.fire("session_before_switch");
   expect(firstChild.disposed).toBe(false);
@@ -793,4 +828,384 @@ test("subsession tool renders spawn, send, stop and captures irc_message frames"
   const msgBlock = h.snap().subs[0].blocks.find((b) => b.k === "msg" && b.from === "Peer A");
   expect(msgBlock.text).toBe("heads up from peer");
   expect(msgBlock.state).toBe("delivered");
+});
+
+test("native IRC prepares routes, skips the async job wrapper, and unifies child IRC frames", async () => {
+  const recorded = [];
+  const irc = {
+    record: (entry) => {
+      recorded.push(entry);
+      return true;
+    },
+  };
+  const h = harness({ crossInstance: true, irc });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Alpha", prompt: "work" });
+  expect(h.jobs).toHaveLength(0); // no async-result wrapper: no duplicate report
+  const first = children.at(-1);
+  expect(await until(() => first.requests.some((r) => r.type === "prompt"))).toBe(true);
+  expect(first.requests.find((r) => r.type === "prompt").message).toContain("work");
+  const bridge = first.env.OMP_TABS_CHILD_DIR;
+  let routes = JSON.parse(readFileSync(join(bridge, "routes.json"), "utf8"));
+  expect(routes.crossInstance).toBe(true);
+  expect(routes.autoReport).toBe(true);
+  expect(routes.parent).toMatchObject({ pid: process.pid, sessionId: h.ctx.sessionManager.getSessionId() });
+  expect(routes.self).toMatchObject({ subId: "s1", name: "Alpha", sessionId: first.sessionId });
+  expect(existsSync(pendingReportPath(bridge))).toBe(true);
+
+  await h.call({ action: "spawn", name: "Beta", prompt: "second" });
+  const second = children.at(-1);
+  expect(await until(() => second.requests.some((r) => r.type === "prompt"))).toBe(true);
+  routes = JSON.parse(readFileSync(join(bridge, "routes.json"), "utf8"));
+  expect(routes.siblings).toEqual([expect.objectContaining({ subId: "s2", name: "Beta", pid: second.pid })]);
+  const secondRoutes = JSON.parse(readFileSync(join(second.env.OMP_TABS_CHILD_DIR, "routes.json"), "utf8"));
+  expect(secondRoutes.siblings).toEqual([expect.objectContaining({ subId: "s1", name: "Alpha", pid: first.pid })]);
+
+  first.emit({
+    type: "irc_message",
+    message: { role: "custom", customType: "irc:incoming", details: { fromLabel: "Beta", message: "from beta" } },
+  });
+  first.emit({
+    type: "tool_execution_start",
+    toolCallId: "w1",
+    toolName: "write",
+    args: { path: `agent://${process.pid}`, content: "to parent" },
+  });
+  first.emit({ type: "tool_execution_end", toolCallId: "w1", toolName: "write", result: { content: [{ type: "text", text: "Delivered" }] } });
+  first.emit({
+    type: "tool_execution_start",
+    toolCallId: "m1",
+    toolName: "send_message",
+    args: { to: "Beta", message: "to sibling" },
+  });
+  first.emit({
+    type: "tool_execution_end",
+    toolCallId: "m1",
+    toolName: "send_message",
+    result: { content: [{ type: "text", text: "Delivered" }] },
+  });
+  expect(recorded).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: "incoming", from: "Beta", to: "Alpha", body: "from beta" }),
+      expect.objectContaining({ kind: "outgoing", from: "Alpha", to: "main", body: "to parent" }),
+      expect.objectContaining({ kind: "outgoing", from: "Alpha", to: "Beta", body: "to sibling" }),
+    ]),
+  );
+  expect(h.supervisor.resolveName(process.pid)).toBe("main");
+  expect(h.supervisor.resolveName(first.pid)).toBe("Alpha");
+  first.finish("first done");
+  second.finish("second done");
+  expect(await until(() => h.snap().subs.every((s) => s.state === "completed"))).toBe(true);
+});
+
+test("unclaimed mesh failures wake the parent once while a claimed report stays native", async () => {
+  const h = harness({ crossInstance: true });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Audit", prompt: "check" });
+  const child = children.at(-1);
+  expect(await until(() => child.current)).toBe(true);
+  child.finish("unexpected RPC exit", "failed");
+  expect(await until(() => h.snap().subs[0].state === "failed")).toBe(true);
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+  expect(h.messages[0].message.content).toContain("unexpected RPC exit");
+  expect(h.messages[0].options.triggerTurn).toBe(true);
+  const old = child.current;
+  await h.call({ action: "send", id: "s1", message: "retry" });
+  expect(await until(() => child.current !== old)).toBe(true);
+  expect(consumePendingReport(child.env.OMP_TABS_CHILD_DIR)?.turnId).toBe(child.current);
+  child.finish("native result");
+  expect(await until(() => h.snap().subs[0].state === "completed")).toBe(true);
+  expect(h.messages).toHaveLength(1);
+});
+
+test("a stale short handle cannot promote a different child, even after an async picker lookup", async () => {
+  let resolve;
+  const listing = new Promise((r) => { resolve = r; });
+  const h = harness({ crossInstance: true, listSessions: () => listing });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Audit", prompt: "check" });
+  const child = children.at(-1);
+  expect(await until(() => child.current)).toBe(true);
+  child.finish("complete");
+  expect(await until(() => h.snap().subs[0]?.state === "completed")).toBe(true);
+  writeFileSync(h.channel + ".subcmd.1", JSON.stringify({ owner: h.snap().owner, op: "promote", sub: "s1", session: "different" }));
+  h.supervisor.poll();
+  expect(await until(() => h.snap().notice?.text.includes("not found"))).toBe(true);
+  const pending = h.fire("input", { text: "/session promote s1 up" });
+  await h.call({ action: "send", id: "s1", message: "more work" });
+  resolve([]);
+  await pending;
+  expect(h.notices.at(-1).text).toContain("running a turn");
+  expect(child.disposed).toBe(false);
+  expect(existsSync(treeFile(h.dir))).toBe(false);
+});
+
+test("promotion refuses a running turn, then detaches, marks tree.json and opens a tab", async () => {
+  const tid = "aaaaaaaa-1111-4111-8111-111111111111";
+  const h = harness({ sessionId: tid, crossInstance: true });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Reviewer", prompt: "review" });
+  const child = children.at(-1);
+  expect(await until(() => child.current)).toBe(true);
+
+  // Running: refused cleanly, child stays alive, tree.json untouched.
+  writeFileSync(h.channel + ".subcmd.1", JSON.stringify({ owner: h.snap().owner, op: "promote", sub: "s1", placement: "root" }));
+  h.supervisor.poll();
+  expect(await until(() => (h.snap().notice?.text ?? "").includes("running a turn"))).toBe(true);
+  expect(child.disposed).toBe(false);
+  expect(h.snap().subs[0].state).toBe("running");
+  expect(existsSync(treeFile(h.dir))).toBe(false);
+
+  child.finish("all good");
+  expect(await until(() => h.snap().subs[0]?.state === "completed")).toBe(true);
+  writeFileSync(h.channel + ".subcmd.2", JSON.stringify({ owner: h.snap().owner, op: "promote", sub: "s1", placement: "root" }));
+  h.supervisor.poll();
+  expect(await until(() => h.snap().subs.length === 0)).toBe(true);
+  expect(child.disposed).toBe(true);
+  expect(h.widgets.has("omp-tabs-subsessions")).toBe(false);
+  expect(await until(() => existsSync(h.channel + ".open"))).toBe(true);
+  expect(JSON.parse(readFileSync(h.channel + ".open", "utf8")).id).toBe(child.sessionId);
+  expect(readTree(h.dir).overrides[child.sessionId]).toEqual({ parent: null, promoted: true });
+  expect(h.readState().subs.find((s) => s.id === "s1")).toMatchObject({ promoted: true });
+
+  // Resuming the parent never reattaches the promoted child.
+  const fresh = harness({ dir: h.dir, sessionId: tid, crossInstance: true });
+  fresh.piBranch.push({
+    type: "custom",
+    customType: ANCHOR_TYPE,
+    data: { id: "s1", ref: 1, name: "Reviewer", sessionId: child.sessionId, modelKey: "p/m", createdAt: Date.now() },
+  });
+  fresh.fire("session_start");
+  expect(fresh.snap().subs).toEqual([]);
+  expect(fresh.widgets.has("omp-tabs-subsessions")).toBe(false);
+});
+
+test("/session move and /session promote commands update tree.json in place", async () => {
+  const tid = "bbbbbbbb-1111-4111-8111-111111111111";
+  const other = "cccccccc-1111-4111-8111-111111111111";
+  const sessions = [
+    { id: tid, title: "Current work", modified: 20 },
+    { id: other, title: "Target area", modified: 10 },
+  ];
+  const h = harness({ sessionId: tid, crossInstance: false, listSessions: async () => sessions });
+  h.fire("session_start");
+  const cmd = h.commands.get("session");
+  expect(cmd).toBeTruthy();
+  await cmd.handler("move Target area", h.ctx);
+  expect(h.notices.at(-1).text).toContain("moved");
+  expect(JSON.parse(readFileSync(treeFile(h.dir), "utf8")).overrides[tid]).toEqual({ parent: other });
+  await cmd.handler("move root", h.ctx);
+  // The session was already top-level, so the redundant override is cleared.
+  expect(JSON.parse(readFileSync(treeFile(h.dir), "utf8")).overrides[tid]).toBeUndefined();
+  await cmd.handler("unknown", h.ctx);
+  expect(h.notices.at(-1).level).toBe("error");
+  // OMP reserves the built-in /session command, so real TUI input is
+  // intercepted through the input hook; other /session subcommands pass through.
+  const input = await h.fire("input", { text: "/session move Target area" }, h.ctx);
+  expect(input).toEqual({ handled: true });
+  expect(JSON.parse(readFileSync(treeFile(h.dir), "utf8")).overrides[tid]).toEqual({ parent: other });
+  expect(await h.fire("input", { text: "/session info" }, h.ctx)).toBeUndefined();
+  expect(await h.fire("input", { text: "hello" }, h.ctx)).toBeUndefined();
+  await h.fire("input", { text: "/session move root" }, h.ctx);
+
+  h.ctx.ui.select = async (_title, items) => items.find((item) => item.includes("Target area"));
+  await h.fire("input", { text: "/session move" });
+  expect(readTree(h.dir).overrides[tid]).toEqual({ parent: other });
+  h.ctx.ui.select = async () => undefined;
+  await h.fire("input", { text: "/session move" });
+  expect(readTree(h.dir).overrides[tid]).toEqual({ parent: other });
+
+  // Promote via the slash command after the only child finishes.
+  await h.call({ action: "spawn", name: "Audit", prompt: "check" });
+  const child = children.at(-1);
+  child.finish("audit report");
+  await until(() => h.jobs.length === 1);
+  await h.jobs[0].done;
+  await cmd.handler("promote root", h.ctx);
+  expect(h.snap().subs).toEqual([]);
+  expect(JSON.parse(readFileSync(treeFile(h.dir), "utf8")).overrides[child.sessionId]).toEqual({
+    parent: null,
+    promoted: true,
+  });
+  expect(await until(() => existsSync(h.channel + ".open"))).toBe(true);
+  expect(JSON.parse(readFileSync(h.channel + ".open", "utf8")).id).toBe(child.sessionId);
+});
+
+test("child bridge injects mesh routes, aliases send_message to native IRC, and reports deterministically", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-child-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const routes = {
+    version: 1,
+    crossInstance: true,
+    autoReport: true,
+    parent: { pid: 9999, name: "main", sessionId: "parent-session" },
+    self: { subId: "s1", name: "Reviewer", sessionId: "child-session" },
+    siblings: [{ subId: "s2", name: "Tester", pid: 8888, sessionId: "sibling-session" }],
+  };
+  writeRoutes(dir, routes);
+  const handlers = new Map();
+  const tools = new Map();
+  let title = "";
+  const pi = {
+    typebox: { Type: { Object: (x) => x, String: () => ({}), Optional: (x) => x } },
+    on(name, fn) {
+      handlers.set(name, [...(handlers.get(name) ?? []), fn]);
+    },
+    registerTool(tool) {
+      tools.set(tool.name, tool);
+    },
+    setSessionName(name) {
+      title = name;
+    },
+    getSessionName() {
+      return title;
+    },
+  };
+  const fire = async (name, ev = {}, ctx = {}) => {
+    for (const fn of handlers.get(name) ?? []) await fn(ev, ctx);
+  };
+  const sent = [];
+  let failNative = false;
+  const bridge = installChildBridge(pi, {
+    dir,
+    en: true,
+    ircGapMs: 10,
+    sendNativeIrc: async (pid, body) => {
+      if (failNative) throw new Error("mesh offline");
+      sent.push({ pid, body });
+      return "Delivered.";
+    },
+  });
+  expect(bridge.active).toBe(true);
+  await fire("session_start");
+  expect(title).toBe("Reviewer");
+
+  const prompt = meshSystemPrompt(["base"], routes, true);
+  expect(prompt.join("\n")).toContain("agent://9999");
+  expect(prompt.join("\n")).toContain("agent://8888");
+  expect(prompt.join("\n")).toContain("Tester");
+  expect(meshSystemPrompt(prompt, routes, true)).toBeUndefined();
+  const ev = await handlers.get("before_agent_start")[0]({ systemPrompt: ["base"] }, {});
+  expect(ev.systemPrompt.join("\n")).toContain("agent://9999");
+
+  // send_message: native alias resolves logical names/pids; unknown fails.
+  const tool = tools.get("send_message");
+  expect((await tool.execute("c1", { message: "to parent" }, undefined, undefined, {})).content[0].text).toContain("IRC");
+  expect(sent.at(-1)).toEqual({ pid: 9999, body: "to parent" });
+  await tool.execute("c2", { message: "to sibling", to: "Tester" }, undefined, undefined, {});
+  expect(sent.at(-1)).toEqual({ pid: 8888, body: "to sibling" });
+  await tool.execute("c3", { message: "by pid", to: "8888" }, undefined, undefined, {});
+  expect(sent.at(-1)).toEqual({ pid: 8888, body: "by pid" });
+  let unknownError;
+  try {
+    await tool.execute("c4", { message: "x", to: "Nobody" }, undefined, undefined, {});
+  } catch (error) {
+    unknownError = error;
+  }
+  expect(String(unknownError)).toContain("Nobody");
+
+  // Deterministic completion report: only for a parent-launched pending turn.
+  writePendingReport(dir, { turnId: "t1" });
+  await fire("agent_end", {
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Review done" }] }],
+  });
+  expect(sent.at(-1)).toEqual({ pid: 9999, body: "Review done" });
+  expect(existsSync(pendingReportPath(dir))).toBe(false);
+  const before = sent.length;
+  await fire("agent_end", {
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Wake turn" }] }],
+  });
+  expect(sent.length).toBe(before); // no marker: an IRC wake turn does not report
+
+  writePendingReport(dir, { turnId: "t2" });
+  await fire("agent_end", {
+    willContinue: true,
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "partial" }] }],
+  });
+  expect(sent.length).toBe(before);
+  expect(existsSync(pendingReportPath(dir))).toBe(true); // still waiting for the real end
+
+  await fire("agent_end", {
+    messages: [{ role: "assistant", stopReason: "error", errorMessage: "boom", content: [] }],
+  });
+  expect(sent.at(-1).body).toContain("failed");
+  expect(sent.at(-1).body).toContain("boom");
+
+  // Once promoted (autoReport false), completion never reports to the parent.
+  writeRoutes(dir, { ...routes, autoReport: false });
+  writePendingReport(dir, { turnId: "t3" });
+  const promotedBefore = sent.length;
+  await fire("agent_end", {
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "promoted answer" }] }],
+  });
+  expect(sent.length).toBe(promotedBefore);
+
+  // Detaching while a report waits must cancel the queued native write.
+  writeRoutes(dir, routes);
+  writePendingReport(dir, { turnId: "late" });
+  const delayed = fire("agent_end", { messages: [{ role: "assistant", content: "late" }] });
+  writeRoutes(dir, { ...routes, autoReport: false });
+  await delayed;
+  expect(sent.length).toBe(promotedBefore);
+  expect(resolveRouteTarget(routes, "parent-session", "main")?.pid).toBe(9999);
+
+  // Native failure falls back to the private outbox instead of losing a report.
+  writeRoutes(dir, routes);
+  writePendingReport(dir, { turnId: "t4" });
+  failNative = true;
+  await fire("agent_end", {
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "fallback report" }] }],
+  });
+  const outbox = readdirSync(join(dir, "outbox")).filter((n) => n.endsWith(".json"));
+  expect(outbox).toHaveLength(1);
+  expect(JSON.parse(readFileSync(join(dir, "outbox", outbox[0]), "utf8"))).toMatchObject({
+    text: "fallback report",
+    report: true,
+  });
+
+  // crossInstance: false: send_message falls back to outbox/ack, not silence.
+  writeRoutes(dir, { ...routes, crossInstance: false });
+  const falling = tool.execute("c5", { message: "offline fallback" }, undefined, undefined, {});
+  let ackId;
+  for (let i = 0; i < 100 && !ackId; i++) {
+    await Bun.sleep(5);
+    for (const name of readdirSync(join(dir, "outbox")).filter((n) => n.endsWith(".json"))) {
+      const item = JSON.parse(readFileSync(join(dir, "outbox", name), "utf8"));
+      if (item.text === "offline fallback") ackId = name;
+    }
+  }
+  expect(ackId).toBeTruthy();
+  writeFileSync(join(dir, "ack", ackId), JSON.stringify({ ok: true }));
+  expect((await falling).content[0].text).toContain("Delivered");
+  let disabledError;
+  try {
+    await tool.execute("c6", { message: "x", to: "Tester" }, undefined, undefined, {});
+  } catch (error) {
+    disabledError = error;
+  }
+  expect(String(disabledError)).toContain("disabled");
+});
+
+test("crossInstance detection honors OMP settings and explicit env override", () => {
+  expect(detectCrossInstance({ pi: {} }, {})).toBe(true);
+  expect(detectCrossInstance({ pi: {} }, { OMP_TABS_CROSS_INSTANCE: "0" })).toBe(false);
+  expect(detectCrossInstance({ pi: {} }, { OMP_TABS_CROSS_INSTANCE: "1" })).toBe(true);
+  const settings = (global, project = {}) => ({
+    pi: {
+      AgentRegistry: {
+        global: () => ({
+          list: () => [{ session: { settings: { getGlobalSettings: () => global, getProjectSettings: () => project } } }],
+        }),
+      },
+    },
+  });
+  expect(detectCrossInstance(settings({ task: { crossInstance: true } }), {})).toBe(true);
+  expect(detectCrossInstance(settings({ task: { crossInstance: false } }), {})).toBe(false);
+  expect(detectCrossInstance(settings({ task: { crossInstance: true } }, { task: { crossInstance: false } }), {})).toBe(false);
+  expect(resolveRouteTarget({ parent: { pid: 1, name: "main" }, siblings: [{ name: "Tester", subId: "s2", pid: 2 }] }, "tester", "main")).toEqual({
+    name: "Tester",
+    pid: 2,
+  });
+  expect(routeName({ parent: { pid: 1, name: "main" }, siblings: [{ name: "Tester", subId: "s2", pid: 2 }] }, "2", "main")).toBe("Tester");
 });
