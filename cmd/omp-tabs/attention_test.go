@@ -150,6 +150,10 @@ func TestAttentionOrderFollowsTriggerSequence(t *testing.T) {
 }
 
 func TestAttentionAnchorDeadOrManualCancel(t *testing.T) {
+	oldLang := uiLanguage
+	uiLanguage = "zh"
+	t.Cleanup(func() { uiLanguage = oldLang })
+
 	// A dead anchor is not replaced mid-tour; after the tour it falls back MRU.
 	a, tabs := attentionTestApp(4)
 	tabs[1].stateError, tabs[1].attentionSeq = true, 10
