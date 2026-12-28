@@ -193,7 +193,7 @@ func TestReopenProject(t *testing.T) {
 	start := func() *testWindow { t.Helper(); return project.start(121, 29) }
 	w := start()
 	w.send("alpha-request\r")
-	clock := regexp.MustCompile(`(?m)alpha-completed[ \t]*\r?\n +((?:\d{4}年)?(?:\d+月\d+日 )?\d\d:\d\d)[ \t]*\r?$`)
+	clock := regexp.MustCompile(`(?m)alpha-completed[ \t]*\r?\n(?:.*│)?[ \t]+((?:\d{4}年)?(?:\d+月\d+日 )?\d\d:\d\d)[ \t]*\r?$`)
 	w.wait("completion time below live reply", clock.MatchString)
 	w.has("▎ alpha-request")
 	w.send("\x1bt")
