@@ -13,6 +13,12 @@ const closeBase = -100
 const closeActive = -5
 
 func (a *app) requestClose(i int) {
+	a.requestTabClose(i, true)
+}
+
+// Only an explicit close of this particular tab can confirm stopping work
+// or discarding a draft. Bulk actions always issue a fresh close request.
+func (a *app) requestTabClose(i int, allowConfirm bool) {
 	if i < 0 || i >= len(a.tabs) {
 		return
 	}
@@ -30,7 +36,7 @@ func (a *app) requestClose(i int) {
 		return
 	}
 	op := "close"
-	if !t.confirm.IsZero() && now.Before(t.confirm) {
+	if allowConfirm && !t.confirm.IsZero() && now.Before(t.confirm) {
 		op = "confirm"
 	}
 	if err := os.WriteFile(t.channel, []byte(fmt.Sprintf("%s %d", op, now.UnixMilli())), 0600); err != nil {

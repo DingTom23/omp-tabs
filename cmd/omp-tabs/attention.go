@@ -114,6 +114,28 @@ func (a *app) flashNotice(text, style string) {
 	a.barDirty = true
 }
 
+// The flash covers the right side of the tab strip, before the sidebar
+// toggle. Never activate a close target hidden behind its text.
+func visibleBarHits(hits []hit, width int, text string) []hit {
+	end := width - ansi.StringWidth(text) - 2
+	if text == "" || end < 0 {
+		return hits
+	}
+	for i, h := range hits {
+		if h.from >= end {
+			return hits[:i]
+		}
+		if h.to > end {
+			if h.action <= closeBase {
+				return hits[:i]
+			}
+			hits[i].to = end
+			return hits[:i+1]
+		}
+	}
+	return hits
+}
+
 // flashBar overlays a short hint on the right edge of the tab bar without
 // reflowing tabs or changing its width.
 func flashBar(line string, width int, text, style string) string {

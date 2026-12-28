@@ -93,6 +93,17 @@ func (a *app) reopenClosedID(id string) {
 	}
 }
 
+// A completed worker can appear in history or the reopen stack while
+// its original parent still owns it. Follow the sidebar's ownership checks.
+func (a *app) openManagedID(id string) bool {
+	n := a.treeModel().nodes[id]
+	if n == nil || n.Kind != "subsession" || n.Promoted {
+		return false
+	}
+	a.openManagedSub(a.panelNodeItem(n, 0, false, false))
+	return true
+}
+
 func (a *app) reopenClosedAt(ci int) {
 	if ci < 0 || ci >= len(a.closed) {
 		return
@@ -101,6 +112,12 @@ func (a *app) reopenClosedAt(ci int) {
 	if idx := slices.IndexFunc(a.tabs, func(t *tab) bool { return t.id == entry.ID }); idx >= 0 {
 		a.closed = slices.Delete(a.closed, ci, ci+1)
 		a.selectTab(idx)
+		return
+	}
+	if a.openManagedID(entry.ID) {
+		if a.active != nil && (a.active.id == entry.ID || managedChild(a.active, entry.ID) != nil) {
+			a.closed = slices.Delete(a.closed, ci, ci+1)
+		}
 		return
 	}
 	if a.storage != nil && a.storage.ownedElsewhere(entry.ID) {
@@ -220,7 +237,7 @@ func (a *app) tabIndexAtHit(col int) int {
 // repaint (for example the second click of a fast double click after the first
 // selection cleared a.hits).
 func (a *app) ensureBarHits() {
-	if len(a.hits) > 0 || len(a.tabs) == 0 {
+	if len(a.hits) > 0 || len(a.tabs) == 0 || a.notice != "" {
 		return
 	}
 	labels := make([]label, len(a.tabs))
@@ -238,6 +255,7 @@ func (a *app) ensureBarHits() {
 		bw -= ansi.StringWidth(button)
 	}
 	_, a.hits, _ = bar(labels, a.current, bw, a.first)
+	a.hits = visibleBarHits(a.hits, bw, a.flash)
 }
 
 func (a *app) startRename(t *tab) bool {

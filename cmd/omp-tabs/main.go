@@ -136,6 +136,7 @@ type app struct {
 	switcher                  *switcherState
 	menu                      *tabMenuState
 	barClick                  *tab
+	barClickX                 int
 	barClickAt                time.Time
 }
 
@@ -548,6 +549,16 @@ func (a *app) owns(c chord) bool {
 func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 
 func (a *app) typeKey(k press) {
+	// A bracketed paste can be split at any byte, including a lone Enter.
+	// Keep it out of command dispatch even for a single control character.
+	if a.pasting && (a.menu != nil || a.rename != nil || a.switcher != nil) {
+		if a.menu != nil {
+			return
+		}
+		if _, ok := findTyped(k.seq); !ok {
+			return
+		}
+	}
 	if a.renameKey(k) {
 		return
 	}
@@ -850,6 +861,15 @@ func (a *app) pointer(p pointer) {
 	if a.handleFold(p) {
 		return
 	}
+	// Selecting a compressed tab can put its newly visible close button
+	// under the pointer. Resolve the stationary double click first.
+	if p.y == 1 && p.code == 0 && !p.release && a.barClick != nil &&
+		a.barClick == a.active && p.x == a.barClickX && time.Since(a.barClickAt) <= doubleClickWindow &&
+		a.tabIndexAtHit(p.x-1) == a.current {
+		a.barClick = nil
+		a.startRename(a.active)
+		return
+	}
 	if a.handleX(p) {
 		return
 	}
@@ -871,6 +891,7 @@ func (a *app) pointer(p pointer) {
 		return
 	}
 	if p.y == 1 && p.code == 32 && a.dragSource != nil {
+		a.barClick = nil
 		a.dragMoved = true
 		return
 	}
@@ -895,6 +916,7 @@ func (a *app) pointer(p pointer) {
 			a.dragSource = nil
 			a.dragMoved = false
 			if id >= 0 && id < len(a.tabs) {
+				a.barClickX = p.x
 				if a.noteBarClick(a.tabs[id], time.Now()) {
 					a.clickBar = false
 					a.startRename(a.tabs[id])
@@ -1204,6 +1226,7 @@ func (a *app) paint() {
 		} else {
 			if a.flash != "" {
 				line = flashBar(line, bw, a.flash, a.flashStyle)
+				hits = visibleBarHits(hits, bw, a.flash)
 			}
 			if bw < a.total {
 				style := muted
@@ -1337,7 +1360,7 @@ func (a *app) paint() {
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
 }
 
-const version = "1.11.0"
+const version = "1.11.1"
 
 // Prefer a pinned OMP installation. Never pick up omp from the project
 // being worked on through a relative PATH component.

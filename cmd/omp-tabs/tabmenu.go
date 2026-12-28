@@ -205,7 +205,7 @@ func (a *app) closeOtherTabs(keep *tab) {
 	}
 	for _, t := range targets {
 		if idx := slices.Index(a.tabs, t); idx >= 0 {
-			a.requestClose(idx)
+			a.requestTabClose(idx, false)
 		}
 	}
 }
@@ -223,7 +223,7 @@ func (a *app) closeTabsRight(target *tab) {
 	}
 	for _, t := range targets {
 		if i := slices.Index(a.tabs, t); i >= 0 {
-			a.requestClose(i)
+			a.requestTabClose(i, false)
 		}
 	}
 }

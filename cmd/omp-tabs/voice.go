@@ -497,6 +497,7 @@ func (a *app) voiceFinishDictation(t *tab, c *voiceCapture) {
 	// session switch, before voiceTick has a chance to cancel the capture.
 	autoSend := a.settings.voice.AutoSend && a.active == t && t.id == a.voice.session &&
 		a.activePrompt() == nil && a.page == nil && a.shown == nil && !a.pasting &&
+		a.rename == nil && a.menu == nil && a.switcher == nil && a.find == nil &&
 		!(a.side.open && (a.side.focus || a.side.width == a.total)) &&
 		!t.waiting && !t.asking && t.vt != nil && !t.vt.IsAltScreen()
 	switch c.Target {

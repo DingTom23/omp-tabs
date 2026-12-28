@@ -23,9 +23,10 @@ const (
 // switcherState is the global fuzzy quick-switch palette. It owns keyboard
 // input while open so nothing typed can reach the active program.
 type switcherState struct {
-	query  string
-	cursor int
-	top    int
+	selected string // session UUID, stable across section and priority changes
+	query    string
+	cursor   int
+	top      int
 }
 
 type switcherItem struct {
@@ -489,19 +490,42 @@ func (a *app) switcherItems() []switcherItem {
 	return filterSwitcherItems(items, a.switcher.query)
 }
 
+func (s *switcherState) selectIndex(items []switcherItem, i int) {
+	if len(items) == 0 {
+		s.cursor, s.selected = 0, ""
+		return
+	}
+	s.cursor = max(0, min(i, len(items)-1))
+	s.selected = items[s.cursor].preview
+}
+
+// Keep the highlighted session even if the list changes between paint and
+// Enter. When it disappears, redraw before accepting a different target.
+func (s *switcherState) reconcile(items []switcherItem) bool {
+	if s.selected != "" {
+		for i := range items {
+			if items[i].preview == s.selected {
+				s.cursor = i
+				return true
+			}
+		}
+		s.selectIndex(items, s.cursor)
+		return false
+	}
+	s.selectIndex(items, s.cursor)
+	return len(items) > 0
+}
+
 func (a *app) switcherMove(delta int) {
 	s := a.switcher
 	if s == nil {
 		return
 	}
 	items := a.switcherItems()
-	if len(items) == 0 {
-		s.cursor = 0
-		a.dirty = true
-		return
+	s.reconcile(items)
+	if n := len(items); n > 0 {
+		s.selectIndex(items, ((s.cursor+delta)%n+n)%n)
 	}
-	n := len(items)
-	s.cursor = ((s.cursor+delta)%n + n) % n
 	a.dirty = true
 }
 
@@ -511,6 +535,7 @@ func (a *app) switcherSetQuery(query string) {
 		return
 	}
 	s.query = query
+	s.selected = ""
 	s.cursor = 0
 	s.top = 0
 	a.dirty = true
@@ -543,31 +568,20 @@ func (a *app) switcherKey(k press) bool {
 			a.switcherMove(max(1, a.h-7))
 			return true
 		case c.key == keyHome && c.mods == 0:
-			items := a.switcherItems()
-			if len(items) > 0 {
-				s.cursor = 0
-				a.dirty = true
-			}
+			s.selectIndex(a.switcherItems(), 0)
+			a.dirty = true
 			return true
 		case c.key == keyEnd && c.mods == 0:
 			items := a.switcherItems()
-			if len(items) > 0 {
-				s.cursor = len(items) - 1
+			s.selectIndex(items, len(items)-1)
+			a.dirty = true
+			return true
+		case c.key == keyEnter && (c.mods == 0 || c.mods == altMod):
+			items := a.switcherItems()
+			if s.reconcile(items) {
+				a.switcherActivate(items[s.cursor], c.mods == altMod)
+			} else {
 				a.dirty = true
-			}
-			return true
-		case c == (chord{keyEnter, 0}):
-			items := a.switcherItems()
-			if len(items) > 0 {
-				idx := max(0, min(s.cursor, len(items)-1))
-				a.switcherActivate(items[idx], false)
-			}
-			return true
-		case c == (chord{keyEnter, altMod}):
-			items := a.switcherItems()
-			if len(items) > 0 {
-				idx := max(0, min(s.cursor, len(items)-1))
-				a.switcherActivate(items[idx], true)
 			}
 			return true
 		case c.key == keyBackspace && c.mods&^ctrlMod == 0:
@@ -635,6 +649,9 @@ func (a *app) switcherActivate(it switcherItem, preview bool) {
 	case switchClosed:
 		a.reopenClosedID(it.id)
 	case switchHistory:
+		if a.openManagedID(it.id) {
+			return
+		}
 		var err error
 		if a.storage != nil && a.storage.ownedElsewhere(it.id) {
 			err = a.viewSession(it.id)
@@ -827,11 +844,7 @@ func (a *app) switcherOverlay() []string {
 	if strings.TrimSpace(s.query) != "" {
 		items = filterSwitcherItems(all, s.query)
 	}
-	if len(items) == 0 {
-		s.cursor = 0
-	} else {
-		s.cursor = max(0, min(s.cursor, len(items)-1))
-	}
+	s.reconcile(items)
 	desc, itemVisual, counts := switcherDescriptors(items)
 	rows := make([]string, a.h)
 
