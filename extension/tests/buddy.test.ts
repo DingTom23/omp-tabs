@@ -3,11 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_ONBOARDING_MARKER, BUDDY_PROMPT, BUDDY_PROMPT_MARKER,
-  buddyConfigPath, buddyStatusSummary, buildBuddyContext, installBuddy, markBuddyOnboarded, parseBuddyAction,
-  readBuddyConfig, readBuddyOnboarded,
+  BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_MEMORY_MARKER, BUDDY_ONBOARDING_MARKER,
+  BUDDY_PROMPT, BUDDY_PROMPT_MARKER,
+  buddyConfigPath, buddyStatusSummary, buildBuddyContext, installBuddy, markBuddyOnboarded,
+  parseBuddyAction, parseBuddyCommand, readBuddyConfig, readBuddyOnboarded,
 } from "../src/omp-tabs-buddy.ts";
 import { appendMemoryEntry, readMemoryEntries } from "../src/omp-tabs-buddy-memory.ts";
+import { projectMemoryDir, projectMemoryFile } from "../src/omp-tabs-memory.ts";
 
 const temp = new Set<string>();
 afterEach(() => {
@@ -112,8 +114,8 @@ test("buddy command rejects unknown arguments and ignores subagents or non-tui s
   await h.run("nonsense");
   expect(existsSync(h.channel + ".buddy")).toBe(false);
   expect(h.notices.map((n) => n.text)).toEqual([
-    "/buddy [open|memory|pause|resume|reset|delete [--purge]|status]",
-    "/buddy [open|memory|pause|resume|reset|delete [--purge]|status]",
+    "/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]",
+    "/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]",
   ]);
   expect(h.notices.every((n) => n.level === "warning")).toBe(true);
   h.notices.length = 0;
@@ -134,6 +136,8 @@ test("parseBuddyAction accepts only the documented subcommands", () => {
   expect(parseBuddyAction("reset")).toBe("reset");
   expect(parseBuddyAction("memory")).toBe("memory");
   expect(parseBuddyAction("memory now")).toBeUndefined();
+  expect(parseBuddyAction("settings")).toBe("settings");
+  expect(parseBuddyAction("settings now")).toBeUndefined();
   expect(parseBuddyAction("status")).toBe("status");
   expect(parseBuddyAction("delete")).toBe("delete");
   expect(parseBuddyAction("delete --purge")).toBe("purge");
@@ -141,6 +145,12 @@ test("parseBuddyAction accepts only the documented subcommands", () => {
   expect(parseBuddyAction("open now")).toBeUndefined();
   expect(parseBuddyAction("delete --keep")).toBeUndefined();
   expect(parseBuddyAction("other")).toBeUndefined();
+  expect(parseBuddyCommand("rename 小智 2")).toEqual({ action: "rename", name: "小智 2" });
+  expect(parseBuddyCommand("rename   ")).toBeUndefined();
+  expect(parseBuddyCommand("jump 11111111-2222-3333-4444-555555555555#12")).toEqual({
+    action: "jump", target: "11111111-2222-3333-4444-555555555555", turn: 12,
+  });
+  expect(parseBuddyCommand("jump not-a-uuid")).toBeUndefined();
 });
 
 test("status reports name, proactivity, pause state and storage path without touching control files", async () => {
@@ -207,6 +217,7 @@ test("the Buddy process gets a concise identity prompt, normal sessions do not",
   expect(BUDDY_PROMPT).toContain("long-lived companion");
   expect(BUDDY_PROMPT.toLowerCase()).toContain("project progress");
   expect(BUDDY_PROMPT.toLowerCase()).toContain("continuity");
+  expect(BUDDY_PROMPT).toContain("verify with read-only tools");
   // Already injected and unchanged: never duplicate on later turns.
   expect(buddy.fire("before_agent_start", out)).toBeUndefined();
   // Subagents and malformed prompts are left alone.
@@ -268,10 +279,12 @@ test("Buddy context injects snapshot, memory summary and onboarding, then stops 
     title: "Phase 2 modules", goal: "Ship four decoupled modules", conclusion: "In progress",
     questions: "Relay limits", sessions: "sess#1", source: "sess#4", confirmation: "user",
   });
+  mkdirSync(projectMemoryDir(sessionDir), { recursive: true });
+  writeFileSync(projectMemoryFile(sessionDir), "- Repo uses bun test for extension tests.\n");
   const h = host({
     sessionDir, env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" },
     options: {
-      selfPid: 1, maxContextChars: 1800,
+      selfPid: 1, maxContextChars: 2400,
       git: { isRepo: true, branch: "feat/buddy", dirty: 1, changes: ["a.go"], recent: ["abc1234 2026-12-28 add snapshot"] },
     },
   });
@@ -279,16 +292,22 @@ test("Buddy context injects snapshot, memory summary and onboarding, then stops 
   writeFileSync(join(controlDir, "1.close.id"), "aaaaaaaa-1111-4111-8111-111111111111");
   writeFileSync(join(controlDir, "1.close.state"), JSON.stringify({ v: 1, seq: 1, state: "working", mode: "working", recent: [] }));
   const out = h.fire("before_agent_start", { systemPrompt: ["base"] });
+  const memoryBlock = out.systemPrompt.find((block) => block.includes(BUDDY_MEMORY_MARKER));
   const dynamic = out.systemPrompt.find((block) => block.includes(BUDDY_CONTEXT_MARKER));
+  expect(memoryBlock).toBeTruthy();
   expect(dynamic).toBeTruthy();
-  expect(dynamic.length).toBeLessThanOrEqual(1800);
+  expect(out.systemPrompt.indexOf(memoryBlock)).toBeLessThan(out.systemPrompt.indexOf(dynamic));
   expect(dynamic).toContain("Branch: feat/buddy · dirty 1 (a.go)");
   expect(dynamic).toContain("[active]");
   expect(dynamic).toContain("abc1234 2026-12-28 add snapshot");
-  expect(dynamic).toContain("Storage boundary");
-  expect(dynamic).toContain("user-confirmed=用户明确确认");
-  expect(dynamic).toContain("Cache idea");
-  expect(dynamic).toContain("Phase 2 modules");
+  expect(memoryBlock).toContain("Storage boundary");
+  expect(memoryBlock).toContain("user=用户明确确认");
+  expect(memoryBlock).toContain("Cache idea");
+  expect(memoryBlock).toContain("Phase 2 modules");
+  expect(memoryBlock).toContain("Project Agent MEMORY.md (read-only)");
+  expect(memoryBlock).toContain("bun test for extension tests");
+  // Single verify-before-claim rule lives in BUDDY_PROMPT only, not duplicated in memoryBlock.
+  expect(memoryBlock.toLowerCase()).not.toContain("verify with read-only tools");
   expect(dynamic).toContain(BUDDY_ONBOARDING_MARKER);
   expect(dynamic).toContain("project_overview");
   expect(dynamic).toContain("search_sessions");
@@ -296,11 +315,13 @@ test("Buddy context injects snapshot, memory summary and onboarding, then stops 
   expect(dynamic).toContain("project.md");
   expect(dynamic).toContain("open.md");
   expect(out.systemPrompt.filter((block) => String(block).includes(BUDDY_CONTEXT_MARKER))).toHaveLength(1);
+  expect(out.systemPrompt.filter((block) => String(block).includes(BUDDY_MEMORY_MARKER))).toHaveLength(1);
 
   // Repeated turns replace the volatile block rather than stacking snapshots.
   const second = h.fire("before_agent_start", out);
   if (second) {
     expect(second.systemPrompt.filter((block) => String(block).includes(BUDDY_CONTEXT_MARKER))).toHaveLength(1);
+    expect(second.systemPrompt.filter((block) => String(block).includes(BUDDY_MEMORY_MARKER))).toHaveLength(1);
   }
 
   // Huge memory files stay bounded by maxChars.
@@ -319,7 +340,47 @@ test("Buddy context injects snapshot, memory summary and onboarding, then stops 
   const afterDynamic = after.systemPrompt.find((block) => block.includes(BUDDY_CONTEXT_MARKER));
   expect(afterDynamic).not.toContain(BUDDY_ONBOARDING_MARKER);
   expect(afterDynamic).toContain("Branch: feat/buddy");
-  expect(BUDDY_CONTEXT_MAX_CHARS).toBeGreaterThanOrEqual(1800);
+  expect(BUDDY_CONTEXT_MAX_CHARS).toBeGreaterThanOrEqual(24000);
+});
+
+test("/buddy settings, rename and jump commands publish launcher packets cleanly", async () => {
+  const sessionDir = dir();
+  mkdirSync(join(sessionDir, ".omp-tabs-buddy"), { recursive: true });
+  writeFileSync(buddyConfigPath(sessionDir), JSON.stringify({
+    version: 1, enabled: true, sessionId: "11111111-2222-3333-4444-555555555555",
+    name: "Buddy", proactivity: "balanced", paused: false, createdAt: 1,
+  }));
+  const h = host({ sessionDir, env: { OMP_TABS_LANG: "en" } });
+
+  await h.run("rename 小智");
+  expect(JSON.parse(readFileSync(h.channel + ".buddy", "utf8"))).toEqual({
+    v: 1, action: "rename", sessionDir, name: "小智",
+  });
+  rmSync(h.channel + ".buddy");
+
+  await h.run("jump 11111111-2222-3333-4444-555555555555#7");
+  expect(JSON.parse(readFileSync(h.channel + ".open", "utf8"))).toEqual({
+    id: "11111111-2222-3333-4444-555555555555", background: false,
+  });
+  expect(h.notices.at(-1).text).toContain("#7");
+  rmSync(h.channel + ".open");
+
+  await h.run("settings");
+  expect(h.customViews).toHaveLength(1);
+  const view = h.customViews[0];
+  expect(view.render(80).join("\n")).toContain("Buddy settings");
+  // Enter cycles proactivity from balanced -> active.
+  await view.handleInput("\r");
+  expect(JSON.parse(readFileSync(h.channel + ".buddy", "utf8"))).toEqual({
+    v: 1, action: "proactivity", sessionDir, proactivity: "active",
+  });
+  // Move down to Outreach and toggle pause.
+  await view.handleInput("\x1b[B");
+  await view.handleInput("\r");
+  expect(JSON.parse(readFileSync(h.channel + ".buddy", "utf8"))).toEqual({
+    v: 1, action: "pause", sessionDir,
+  });
+  rmSync(h.channel + ".buddy");
 });
 
 test("first-run onboarding marks buddy.json onboarded after initial project/open notes are saved", async () => {

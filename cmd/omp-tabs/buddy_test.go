@@ -1401,3 +1401,61 @@ func TestBuddyDisabledProjectBehaviorUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestBuddyHandleRenameAndProactivity(t *testing.T) {
+	buddyTestLocale(t)
+	a, buddy, _, _, sessionDir, _ := newBuddyTestApp(t)
+	a.handleBuddyRequest([]byte(`{"v":1,"action":"rename","name":"小智"}`))
+	if a.buddy.Name != "小智" || buddy.customName != "小智" {
+		t.Fatalf("rename failed: cfg=%q tab=%q", a.buddy.Name, buddy.customName)
+	}
+	a.handleBuddyRequest([]byte(`{"v":1,"action":"proactivity","proactivity":"active"}`))
+	if a.buddy.Proactivity != buddyProactivityActive {
+		t.Fatalf("proactivity = %q, want active", a.buddy.Proactivity)
+	}
+	disk, ok := loadBuddyConfig(sessionDir)
+	if !ok || disk.Name != "小智" || disk.Proactivity != buddyProactivityActive {
+		t.Fatalf("persisted config = %+v ok=%v", disk, ok)
+	}
+}
+
+func TestOpenTabInBackground(t *testing.T) {
+	buddyTestLocale(t)
+	a, _, one, two, _, _ := newBuddyTestApp(t)
+	a.storage = &workspace{file: filepath.Join(t.TempDir(), "window-1.json")}
+	a.active = one
+	a.current = 1
+
+	// Live tab is a no-op and never steals focus.
+	if err := a.openTabInBackground(two.id); err != nil {
+		t.Fatalf("live openTabInBackground: %v", err)
+	}
+	if a.active != one || a.current != 1 {
+		t.Fatalf("live openTabInBackground stole focus: active=%v current=%d", a.active, a.current)
+	}
+
+	// Dormant/new tab owned by another window fails cleanly without changing focus.
+	otherDir := t.TempDir()
+	a.storage.file = filepath.Join(otherDir, "window-1.json")
+	otherID := "55555555-5555-4555-8555-555555555555"
+	otherFile := filepath.Join(otherDir, "window-2.json")
+	lock, err := lockSlot(otherFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := os.WriteFile(otherFile, []byte(`{"tabs":["`+otherID+`"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.openTabInBackground(otherID); err == nil {
+		t.Fatal("expected ownedElsewhere error")
+	}
+	if a.active != one || a.current != 1 {
+		t.Fatalf("error openTabInBackground changed focus: active=%v current=%d", a.active, a.current)
+	}
+
+	// Invalid UUID fails cleanly.
+	if err := a.openTabInBackground("not-a-uuid"); err == nil {
+		t.Fatal("expected invalid UUID error")
+	}
+}

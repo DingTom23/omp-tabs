@@ -4,10 +4,13 @@
 // and explicit confirmation level (user-confirmed vs agent/advisor).
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readProjectAgentMemory } from "./omp-tabs-memory.ts";
 
 export const MEMORY_DIR = "memory";
 export const MEMORY_FILES = ["identity", "project", "decisions", "open", "later"];
 export const MEMORY_TITLES = { identity: "Identity", project: "Project", decisions: "Decisions", open: "WorkThreads", later: "Deferred ideas" };
+export const BUDDY_MEMORY_MARKER = "<!-- omp-tabs-buddy-memory -->";
+export const BUDDY_MEMORY_MAX_CHARS = 24000;
 const ZH_TITLES = { identity: "身份", project: "项目", decisions: "决定", open: "未决事项", later: "暂缓想法" };
 const HEADERS = {
   identity: "# Identity\n\n", project: "# Project\n\n", open: "# WorkThreads\n\n", later: "# Deferred ideas\n\n",
@@ -221,6 +224,77 @@ export function listMemory(sessionDir, options = {}) {
   const files = MEMORY_FILES.map((file) => ({ name: file, title: MEMORY_TITLES[file], entries: readMemoryEntries(sessionDir, file, options) }));
   return { dir, files };
 }
+export function buildBuddyMemoryBlock(sessionDir, options = {}) {
+  const maxChars = Math.max(200, Number(options.maxChars) || BUDDY_MEMORY_MAX_CHARS);
+  if (!memoryDirFor(sessionDir, options)) return "";
+  const heading = [
+    BUDDY_MEMORY_MARKER,
+    "# Buddy Memory",
+    "Confirmation key: user=用户明确确认, agent=Agent 建议, advisor=顾问推断. Never treat agent/advisor notes as user decisions.",
+  ].join("\n");
+  const ledgerText = {};
+  for (const file of MEMORY_FILES) {
+    try {
+      const entries = readMemoryEntries(sessionDir, file, options);
+      if (file === "open") {
+        const active = entries.filter((e) => e.status !== "resolved");
+        const resolved = entries.filter((e) => e.status === "resolved");
+        ledgerText[file] = [...active, ...resolved].map((e) => e.raw).join("\n\n");
+      } else {
+        ledgerText[file] = entries.map((e) => e.raw).join("\n\n");
+      }
+    } catch {
+      ledgerText[file] = "";
+    }
+  }
+  let agentMem = "";
+  try {
+    const info = readProjectAgentMemory(sessionDir, options.agentMemoryOptions);
+    if (info.content) agentMem = info.content + (info.truncated ? "\n\n_(MEMORY.md truncated to auto-load limit.)_" : "");
+  } catch {}
+  const sections = [];
+  const addSection = (key, title, body, priority) => {
+    const cleanBody = String(body ?? "").trim();
+    if (!cleanBody) return;
+    sections.push({ key, title, body: cleanBody, priority });
+  };
+  addSection("identity", "Identity (identity.md)", ledgerText.identity, 1);
+  addSection("open", "WorkThreads (open.md)", ledgerText.open, 2);
+  addSection("decisions", "Decisions (decisions.md)", ledgerText.decisions, 3);
+  addSection("project", "Project (project.md)", ledgerText.project, 4);
+  addSection("later", "Deferred ideas (later.md)", ledgerText.later, 5);
+  addSection("agent_memory", "Project Agent MEMORY.md (read-only)", agentMem, 6);
+  const render = (list) => {
+    const parts = [heading];
+    for (const s of list) parts.push(`## ${s.title}\n\n${s.body}`);
+    return parts.join("\n\n");
+  };
+  if (!sections.length) return "";
+  const ordered = sections.sort((a, b) => a.priority - b.priority);
+  const full = render(ordered);
+  if (full.length <= maxChars) return full;
+  // Trim lowest-priority sections first so identity, open threads and decisions survive.
+  const keep = ordered.map((s) => ({ ...s }));
+  const trimOrder = ["agent_memory", "later", "project", "decisions", "open", "identity"];
+  for (const key of trimOrder) {
+    if (render(keep).length <= maxChars) break;
+    const item = keep.find((s) => s.key === key);
+    if (!item) continue;
+    const others = render(keep.filter((s) => s.key !== key)).length;
+    const headerLen = `## ${item.title}\n\n`.length + 2;
+    const room = maxChars - others - headerLen;
+    if (room < 120) {
+      keep.splice(keep.indexOf(item), 1);
+    } else if (key === "decisions") {
+      // Preserve newest decisions when trimming.
+      item.body = "…\n" + item.body.slice(-(room - 2));
+    } else {
+      item.body = item.body.slice(0, room - 1) + "…";
+    }
+  }
+  return clipChars(render(keep), maxChars);
+}
+
 export function memorySummary(sessionDir, options = {}) {
   const maxChars = Math.max(200, Number(options.maxChars) || 1600);
   if (!memoryDirFor(sessionDir, options)) return "";

@@ -215,6 +215,20 @@ While open, the switcher owns every key and paste: nothing reaches OMP, and the 
 - When the focused match lies in a card — its heading, an open detail's rail or footer, or an indented preview under a heading — that card becomes the selected card. **Ctrl+O** then toggles it right from the search bar and rescans the matches without moving the view. **Alt+Up** / **Alt+Down** step to the previous or next match, like Shift+Enter / Enter. Closing the bar keeps the card selected so Ctrl+O or the highlight still applies; the next **Esc** or typing clears it. The bar shows a short `Ctrl+O toggle` hint when a card is selected and there is room.
 - While the bar is open it owns every key, so nothing typed while searching reaches OMP. The mouse wheel still scrolls the content without changing the focused match; other pointer actions stay with the bar. Switching or closing the searched tab closes the bar; resizing or new output rescans without out-of-range rows or stale highlights, and if a full 4,096-line ring drops rows, the same occurrence stays focused (or the nearest one after it if that row was dropped) without scrolling.
 
+## Project Buddy & Project Memory
+
+Project Buddy stores its config, proactive state and five memory ledgers inside `<sessionDir>/.omp-tabs-buddy/` (never in the project Git root):
+
+- `buddy.json` — name, proactivity (`quiet` / `balanced` / `active`), paused state, `onboarded` flag, fixed `sessionId`.
+- `state.json` — proactive monitor cursors, bounded decision log (60 entries) and catch-up hash.
+- `memory/{identity,project,decisions,open,later}.md` — human-oriented continuity ledgers (`decisions.md` is append-only).
+
+Buddy injects its memory ledgers in full up to 24,000 characters as a stable block (plus a read-only view of `<sessionDir>/memory/MEMORY.md` when present), followed by a compact volatile project snapshot tail so prompt caching stays effective. During `/compact`, auto-compaction or speculative compaction, Buddy uses a custom `session.compacting` prompt tailored for human thought continuity and appends an index of persisted ledger IDs.
+
+Subcommands: `/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`.
+
+Ordinary coding tabs use a separate **Project Memory** at `<sessionDir>/memory/MEMORY.md` (with topic `.md` files in the same directory). At session start it loads the first **200 lines or 25 KB** (UTF-8, after stripping leading YAML frontmatter and HTML comments) and freezes that block for the entire session so edits from any tab never invalidate prompt cache. Editing or writing `MEMORY.md` past the cap triggers a concise `tool_result` reminder to move details into topic files.
+
 ## Terminal forwarding
 
 OMP Tabs draws the screen itself, so by default nothing OMP tells the terminal gets out. Switch on what you need.

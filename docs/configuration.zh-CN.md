@@ -215,6 +215,20 @@ keys:
 - 当前命中的行位于某张卡片内时——卡片标题行、展开详情的竖线或底栏，或标题下方缩进的输出预览——会自动选中该卡片。此时在搜索条里按 **Ctrl+O** 可直接展开或收起这张卡片并刷新命中索引，阅读位置保持不动；**Alt+↑** / **Alt+↓** 与 Shift+Enter / Enter 一样切换到上一处 / 下一处命中。关闭搜索条后仍保留这张卡片的选中状态，可直接按 Ctrl+O 或继续看高亮；再按一次 **Esc** 或开始打字才会清除焦点。有选中卡片且宽度足够时，搜索条会显示简短的 `Ctrl+O 展开` 提示。
 - 搜索条打开期间独占所有按键，输入不会传给 OMP。鼠标滚轮仍可滚动内容且不改变当前聚焦的命中，其他鼠标操作仍由搜索条拦截。切换或关闭被搜索的标签会关闭搜索条；调整窗口大小或输出新内容时会重新扫描，不会越界或残留高亮。4096 行历史环满后丢弃旧行时，仍聚焦同一处命中（若该行本身被丢弃则改为其后最近的一处），且不会自动滚屏。
 
+## Project Buddy 与项目记忆
+
+Project Buddy 的配置、主动监控状态和五本记忆账本都保存在 `<sessionDir>/.omp-tabs-buddy/` 下（绝不写入项目 Git 根目录）：
+
+- `buddy.json` — 名称、主动程度（`quiet` / `balanced` / `active`）、暂停状态、`onboarded` 标记与固定 `sessionId`。
+- `state.json` — 主动监控游标、决策日志（保留最近 60 条）与恢复检查哈希。
+- `memory/{identity,project,decisions,open,later}.md` — 面向用户的连续性账本（`decisions.md` 只追加、不覆盖人类决定）。
+
+Buddy 会将五本账本尽量完整注入（默认上限 24,000 字符，存在时只读附带 `<sessionDir>/memory/MEMORY.md`），并与易变的实时项目快照拆分为“稳定记忆块 + 动态尾块”，最大化复用 Prompt Cache。在 `/compact`、自动压缩与后台预压缩时，Buddy 通过 `session.compacting` 使用专属压缩提示词，保留“接着想”、已确认决定/已否决方向、未决问题与已落盘条目索引。
+
+子命令：`/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。
+
+普通编程标签使用独立的 **项目记忆** `<sessionDir>/memory/MEMORY.md`（同目录放主题 `.md` 文件）。会话启动时去除开头 YAML frontmatter 与 HTML 注释后，加载前 **200 行或 25 KB**（UTF-8，先到为准），并在整个会话内冻结该块，避免跨标签修改破坏 Prompt Cache；当 `write`/`edit` 使 `MEMORY.md` 超限时会通过 `tool_result` 轻量提醒拆分到主题文件。
+
 ## 终端转发
 
 OMP Tabs 自己绘制画面，OMP 发给终端的控制信息默认不会传出去。需要时逐项打开。

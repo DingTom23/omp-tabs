@@ -4,26 +4,35 @@
 // relay tools plus zero-model context snapshots and first-run onboarding.
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { installBuddyCompaction } from "./omp-tabs-buddy-compact.ts";
 import { installBuddyObserve, buildProjectSnapshot, collectProjectObservation } from "./omp-tabs-buddy-observe.ts";
-import { installMemoryTool, hasOnboardingNotes, memoryPages, memorySummary } from "./omp-tabs-buddy-memory.ts";
+import {
+  BUDDY_MEMORY_MARKER, BUDDY_MEMORY_MAX_CHARS, buildBuddyMemoryBlock,
+  installMemoryTool, hasOnboardingNotes, memoryPages, memorySummary,
+} from "./omp-tabs-buddy-memory.ts";
 import { installBuddyProactive } from "./omp-tabs-buddy-proactive.ts";
-import { installBuddyRelay } from "./omp-tabs-buddy-relay.ts";
+import { installBuddyRelay, publishOpenSession } from "./omp-tabs-buddy-relay.ts";
 import { installBuddySearch } from "./omp-tabs-buddy-search.ts";
 import { reader } from "./omp-tabs-views.ts";
 
+export { BUDDY_MEMORY_MARKER, BUDDY_MEMORY_MAX_CHARS };
 export const BUDDY_STATE_DIR = ".omp-tabs-buddy";
 export const BUDDY_CONFIG_FILE = "buddy.json";
 export const BUDDY_PROMPT_MARKER = "# Project Buddy";
 export const BUDDY_CONTEXT_MARKER = "<!-- omp-tabs-buddy-context -->";
 export const BUDDY_ONBOARDING_MARKER = "## First-run onboarding";
-export const BUDDY_CONTEXT_MAX_CHARS = 6000;
+export const BUDDY_CONTEXT_MAX_CHARS = 28000;
+const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PROACTIVITIES = ["quiet", "balanced", "active"];
 
 export const BUDDY_PROMPT = [
   BUDDY_PROMPT_MARKER,
   "You are this project's Project Buddy: a long-lived companion for the project and a steady partner for the user.",
   "- Serve the user's attention: help them pick up context, remember decisions and stay aware of project progress across sessions.",
-  "- Keep continuity over time; store durable notes in your Buddy memory when it is available, and never invent facts you have not checked or recorded.",
-  "- Use project_overview, search_sessions, read_session, project_memory and message_session when useful; keep user decisions distinct from agent suggestions.",
+  "- Keep continuity over time; store durable notes in your Buddy memory when it is available, and keep user decisions distinct from agent suggestions.",
+  "- Memory notes are historical hints that may lag behind the repo. Before claiming whether a file, symbol, config, feature, branch, process, or past decision actually exists right now, verify with read-only tools (glob/grep/read/read-only git, search_sessions/read_session, or project_overview). If not found, state plainly what was checked and never invent paths, symbols, or unverified facts.",
+  "- Keep verification lightweight and read-only; do not take over heavy coding or long test runs unless the user explicitly asks.",
+  "- Use project_overview, search_sessions, read_session, project_memory and message_session when useful.",
   "- During a system-triggered proactive check, call buddy_stay_silent when silence is right; use buddy_decisions to explain past choices.",
   "- Be warm, concise and practical. Reply in the user's language.",
 ].join("\n");
@@ -42,23 +51,43 @@ export function buddyConfigPath(sessionDir) {
   return join(sessionDir, BUDDY_STATE_DIR, BUDDY_CONFIG_FILE);
 }
 
-// Parse `/buddy` arguments into a launcher action (or local memory viewer).
-export function parseBuddyAction(args) {
-  const tokens = String(args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return "open";
-  const [op, ...rest] = tokens;
+// Parse `/buddy` arguments into a structured command for launcher/local actions.
+export function parseBuddyCommand(args) {
+  const raw = String(args ?? "").trim();
+  if (!raw) return { action: "open" };
+  const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(raw);
+  if (!match) return undefined;
+  const op = match[1].toLowerCase();
+  const restText = (match[2] ?? "").trim();
+  const tokens = restText ? restText.toLowerCase().split(/\s+/).filter(Boolean) : [];
   switch (op) {
-    case "open": case "memory": case "pause": case "resume": case "reset": case "status":
-      return rest.length === 0 ? op : undefined;
+    case "open": case "memory": case "settings": case "pause": case "resume": case "reset": case "status": case "purge":
+      return tokens.length === 0 ? { action: op } : undefined;
     case "delete":
-      if (rest.length === 0) return "delete";
-      if (rest.length === 1 && rest[0] === "--purge") return "purge";
+      if (tokens.length === 0) return { action: "delete" };
+      if (tokens.length === 1 && tokens[0] === "--purge") return { action: "purge" };
       return undefined;
-    case "purge":
-      return rest.length === 0 ? "purge" : undefined;
+    case "rename": {
+      const name = [...restText.replace(/[\p{Cc}\p{Cf}]+/gu, " ").replace(/\s+/gu, " ").trim()].slice(0, 60).join("");
+      return name ? { action: "rename", name } : undefined;
+    }
+    case "jump": {
+      if (!restText || /\s/.test(restText)) return undefined;
+      const hash = restText.indexOf("#");
+      const id = hash >= 0 ? restText.slice(0, hash) : restText;
+      if (!SESSION_UUID_RE.test(id)) return undefined;
+      const turnRaw = hash >= 0 ? restText.slice(hash + 1) : "";
+      if (turnRaw && !/^\d+$/.test(turnRaw)) return undefined;
+      return { action: "jump", target: id, ...(turnRaw ? { turn: Number(turnRaw) } : {}) };
+    }
     default:
       return undefined;
   }
+}
+
+// Backward-compatible string parser for `/buddy` subcommands.
+export function parseBuddyAction(args) {
+  return parseBuddyCommand(args)?.action;
 }
 
 export function readBuddyConfig(sessionDir) {
@@ -133,12 +162,13 @@ export function buddyStatusSummary(sessionDir, en = true) {
 }
 
 // Publish one control packet to the launcher through channel + ".buddy".
-export function publishBuddy(channel, action, sessionDir) {
+export function publishBuddy(channel, action, sessionDir, extra) {
   if (!channel) return false;
   const file = channel + ".buddy";
   const tmp = file + ".tmp";
+  const payload = { v: 1, action, sessionDir: sessionDir || "", ...(extra && typeof extra === "object" ? extra : {}) };
   try {
-    writeFileSync(tmp, JSON.stringify({ v: 1, action, sessionDir: sessionDir || "" }));
+    writeFileSync(tmp, JSON.stringify(payload));
     renameSync(tmp, file);
     return true;
   } catch {
@@ -152,7 +182,22 @@ function clipChars(text, max) {
   return s.length > max ? s.slice(0, max - 1) + "…" : s;
 }
 
-// Zero-model snapshot + memory summary + first-run guidance for Buddy only.
+// Volatile tail block: compact live project snapshot + first-run onboarding.
+export function buildBuddyVolatileContext(input = {}) {
+  const sessionDir = input.sessionDir || "";
+  const cwd = input.cwd || process.cwd();
+  const observation = input.observation ?? collectProjectObservation({
+    cwd, sessionDir, controlDir: input.controlDir || "", excludeSessionId: input.excludeSessionId,
+    now: input.now, peers: input.peers, git: input.git,
+  });
+  const snapshot = buildProjectSnapshot(observation, { maxTokens: input.snapshotTokens || 400 });
+  const onboarding = Boolean(sessionDir && !readBuddyOnboarded(sessionDir));
+  const parts = [BUDDY_CONTEXT_MARKER, snapshot];
+  if (onboarding) parts.push(BUDDY_ONBOARDING_TEXT);
+  return clipChars(parts.join("\n\n"), Math.max(400, Number(input.maxChars) || 4000));
+}
+
+// Zero-model combined snapshot + memory block + first-run guidance for direct callers.
 export function buildBuddyContext(input = {}) {
   const sessionDir = input.sessionDir || "";
   const cwd = input.cwd || process.cwd();
@@ -163,13 +208,79 @@ export function buildBuddyContext(input = {}) {
   const snapshot = buildProjectSnapshot(observation, { maxTokens: input.snapshotTokens || 400 });
   let memory = "";
   if (sessionDir) {
-    try { memory = memorySummary(sessionDir, { env: input.env, memoryDir: input.memoryDir, maxChars: input.memoryChars || 1600 }); } catch {}
+    try {
+      memory = input.compactMemory
+        ? memorySummary(sessionDir, { env: input.env, memoryDir: input.memoryDir, maxChars: input.memoryChars || 1600 })
+        : buildBuddyMemoryBlock(sessionDir, { env: input.env, memoryDir: input.memoryDir, maxChars: input.memoryChars || BUDDY_MEMORY_MAX_CHARS });
+    } catch {}
   }
   const onboarding = Boolean(sessionDir && !readBuddyOnboarded(sessionDir));
   const parts = [BUDDY_CONTEXT_MARKER, snapshot];
   if (memory.trim()) parts.push(memory.trim());
   if (onboarding) parts.push(BUDDY_ONBOARDING_TEXT);
   return clipChars(parts.join("\n\n"), Math.max(500, Number(input.maxChars) || BUDDY_CONTEXT_MAX_CHARS));
+}
+
+function openSettingsOverlay(ctx, { channel, sessionDir, en, openMemory }) {
+  const cfg = readBuddyConfig(sessionDir);
+  const state = {
+    name: plain(cfg.name) || "Buddy",
+    proactivity: PROACTIVITIES.includes(cfg.proactivity) ? cfg.proactivity : "balanced",
+    paused: cfg.paused === true,
+    index: 0,
+  };
+  const labelPro = (p) => en ? p : ({ quiet: "安静", balanced: "适中", active: "积极" }[p] || "适中");
+  const storage = sessionDir ? join(sessionDir, BUDDY_STATE_DIR) : BUDDY_STATE_DIR;
+  return ctx.ui.custom((ui, theme, _kb, done) => {
+    const redraw = () => ui.requestRender();
+    const cycleProactivity = (dir = 1) => {
+      const i = PROACTIVITIES.indexOf(state.proactivity);
+      state.proactivity = PROACTIVITIES[(i + dir + PROACTIVITIES.length) % PROACTIVITIES.length];
+      publishBuddy(channel, "proactivity", sessionDir, { proactivity: state.proactivity });
+      redraw();
+    };
+    const togglePaused = () => {
+      state.paused = !state.paused;
+      publishBuddy(channel, state.paused ? "pause" : "resume", sessionDir);
+      redraw();
+    };
+    const activate = async (dir = 1) => {
+      if (state.index === 0) cycleProactivity(dir);
+      else if (state.index === 1) togglePaused();
+      else {
+        done();
+        await openMemory();
+      }
+    };
+    return {
+      render(width) {
+        const w = Math.max(20, width);
+        const rows = [
+          en ? `  Buddy settings — ${state.name}` : `  Buddy 设置 — ${state.name}`,
+          en ? `  Storage: ${storage}` : `  存储：${storage}`,
+          "",
+          `${state.index === 0 ? "› " : "  "}${en ? "Proactivity" : "主动程度"}   ‹ ${labelPro(state.proactivity)} ›`,
+          `${state.index === 1 ? "› " : "  "}${en ? "Outreach" : "主动联系"}      ‹ ${state.paused ? (en ? "paused" : "已暂停") : (en ? "active" : "启用中")} ›`,
+          `${state.index === 2 ? "› " : "  "}${en ? "View memory ledgers" : "查看记忆账本"}`,
+          "",
+          en ? "  ↑↓ Select   ←→/Enter Change   m Memory   Esc Close" : "  ↑↓ 选择   ←→/回车 修改   m 记忆   Esc 关闭",
+        ];
+        return rows.map((line, idx) => {
+          const text = line.length > w ? line.slice(0, w - 1) + "…" : line;
+          const color = idx === 0 ? "accent" : idx === 1 || idx === rows.length - 1 ? "dim" : idx === state.index + 3 ? "accent" : "text";
+          return theme.fg(color, text);
+        });
+      },
+      async handleInput(key) {
+        if (/^(?:\x1b|\x1b\[27(?:;1)?u|q|\x03)$/.test(key)) return done();
+        if (key === "\x1b[A" || key === "\x1bOA" || key === "k") { state.index = (state.index + 2) % 3; redraw(); }
+        else if (key === "\x1b[B" || key === "\x1bOB" || key === "j") { state.index = (state.index + 1) % 3; redraw(); }
+        else if (key === "\x1b[D" || key === "\x1bOD") await activate(-1);
+        else if (key === "\x1b[C" || key === "\x1bOC" || key === "\r" || key === "\n" || key === " ") await activate(1);
+        else if (key === "m" || key === "M") { done(); await openMemory(); }
+      },
+    };
+  }, { overlay: true, fullscreen: true });
 }
 
 function sessionDirOf(ctx, env) {
@@ -181,42 +292,67 @@ function sessionDirOf(ctx, env) {
 
 export function installBuddy(pi, channel, env = process.env, options = {}) {
   const en = env.OMP_TABS_LANG !== "zh";
-  const usage = "/buddy [open|memory|pause|resume|reset|delete [--purge]|status]";
+  const usage = "/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]";
   let latestCtx = null, onboardingInjected = false;
+  const flushRef = { save: null };
   pi.on?.("session_start", (_ev, ctx) => { latestCtx = ctx; });
   pi.on?.("session_switch", (_ev, ctx) => { latestCtx = ctx; });
+
+  const openMemoryViewer = async (ctx) => {
+    const sessionDir = sessionDirOf(ctx, env);
+    if (!sessionDir) {
+      ctx?.ui?.notify?.(en ? "No active session directory for memory." : "当前没有可用的会话记忆目录。", "warning");
+      return;
+    }
+    if (typeof ctx?.ui?.custom !== "function") return;
+    let pages;
+    try { pages = memoryPages(sessionDir, en, { env, memoryDir: options.memoryDir }); } catch (error) {
+      ctx?.ui?.notify?.(String(error), "warning");
+      return;
+    }
+    await reader(ctx, {
+      title: () => (en ? `Buddy memory (${pages.length})` : `Buddy 记忆（${pages.length}）`),
+      pages,
+      hint: () => (en ? "← →  Switch file    Esc  Close" : "← →  切换文件    Esc  关闭"),
+    });
+  };
 
   pi.registerCommand?.("buddy", {
     description: en ? "Open or manage the project Buddy" : "打开或管理项目搭档 Buddy",
     handler: async (args, ctx) => {
       if (ctx?.mode && ctx.mode !== "tui") return;
       if (ctx?.agent?.kind && ctx.agent.kind !== "main") return;
-      const action = parseBuddyAction(args);
-      if (!action) {
+      const cmd = parseBuddyCommand(args);
+      if (!cmd) {
         ctx?.ui?.notify?.(usage, "warning");
         return;
       }
       const sessionDir = sessionDirOf(ctx, env);
-      if (action === "memory") {
-        if (!sessionDir) {
-          ctx?.ui?.notify?.(en ? "No active session directory for memory." : "当前没有可用的会话记忆目录。", "warning");
-          return;
-        }
+      if (cmd.action === "memory") {
+        await openMemoryViewer(ctx);
+        return;
+      }
+      if (cmd.action === "settings") {
         if (typeof ctx?.ui?.custom !== "function") return;
-        let pages;
-        try { pages = memoryPages(sessionDir, en, { env, memoryDir: options.memoryDir }); } catch (error) {
-          ctx?.ui?.notify?.(String(error), "warning");
-          return;
-        }
-        await reader(ctx, {
-          title: () => (en ? `Buddy memory (${pages.length})` : `Buddy 记忆（${pages.length}）`),
-          pages,
-          hint: () => (en ? "← →  Switch file    Esc  Close" : "← →  切换文件    Esc  关闭"),
+        await openSettingsOverlay(ctx, {
+          channel, sessionDir, en,
+          openMemory: () => openMemoryViewer(ctx),
         });
         return;
       }
-      const published = publishBuddy(channel, action, sessionDir);
-      if (action === "status") {
+      if (cmd.action === "jump") {
+        if (!publishOpenSession(channel, cmd.target, false)) {
+          ctx?.ui?.notify?.(en ? "Could not open target session in omp-tabs." : "无法在 omp-tabs 中打开目标会话。", "warning");
+          return;
+        }
+        if (cmd.turn) {
+          ctx?.ui?.notify?.(en ? `Opening session (turn #${cmd.turn})` : `正在打开会话（第 #${cmd.turn} 条消息）`, "info");
+        }
+        return;
+      }
+      const extra = cmd.action === "rename" ? { name: cmd.name } : undefined;
+      const published = publishBuddy(channel, cmd.action, sessionDir, extra);
+      if (cmd.action === "status") {
         ctx?.ui?.notify?.(buddyStatusSummary(sessionDir, en), "info");
         return;
       }
@@ -257,15 +393,21 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
       onWrite: (info) => completeOnboarding(info?.sessionDir ? { sessionManager: { getSessionDir: () => info.sessionDir } } : latestCtx, info?.memoryDir),
     });
     installBuddyRelay(pi, {
-      ...(options.relay ?? {}), env, getContext, sessionDir: options.sessionDir, sessions: options.sessions,
-      peers: options.peers, listPeers: options.listPeers, send: options.send, guard: options.guard, routes: options.routes,
+      ...(options.relay ?? {}), env, channel, getContext, sessionDir: options.sessionDir, sessions: options.sessions,
+      listSessions: options.listSessions, peers: options.peers, listPeers: options.listPeers,
+      selfPid: options.selfPid, excludeSessionId: options.excludeSessionId,
+      send: options.send, guard: options.guard, routes: options.routes,
     });
     installBuddyProactive(pi, {
       ...(options.proactive ?? {}), env, getContext, channel,
       controlDir: channel ? dirname(channel) : options.controlDir,
       cwd: options.cwd, sessionDir: options.sessionDir, peers: options.peers, listPeers: options.listPeers,
       git: options.git, selfPid: options.selfPid, excludeSessionId: options.excludeSessionId,
-      memoryDir: options.memoryDir, gate: options.proactiveGate,
+      memoryDir: options.memoryDir, gate: options.proactiveGate, flushRef,
+    });
+    installBuddyCompaction(pi, {
+      env, getContext, sessionDir: options.sessionDir, memoryDir: options.memoryDir,
+      onBeforeCompact: () => flushRef.save?.(),
     });
     pi.on?.("agent_end", () => {
       if (onboardingInjected) completeOnboarding(latestCtx, options.memoryDir);
@@ -278,16 +420,28 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
     const sessionDir = sessionDirOf(ctx ?? latestCtx, env);
     const cwd = ctx?.sessionManager?.getCwd?.() || ctx?.cwd || options.cwd || process.cwd();
     const controlDir = channel ? dirname(channel) : options.controlDir || "";
-    const dynamic = buildBuddyContext({
+    const memBudget = options.maxMemoryChars || (options.maxContextChars ? Math.max(400, Math.floor(options.maxContextChars * 0.65)) : BUDDY_MEMORY_MAX_CHARS);
+    const volBudget = options.maxContextChars ? Math.max(400, options.maxContextChars - Math.min(memBudget, 800)) : 4000;
+    // Split into a stable memory block (Prompt Cache friendly) and a tiny volatile tail.
+    let memoryBlock = "";
+    if (sessionDir) {
+      try {
+        memoryBlock = buildBuddyMemoryBlock(sessionDir, { env, memoryDir: options.memoryDir, maxChars: memBudget });
+      } catch {}
+    }
+    const volatile = buildBuddyVolatileContext({
       sessionDir, cwd, controlDir, env, en,
       excludeSessionId: ctx?.sessionManager?.getSessionId?.() || options.excludeSessionId,
       observation: options.observation, peers: options.peers, git: options.git,
-      memoryDir: options.memoryDir, maxChars: options.maxContextChars,
+      maxChars: volBudget,
     });
     if (sessionDir && !readBuddyOnboarded(sessionDir)) onboardingInjected = true;
-    const next = ev.systemPrompt.filter((block) => !(typeof block === "string" && block.includes(BUDDY_CONTEXT_MARKER)));
+    const next = ev.systemPrompt.filter(
+      (block) => !(typeof block === "string" && (block.includes(BUDDY_CONTEXT_MARKER) || block.includes(BUDDY_MEMORY_MARKER)))
+    );
     if (!next.some((block) => typeof block === "string" && block.includes(BUDDY_PROMPT_MARKER))) next.push(BUDDY_PROMPT);
-    if (dynamic) next.push(dynamic);
+    if (memoryBlock) next.push(memoryBlock);
+    if (volatile) next.push(volatile);
     if (next.length === ev.systemPrompt.length && next.every((block, i) => block === ev.systemPrompt[i])) return;
     return { systemPrompt: next };
   });

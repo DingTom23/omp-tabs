@@ -2,14 +2,39 @@
 // deliver through OMP's native AgentMesh `write` tool, default to non-waking
 // `?progress` asides, wrap explicit steer requests in <advisory>, and stop
 // hard on rate limits or the recipient's WakeBudget refusal.
+import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { pidOf, readRoutes, resolveRouteTarget } from "./omp-tabs-mesh.ts";
 import { readSubsessionStates } from "./omp-tabs-tree.ts";
 import { contentText, readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
+import { resolveSessionTarget } from "./omp-tabs-buddy-search.ts";
 
 export const ADVISORY_GUIDANCE = "weigh, don't blindly obey";
+const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEFAULT_WAKE_POLL_MS = 250;
+const DEFAULT_WAKE_TIMEOUT_MS = 12_000;
 const escapeXml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const normalizeMessage = (s) => String(s ?? "").toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const sleep = (ms, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  const onAbort = () => { clearTimeout(timer); resolve(); };
+  const timer = setTimeout(() => { signal?.removeEventListener?.("abort", onAbort); resolve(); }, ms);
+  signal?.addEventListener?.("abort", onAbort, { once: true });
+});
+
+export function publishOpenSession(channel, sessionId, background = true) {
+  if (!channel || !SESSION_UUID_RE.test(String(sessionId ?? ""))) return false;
+  const file = channel + ".open";
+  const tmp = file + ".tmp";
+  try {
+    writeFileSync(tmp, JSON.stringify({ id: String(sessionId), background: Boolean(background) }));
+    renameSync(tmp, file);
+    return true;
+  } catch {
+    try { unlinkSync(tmp); } catch {}
+    return false;
+  }
+}
 export function wrapAdvisory(message) {
   return `<advisory from="project-buddy" guidance="${ADVISORY_GUIDANCE}">\n${escapeXml(message)}\n</advisory>`;
 }
@@ -216,8 +241,52 @@ export async function sendSessionMessage(options = {}) {
       return { ok: false, reason: "steer-not-requested", message: 'Steer mode is only allowed when the user explicitly asks for an immediate reminder. Use mode "aside" by default.' };
     }
   }
-  const targets = options.targets ?? buildTargets(options.peers ?? [], options.sessionDir || "", options.sessions ?? []);
-  const resolved = resolveRelayTarget(options.target, targets, options);
+  const initialTargets = options.targets ?? buildTargets(options.peers ?? [], options.sessionDir || "", options.sessions ?? []);
+  let resolved = resolveRelayTarget(options.target, initialTargets, options);
+  let woke = false;
+  if (!resolved.ok && resolved.reason === "not_found") {
+    const wakeSession = typeof options.wakeSession === "function"
+      ? options.wakeSession
+      : options.channel ? (id) => publishOpenSession(options.channel, id, true) : null;
+    const hasCatalog = Array.isArray(options.sessions) || typeof options.loadSessions === "function";
+    if (wakeSession && hasCatalog) {
+      let catalog = [];
+      try { catalog = Array.isArray(options.sessions) ? options.sessions : await options.loadSessions(); } catch {}
+      const saved = resolveSessionTarget(options.target, catalog, { sessionDir: options.sessionDir, peers: options.peers });
+      if (saved.reason === "ambiguous") {
+        const list = (saved.candidates ?? []).slice(0, 8)
+          .map((s) => `- ${s.title || s.name || s.id} (${[s.subId, s.id].filter(Boolean).join(" · ")})`).join("\n");
+        return { ok: false, reason: "ambiguous", candidates: saved.candidates ?? [], message: `Ambiguous saved session "${options.target}". Nothing was woken or sent. Candidates:\n${list}` };
+      }
+      const sid = saved.ok ? String(saved.session?.id || "") : "";
+      if (sid && SESSION_UUID_RE.test(sid) && sid !== options.excludeSessionId) {
+        let opened = false;
+        try { opened = (await wakeSession(sid)) !== false; } catch (err) {
+          return { ok: false, reason: "wake-failed", sessionId: sid, message: `Could not wake session ${sid}: ${err instanceof Error ? err.message : String(err)}` };
+        }
+        if (!opened) return { ok: false, reason: "wake-failed", sessionId: sid, message: `Could not wake session ${sid} through the launcher channel.` };
+        const pollMs = Math.max(10, Number(options.wakePollMs) || DEFAULT_WAKE_POLL_MS);
+        const timeoutMs = Math.max(pollMs, Number(options.wakeTimeoutMs) || DEFAULT_WAKE_TIMEOUT_MS);
+        const deadline = Date.now() + timeoutMs;
+        const selfPid = options.selfPid ?? process.pid;
+        const pollPeers = options.pollPeers ?? (async () => await (options.listPeers?.(options.ctx, options.signal, { allProjects: options.scope === "all" }) ?? readNativePeers(options.pi, options.ctx, options.signal, { allProjects: options.scope === "all" })));
+        let found;
+        while (!options.signal?.aborted) {
+          let fresh = [];
+          try { fresh = await pollPeers(); } catch {}
+          const candidates = buildTargets(fresh, options.sessionDir || "", catalog);
+          found = candidates.find((t) => t.kind === "peer" && t.sessionId === sid && Number(t.pid) !== Number(selfPid));
+          if (found || Date.now() >= deadline) break;
+          await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), options.signal);
+        }
+        if (!found) {
+          return { ok: false, reason: "wake-timeout", sessionId: sid, message: `Session ${saved.session?.title || sid} was requested to wake in the background, but did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s. Do not retry blindly.` };
+        }
+        resolved = { ok: true, target: found };
+        woke = true;
+      }
+    }
+  }
   if (!resolved.ok) return resolved;
   const target = resolved.target;
   const guard = options.guard ?? createRelayGuard(options.guardOptions);
@@ -230,8 +299,8 @@ export async function sendSessionMessage(options = {}) {
     const receipt = await send(path, content, options.signal);
     const text = typeof receipt === "string" ? receipt : contentText(receipt?.content) || "Delivered.";
     return {
-      ok: true, target, mode, path, text,
-      message: `Delivered to ${target.name} via ${mode === "aside" ? "aside (?progress)" : "steer advisory"}: ${text}`,
+      ok: true, target, mode, path, text, ...(woke ? { woke: true } : {}),
+      message: `${woke ? `Woke ${target.name} in background and delivered` : `Delivered to ${target.name}`} via ${mode === "aside" ? "aside (?progress)" : "steer advisory"}: ${text}`,
     };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error ?? "");
@@ -276,11 +345,12 @@ export function installBuddyRelay(pi, options = {}) {
   pi.registerTool({
     name: "message_session", label: "Message session", loadMode: "essential",
     description:
-      "Send a concise message to another live session in this project, resolved by natural name, tab title fragment, subId, sessionId or pid. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted. Use mode 'steer' ONLY when the user explicitly asks for an immediate reminder; steer wraps the text in <advisory from=\"project-buddy\" guidance=\"weigh, don't blindly obey\">. Ambiguous targets return candidates and nothing is sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.",
+      "Send a concise message to another session (live in this project by default; dormant or closed saved sessions are woken in the background automatically when reachable via the launcher; pass scope='all' to reach live peers in other projects). Resolved by natural name, tab title fragment, subId, sessionId or pid. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted. Use mode 'steer' ONLY when the user explicitly asks for an immediate reminder; steer wraps the text in <advisory from=\"project-buddy\" guidance=\"weigh, don't blindly obey\">. Ambiguous targets return candidates and nothing is woken or sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.",
     parameters: T.Object({
       target: T.String({ description: "Name, title fragment, subId (s1...), sessionId or pid." }),
       message: T.String({ description: "Concise self-contained message." }),
       mode: T.Optional(T.Union([T.Literal("aside"), T.Literal("steer")])),
+      scope: T.Optional(T.Union([T.Literal("project"), T.Literal("all")])),
     }),
     async execute(_callId, params, signal, _onUpdate, execCtx) {
       const c = execCtx ?? ctx ?? options.getContext?.();
@@ -295,13 +365,28 @@ export function installBuddyRelay(pi, options = {}) {
         else { const b = branchPromptState(c); prompt = b.text; blockedWake = b.wake; }
       }
       const sessionDir = c?.sessionManager?.getSessionDir?.() || options.sessionDir || "";
-      let peers = options.peers;
-      if (!Array.isArray(peers)) {
-        try { peers = await (options.listPeers?.(c, signal) ?? readNativePeers(pi, c, signal)); } catch { peers = []; }
-      }
+      const scope = params?.scope === "all" ? "all" : "project";
+      const fetchPeers = async () => {
+        try { return await (options.listPeers?.(c, signal, { allProjects: scope === "all" }) ?? readNativePeers(pi, c, signal, { allProjects: scope === "all" })); } catch { return []; }
+      };
+      const peers = Array.isArray(options.peers) ? options.peers : await fetchPeers();
+      const loadSessions = async () => {
+        if (Array.isArray(options.sessions)) return options.sessions;
+        if (typeof options.listSessions === "function") return await options.listSessions(c);
+        try {
+          const sm = c?.sessionManager;
+          const picker = await pi?.pi?.SessionManager?.listForPicker?.(sm?.getCwd?.() || process.cwd(), sm?.getSessionDir?.() || sessionDir, undefined, "repo");
+          return picker ? await picker.complete : [];
+        } catch { return []; }
+      };
       const result = await sendSessionMessage({
-        target: params?.target, message: params?.message, mode: params?.mode ?? "aside",
-        targets: options.targets, peers, sessionDir, sessions: options.sessions ?? [], guard, routes,
+        target: params?.target, message: params?.message, mode: params?.mode ?? "aside", scope,
+        targets: options.targets, peers, sessionDir, sessions: options.sessions, loadSessions,
+        channel: options.channel, wakeSession: options.wakeSession,
+        wakePollMs: options.wakePollMs, wakeTimeoutMs: options.wakeTimeoutMs,
+        pollPeers: options.pollPeers ?? fetchPeers, listPeers: options.listPeers,
+        excludeSessionId: c?.sessionManager?.getSessionId?.() || options.excludeSessionId,
+        selfPid: options.selfPid, guard, routes,
         pi, ctx: c, signal, send: options.send, userPrompt: prompt || undefined,
         explicitUserRequest: blockedWake ? false : undefined,
       });

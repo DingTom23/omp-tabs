@@ -234,6 +234,46 @@ func (a *app) openTab(id string) error {
 	return nil
 }
 
+// openTabInBackground wakes a dormant tab or opens a saved historical session
+// without stealing focus from the active tab. Used by Buddy's message_session.
+func (a *app) openTabInBackground(id string) error {
+	if !sessionUUID.MatchString(id) {
+		return errors.New("invalid session ID")
+	}
+	for _, t := range a.tabs {
+		if t.id != id {
+			continue
+		}
+		if !t.dormant {
+			return nil
+		}
+		if a.storage != nil && a.storage.ownedElsewhere(id) {
+			return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
+		}
+		if err := a.startTab(t); err != nil {
+			return err
+		}
+		t.dormant = false
+		t.failed = false
+		a.checkpoint()
+		a.barDirty, a.dirty = true, true
+		return nil
+	}
+	if a.storage != nil && a.storage.ownedElsewhere(id) {
+		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
+	}
+	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}}
+	if err := a.startTab(t); err != nil {
+		return err
+	}
+	a.tabs = append(a.tabs, t)
+	a.renumberTabs()
+	a.checkpoint()
+	a.hits = nil
+	a.barDirty, a.dirty = true, true
+	return nil
+}
+
 func (a *app) startTab(t *tab) error {
 	claim, err := a.storage.claim(t.id)
 	if err != nil {
@@ -1466,6 +1506,7 @@ var launcherAssets = []string{
 	"omp-tabs-voice.ts", "omp-tabs-irc.ts", "omp-tabs-tree.ts", "omp-tabs-mesh.ts",
 	"omp-tabs-buddy.ts", "omp-tabs-buddy-observe.ts", "omp-tabs-buddy-search.ts",
 	"omp-tabs-buddy-memory.ts", "omp-tabs-buddy-relay.ts", "omp-tabs-buddy-proactive.ts",
+	"omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts",
 }
 
 func run() error {

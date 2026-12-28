@@ -2,6 +2,11 @@ OMP Tabs - OpenCode and Go dependency notices
 OpenCode v2.6.6 (https://github.com/anomalyco/opencode) - adaptive tab layout port
 MIT License
 
+Design inspirations (MIT-licensed references; all code in OMP Tabs is original)
+- Oh My Pi (can1357/oh-my-pi, MIT) — advisor boundary guidance, AgentMesh and session.compacting hooks.
+- Open-source MIT coordinator / companion projects that informed Project Buddy's memory ledgers,
+  proactive silence-first monitoring and cross-session continuity patterns.
+
 Copyright (c) 2025 opencode
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

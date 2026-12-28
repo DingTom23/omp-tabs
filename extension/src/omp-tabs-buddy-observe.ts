@@ -185,14 +185,15 @@ export function contentText(content) {
     .filter(Boolean).join("\n");
 }
 
-export async function readNativePeers(pi, ctx, signal) {
+export async function readNativePeers(pi, ctx, signal, options = {}) {
   const registry = pi?.pi?.AgentRegistry?.global?.();
   const entries = registry?.list?.() ?? [];
   const me = entries.find((e) => e?.id === "Main" && e?.session) ?? entries.find((e) => e?.session);
   const tool = me?.session?.getToolByName?.("read");
   if (!tool?.execute) return [];
   const callId = `omp-tabs-buddy-peers-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const result = await tool.execute(callId, { path: "agent://peers?json" }, signal, undefined, ctx);
+  const path = options.allProjects === true ? "agent://peers?all&json" : "agent://peers?json";
+  const result = await tool.execute(callId, { path }, signal, undefined, ctx);
   if (result?.isError) return [];
   try {
     const parsed = JSON.parse(contentText(result?.content).trim());

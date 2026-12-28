@@ -119,6 +119,14 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 
 顶栏会随窗口宽度自适应。`appearance.tabWidth`（默认 `normal`）让普通标签在空间宽裕时保持舒适宽度（`compact` 紧贴标题，`wide` 更宽松），空间紧张时平滑收回留白回到自然标题宽度，非当前标签的关闭按钮先变暗再隐藏。当前标签保留关闭目标，使用更明显的底色和粗体；1 行时带下划线，2、3 行时在下方显示粗指示条（`appearance.tabBarHeight` 可设 1–3 行）。固定标签紧凑显示且不占关闭按钮。左右溢出计数标出隐藏标签的数量，并使用它们中最紧急的状态颜色。
 
+## Project Buddy 与项目记忆
+
+在任意标签输入 **`/buddy`** 即可打开项目级常驻搭档标签（固定在顶栏最左侧 `◇ Buddy`）。Buddy 使用 `<sessionDir>/.omp-tabs-buddy/memory/` 下的五本可读账本（`identity.md`、`project.md`、`decisions.md`、`open.md`、`later.md`）维护跨会话思考连续性；提供跨历史检索（`search_sessions` / `read_session`）、实时项目快照（`project_overview`）、跨会话传话与后台唤醒休眠/历史会话（`message_session`，传 `scope: "all"` 可达其他项目的活跃会话），以及保留“接着想”、已确认决定、已否决方向与未决问题的专属 `session.compacting` 压缩提示词。稳定的记忆块与易变的实时快照分离以保护 Prompt Cache；涉及代码、配置或历史决定是否真实存在时，Buddy 会先做轻量只读核实再作答。
+
+常用命令：`/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。
+
+普通编程标签配有独立轻量的 **项目记忆（`MEMORY.md`）**，位于 `<sessionDir>/memory/MEMORY.md`（主题文件同目录）。会话启动时按 Claude Code 口径（去除 YAML frontmatter 和 HTML 注释后）只读取前 **200 行或 25 KB**（先到为准），并在本会话内冻结该块以保护 Prompt Cache；若 `write`/`edit` 使 `MEMORY.md` 超出限制，会收到拆分为主题文件的轻量提示。Buddy 可只读查阅 `MEMORY.md`，但与自身的五本账本物理隔离。
+
 顶栏、溢出计数和侧边栏共用七态语义状态，多个状态同时存在时最紧急的优先：**◉** 工作中（蓝）· **!** 等待审批或输入（琥珀）· **◆** 后台执行失败（红）· **✉** 后台收到未读消息（紫）· **●** 后台已完成（绿）· **○** 已恢复但尚未启动（暗）· **·** 空闲（暗）。正在采集语音的标签显示 **♪**。拖选时会暂时冻结当前标签的终端内容和滚动历史，后台仍然运行。弹窗接管鼠标时，按住 Shift 拖选可使用 Windows Terminal 的原生选择。复制多页详情时，参数、命令和结果可能包含敏感信息。
 
 ## 子会话

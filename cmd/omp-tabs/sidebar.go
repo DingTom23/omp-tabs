@@ -220,12 +220,19 @@ func (a *app) pollPanel() {
 		switch suffix {
 		case ".open":
 			var req struct {
-				ID string `json:"id"`
+				ID         string `json:"id"`
+				Background bool   `json:"background,omitempty"`
 			}
 			if json.Unmarshal(b, &req) != nil || !sessionUUID.MatchString(req.ID) {
 				continue
 			}
-			if err := a.openTab(req.ID); err != nil {
+			var err error
+			if req.Background {
+				err = a.openTabInBackground(req.ID)
+			} else {
+				err = a.openTab(req.ID)
+			}
+			if err != nil {
 				a.alert(err.Error())
 			}
 		case ".query":

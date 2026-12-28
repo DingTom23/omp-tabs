@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFi
 import { resolve, normalize } from "node:path";
 import { installAdmin } from "./omp-tabs-admin.ts";
 import { installBuddy } from "./omp-tabs-buddy.ts";
+import { installProjectMemory } from "./omp-tabs-memory.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
 import { installLibrary } from "./omp-tabs-library.ts";
 import { installWatch } from "./omp-tabs-views.ts";
@@ -537,6 +538,7 @@ export default function tabHost(pi) {
   const library = installLibrary(pi, channel);
   const buddyGate = { suppressCompletion: false };
   installBuddy(pi, channel, process.env, { proactiveGate: buddyGate });
+  installProjectMemory(pi, process.env);
   installShellGuidance(pi);
   let subsessions, active, timer, confirmUntil = 0;
   const state = installStateBeacon(

@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ADVISORY_GUIDANCE, buildTargets, createRelayGuard, explicitSteerRequested, installBuddyRelay,
-  resolveRelayTarget, sendSessionMessage, wrapAdvisory,
+  publishOpenSession, resolveRelayTarget, sendSessionMessage, wrapAdvisory,
 } from "../src/omp-tabs-buddy-relay.ts";
 
 const temp = new Set<string>();
@@ -330,4 +330,72 @@ test("steer prompt capture survives missing before_agent_start.prompt, message e
   const viaBranchBlocked = await branchRelay.tool.execute("id", { target: "Memory", message: "branch no", mode: "steer" }, undefined, undefined, implicitBranch);
   expect(viaBranchBlocked.details.ok).toBe(false);
   expect(viaBranchBlocked.details.reason).toBe("steer-not-requested");
+});
+
+test("wakes dormant/closed saved sessions in background, refuses ambiguous targets, and handles timeout/scope=all", async () => {
+  const fx = targetFixtures();
+  const D = "55555555-5555-4555-8555-555555555555";
+  const E = "66666666-6666-4666-8666-666666666666";
+  const saved = [
+    { id: D, title: "Release checklist" },
+    { id: E, title: "Release notes" },
+  ];
+  const channel = join(fx.sessionDir, "tab.close");
+  expect(publishOpenSession(channel, D, true)).toBe(true);
+  expect(JSON.parse(readFileSync(channel + ".open", "utf8"))).toEqual({ id: D, background: true });
+  rmSync(channel + ".open");
+
+  // Ambiguous saved session: neither woken nor sent.
+  let wokeIds = [];
+  let sentCalls = [];
+  const ambig = await sendSessionMessage({
+    target: "Release", message: "hi", peers: fx.peers, sessions: saved, selfPid: 1,
+    wakeSession: async (id) => { wokeIds.push(id); return true; },
+    send: async (p, c) => { sentCalls.push([p, c]); return "ok"; },
+  });
+  expect(ambig.ok).toBe(false);
+  expect(ambig.reason).toBe("ambiguous");
+  expect(wokeIds).toEqual([]);
+  expect(sentCalls).toEqual([]);
+
+  // Exact saved match: wake in background, poll until peer appears, deliver aside.
+  let pollCount = 0;
+  const woke = await sendSessionMessage({
+    target: "Release checklist", message: "check v1.12", peers: fx.peers, sessions: saved, selfPid: 1,
+    channel, wakePollMs: 10, wakeTimeoutMs: 200,
+    pollPeers: async () => {
+      pollCount++;
+      if (pollCount >= 2) return [...fx.peers, { pid: 2099, project: "/p", title: "Release checklist", sessionId: D, status: "idle" }];
+      return fx.peers;
+    },
+    send: async (p, c) => { sentCalls.push([p, c]); return "Delivered."; },
+  });
+  expect(woke.ok).toBe(true);
+  expect(woke.woke).toBe(true);
+  expect(woke.path).toBe("agent://2099?progress");
+  expect(woke.message).toContain("Woke Release checklist in background");
+  expect(JSON.parse(readFileSync(channel + ".open", "utf8"))).toEqual({ id: D, background: true });
+  expect(existsSync(channel + ".open.tmp")).toBe(false);
+
+  // Wake timeout reports cleanly.
+  const timedOut = await sendSessionMessage({
+    target: "Release notes", message: "ping", peers: fx.peers, sessions: saved, selfPid: 1,
+    wakeSession: async () => true, wakePollMs: 10, wakeTimeoutMs: 40,
+    pollPeers: async () => fx.peers,
+    send: async () => "ok",
+  });
+  expect(timedOut.ok).toBe(false);
+  expect(timedOut.reason).toBe("wake-timeout");
+
+  // scope="all" forwards allProjects=true to listPeers.
+  const scopes = [];
+  const fake = fakePi();
+  installBuddyRelay(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1" }, selfPid: 1, sessionDir: fx.sessionDir,
+    listPeers: async (_c, _s, opts) => { scopes.push(opts); return [{ pid: 3001, project: "/other", title: "Other proj", sessionId: D, status: "idle" }]; },
+    send: async () => "Delivered.",
+  });
+  const resAll = await fake.tools.get("message_session").execute("id", { target: "Other proj", message: "hi", scope: "all" }, undefined, undefined, { sessionManager: { getSessionDir: () => fx.sessionDir } });
+  expect(resAll.details.ok).toBe(true);
+  expect(scopes[0]).toEqual({ allProjects: true });
 });

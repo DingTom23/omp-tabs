@@ -295,6 +295,7 @@ export function installBuddyProactive(pi, options = {}) {
     return monitor;
   };
   const stop = () => { if (timer) { clearInterval(timer); timer = null; } try { monitor?.save(); } catch {} gate.suppressCompletion = false; monitor = null; };
+  if (options.flushRef && typeof options.flushRef === "object") options.flushRef.save = () => { try { monitor?.save(); } catch {} };
   const startSession = (ctx) => {
     if (ctx) latestCtx = ctx;
     if (timer) { clearInterval(timer); timer = null; }

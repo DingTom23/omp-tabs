@@ -1,0 +1,127 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  PROJECT_MEMORY_MARKER, PROJECT_MEMORY_MAX_BYTES, PROJECT_MEMORY_MAX_LINES,
+  installProjectMemory, projectMemoryDir, projectMemoryFile, readProjectAgentMemory,
+} from "../src/omp-tabs-memory.ts";
+
+const temp = new Set<string>();
+afterEach(() => {
+  for (const d of temp) rmSync(d, { recursive: true, force: true });
+  temp.clear();
+});
+function dir() {
+  const d = mkdtempSync(join(tmpdir(), "omp-tabs-mem-"));
+  temp.add(d);
+  return d;
+}
+function fakeHost({ sessionDir = dir(), sessionId = "s-1", env = {} } = {}) {
+  const handlers = new Map();
+  const pi = { on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]) };
+  const installed = installProjectMemory(pi, env);
+  const ctx = {
+    agent: { kind: "main" },
+    cwd: dir(),
+    sessionManager: {
+      getSessionDir: () => sessionDir,
+      getSessionId: () => sessionId,
+      getCwd: () => ctx.cwd,
+    },
+  };
+  const fire = (name, ev = {}, override) => {
+    let last;
+    for (const fn of handlers.get(name) ?? []) {
+      const res = fn(ev, override ?? ctx);
+      if (res !== undefined) last = res;
+    }
+    return last;
+  };
+  return { installed, sessionDir, ctx, fire };
+}
+
+test("readProjectAgentMemory strips frontmatter and HTML comments and enforces 200 lines / 25 KB", () => {
+  const sessionDir = dir();
+  expect(readProjectAgentMemory(sessionDir).exists).toBe(false);
+  mkdirSync(projectMemoryDir(sessionDir), { recursive: true });
+  const file = projectMemoryFile(sessionDir);
+
+  const fm = "---\ntitle: demo\nversion: 1\n---\n<!-- hidden note\nmulti-line -->\n";
+  const bodyLines = Array.from({ length: 240 }, (_, i) => `line-${i + 1}`);
+  writeFileSync(file, fm + bodyLines.join("\n"));
+  const byLines = readProjectAgentMemory(sessionDir);
+  expect(byLines.exists).toBe(true);
+  expect(byLines.truncated).toBe(true);
+  expect(byLines.lines).toBe(PROJECT_MEMORY_MAX_LINES);
+  expect(byLines.totalLines).toBe(240);
+  expect(byLines.content).not.toContain("hidden note");
+  expect(byLines.content).not.toContain("title: demo");
+  expect(byLines.content).toContain("line-200");
+  expect(byLines.content).not.toContain("line-201");
+
+  // Byte cap triggers before line cap when lines are huge (including multibyte CJK).
+  const big = Array.from({ length: 10 }, () => "你好世界".repeat(1000)).join("\n");
+  writeFileSync(file, big);
+  const byBytes = readProjectAgentMemory(sessionDir);
+  expect(byBytes.truncated).toBe(true);
+  expect(byBytes.bytes).toBeLessThanOrEqual(PROJECT_MEMORY_MAX_BYTES);
+  expect(byBytes.totalBytes).toBeGreaterThan(PROJECT_MEMORY_MAX_BYTES);
+});
+
+test("installProjectMemory freezes per session for prompt cache and refreshes on session_switch / session_clear", () => {
+  const sessionDir = dir();
+  mkdirSync(projectMemoryDir(sessionDir), { recursive: true });
+  const file = projectMemoryFile(sessionDir);
+  writeFileSync(file, "- initial fact\n");
+
+  const h = fakeHost({ sessionDir, sessionId: "sess-a" });
+  expect(h.installed).toBe(true);
+  h.fire("session_start");
+  const first = h.fire("before_agent_start", { systemPrompt: ["base"] });
+  expect(first.systemPrompt[1]).toContain(PROJECT_MEMORY_MARKER);
+  expect(first.systemPrompt[1]).toContain("initial fact");
+
+  // Mid-session edit MUST NOT change the injected block for this session.
+  writeFileSync(file, "- updated fact\n");
+  const second = h.fire("before_agent_start", first);
+  expect(second).toBeUndefined();
+  const third = h.fire("before_agent_start", { systemPrompt: ["base"] });
+  expect(third.systemPrompt[1]).toBe(first.systemPrompt[1]);
+  expect(third.systemPrompt[1]).not.toContain("updated fact");
+
+  // Switching session resets the frozen block and picks up the latest file.
+  const ctxB = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, getSessionId: () => "sess-b" } };
+  h.fire("session_switch", {}, ctxB);
+  const switched = h.fire("before_agent_start", { systemPrompt: ["base"] }, ctxB);
+  expect(switched.systemPrompt[1]).toContain("updated fact");
+
+  // session_clear also resets so fresh content loads.
+  writeFileSync(file, "- cleared fact\n");
+  h.fire("session_clear", {}, ctxB);
+  const cleared = h.fire("before_agent_start", { systemPrompt: ["base"] }, ctxB);
+  expect(cleared.systemPrompt[1]).toContain("cleared fact");
+});
+
+test("installProjectMemory warns on oversize MEMORY.md writes and excludes Buddy and subagents", () => {
+  const buddy = fakeHost({ env: { OMP_TABS_BUDDY: "1" } });
+  expect(buddy.installed).toBe(false);
+
+  const sessionDir = dir();
+  mkdirSync(projectMemoryDir(sessionDir), { recursive: true });
+  const file = projectMemoryFile(sessionDir);
+  const h = fakeHost({ sessionDir });
+  expect(h.fire("before_agent_start", { systemPrompt: ["base"] }, { ...h.ctx, agent: { kind: "sub" } })).toBeUndefined();
+
+  writeFileSync(file, Array.from({ length: 210 }, (_, i) => `item ${i}`).join("\n"));
+  const warn = h.fire("tool_result", { toolName: "write", input: { path: file } });
+  expect(warn?.additionalContext).toContain("exceeding the 200-line / 25 KB");
+
+  const editWarn = h.fire("tool_result", { toolName: "edit", input: { path: file } });
+  expect(editWarn?.additionalContext).toContain("topic .md files");
+
+  // Unrelated files or failed tool calls produce no warning.
+  expect(h.fire("tool_result", { toolName: "write", input: { path: join(sessionDir, "other.md") } })).toBeUndefined();
+  expect(h.fire("tool_result", { toolName: "write", input: { path: file }, isError: true })).toBeUndefined();
+  expect(h.fire("tool_result", { toolName: "write", input: { path: file } }, { ...h.ctx, agent: { kind: "sub" } })).toBeUndefined();
+});

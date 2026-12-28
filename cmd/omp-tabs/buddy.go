@@ -649,10 +649,12 @@ func (a *app) deleteBuddy(purge bool) {
 }
 
 type buddyRequest struct {
-	V          int    `json:"v,omitempty"`
-	Action     string `json:"action"`
-	Purge      bool   `json:"purge,omitempty"`
-	SessionDir string `json:"sessionDir,omitempty"`
+	V           int    `json:"v,omitempty"`
+	Action      string `json:"action"`
+	Purge       bool   `json:"purge,omitempty"`
+	SessionDir  string `json:"sessionDir,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Proactivity string `json:"proactivity,omitempty"`
 }
 
 // handleBuddyRequest consumes channel + ".buddy" written by the extension.
@@ -686,6 +688,20 @@ func (a *app) handleBuddyRequest(data []byte) {
 	case "resume":
 		if a.buddyEnabled() && a.buddy.Paused {
 			a.toggleBuddyPaused()
+		}
+	case "rename":
+		if a.buddyEnabled() {
+			a.buddy.Name = normalizeBuddyName(req.Name)
+			if a.saveBuddy() {
+				a.flashNotice(local("已重命名：", "Renamed: ")+a.buddy.Name, accent)
+			}
+		}
+	case "proactivity":
+		if a.buddyEnabled() {
+			a.buddy.Proactivity = normalizeBuddyProactivity(req.Proactivity)
+			if a.saveBuddy() {
+				a.flashNotice(local("主动程度：", "Proactivity: ")+buddyProactivityLabel(a.buddy.Proactivity), accent)
+			}
 		}
 	case "reset":
 		a.resetBuddy()
