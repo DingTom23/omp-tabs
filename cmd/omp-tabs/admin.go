@@ -156,8 +156,9 @@ func toolCatalog(admin bool) []map[string]any {
 		"timeout_sec": limit(prop("integer", "Longest wait for the first output. Default 30."), 1, maxShellWait),
 		"spool_file":  prop("string", "Optional new file path (must not exist) to save the ANSI-stripped, line-numbered stream log and keep it after shell_close (local non-admin terminals only)."),
 	}
-	open := "Open an interactive terminal, either a shell or a program such as " + examples + ", and return its id and first screen. " +
-		"Use it for programs that wait for input or keep running; use your ordinary shell tool for one-off commands. " +
+	open := "Open an interactive terminal (PTY), either a shell or a program such as " + examples + ", and return its id and first screen. " +
+		"Use it for programs that need an interactive terminal and turn-by-turn input, such as REPLs, debuggers, ssh, installers or TUI programs. " +
+		"For one-off commands use the bash tool; for long-lived non-interactive services (dev servers, watchers, databases) use the bash tool's name, ready and notify options, then o2ctl services, proc:// and wait. " +
 		"Type into it with shell_send, collect later output with shell_read, inspect history without consuming screen deltas using shell_query, attach async regex/exit triggers with shell_watch, and end it with shell_close. It also ends when the server serving you stops."
 	if admin {
 		openProps["admin"] = prop("boolean", "Run the terminal as "+adminName+". Default false.")

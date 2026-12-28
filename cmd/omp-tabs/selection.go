@@ -169,7 +169,7 @@ func (a *app) selectionMouse(p pointer) bool {
 	if a.active == nil || a.active.vt == nil {
 		return false
 	}
-	at := location{max(0, min(a.w-1, p.x-1)), max(0, min(a.h-1, p.y-2))}
+	at := location{max(0, min(a.w-1, p.x-1)), max(0, min(a.h-1, a.paneY(p.y)))}
 	var panned *selection
 	if s := a.sel; s != nil {
 		if p.code == 2 && !p.release && s.showing() {
@@ -199,9 +199,9 @@ func (a *app) selectionMouse(p pointer) bool {
 			if !p.release && (s.showing() || was) {
 				a.pinSelection()
 				edge := 0
-				if p.y <= 2 {
+				if p.y <= a.barRows()+1 {
 					edge = -1
-				} else if p.y >= a.h+1 {
+				} else if p.y >= a.h+a.barRows() {
 					edge = 1
 				}
 				if edge != s.edge {
@@ -232,7 +232,7 @@ func (a *app) selectionMouse(p pointer) bool {
 			a.deselect()
 		}
 	}
-	if p.code != 0 || p.release || p.y < 2 || p.y > a.h+1 || a.w < 1 || len(a.frames) != a.h {
+	if p.code != 0 || p.release || p.y <= a.barRows() || p.y > a.barRows()+a.h || a.w < 1 || len(a.frames) != a.h {
 		return false
 	}
 	t := a.active

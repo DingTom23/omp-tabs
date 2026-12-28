@@ -235,13 +235,13 @@ func TestAdaptiveTabWidths(t *testing.T) {
 		t.Fatal("active × missing")
 	}
 
-	// With room to spare every tab keeps its own natural width, including
-	// the quiet close button; no short tab grows blank padding.
-	wide := layout(tabs, 1, 60, 0)
+	// With room to spare compact mode keeps each tab at its natural width,
+	// including the quiet close button; no short tab grows blank padding.
+	wide := layout(tabs, 1, 60, 0, tabWidthCompact)
 	if wide.widths[0] != 10 || wide.widths[1] != 32 {
 		t.Fatalf("wide widths %v", wide.widths)
 	}
-	wideLine, wideHits, _ := bar(tabs, 1, 60, 0)
+	wideLine, wideHits, _ := bar(tabs, 1, 60, 0, tabWidthCompact)
 	if ansi.StringWidth(wideLine) != 60 || strings.Count(ansi.Strip(wideLine), "×") != 2 {
 		t.Fatalf("wide strip %q", ansi.Strip(wideLine))
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"slices"
@@ -131,6 +132,9 @@ type subsState struct {
 	bodyRows       int
 	bodyCount      int
 	lastPaint      time.Time
+	cursorRow      int
+	cursorCol      int
+	cursorValid    bool
 }
 
 var subMarker = regexp.MustCompile(`#s([1-9][0-9]{0,8}) [▸▾]\s*$`)
@@ -144,6 +148,7 @@ func (s *subsState) open(id string) {
 	s.promptInput = ""
 	s.promptChoice = 0
 	s.hits = nil
+	s.cursorValid = false
 }
 func (s *subsState) closeView() {
 	if s.view == "" {
@@ -153,6 +158,7 @@ func (s *subsState) closeView() {
 	s.top = 0
 	s.follow = false
 	s.hits = nil
+	s.cursorValid = false
 }
 func subByID(snap subSnapshot, id string) *subInfo {
 	for i := range snap.Subs {
@@ -308,6 +314,7 @@ func (a *app) subSibling(t *tab, dir int) {
 	idx = (idx + dir + len(subs)) % len(subs)
 	t.subs.open(subs[idx].ID)
 	a.dirty = true
+	a.barDirty = true
 }
 
 func (a *app) subCommand(t *tab, payload map[string]any) {
@@ -404,6 +411,92 @@ func subStateText(sub *subInfo, now time.Time, en bool) string {
 	return word + " · " + elapsed(start, end)
 }
 
+func subMotionMode(motion string) string {
+	switch strings.ToLower(strings.TrimSpace(motion)) {
+	case "off":
+		return "off"
+	case "full":
+		return "full"
+	default:
+		return "subtle"
+	}
+}
+
+func subBreath(now time.Time) float64 {
+	return 0.5 + 0.5*math.Sin(float64(now.UnixMilli())/1000.0*4.2)
+}
+
+func subMixRGB(r1, g1, b1, r2, g2, b2 int, share float64) string {
+	if share < 0 {
+		share = 0
+	} else if share > 1 {
+		share = 1
+	}
+	r := int(math.Round(float64(r1) + float64(r2-r1)*share))
+	g := int(math.Round(float64(g1) + float64(g2-g1)*share))
+	b := int(math.Round(float64(b1) + float64(b2-b1)*share))
+	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm", r, g, b)
+}
+
+func subDotColorAt(state, motion string, now time.Time) string {
+	if subMotionMode(motion) == "off" {
+		return subDotColor(state)
+	}
+	switch state {
+	case "running":
+		return subMixRGB(75, 100, 130, 140, 193, 254, subBreath(now))
+	case "waiting":
+		return subMixRGB(158, 116, 56, 255, 193, 108, subBreath(now))
+	default:
+		return subDotColor(state)
+	}
+}
+
+func subShimmer(text string, now time.Time, r1, g1, b1, r2, g2, b2 int) string {
+	runes := []rune(text)
+	if len(runes) == 0 {
+		return ""
+	}
+	at := math.Mod((float64(now.UnixMilli())/1000.0)*18.0, float64(len(runes)+16))
+	var b strings.Builder
+	for i, r := range runes {
+		d := math.Abs(float64(i+8) - at)
+		share := 0.0
+		if d < 6 {
+			share = 0.5 * (1 + math.Cos(math.Pi*d/6))
+		}
+		b.WriteString(subMixRGB(r1, g1, b1, r2, g2, b2, share))
+		b.WriteRune(r)
+	}
+	b.WriteString(reset)
+	return b.String()
+}
+
+func subTail(s string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(s) <= maxWidth {
+		return s
+	}
+	if maxWidth == 1 {
+		return "…"
+	}
+	budget := maxWidth - 1
+	runes := []rune(s)
+	used := 0
+	start := len(runes)
+	for i := len(runes) - 1; i >= 0; i-- {
+		w := ansi.StringWidth(string(runes[i]))
+		if used+w > budget {
+			break
+		}
+		used += w
+		start = i
+	}
+	return "…" + string(runes[start:])
+}
+
 func subDotColor(state string) string {
 	switch state {
 	case "running":
@@ -473,6 +566,8 @@ type subSeg struct {
 type subLine struct {
 	raw, plain string
 	hits       []subHit
+	hasCursor  bool
+	cursorCol  int
 }
 
 func subPlainSeg(plain, style string) subSeg {
@@ -625,7 +720,8 @@ func subGroupSummary(rows []subToolRow, en bool) string {
 	return strings.Join(parts, sep)
 }
 
-func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time) []subLine {
+func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time, motion string) []subLine {
+	motion = subMotionMode(motion)
 	var out []subLine
 	name := sub.Name
 	if name == "" {
@@ -718,10 +814,14 @@ func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time) [
 				mark = "▾"
 			}
 			ref := fmt.Sprintf("#%d %s", bi+1, mark)
+			summaryRaw := subBright + summary + "  " + ref + reset
+			if motion == "full" && state == "running" {
+				summaryRaw = subShimmer(summary, now, 139, 153, 171, 255, 255, 255) + subBright + "  " + ref + reset
+			}
 			row := subSegs([]subSeg{
 				subPlainSeg(" ", ""),
-				subPlainSeg(subDotGlyph(state)+" ", subDotColor(state)),
-				subClickSeg(summary+"  "+ref, subBright, subHitGroup, sub.ID, bi),
+				subPlainSeg(subDotGlyph(state)+" ", subDotColorAt(state, motion, now)),
+				{raw: summaryRaw, plain: summary + "  " + ref, hit: &subHit{kind: subHitGroup, sub: sub.ID, index: bi}},
 			}, w)
 			out = append(out, row)
 			if open {
@@ -735,9 +835,9 @@ func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time) [
 					case "done":
 						rowColor, rowGlyph = subGreen, "●"
 					case "running":
-						rowColor, rowGlyph = accent, "●"
+						rowColor, rowGlyph = subDotColorAt("running", motion, now), "●"
 					case "waiting":
-						rowColor, rowGlyph = subAmber, "!"
+						rowColor, rowGlyph = subDotColorAt("waiting", motion, now), "!"
 					case "fail":
 						rowColor, rowGlyph = subRed, "●"
 					}
@@ -746,20 +846,29 @@ func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time) [
 						extra = fmtSubDur(now.UnixMilli() - tool.Since)
 					}
 					target := cut(tool.Target, max(4, w-20))
+					targetRaw := subBright + target + reset
+					if motion == "full" && tool.State == "running" {
+						targetRaw = subShimmer(target, now, 139, 153, 171, 255, 255, 255)
+					}
 					plain := fmt.Sprintf("    %s %s %s %s", branch, rowGlyph, tool.Label, target)
-					raw := "    " + subDim + branch + reset + " " + rowColor + rowGlyph + reset + " " + muted + tool.Label + reset + " " + subBright + target + reset
+					raw := "    " + subDim + branch + reset + " " + rowColor + rowGlyph + reset + " " + muted + tool.Label + reset + " " + targetRaw
 					if extra != "" {
 						plain += "  " + extra
 						raw += "  " + subDim + extra + reset
 					}
 					out = append(out, subLine{raw: raw, plain: strings.TrimRight(plain, " ")})
+					last := i == len(b.Rows)-1
 					for j, line := range tool.Lines {
 						if j >= 2 {
 							break
 						}
+						lead, plainLead := "    "+subDim+"│"+reset+" "+subDim+"· "+reset, "    │ · "
+						if last {
+							lead, plainLead = "      "+subDim+"· "+reset, "      · "
+						}
 						out = append(out, subLine{
-							raw:   "      " + subDim + "⎿ " + reset + muted + cut(line, max(4, w-10)) + reset,
-							plain: "      ⎿ " + line,
+							raw:   lead + muted + cut(line, max(4, w-8)) + reset,
+							plain: plainLead + line,
 						})
 					}
 				}
@@ -855,14 +964,18 @@ func subPromptLines(st *subsState, sub *subInfo, w int, en bool) []subLine {
 		}
 		raw := bar + accent + "❯ " + reset
 		plain := "   ❯ "
+		prefixW := ansi.StringWidth(plain)
+		cursorCol := min(max(0, w-1), prefixW)
 		if shown == "" && p.Placeholder != "" {
 			raw += subDim + p.Placeholder + reset
 			plain += p.Placeholder
-		} else {
-			raw += subBright + shown + reset
-			plain += shown
+		} else if shown != "" {
+			shownText := subTail(shown, max(4, w-prefixW-1))
+			raw += subBright + shownText + reset
+			plain += shownText
+			cursorCol = min(max(0, w-1), prefixW+ansi.StringWidth(shownText))
 		}
-		out = append(out, subLine{raw: raw + subBright + "▌" + reset, plain: plain + "▌"})
+		out = append(out, subLine{raw: raw, plain: plain, hasCursor: true, cursorCol: cursorCol})
 		hint := "Enter 提交 · Esc 取消"
 		if p.Secret {
 			hint = "输入已隐藏 · Enter 提交 · Esc 取消"
@@ -910,6 +1023,7 @@ func (a *app) subsessionRows(t *tab) []string {
 	}
 	t.subs.visibleRequest = ""
 	t.subs.hits = nil
+	t.subs.cursorValid = false
 	w, h := a.w, a.h
 	if w < 10 || h < 3 {
 		return nil
@@ -917,6 +1031,7 @@ func (a *app) subsessionRows(t *tab) []string {
 	st := &t.subs
 	st.lastPaint = time.Now()
 	now := time.Now()
+	motion := subMotionMode(a.settings.appearance.Motion)
 	en := uiLanguage == "en"
 	name := sub.Name
 	if name == "" {
@@ -930,7 +1045,11 @@ func (a *app) subsessionRows(t *tab) []string {
 		subPlainSeg(" "+cut(name, 28), subBright+subBold),
 	}
 	var right []subSeg
-	right = append(right, subPlainSeg(subDotGlyph(sub.State)+" "+subStateText(sub, now, en), subDotColor(sub.State)))
+	stateText := subStateText(sub, now, en)
+	right = append(right, subSeg{
+		raw:   subDotColorAt(sub.State, motion, now) + subDotGlyph(sub.State) + reset + " " + subDotColor(sub.State) + stateText + reset,
+		plain: subDotGlyph(sub.State) + " " + stateText,
+	})
 	if sub.State == "running" || sub.State == "waiting" {
 		right = append(right, subClickSeg("  ■ 停止", "\x1b[38;2;205;183;182m", subHitStop, sub.ID, 0))
 	}
@@ -951,11 +1070,19 @@ func (a *app) subsessionRows(t *tab) []string {
 
 	// Header line 2: actual model & effort, current activity, context size.
 	doing := sub.StateText(now, en)
+	doingRaw := muted + doing + reset
+	if sub.State == "running" && motion != "off" {
+		if motion == "full" {
+			doingRaw = subShimmer(doing, now, 139, 153, 171, 255, 255, 255)
+		} else {
+			doingRaw = subShimmer(doing, now, 137, 137, 137, 215, 225, 237)
+		}
+	}
 	left2 := []subSeg{
 		subPlainSeg(" ", ""),
 		subPlainSeg(subShortModel(sub.Model)+" · "+subEffortText(sub), subBright),
 		subPlainSeg("  ·  ", subDim),
-		subPlainSeg(" "+doing, muted),
+		{raw: " " + doingRaw, plain: " " + doing},
 	}
 	var right2 []subSeg
 	if sub.ContextCount > 0 {
@@ -964,13 +1091,18 @@ func (a *app) subsessionRows(t *tab) []string {
 	h2 := subBetween(left2, right2, 3, w)
 
 	header := []subLine{h1, h2}
-	body := subBlockLines(st, sub, w, en, now)
+	body := subBlockLines(st, sub, w, en, now, motion)
 	voice := a.voiceBarLines(t, w, now)
 	prompt := subPromptLines(st, sub, w, en)
 	composer := a.subComposerLines(t, sub, w)
 	bodyH := h - len(header) - len(voice) - len(prompt) - len(composer)
 	if bodyH < 1 && len(composer) > 1 {
-		composer = composer[:1]
+		// Drop the separator and hint first: the input line stays usable.
+		if len(composer) >= 3 {
+			composer = []subLine{composer[1]}
+		} else {
+			composer = composer[:1]
+		}
 		bodyH = h - len(header) - len(voice) - len(prompt) - len(composer)
 	}
 	if sub.Prompt != nil {
@@ -1007,6 +1139,11 @@ func (a *app) subsessionRows(t *tab) []string {
 			return
 		}
 		rows[row] = cut(line.raw, w)
+		if line.hasCursor {
+			st.cursorRow = row
+			st.cursorCol = line.cursorCol
+			st.cursorValid = true
+		}
 		for _, hit := range line.hits {
 			hit.row = row
 			st.hits = append(st.hits, hit)
@@ -1102,42 +1239,56 @@ func (a *app) subComposerLines(t *tab, sub *subInfo, w int) []subLine {
 	en := uiLanguage == "en"
 	placeholder := "发消息给 " + sub.Name
 	hint := "Enter 发送"
+	if en {
+		placeholder = "Message " + sub.Name
+		hint = "Enter send"
+	}
 	switch sub.State {
 	case "running":
-		placeholder = "发消息给 " + sub.Name + "（运行中，下一步边界送达，不打断当前工具）"
-		hint = "Enter 发送 · 在下一步边界进入子模型上下文"
+		if en {
+			placeholder = "Message " + sub.Name + " (delivers at next step)"
+		} else {
+			placeholder = "发消息给 " + sub.Name + "（运行中，空闲时送达）"
+		}
 	case "waiting":
-		placeholder = "发消息给 " + sub.Name + "（等待批准；批准后送达）"
-		hint = "Enter 发送 · 先在上方处理请求"
-	case "completed":
-		placeholder = "继续询问 " + sub.Name + "（保留上下文）…"
-		hint = "Enter 发送 · 恢复同一上下文并自动回报"
-	case "cancelled", "failed":
-		placeholder = "发消息让 " + sub.Name + " 继续（保留已有上下文）…"
-		hint = "Enter 发送 · 恢复上下文并自动回报"
-	}
-	if en {
-		hint = "Enter send · Esc back"
+		if en {
+			placeholder = "Message " + sub.Name + " (handle request above first)"
+		} else {
+			placeholder = "发消息给 " + sub.Name + "（需先处理上方请求）"
+		}
+	case "completed", "cancelled", "failed":
+		if en {
+			placeholder = "Continue with " + sub.Name + "…"
+			hint = "Enter send · keeps context"
+		} else {
+			placeholder = "继续发消息给 " + sub.Name + "…"
+			hint = "Enter 发送 · 保留上下文"
+		}
 	}
 	prefixRaw := panelBG + accent + " ❯ " + reset
 	prefixW := 3
-	room := max(4, w-prefixW-2)
+	room := max(4, w-prefixW-1)
 	var shownRaw string
+	cursorCol := min(max(0, w-1), prefixW)
 	if draft == "" {
 		shownRaw = subDim + cut(placeholder, room) + reset
 	} else {
-		text := cut(draft, room)
-		shownRaw = subBright + text + reset + subBright + "▌" + reset
+		text := subTail(draft, room)
+		shownRaw = subBright + text + reset
+		cursorCol = min(max(0, w-1), prefixW+ansi.StringWidth(text))
 	}
 	inputLine := fillLine(prefixRaw+panelBG+shownRaw+reset+panelBG, w) + reset
 
 	left := []subSeg{subPlainSeg(" "+hint, subDim)}
-	right := []subSeg{subPlainSeg("Esc 返回主会话 ", subDim)}
+	rightText := "Esc 返回主会话 "
 	if en {
-		right = []subSeg{subPlainSeg("Esc parent ", subDim)}
+		rightText = "Esc back "
 	}
+	right := []subSeg{subPlainSeg(rightText, subDim)}
 	hintLine := subBetween(left, right, 0, w)
-	return []subLine{{raw: inputLine}, hintLine}
+	rule := strings.Repeat("─", max(0, w))
+	separator := subLine{raw: subDim + rule + reset, plain: rule}
+	return []subLine{separator, {raw: inputLine, hasCursor: sub.Prompt == nil, cursorCol: cursorCol}, hintLine}
 }
 
 // --- key / mouse input -------------------------------------------------------
@@ -1292,6 +1443,7 @@ func (a *app) subKey(k press) bool {
 		} else {
 			t.subs.closeView()
 			a.dirty = true
+			a.barDirty = true
 		}
 		return true
 	}
@@ -1403,7 +1555,7 @@ func (a *app) subMouse(p pointer) bool {
 	if t == nil || t.subs.view == "" || subByID(t.subs.data, t.subs.view) == nil {
 		return false
 	}
-	if a.page != nil || p.y < 2 {
+	if a.page != nil || p.y <= a.barRows() {
 		return false
 	}
 	// panelMouse has already consumed sidebar clicks and translated x.
@@ -1422,7 +1574,7 @@ func (a *app) subMouse(p pointer) bool {
 		return true
 	}
 	sub := subByID(t.subs.data, t.subs.view)
-	row, x := p.y-2, p.x-1
+	row, x := a.paneY(p.y), p.x-1
 	hit, ok := a.subHitAt(&t.subs, row, x)
 	if !ok {
 		return true
@@ -1462,15 +1614,19 @@ func (a *app) subMouse(p pointer) bool {
 // clicked in the ordinary parent view. Markers end in "#s3 ▸".
 func (a *app) subWidgetClick(p pointer, pressed []string) bool {
 	t := a.active
-	if t == nil || t.subs.view != "" || t.vt == nil || t.vt.IsAltScreen() || p.y < 2 || p.y-2 >= len(a.frames) {
+	if t == nil || t.subs.view != "" || t.vt == nil || t.vt.IsAltScreen() || p.y <= a.barRows() {
 		return false
 	}
-	line := ansi.Strip(a.frames[p.y-2])
+	row := a.paneY(p.y)
+	if row < 0 || row >= len(a.frames) {
+		return false
+	}
+	line := ansi.Strip(a.frames[row])
 	m := subMarker.FindStringSubmatch(line)
 	if m == nil {
 		return false
 	}
-	if len(pressed) != len(a.frames) || !slices.Equal(subMarker.FindStringSubmatch(ansi.Strip(pressed[p.y-2])), m) {
+	if len(pressed) != len(a.frames) || !slices.Equal(subMarker.FindStringSubmatch(ansi.Strip(pressed[row])), m) {
 		return false
 	}
 	ref := 0

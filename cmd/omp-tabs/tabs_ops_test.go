@@ -434,6 +434,7 @@ func TestRenameInPlacePersistAndDoubleClick(t *testing.T) {
 		tabs: []*tab{first, second}, active: first, current: 0, w: 80, h: 24, total: 80,
 		hits: []hit{{0, 20, 0}, {20, 40, 1}},
 	}
+	b.settings, _ = parseSettings([]byte("appearance:\n  tabWidth: compact\n"))
 	b.pointer(pointer{0, 25, 1, false})
 	b.pointer(pointer{0, 25, 1, true})
 	if b.active != second {

@@ -92,7 +92,7 @@ func (a *app) handleX(p pointer) bool {
 		if p.release {
 			t := a.closeDown
 			a.closeDown = nil
-			if p.y == 1 && p.code == 0 {
+			if a.onBar(p.y) && p.code == 0 {
 				i := closeBase - tabAt(a.hits, p.x-1)
 				if i >= 0 && i < len(a.tabs) && a.tabs[i] == t {
 					a.requestClose(i)
@@ -104,7 +104,7 @@ func (a *app) handleX(p pointer) bool {
 		}
 		return true
 	}
-	if p.y == 1 && p.code == 0 && !p.release {
+	if a.onBar(p.y) && p.code == 0 && !p.release {
 		i := closeBase - tabAt(a.hits, p.x-1)
 		if i >= 0 && i < len(a.tabs) {
 			a.closeDown = a.tabs[i]

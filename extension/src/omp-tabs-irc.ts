@@ -1,7 +1,9 @@
-// Persistent IRC visibility on the main page. OMP removes live irc_message
-// cards after ~10 seconds (or once more than four arrive). Capture them from
-// the card painter, message_end, outgoing agent:// writes, and session history
-// without writing to session JSONL or changing model context.
+// IRC history collection for the top-bar ✉ beacon, Ctrl+Q jumps and the /irc
+// reader. OMP removes live irc_message cards after ~10 seconds (or once more
+// than four arrive), so capture them from the card painter, message_end,
+// outgoing agent:// writes, and session history without writing to session
+// JSONL or changing model context. No persistent widget is mounted above the
+// editor; only stale widgets from older versions are cleaned up.
 import { isAgentMessage } from "./omp-tabs-folds.ts";
 import { cut, wrapPainter } from "./omp-tabs-look.ts";
 import { labelParty } from "./omp-tabs-mesh.ts";
@@ -228,43 +230,19 @@ export function installIrc(pi, options = {}) {
   let entries = [];
   const seenIds = new Set();
   const seenContent = new Set();
-  let hidden = false;
-  let widgetShown = false;
-  let widgetText = "";
-  let flushQueued = false;
   let restorePainter;
   let attached = false;
 
-  function renderWidget(force = false) {
-    const ui = owner?.ui;
+  // Older versions mounted a five-line preview above the editor. Clear any
+  // residue when a session starts or shuts down, but never mount the widget
+  // again: messages stay available through inline cards, the ✉ beacon and
+  // the /irc full-screen reader.
+  function clearWidget(ctx) {
+    const ui = (ctx ?? owner)?.ui;
     if (!ui?.setWidget) return;
-    if (hidden || !entries.length) {
-      if (widgetShown || force) {
-        try {
-          ui.setWidget(WIDGET_KEY, undefined);
-        } catch {}
-        widgetShown = false;
-        widgetText = "";
-      }
-      return;
-    }
-    const lines = formatIrcWidgetLines(entries, en);
-    const key = lines.join("\n");
-    if (!force && key === widgetText) return;
-    widgetText = key;
     try {
-      ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
-      widgetShown = true;
+      ui.setWidget(WIDGET_KEY, undefined);
     } catch {}
-  }
-
-  function scheduleRender() {
-    if (flushQueued) return;
-    flushQueued = true;
-    queueMicrotask(() => {
-      flushQueued = false;
-      renderWidget();
-    });
   }
 
   function normalizeEntry(entry) {
@@ -275,7 +253,7 @@ export function installIrc(pi, options = {}) {
     return copy;
   }
 
-  function record(entry, { show = true, defer = false, notify = true } = {}) {
+  function record(entry, { notify = true } = {}) {
     if (!entry) return false;
     entry = normalizeEntry(entry);
     const ck = contentKey(entry);
@@ -299,9 +277,6 @@ export function installIrc(pi, options = {}) {
     seenContent.add(ck);
     entries.push(entry);
     if (entries.length > MAX_IRC) entries.splice(0, entries.length - MAX_IRC);
-    if (show) hidden = false;
-    if (defer) scheduleRender();
-    else renderWidget();
     // Outgoing messages written by this tab and automatic replies are not
     // new mail waiting for the user.
     const ownOutgoing = (entry.kind === "outgoing" && entry.from === main) || entry.kind === "autoreply";
@@ -319,10 +294,8 @@ export function installIrc(pi, options = {}) {
     entries = [];
     seenIds.clear();
     seenContent.clear();
-    hidden = false;
-    widgetText = "";
     owner = ctx ?? owner;
-    renderWidget(true);
+    clearWidget(owner);
     try {
       const branch = ctx?.sessionManager?.getBranch?.() ?? [];
       for (const item of branch) {
@@ -340,12 +313,11 @@ export function installIrc(pi, options = {}) {
             : null;
         if (!msg) continue;
         const extracted = extractIrcFromMessage(msg, en, resolve);
-        if (extracted) record(extracted, { show: true, defer: true, notify: false });
+        if (extracted) record(extracted, { show: true, notify: false });
       }
     } catch {
       /* older host or empty session */
     }
-    renderWidget();
   }
 
   async function attachPainter() {
@@ -359,7 +331,7 @@ export function installIrc(pi, options = {}) {
           try {
             const msg = node?.props?.()?.term?.message;
             const entry = extractIrcFromCard(msg, en, resolve);
-            if (entry) record(entry, { show: true, defer: true });
+            if (entry) record(entry, { show: true });
           } catch {
             /* never disrupt OMP card painting */
           }
@@ -389,12 +361,10 @@ export function installIrc(pi, options = {}) {
     restorePainter?.();
     restorePainter = undefined;
     attached = false;
-    hidden = false;
     entries = [];
     seenIds.clear();
     seenContent.clear();
-    widgetText = "";
-    renderWidget(true);
+    clearWidget(owner);
     owner = null;
   });
   onMain("message_end", (ev, ctx) => {
@@ -426,9 +396,13 @@ export function installIrc(pi, options = {}) {
         if (ctx?.mode !== "tui" || ctx?.agent?.kind !== "main") return;
         owner = ctx;
         const cmd = String(args ?? "").trim().toLowerCase();
-        if (cmd === "hide" || cmd === "clear") {
-          hidden = true;
-          renderWidget(true);
+        if (cmd === "hide") {
+          return;
+        }
+        if (cmd === "clear") {
+          entries = [];
+          seenIds.clear();
+          seenContent.clear();
           return;
         }
         await reader(ctx, {
@@ -448,12 +422,7 @@ export function installIrc(pi, options = {}) {
       entries = [];
       seenIds.clear();
       seenContent.clear();
-      widgetText = "";
-      renderWidget(true);
     },
-    hide: () => {
-      hidden = true;
-      renderWidget(true);
-    },
+    hide: () => {},
   };
 }

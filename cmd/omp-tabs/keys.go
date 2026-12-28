@@ -373,10 +373,18 @@ func sequenceLen(p []byte) int {
 	}
 	return 1
 }
-func (p pointer) sequence() []byte {
+
+// sequence encodes the pointer for the program in the tab. The optional
+// argument is the current top-bar height in rows; without it the historical
+// one-row offset is kept.
+func (p pointer) sequence(barRows ...int) []byte {
+	rows := 1
+	if len(barRows) > 0 && barRows[0] > 0 {
+		rows = barRows[0]
+	}
 	end := "M"
 	if p.release {
 		end = "m"
 	}
-	return []byte(fmt.Sprintf("\x1b[<%d;%d;%d%s", p.code, p.x, max(1, p.y-1), end))
+	return []byte(fmt.Sprintf("\x1b[<%d;%d;%d%s", p.code, p.x, max(1, p.y-rows), end))
 }

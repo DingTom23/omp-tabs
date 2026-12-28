@@ -254,7 +254,7 @@ func (a *app) ensureBarHits() {
 	if button := a.panelButton(); bw >= 52 {
 		bw -= ansi.StringWidth(button)
 	}
-	_, a.hits, _ = bar(labels, a.current, bw, a.first)
+	_, a.hits, _ = bar(labels, a.current, bw, a.first, a.settings.appearance.TabWidth)
 	a.hits = visibleBarHits(a.hits, bw, a.flash)
 }
 

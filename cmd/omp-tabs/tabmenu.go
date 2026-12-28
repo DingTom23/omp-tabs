@@ -117,7 +117,7 @@ func (a *app) menuMouse(p pointer) {
 	if p.release {
 		return
 	}
-	if p.code == 2 && p.y == 1 {
+	if p.code == 2 && a.onBar(p.y) {
 		a.ensureBarHits()
 		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
 			a.menu = nil
@@ -128,7 +128,7 @@ func (a *app) menuMouse(p pointer) {
 		return
 	}
 	if p.code == 0 {
-		x, y := p.x-1-a.panelOffset(), p.y-2
+		x, y := p.x-1-a.panelOffset(), a.paneY(p.y)
 		if x >= left && x < left+width && y >= 1 && y <= len(items) {
 			m.index = y - 1
 			a.dirty = true

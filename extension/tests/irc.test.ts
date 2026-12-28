@@ -9,10 +9,12 @@ import {
   installIrc,
 } from "../src/omp-tabs-irc.ts";
 
-test("extracts and formats all IRC directions and hides/re-shows cleanly", async () => {
+test("extracts IRC traffic for the /irc reader without mounting a bottom widget", async () => {
   const events = new Map();
   const commands = new Map();
   const widgets = new Map();
+  const widgetCalls = [];
+  const notified = [];
   let paintHook;
   let customView;
   let branch = [
@@ -34,7 +36,11 @@ test("extracts and formats all IRC directions and hides/re-shows cleanly", async
     agent: { kind: "main" },
     sessionManager: { getBranch: () => branch },
     ui: {
-      setWidget: (key, lines) => widgets.set(key, lines),
+      setWidget: (key, lines) => {
+        widgetCalls.push({ key, lines });
+        if (lines === undefined) widgets.delete(key);
+        else widgets.set(key, lines);
+      },
       custom: (factory) => {
         customView = factory(
           { requestRender() {}, size: () => ({ rows: 20 }) },
@@ -47,6 +53,7 @@ test("extracts and formats all IRC directions and hides/re-shows cleanly", async
   };
   const irc = installIrc(pi, {
     lang: "zh",
+    onMessage: (entry) => notified.push(entry),
     wrap: async (_kind, _role, apply) => {
       paintHook = apply;
       return () => {
@@ -59,8 +66,10 @@ test("extracts and formats all IRC directions and hides/re-shows cleanly", async
   await new Promise((r) => setTimeout(r, 10));
 
   expect(irc.getEntries()).toHaveLength(1);
-  expect(widgets.get(WIDGET_KEY)?.join("\n")).toContain("Worker 1 → 主会话");
-  expect(widgets.get(WIDGET_KEY)?.join("\n")).toContain("hello from history");
+  // No persistent aboveEditor widget is mounted on the main screen.
+  expect(widgets.get(WIDGET_KEY)).toBeUndefined();
+  expect(widgetCalls.filter((c) => c.key === WIDGET_KEY && c.lines !== undefined)).toHaveLength(0);
+  expect(notified).toEqual([]);
 
   // Duplicate from message_end (same id) is ignored.
   fire("message_end", {
@@ -94,7 +103,9 @@ test("extracts and formats all IRC directions and hides/re-shows cleanly", async
   );
   await new Promise((r) => setTimeout(r, 10));
   expect(irc.getEntries()).toHaveLength(2);
-  expect(widgets.get(WIDGET_KEY)?.join("\n")).toContain("agent_a → agent_b");
+  expect(widgets.get(WIDGET_KEY)).toBeUndefined();
+  // Live cards still feed the beacon callback for background tabs.
+  expect(notified.map((entry) => entry.kind)).toEqual(["relay"]);
 
   // Autoreply, workpool, parentIrc, and outgoing write agent://
   fire("message_end", {
@@ -133,24 +144,29 @@ test("extracts and formats all IRC directions and hides/re-shows cleanly", async
     result: { details: { message: { toLabel: "Reviewer 0" } } },
   });
   expect(irc.getEntries()).toHaveLength(6);
-  const widgetText = Bun.stripANSI(widgets.get(WIDGET_KEY).join("\n"));
-  expect(widgetText).toContain("IRC 消息 6 · /irc 查看全部");
-  expect(widgetText).toContain("主会话 → Reviewer 0");
-  expect(widgetText).toContain("please check auth.go");
+  // Incoming traffic notifies the ✉ beacon; own outgoing frames do not.
+  expect(notified.some((entry) => entry.kind === "relay")).toBe(true);
+  expect(notified.some((entry) => entry.kind === "workpool")).toBe(true);
+  expect(notified.some((entry) => entry.kind === "outgoing")).toBe(false);
+  expect(widgets.get(WIDGET_KEY)).toBeUndefined();
+  expect(widgetCalls.filter((c) => c.key === WIDGET_KEY && c.lines !== undefined)).toHaveLength(0);
 
-  // /irc hide clears the widget without losing log entries.
+  // /irc hide keeps the log and never mounts a widget.
   await commands.get("irc").handler("hide", ctx);
   expect(widgets.get(WIDGET_KEY)).toBeUndefined();
   expect(irc.getEntries()).toHaveLength(6);
 
   // /irc opens the full reader showing all 6 entries.
   await commands.get("irc").handler("", ctx);
-  const readerText = customView.render(100).join("\n");
+  const readerText = Bun.stripANSI(customView.render(100).join("\n"));
   expect(readerText).toContain("hello from history");
   expect(readerText).toContain("relay payload");
+  expect(readerText).toContain("主会话 → Reviewer 0");
   expect(readerText).toContain("please check auth.go");
+  expect(readerText).toContain("auto ack");
+  expect(readerText).toContain("steer note");
 
-  // A new message re-shows the widget.
+  // A new message is still collected for the reader, without any widget.
   fire("tool_execution_end", {
     toolCallId: "w2",
     toolName: "write",
@@ -158,8 +174,17 @@ test("extracts and formats all IRC directions and hides/re-shows cleanly", async
     result: { isError: true },
     isError: true,
   });
-  expect(widgets.get(WIDGET_KEY)?.join("\n")).toContain("ping peer");
-  expect(widgets.get(WIDGET_KEY)?.join("\n")).toContain("失败");
+  expect(irc.getEntries()).toHaveLength(7);
+  expect(widgets.get(WIDGET_KEY)).toBeUndefined();
+  expect(widgetCalls.filter((c) => c.key === WIDGET_KEY && c.lines !== undefined)).toHaveLength(0);
+  await commands.get("irc").handler("", ctx);
+  const latestReader = Bun.stripANSI(customView.render(100).join("\n"));
+  expect(latestReader).toContain("ping peer");
+  expect(latestReader).toContain("失败");
+
+  // `formatIrcWidgetLines` stays exported for backwards compatibility.
+  expect(formatIrcWidgetLines(irc.getEntries(), true).length).toBeLessThanOrEqual(5);
+  expect(formatIrcWidgetLines(irc.getEntries(), true).join("\n")).toContain("ping peer");
 
   // Pure helpers sanity checks.
   expect(extractIrcFromWrite({ path: "agent://a/model", content: "x" }, {}, false, true)).toBeNull();
@@ -170,6 +195,58 @@ test("extracts and formats all IRC directions and hides/re-shows cleanly", async
 
   fire("session_shutdown");
   expect(paintHook).toBeUndefined();
+  expect(widgets.get(WIDGET_KEY)).toBeUndefined();
+  expect(widgetCalls.filter((c) => c.key === WIDGET_KEY && c.lines !== undefined)).toHaveLength(0);
+});
+
+test("IRC beacon callback fires once per incoming message and /irc clear empties the log", async () => {
+  const events = new Map();
+  const commands = new Map();
+  const widgets = new Map();
+  const notified = [];
+  let customView;
+  const pi = {
+    on: (name, fn) => events.set(name, fn),
+    registerCommand: (name, cmd) => commands.set(name, cmd),
+  };
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => [] },
+    ui: {
+      setWidget: (key, lines) => {
+        if (lines === undefined) widgets.delete(key);
+        else widgets.set(key, lines);
+      },
+      custom: (factory) => {
+        customView = factory({ requestRender() {}, size: () => ({ rows: 20 }) }, { fg: (_, s) => s }, {}, () => {});
+      },
+    },
+  };
+  const irc = installIrc(pi, { lang: "en", onMessage: (entry) => notified.push(entry), wrap: async () => () => {} });
+  const fire = (name, ev = {}) => events.get(name)?.(ev, ctx);
+  fire("session_start");
+  await new Promise((r) => setTimeout(r, 10));
+  const incoming = {
+    role: "custom",
+    customType: "irc:incoming",
+    display: true,
+    details: { id: "beacon-1", from: "4242", message: "background ping" },
+    timestamp: 20_000,
+  };
+  fire("message_end", { message: incoming });
+  fire("message_end", { message: incoming });
+  expect(notified).toHaveLength(1);
+  expect(notified[0]).toMatchObject({ kind: "incoming", body: "background ping" });
+  expect(widgets.get(WIDGET_KEY)).toBeUndefined();
+  await commands.get("irc").handler("", ctx);
+  expect(Bun.stripANSI(customView.render(80).join("\n"))).toContain("background ping");
+  await commands.get("irc").handler("hide", ctx);
+  expect(irc.getEntries()).toHaveLength(1);
+  await commands.get("irc").handler("clear", ctx);
+  expect(irc.getEntries()).toHaveLength(0);
+  await commands.get("irc").handler("", ctx);
+  expect(Bun.stripANSI(customView.render(80).join("\n"))).toContain("No IRC messages in this session yet.");
   expect(widgets.get(WIDGET_KEY)).toBeUndefined();
 });
 
@@ -282,12 +359,7 @@ test("main IRC card and /irc reader unify child, sibling and cross-project traff
     },
   });
   expect(irc.getEntries()).toHaveLength(4);
-  const text = Bun.stripANSI(widgets.get(WIDGET_KEY).join("\n"));
-  expect(text).toContain("Reviewer → main");
-  expect(text).toContain("Reviewer finished the audit");
-  expect(text).toContain("Tester → Reviewer");
-  expect(text).toContain("main → Reviewer");
-  expect(text).toContain("Other project → main");
+  expect(widgets.get(WIDGET_KEY)).toBeUndefined();
 
   await commands.get("irc").handler("", ctx);
   const readerText = customView.render(120).join("\n");

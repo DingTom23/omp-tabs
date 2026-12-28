@@ -198,7 +198,7 @@ func TestSubsessionFlow(t *testing.T) {
 	w.has("← 主会话")
 	w.has("最终报告")
 	w.has("CHILD_REPORT_ALPHA")
-	if strings.Count(strings.Split(w.view(), "\n")[0], "+ New session") != 1 {
+	if strings.Count(strings.Split(w.view(), "\n")[0], " + ") != 1 {
 		t.Fatalf("subsession must not add a top-bar tab\n%s", w.compact())
 	}
 	t.Log("child view:\n" + w.compact())

@@ -887,7 +887,7 @@ test("a write that touches no file neither ends the run nor reads as a file", ()
   expect(labelText(restored.show("bash", "a"))).not.toContain("agent://");
 });
 
-test("outgoing agent://, proc://, cfg:// writes and subsession stay unfolded while model/effort controls still fold", () => {
+test("outgoing agent://, proc://, cfg:// writes stay native and subsession folds independently while model/effort controls still fold", () => {
   expect(isAgentMessage("write", { path: "agent://reviewer_0" })).toBe(true);
   expect(isAgentMessage("write", { path: "agent://12345" })).toBe(true);
   expect(isAgentMessage("write", { path: "agent://all?foo=1" })).toBe(true);
@@ -924,9 +924,111 @@ test("outgoing agent://, proc://, cfg:// writes and subsession stay unfolded whi
   expect(live.show("write", "msg", { args: { path: "agent://reviewer_0", content: "hi" } })).toBeUndefined();
   expect(live.show("write", "proc", { args: { path: "proc://1/stdin", content: "y\n" } })).toBeUndefined();
   expect(live.show("write", "cfg", { args: { path: "cfg://tui/motion", content: "off" } })).toBeUndefined();
-  expect(live.show("subsession", "sub", { args: { action: "send", id: "s1" } })).toBeUndefined();
+  const sub = live.show("subsession", "sub", { args: { action: "send", id: "s1", message: "ping" } });
+  expect(labelText(sub)).toContain("Subsession");
+  expect(labelText(sub)).toContain("Send → s1");
+  expect(labelText(sub)).not.toContain("ping");
+  expect(labelText(sub)).not.toContain("queued");
+  const ref = labelText(sub).match(/#(N\d+)/)[1];
+  live.toggle(ref);
+  const opened = live.show("subsession", "sub", {
+    args: { action: "send", id: "s1", message: "ping" },
+    result: { text: "queued" },
+  });
+  expect(bodyText(opened)).toContain("ping");
+  expect(bodyText(opened)).toContain("queued");
   expect(heads(live.show, ["ctrl", "b"])).toEqual(["▸ #2.1 ✓", "▸ #3.1 ✓"]);
   live.fire("session_shutdown");
+});
+
+test("subsession tools render as independent single-line record cards for every action and failure", () => {
+  const { show, toggle, fire } = setup("zh");
+  const done = (text) => ({ content: [{ type: "text", text }] });
+  const spawn = show("subsession", "sp", {
+    args: { action: "spawn", name: "Worker", prompt: "very private prompt", model: "p/m", reasoning_effort: "high" },
+    result: done("Spawned subsession s1 \"Worker\"."),
+  });
+  expect(labelText(spawn)).toContain("子会话  启动 Worker");
+  expect(labelText(spawn)).toContain("✓");
+  expect(labelText(spawn)).not.toContain("very private prompt");
+  expect(labelText(spawn)).not.toContain("Spawned subsession");
+  expect(spawn.compact.rows).toBeUndefined();
+  const spawnRef = labelText(spawn).match(/#(N\d+)/)[1];
+  toggle(spawnRef);
+  const spawnOpen = show("subsession", "sp", {
+    args: { action: "spawn", name: "Worker", prompt: "very private prompt", model: "p/m", reasoning_effort: "high" },
+    result: done("Spawned subsession s1 \"Worker\"."),
+  });
+  expect(bodyText(spawnOpen)).toContain("very private prompt");
+  expect(bodyText(spawnOpen)).toContain("p/m");
+  expect(bodyText(spawnOpen)).toContain("reasoning_effort");
+  expect(bodyText(spawnOpen)).toContain("Spawned subsession");
+
+  const send = show("subsession", "se", { args: { action: "send", id: "s1", message: "secret message" }, result: done("Message queued for s1.") });
+  expect(labelText(send)).toContain("子会话  发消息 → s1");
+  expect(labelText(send)).not.toContain("secret message");
+  expect(labelText(send)).not.toContain("Message queued");
+  const sendRef = labelText(send).match(/#(N\d+)/)[1];
+  toggle(sendRef);
+  expect(bodyText(show("subsession", "se", { args: { action: "send", id: "s1", message: "secret message" }, result: done("Message queued for s1.") }))).toContain("secret message");
+
+  const stop = show("subsession", "st", { args: { action: "stop", name: "Worker" }, result: done("Stopping s1.") });
+  expect(labelText(stop)).toContain("子会话  停止 Worker");
+  expect(stop.compact.rows).toBeUndefined();
+
+  const list = show("subsession", "ls", { args: { action: "list" }, result: done("s1 Worker running") });
+  expect(labelText(list)).toContain("子会话  查看列表");
+  expect(labelText(list)).not.toContain("s1 Worker running");
+  const listRef = labelText(list).match(/#(N\d+)/)[1];
+  toggle(listRef);
+  expect(bodyText(show("subsession", "ls", { args: { action: "list" }, result: done("s1 Worker running") }))).toContain("s1 Worker running");
+
+  const running = show("subsession", "run", { args: { action: "spawn", name: "Slow" }, isPartial: true });
+  expect(labelText(running)).toContain("· 子会话  启动 Slow");
+  expect(running.compact.rows).toBeUndefined();
+
+  const failed = show("subsession", "bad", {
+    args: { action: "spawn", name: "Bad", prompt: "hidden prompt" },
+    isError: true,
+    result: done("Model not found."),
+  });
+  expect(labelText(failed)).toContain("× 子会话  启动 Bad");
+  expect(labelText(failed)).toContain("失败");
+  expect(labelText(failed)).not.toContain("hidden prompt");
+  expect(labelText(failed)).not.toContain("Model not found.");
+  const failRef = labelText(failed).match(/#(N\d+)/)[1];
+  toggle(failRef);
+  const failedOpen = show("subsession", "bad", {
+    args: { action: "spawn", name: "Bad", prompt: "hidden prompt" },
+    isError: true,
+    result: done("Model not found."),
+  });
+  expect(bodyText(failedOpen)).toContain("hidden prompt");
+  expect(bodyText(failedOpen)).toContain("Model not found.");
+  fire("session_shutdown");
+});
+
+test("subsession reports and messages keep their dedicated renderers", () => {
+  const { draw, fire } = setup("en");
+  const report = draw({
+    type: "message",
+    id: "r1",
+    message: { role: "custom", customType: "omp-tabs-subsession-message", display: true, content: "final report", details: {} },
+  });
+  expect(report).toBeUndefined();
+  const background = draw({
+    type: "message",
+    id: "r2",
+    message: {
+      role: "custom",
+      customType: "async-result",
+      display: true,
+      content: "final report",
+      details: { jobs: [{ status: "completed", label: "Subsession · Alpha" }] },
+    },
+  });
+  expect(background).toBeUndefined();
+  fire("session_shutdown");
 });
 
 test("Ctrl+O passes explicit seen block IDs to refreshTranscript and flips both folded and native blocks", async () => {

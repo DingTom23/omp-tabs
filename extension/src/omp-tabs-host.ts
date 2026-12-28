@@ -493,6 +493,29 @@ function attachWorkspace(pi, channel) {
   };
 }
 
+// Keep the model's shell choices clear: official bash handles one-off
+// commands and named services; our shell_* tools are for interactive terminals.
+export function shellGuidance(admin = false) {
+  const lines = [
+    "# Terminals and services",
+    "- One-off commands: use bash.",
+    "- Long-lived non-interactive services (dev servers, watchers, databases): start them with bash's name, ready and notify options, then manage them with o2ctl services, proc:// and wait; prefer ready and notify over sleep and polling.",
+    "- Interactive programs that need turn-by-turn input (REPLs, debuggers, ssh, installers, TUI programs): use shell_open, shell_send, shell_read, shell_query, shell_watch and shell_close.",
+  ];
+  if (admin) lines.push("- Administrator commands: use admin_run, or shell_open with admin set to true.");
+  return lines.join("\n");
+}
+
+export function installShellGuidance(pi, admin = process.env.OMP_TABS_ADMIN === "ask" || process.env.OMP_TABS_ADMIN === "bypass") {
+  const text = shellGuidance(admin);
+  pi.on?.("before_agent_start", (ev, ctx) => {
+    if (!Array.isArray(ev?.systemPrompt) || ctx?.agent?.kind !== "main") return;
+    if (ev.systemPrompt.some((block) => typeof block === "string" && block.includes("# Terminals and services"))) return;
+    return { systemPrompt: [...ev.systemPrompt, text] };
+  });
+  return text;
+}
+
 export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
@@ -503,6 +526,7 @@ export default function tabHost(pi) {
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
+  installShellGuidance(pi);
   let subsessions, active, timer, confirmUntil = 0;
   const state = installStateBeacon(
     pi,

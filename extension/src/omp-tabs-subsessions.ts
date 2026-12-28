@@ -2361,7 +2361,7 @@ export function installSubsessions(pi, channel, options = {}) {
     // report interrupts the parent's model streaming.
     interruptible: false,
     description:
-      "Start and coordinate named subsessions that work in parallel with their own context. A subsession keeps its own model session and reports its final answer automatically when each turn finishes, waking you if idle. Use this instead of task for delegated work: spawn returns immediately; send messages a running worker (delivered at its next step boundary without aborting tools) or continues a finished/cancelled worker in its existing context; stop ends the current run but keeps its context; list shows compact status. Do not poll for reports.",
+      "Start and coordinate named subsessions that work in parallel with their own context. A subsession keeps its own persistent model session and reports its final answer automatically when each turn finishes, waking you if idle. Use task (in-process subagent) for lightweight, one-shot exploration, file/code searches, or quick checks; use subsession for long-running or multi-turn work that needs a persistent isolated session, full MCP and environment access, interactive visibility in the sidebar, or follow-up steering. Avoid spawning many heavy-resource subsessions concurrently. spawn returns immediately; send messages a running worker (delivered at its next step boundary without aborting tools) or continues a finished/cancelled worker in its existing context; stop ends the current run but keeps its context; list shows compact status. Do not poll for reports.",
     parameters: pi.typebox.Type.Object({
       action: pi.typebox.Type.Union([
         pi.typebox.Type.Literal("spawn"),
@@ -2440,12 +2440,12 @@ export function installSubsessions(pi, channel, options = {}) {
           suffix: `  ${en ? "spawn subsession" : "启动子会话"}`,
           color: C.accent,
         });
-        if (args?.prompt) rows.push(...bodyRows(args.prompt, expanded ? 24 : 4));
+        if (expanded && args?.prompt) rows.push(...bodyRows(args.prompt, 24));
       } else if (action === "send") {
         const sub = findSub(args?.id);
         const target = sub ? `${plain(sub.name, 40)} (${sub.id})` : plain(args?.id || "?", 40);
         rows.push({ text: `◇ ${mainLabel} → ${target}`, color: C.accent });
-        if (args?.message) rows.push(...bodyRows(args.message, expanded ? 24 : 6));
+        if (expanded && args?.message) rows.push(...bodyRows(args.message, 24));
       } else if (action === "stop") {
         const sub = findSub(args?.id);
         const target = sub ? `${plain(sub.name, 40)} (${sub.id})` : plain(args?.id || "?", 40);
@@ -2477,11 +2477,11 @@ export function installSubsessions(pi, channel, options = {}) {
       const text = contentText(result?.content).trim();
       const isError = Boolean(result?.isError);
       const expanded = Boolean(options?.expanded);
-      if (!isError && !expanded && !text) {
+      if (!isError && !expanded) {
         return { render: () => [], invalidate() {} };
       }
       const rawLines = text
-        ? text.replace(/\r\n?/g, "\n").split("\n").slice(0, expanded ? 24 : isError ? 6 : 2)
+        ? text.replace(/\r\n?/g, "\n").split("\n").slice(0, expanded ? 24 : 6)
         : [];
       const color = isError ? C.red : C.dim;
       const lines = rawLines.map((line) => "  " + line.replace(/[\p{Cc}\p{Cf}]/gu, " "));

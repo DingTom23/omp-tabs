@@ -7,6 +7,7 @@ package main
 // their number or status to truncation.
 import (
 	"strconv"
+	"strings"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -14,13 +15,42 @@ import (
 const (
 	minTabTitle = 4 // cells kept for a visible title while fitting/allocating
 	pinTitleCap = 4 // pinned tabs show a very short title
+
+	tabWidthCompact = "compact"
+	tabWidthNormal  = "normal"
+	tabWidthWide    = "wide"
 )
+
+// widthDefaults returns the comfortable minimum and soft maximum total width
+// of a regular (non-pinned) tab in normal and wide modes.
+func widthDefaults(mode string) (minTotal, maxTotal int) {
+	switch normalizeTabWidth(mode) {
+	case tabWidthCompact:
+		return 0, 0
+	case tabWidthWide:
+		return 30, 44
+	default:
+		return 24, 38
+	}
+}
+
+func normalizeTabWidth(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case tabWidthCompact:
+		return tabWidthCompact
+	case tabWidthWide:
+		return tabWidthWide
+	default:
+		return tabWidthNormal
+	}
+}
 
 type strip struct {
 	start, after int
 	widths       []int
 	close        []bool
 	compact      bool
+	gap          bool // one ignore-action cell between adjacent visible tabs
 }
 
 func marker(n int) int {
@@ -83,7 +113,17 @@ func closeReserve(nonPinned, hints int) int {
 // hidden, so tabs to its right can shift by the two cells between the close
 // button and the single-cell gap; title widths stay independent of the active
 // tab.
-func layout(tabs []label, cur, available, previous int) strip {
+//
+// The optional width mode selects how spare room is used: "compact" keeps the
+// historical natural-width strip, "normal" gives regular tabs a comfortable
+// 24-cell minimum (soft cap 38) and "wide" 30 cells (soft cap 44). When the
+// comfortable widths do not fit, breathing room shrinks smoothly back to the
+// natural title widths before the tight close-hiding flow takes over.
+func layout(tabs []label, cur, available, previous int, widthMode ...string) strip {
+	mode := tabWidthNormal
+	if len(widthMode) > 0 && widthMode[0] != "" {
+		mode = normalizeTabWidth(widthMode[0])
+	}
 	n := len(tabs)
 	if n == 0 || available <= 0 {
 		return strip{}
@@ -206,9 +246,82 @@ func layout(tabs []label, cur, available, previous int) strip {
 	for _, d := range desired {
 		sumDesired += d
 	}
-	if content >= sumCore+sumDesired+allClose+pinnedTabs*gapWidth {
-		// Plenty of room: every non-pinned tab shows a quiet close button;
-		// pinned tabs never show one and keep a separating trailing cell.
+	// tightDesired caps title growth in the tight flow for normal/wide modes
+	// as well, while compact mode keeps its historical uncapped allocation.
+	tightDesired := append([]int(nil), desired...)
+
+	if mode != tabWidthCompact {
+		minTotal, maxTotal := widthDefaults(mode)
+		gaps := 0
+		if m > 1 {
+			gaps = m - 1
+		}
+		natural := make([]int, m)
+		comfort := make([]int, m)
+		for j := range m {
+			i := start + j
+			s := sizes[i]
+			if s.pinned {
+				// Pinned tabs stay compact and never show a close button; the
+				// trailing cell keeps one cell of breathing room.
+				natural[j] = s.core + desired[j] + gapWidth
+				comfort[j] = natural[j]
+				continue
+			}
+			titleW := s.title
+			if tabs[i].closeHint == "" {
+				limit := max(minTabTitle, maxTotal-s.core-closeWidth)
+				titleW = min(titleW, limit)
+			}
+			natural[j] = s.core + titleW + closeWidth
+			comfort[j] = max(minTotal, natural[j])
+			tightDesired[j] = titleW
+		}
+		sumNatural, sumComfort := 0, 0
+		for j := range m {
+			sumNatural += natural[j]
+			sumComfort += comfort[j]
+		}
+		if sumComfort+gaps <= content {
+			// Comfortable widths: every non-pinned tab keeps its quiet close
+			// button and pads the title toward the right-aligned ×.
+			for j := range m {
+				widths[j] = comfort[j]
+				shown[j] = !sizes[start+j].pinned
+			}
+			return strip{start: start, after: n - end, widths: widths, close: shown, gap: gaps > 0}
+		}
+		if sumNatural+gaps <= content {
+			// Space is tightening: give every tab its natural title width,
+			// then hand remaining cells back as breathing room one at a time
+			// until the comfortable widths would be reached.
+			for j := range m {
+				widths[j] = natural[j]
+				shown[j] = !sizes[start+j].pinned
+			}
+			remaining := content - sumNatural - gaps
+			for remaining > 0 {
+				moved := false
+				for j := range m {
+					if remaining == 0 {
+						break
+					}
+					if widths[j] < comfort[j] {
+						widths[j]++
+						remaining--
+						moved = true
+					}
+				}
+				if !moved {
+					break
+				}
+			}
+			return strip{start: start, after: n - end, widths: widths, close: shown, gap: gaps > 0}
+		}
+	} else if content >= sumCore+sumDesired+allClose+pinnedTabs*gapWidth {
+		// Compact mode's historical ample layout: every non-pinned tab shows
+		// a quiet close button; pinned tabs never show one and keep a
+		// separating trailing cell.
 		for j := range m {
 			i := start + j
 			w := sizes[i].core + desired[j]
@@ -220,7 +333,7 @@ func layout(tabs []label, cur, available, previous int) strip {
 			}
 			widths[j] = w
 		}
-		return strip{start, n - end, widths, shown, false}
+		return strip{start: start, after: n - end, widths: widths, close: shown}
 	}
 
 	// Space is tight. Keep title widths independent of which tab is active so
@@ -238,7 +351,7 @@ func layout(tabs []label, cur, available, previous int) strip {
 	alloc := make([]int, m)
 	minSum := 0
 	for j := range alloc {
-		alloc[j] = min(desired[j], minTabTitle)
+		alloc[j] = min(tightDesired[j], minTabTitle)
 		minSum += alloc[j]
 	}
 	remaining := max(0, titleBudget-minSum)
@@ -248,7 +361,7 @@ func layout(tabs []label, cur, available, previous int) strip {
 			if remaining == 0 {
 				break
 			}
-			if alloc[j] < desired[j] {
+			if alloc[j] < tightDesired[j] {
 				alloc[j]++
 				remaining--
 				moved = true
@@ -269,5 +382,5 @@ func layout(tabs []label, cur, available, previous int) strip {
 		}
 		widths[j] = w
 	}
-	return strip{start, n - end, widths, shown, false}
+	return strip{start: start, after: n - end, widths: widths, close: shown}
 }

@@ -21,6 +21,17 @@ const (
 )
 const panelBG = "\x1b[48;2;28;28;31m"
 const selectedBG = "\x1b[48;2;49;53;62m"
+const panelEdge = "\x1b[38;2;72;79;92m" // faint vertical split border
+
+// panelInner is the sidebar content width. In split mode the last column is
+// reserved for the faint vertical border.
+func (a *app) panelInner() int {
+	w := a.side.width
+	if w >= 4 && w < a.total {
+		return w - 1
+	}
+	return w
+}
 
 type historyEntry struct {
 	ID       string `json:"id"`
@@ -506,7 +517,8 @@ func (a *app) panelCounts() string {
 	} else if s.libLoading && s.library == nil {
 		lib = "…"
 	}
-	n := s.width / 3
+	w := a.panelInner()
+	n := w / 3
 	chip := func(label, value string, width int, on bool) string {
 		txt := label + " " + value
 		if ansi.StringWidth(txt) > width {
@@ -521,17 +533,44 @@ func (a *app) panelCounts() string {
 	}
 	return chip(local("全部", "All"), all, n, s.view == viewAll) +
 		chip(local("已打开", "Open"), fmt.Sprint(len(a.tabs)), n, s.view == viewOpen) +
-		chip(local("提示词", "Prompts"), lib, s.width-2*n, s.view == viewLibrary)
+		chip(local("提示词", "Prompts"), lib, w-2*n, s.view == viewLibrary)
 }
 func fillLine(text string, w int) string {
 	text = cut(text, max(0, w))
 	return text + strings.Repeat(" ", max(0, w-ansi.StringWidth(text)))
 }
+func padVisible(raw string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(raw) > width {
+		raw = cut(raw, width)
+	}
+	if got := ansi.StringWidth(raw); got < width {
+		raw += strings.Repeat(" ", width-got)
+	}
+	return raw
+}
+func (a *app) activeSidebarRow(row panelItem) bool {
+	if a.active != nil && a.subviewActive(a.active) {
+		sub := subByID(a.active.subs.data, a.active.subs.view)
+		if sub != nil && sub.SessionID != "" {
+			return row.kind == "subsession" && !row.promoted && row.id == sub.SessionID
+		}
+	}
+	return row.tab != nil && row.tab == a.active
+}
+
 func (a *app) paintPanel(out *strings.Builder) {
 	s := &a.side
 	w := s.width
 	if w <= 0 || a.h < 2 {
 		return
+	}
+	border := w >= 4 && w < a.total
+	inner := w
+	if border {
+		inner = w - 1
 	}
 	s.rows = a.panelRows()
 	height := a.panelHeight()
@@ -558,7 +597,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 			if s.alpha {
 				order = "A"
 			}
-			line = highlight + pale + "\x1b[1m " + fillLine(cut(clean(a.folder), w-11)+" ▾", w-9) + reset + highlight + muted + " " + order + "  " + pale + " +  "
+			line = highlight + pale + "\x1b[1m " + fillLine(cut(clean(a.folder), inner-11)+" ▾", inner-9) + reset + highlight + muted + " " + order + "  " + pale + " +  "
 		case y == 1:
 			line = a.panelCounts()
 		case y == a.h-1 && a.h >= 4:
@@ -582,26 +621,26 @@ func (a *app) paintPanel(out *strings.Builder) {
 				}
 			}
 			button := local("设置 ", "Settings ")
-			line = panelBG + muted + fillLine(" "+hint, w-ansi.StringWidth(button)-1) + " " + pale + button
+			line = panelBG + muted + fillLine(" "+hint, inner-ansi.StringWidth(button)-1) + " " + pale + button
 			s.hits[y] = panelRefresh
 		default:
 			i := s.top + y - 2
-			line = panelBG + strings.Repeat(" ", w)
+			line = panelBG + strings.Repeat(" ", inner)
 			if i >= len(s.rows) {
 				break
 			}
 			row := s.rows[i]
 			if row.note {
-				line = panelBG + muted + fillLine("  "+row.name, w)
+				line = panelBG + muted + fillLine("  "+row.name, inner)
 				break
 			}
 			if row.section {
-				line = panelBG + muted + fillLine(" ─ "+row.name+" ", w)
+				line = panelBG + muted + fillLine(" ─ "+row.name+" ", inner)
 				break
 			}
 			s.hits[y] = i
 			style, fg := panelBG, "\x1b[38;2;210;211;216m"
-			if row.tab == a.active {
+			if a.activeSidebarRow(row) {
 				style = selectedBG
 				fg = pale + "\x1b[1m"
 			}
@@ -610,10 +649,10 @@ func (a *app) paintPanel(out *strings.Builder) {
 				fg = pale
 			}
 			d := row.depth
-			if w < 16 {
+			if inner < 16 {
 				d = 0
 			} else {
-				d = min(d, max(0, (w-14)/2))
+				d = min(d, max(0, (inner-14)/2))
 			}
 			arrow := " "
 			if row.hasChildren {
@@ -626,17 +665,20 @@ func (a *app) paintPanel(out *strings.Builder) {
 			prefix := " " + strings.Repeat(" ", 2*d) + arrow + " " + row.icon + " "
 			s.rows[i].arrowCol = 2 + 2*d
 			badge := ""
-			if row.tab != nil && w >= 20 {
+			if row.tab != nil && inner >= 20 {
 				badge = fmt.Sprintf("  #%d", a.tabPosition(row.tab))
 			}
-			avail := w - ansi.StringWidth(prefix) - ansi.StringWidth(badge) - 1
+			avail := inner - ansi.StringWidth(prefix) - ansi.StringWidth(badge) - 1
 			if avail < 1 {
 				avail = 1
 			}
 			line = style + row.color + prefix + fg + fillLine(row.name, avail) + reset + style + muted + badge + " "
 		}
+		if border {
+			line = padVisible(line, inner) + panelBG + panelEdge + "│" + reset
+		}
 		if line != s.frames[y] {
-			fmt.Fprintf(out, "\x1b[%d;1H%s%s%s", y+2, reset, line, reset)
+			fmt.Fprintf(out, "\x1b[%d;1H%s%s%s", a.screenY(y), reset, line, reset)
 			s.frames[y] = line
 		}
 	}
@@ -828,6 +870,8 @@ func (a *app) pickPanelAt(i, x int) {
 			a.openManagedSub(row)
 		} else if row.tab != nil {
 			a.selectTab(slices.Index(a.tabs, row.tab))
+			a.barDirty = true
+			a.dirty = true
 		} else if a.storage != nil && a.storage.ownedElsewhere(row.id) {
 			if e := a.viewSession(row.id); e != nil {
 				a.alert(e.Error())
@@ -1010,7 +1054,7 @@ func (a *app) panelMouse(p *pointer) bool {
 	if !s.open {
 		return false
 	}
-	if p.y <= 1 {
+	if a.onBar(p.y) {
 		if !p.release && p.code == 0 {
 			s.focus = false
 		}
@@ -1020,6 +1064,7 @@ func (a *app) panelMouse(p *pointer) bool {
 		if p.release {
 			return true
 		}
+		inner := a.panelInner()
 		switch p.code {
 		case 64, 65:
 			s.focus = false
@@ -1032,21 +1077,25 @@ func (a *app) panelMouse(p *pointer) bool {
 		case 0:
 			a.deselect()
 			s.held = true
-			if p.y == 2 {
+			if p.x > inner {
+				return true
+			}
+			row := a.paneY(p.y)
+			if row == 0 {
 				switch {
-				case p.x > s.width-4:
+				case p.x > inner-4:
 					a.pickPanel(addTab)
-				case p.x > s.width-8:
+				case p.x > inner-8:
 					a.pickPanel(panelSort)
 				default:
 					a.pickPanel(toggleSidebar)
 				}
-			} else if p.y == 3 {
-				a.showView(min(viewLibrary, (p.x-1)/max(1, s.width/3)))
-			} else if p.y == a.h+1 && a.h >= 4 && p.x >= s.width-ansi.StringWidth(local("设置 ", "Settings ")) {
+			} else if row == 1 {
+				a.showView(min(viewLibrary, (p.x-1)/max(1, inner/3)))
+			} else if row == a.h-1 && a.h >= 4 && p.x > inner-ansi.StringWidth(local("设置 ", "Settings ")) {
 				a.toggleSettings()
-			} else if p.y-2 < len(s.hits) {
-				a.pickPanelAt(s.hits[p.y-2], p.x)
+			} else if row >= 0 && row < len(s.hits) {
+				a.pickPanelAt(s.hits[row], p.x)
 			}
 		}
 		return true

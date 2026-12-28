@@ -249,7 +249,7 @@ func (a *app) promptMouse(m pointer) bool {
 	if p == nil || p != a.shown || a.clickBar || a.closeDown != nil || a.side.held || a.sel != nil && a.sel.dragging {
 		return false
 	}
-	row := m.y - 2 - (a.h - len(p.rows))
+	row := a.paneY(m.y) - (a.h - len(p.rows))
 	if row < 0 || m.x <= a.panelOffset() {
 		p.pressed = -1
 		return false

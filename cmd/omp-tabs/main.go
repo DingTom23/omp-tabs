@@ -86,6 +86,7 @@ type app struct {
 	attentionKeepAnchor       bool
 	side                      sidebar
 	total                     int
+	fullH                     int // complete terminal height, including the top bar
 	sel                       *selection
 	activity                  activityBar
 	clipboard                 func(string) error
@@ -368,9 +369,7 @@ func (a *app) selectTab(i int) {
 	}
 	if a.active != nil {
 		a.active.scrollEsc = time.Time{}
-		if a.active != a.tabs[i] {
-			a.active.subs.closeView()
-		}
+		a.active.subs.closeView()
 	}
 	if a.pendingSub != nil && a.pendingSub.tab != a.tabs[i] {
 		a.pendingSub = nil
@@ -468,7 +467,7 @@ func (a *app) action(i int) {
 	case prevTab:
 		i = (a.current + len(a.tabs) - 1) % len(a.tabs)
 	}
-	if i != a.current {
+	if i != a.current || (a.active != nil && a.subviewActive(a.active)) {
 		a.selectTab(i)
 	}
 }
@@ -832,12 +831,12 @@ func (a *app) pointer(p pointer) {
 	// While searching, the pane ignores the pointer except for the tab bar,
 	// an in-progress tab press or drag, and the wheel, which scrolls the
 	// content without disturbing the focused match.
-	if a.find != nil && !a.clickBar && p.y != 1 {
+	if a.find != nil && !a.clickBar && !a.onBar(p.y) {
 		if p.release || (p.code != 64 && p.code != 65) {
 			return
 		}
 	}
-	if p.y == 1 {
+	if a.onBar(p.y) {
 		a.ensureBarHits()
 	}
 	if a.promptMouse(p) {
@@ -863,7 +862,7 @@ func (a *app) pointer(p pointer) {
 	}
 	// Selecting a compressed tab can put its newly visible close button
 	// under the pointer. Resolve the stationary double click first.
-	if p.y == 1 && p.code == 0 && !p.release && a.barClick != nil &&
+	if a.onBar(p.y) && p.code == 0 && !p.release && a.barClick != nil &&
 		a.barClick == a.active && p.x == a.barClickX && time.Since(a.barClickAt) <= doubleClickWindow &&
 		a.tabIndexAtHit(p.x-1) == a.current {
 		a.barClick = nil
@@ -873,14 +872,14 @@ func (a *app) pointer(p pointer) {
 	if a.handleX(p) {
 		return
 	}
-	if p.y == 1 && !p.release && p.code == 1 {
+	if a.onBar(p.y) && !p.release && p.code == 1 {
 		a.barClick = nil
 		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
 			a.requestClose(i)
 		}
 		return
 	}
-	if p.y == 1 && !p.release && p.code == 2 {
+	if a.onBar(p.y) && !p.release && p.code == 2 {
 		a.barClick = nil
 		a.clickBar = false
 		a.dragSource = nil
@@ -890,13 +889,13 @@ func (a *app) pointer(p pointer) {
 		}
 		return
 	}
-	if p.y == 1 && p.code == 32 && a.dragSource != nil {
+	if a.onBar(p.y) && p.code == 32 && a.dragSource != nil {
 		a.barClick = nil
 		a.dragMoved = true
 		return
 	}
 	if p.release && a.clickBar {
-		if p.y == 1 && a.dragSource != nil && a.dragMoved {
+		if a.onBar(p.y) && a.dragSource != nil && a.dragMoved {
 			dst := tabAt(a.hits, p.x-1)
 			from := slices.Index(a.tabs, a.dragSource)
 			if dst >= 0 && dst < len(a.tabs) && from >= 0 && dst != from &&
@@ -909,7 +908,7 @@ func (a *app) pointer(p pointer) {
 		a.dragMoved = false
 		return
 	}
-	if p.y == 1 {
+	if a.onBar(p.y) {
 		if !p.release && p.code == 0 {
 			a.clickBar = true
 			id := tabAt(a.hits, p.x-1)
@@ -948,13 +947,13 @@ func (a *app) pointer(p pointer) {
 	if t.modes[1000] || t.modes[1002] || t.modes[1003] {
 		// Rows painted from history have no place on OMP's screen.
 		if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 || t.scroll > 0 {
-			row := t.dock.sourceY(p.y - 2 - t.scroll - t.fill)
+			row := t.dock.sourceY(a.paneY(p.y) - t.scroll - t.fill)
 			if row < 0 || row >= a.h {
 				return
 			}
-			p.y = row + 2
+			p.y = a.screenY(row)
 		}
-		t.send(p.sequence())
+		t.send(p.sequence(a.barRows()))
 	} else if !t.vt.IsAltScreen() && !p.release {
 		if p.code == 64 {
 			a.scrollBy(a.settings.scrolling.lines())
@@ -1100,12 +1099,14 @@ func (a *app) remove(t *tab, err error) {
 }
 
 func (a *app) resize() {
-	w, h, err := size()
-	if err != nil || w < 10 || h < 4 {
+	w, full, err := size()
+	if err != nil || w < 10 || full < 4 {
 		return
 	}
-	h--
-	if w == a.total && h == a.h {
+	prevFull := a.fullH
+	a.fullH = full
+	h := full - a.barRows()
+	if w == a.total && full == prevFull && h == a.h {
 		return
 	}
 	a.fit(w, h)
@@ -1132,9 +1133,11 @@ func (a *app) fit(w, h int) {
 	for _, t := range a.tabs {
 		t.foldView = nil
 		t.dock = dockLayout{}
-		if !t.dormant {
+		if !t.dormant && t.vt != nil {
 			t.vt.Resize(a.w, h)
-			_ = t.p.Resize(a.w, h)
+			if t.p != nil {
+				_ = t.p.Resize(a.w, h)
+			}
 		}
 	}
 }
@@ -1154,8 +1157,18 @@ func (a *app) paint() {
 		a.barDirty = true
 	}
 	subview := a.active != nil && a.subviewActive(a.active)
-	if subview && time.Since(a.active.subs.lastPaint) >= 200*time.Millisecond {
-		a.dirty = true
+	if subview {
+		interval := 500 * time.Millisecond
+		sub := subByID(a.active.subs.data, a.active.subs.view)
+		live := sub != nil && (sub.State == "running" || sub.State == "waiting")
+		if live && subMotionMode(a.settings.appearance.Motion) != "off" {
+			interval = 100 * time.Millisecond
+		} else if live {
+			interval = 200 * time.Millisecond
+		}
+		if time.Since(a.active.subs.lastPaint) >= interval {
+			a.dirty = true
+		}
 	}
 	if !a.barDirty && !a.dirty {
 		return
@@ -1210,39 +1223,12 @@ func (a *app) paint() {
 		for i, s := range a.tabs {
 			labels[i] = a.tabLabel(s)
 		}
-		bw := a.total
-		button := a.panelButton()
-		if bw >= 52 {
-			bw -= ansi.StringWidth(button)
-		}
-		line, hits, first := bar(labels, a.current, bw, a.first)
-		if !a.copiedUntil.IsZero() && len(hits) > 0 && bw-hits[len(hits)-1].to >= 10 {
-			line = ansi.Cut(line, 0, bw-10) + reset + bg + "\x1b[38;2;131;205;162m" + local("✓ 已复制  ", "✓ Copied  ") + reset
-		}
+		rows, hits, first := a.barFrame(labels)
 		a.first = first
-		if a.rename != nil {
-			line = a.renameBar(a.total)
-			hits = nil
-		} else {
-			if a.flash != "" {
-				line = flashBar(line, bw, a.flash, a.flashStyle)
-				hits = visibleBarHits(hits, bw, a.flash)
-			}
-			if bw < a.total {
-				style := muted
-				if a.side.open {
-					style = highlight + accent
-				}
-				line += bg + style + button + reset
-				hits = append(hits, hit{bw, a.total, toggleSidebar})
-			}
-			if a.notice != "" {
-				line = "\x1b[33m" + cut(a.notice, a.total) + reset
-				hits = nil
-			}
-		}
 		a.hits = hits
-		out.WriteString("\x1b[H\x1b[2K" + line)
+		for i, line := range rows {
+			fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", i+1, line, reset)
+		}
 		a.barDirty = false
 	}
 	offset := a.panelOffset()
@@ -1338,9 +1324,9 @@ func (a *app) paint() {
 			}
 			if a.frames[y] != line {
 				if offset == 0 {
-					fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", y+2, line, reset)
+					fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", a.screenY(y), line, reset)
 				} else {
-					fmt.Fprintf(&out, "\x1b[%d;%dH\x1b[K%s%s", y+2, offset+1, line, reset)
+					fmt.Fprintf(&out, "\x1b[%d;%dH\x1b[K%s%s", a.screenY(y), offset+1, line, reset)
 				}
 				a.frames[y] = line
 			}
@@ -1348,12 +1334,17 @@ func (a *app) paint() {
 		a.dirty = false
 	}
 	if subview {
+		if t.subs.cursorValid && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil {
+			row := max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(t.subs.cursorRow)))
+			col := offset + max(1, min(a.w, t.subs.cursorCol+1))
+			fmt.Fprintf(&out, "\x1b[%d;%dH\x1b[?25h", row, col)
+		}
 		fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
 		return
 	}
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
-	fmt.Fprintf(&out, "\x1b[%d;%dH", max(2, min(a.h+1, pos.Y+2)), offset+max(1, min(a.w, pos.X+1)))
+	fmt.Fprintf(&out, "\x1b[%d;%dH", max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(pos.Y))), offset+max(1, min(a.w, pos.X+1)))
 	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil {
 		out.WriteString("\x1b[?25h")
 	}
@@ -1439,7 +1430,7 @@ func run() error {
 	settingsFile := settingsPath()
 	stamp := fileStamp(settingsFile)
 	preferences, problems := loadSettings(settingsFile)
-	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, self: self, admin: preferences.admin, w: w, h: h - 1, events: make(chan event, 128)}
+	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, self: self, admin: preferences.admin, w: w, h: h - 1, fullH: h, events: make(chan event, 128)}
 	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h" + askKeys + askColor)
 	defer func() {
 		fmt.Print(a.outer.restore() + "\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l")
@@ -1471,7 +1462,8 @@ func run() error {
 		a.alert(local("无法保存项目布局，本次仅临时使用", "Project storage unavailable. Temporary window."))
 	}
 	a.side.open = saved.Sidebar
-	a.fit(w, h-1)
+	a.fullH = h
+	a.fit(w, h-a.barRows())
 	go readConsole(a.events)
 	early := awaitReplies(a.events, 300*time.Millisecond)
 	if err = a.restore(saved); err != nil {

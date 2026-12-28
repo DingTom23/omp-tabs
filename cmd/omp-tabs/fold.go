@@ -292,10 +292,10 @@ func (a *app) sendFold(t *tab, id string) {
 // end, and over one that is shown in full, it scrolls the conversation.
 func (a *app) scrollDetail(p pointer) bool {
 	step := a.settings.scrolling.detailLines()
-	if step == 0 || p.release || (p.code != 64 && p.code != 65) || p.y < 2 || p.y-2 >= len(a.frames) || a.active == nil || a.active.vt == nil || a.active.vt.IsAltScreen() {
+	if step == 0 || p.release || (p.code != 64 && p.code != 65) || p.y <= a.barRows() || a.paneY(p.y) >= len(a.frames) || a.active == nil || a.active.vt == nil || a.active.vt.IsAltScreen() {
 		return false
 	}
-	ref, footer := a.detailAt(p.y - 2)
+	ref, footer := a.detailAt(a.paneY(p.y))
 	op, button := ":down", ":next"
 	if p.code == 64 {
 		op, button = ":up", ":prev"
@@ -308,7 +308,7 @@ func (a *app) scrollDetail(p pointer) bool {
 }
 
 func (a *app) foldedAt(p pointer) string {
-	y := p.y - 2
+	y := a.paneY(p.y)
 	if y < 0 || y >= len(a.frames) || a.active == nil || a.active.vt == nil || a.active.vt.IsAltScreen() {
 		return ""
 	}
@@ -338,8 +338,8 @@ func (a *app) foldedAt(p pointer) string {
 	return foldHeading(line)
 }
 func (a *app) handleFold(p pointer) bool {
-	if a.active != nil && p.y >= 2 && !p.release && p.code == 0 {
-		a.active.detailFocus, _ = a.detailAt(p.y - 2)
+	if a.active != nil && p.y > a.barRows() && !p.release && p.code == 0 {
+		a.active.detailFocus, _ = a.detailAt(a.paneY(p.y))
 	}
 	if a.scrollDetail(p) {
 		return true

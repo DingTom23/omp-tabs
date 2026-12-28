@@ -176,6 +176,7 @@ const recordTools = new Map([
   ["ast_edit", "AST Edit"],
   ["apply_patch", "Patch"],
   ["task", "Task"],
+  ["subsession", "Subsession"],
 ]);
 
 function todoSummary(result, failed, en) {
@@ -191,6 +192,61 @@ function todoSummary(result, failed, en) {
   }
   const active = tasks.find((t) => t.status === "in_progress");
   return [progress, active?.content].filter(Boolean).join(" · ") || (en ? "Updated" : "已更新");
+}
+
+function subsessionSummary(args, en) {
+  const action = String(args?.action ?? "").trim().toLowerCase();
+  const name = clean(args?.name, 40);
+  const id = clean(args?.id, 40);
+  const target = name || id || "?";
+  switch (action) {
+    case "spawn":
+      return (en ? "Spawn " : "启动 ") + (target === "?" ? (en ? "subsession" : "子会话") : target);
+    case "send":
+      return (en ? "Send → " : "发消息 → ") + target;
+    case "stop":
+      return (en ? "Stop " : "停止 ") + target;
+    case "list":
+      return en ? "List" : "查看列表";
+    default:
+      return clean(action || (en ? "run" : "执行"), 24);
+  }
+}
+
+function subsessionDetail(args, result, failed, running, en) {
+  return (put) => {
+    const body = textParts(result);
+    for (const text of body) put(text, failed ? red : "text");
+    if (!body.length) {
+      put(running ? (en ? "Running…" : "执行中…") : en ? "No text · Ctrl+O" : "无文本 · Ctrl+O", muted);
+    }
+    const entries = Object.entries(args ?? {});
+    if (!entries.length) return;
+    put(en ? "Arguments" : "参数", blue);
+    for (const [key, value] of entries) {
+      const label = clean(key, 40) || key;
+      if (typeof value === "string" && value.includes("\n")) {
+        put(label, "key");
+        put(value, failed ? red : "text", () => "  ");
+      } else if (value !== undefined) {
+        const shown = typeof value === "string" ? value : JSON.stringify(value);
+        put(label + ": " + shown, failed && label === "error" ? red : "text");
+      }
+    }
+  };
+}
+
+function subsessionCard(block, en) {
+  const args = block.args && typeof block.args === "object" ? block.args : {};
+  const result = block.result;
+  const failed = !!(block.isError || result?.isError || result?.details?.isError);
+  const running = !failed && (block.isPartial || !result);
+  return {
+    name: en ? "Subsession" : "子会话",
+    summary: subsessionSummary(args, en) + (failed ? (en ? " · Failed" : " · 失败") : ""),
+    ink: failed ? red : running ? muted : green,
+    detail: subsessionDetail(args, result, failed, running, en),
+  };
 }
 
 function recordCard(block, en) {
@@ -237,6 +293,7 @@ function recordCard(block, en) {
   if (block.type === "toolCall") {
     const name = recordTools.get(block.toolName);
     if (!name) return;
+    if (block.toolName === "subsession") return subsessionCard(block, en);
     const result = block.result;
     const running = block.isPartial || !result;
     if (running && block.toolName === "task") return;
@@ -1264,7 +1321,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     return tools.get(name);
   }
   const supported = (name, args) => {
-    if (isNativeWrite(name, args) || name === "subsession") return false;
+    if (isNativeWrite(name, args)) return false;
     return families.has(name) || isMcp(name) ||
       (name !== "ask" && !recordTools.has(name) && toolInfo(name)?.source === "extension");
   };

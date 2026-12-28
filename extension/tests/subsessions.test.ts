@@ -814,17 +814,32 @@ test("subsession tool renders spawn, send, stop and captures irc_message frames"
 
   const spawnLines = Bun.stripANSI(renderCall({ action: "spawn", name: "Worker", prompt: "line 1\nline 2" }, { expanded: false }).render(80).join("\n"));
   expect(spawnLines).toContain("Worker");
-  expect(spawnLines).toContain("line 1");
+  expect(spawnLines).not.toContain("line 1");
+  expect(spawnLines.split("\n")).toHaveLength(1);
+  const spawnExpanded = Bun.stripANSI(renderCall({ action: "spawn", name: "Worker", prompt: "line 1\nline 2" }, { expanded: true }).render(80).join("\n"));
+  expect(spawnExpanded).toContain("line 1");
+  expect(spawnExpanded).toContain("line 2");
 
   const sendLines = Bun.stripANSI(renderCall({ action: "send", id: "s1", message: "check tests" }, { expanded: false }).render(80).join("\n"));
   expect(sendLines).toContain("Worker (s1)");
-  expect(sendLines).toContain("check tests");
+  expect(sendLines).not.toContain("check tests");
+  const sendExpanded = Bun.stripANSI(renderCall({ action: "send", id: "s1", message: "check tests" }, { expanded: true }).render(80).join("\n"));
+  expect(sendExpanded).toContain("check tests");
 
   const stopLines = Bun.stripANSI(renderCall({ action: "stop", id: "s1" }, { expanded: false }).render(80).join("\n"));
   expect(stopLines).toContain("Worker (s1)");
 
   const errLines = Bun.stripANSI(renderResult({ isError: true, content: [{ type: "text", text: "boom" }] }, { expanded: false }).render(80).join("\n"));
   expect(errLines).toContain("boom");
+
+  // Settled success output stays hidden in the compact fallback until expanded.
+  const settledText = 'Spawned subsession s1 "Worker" (p/m · auto). It runs in the background.';
+  const successCollapsed = renderResult({ content: [{ type: "text", text: settledText }] }, { expanded: false });
+  expect(successCollapsed.render(80)).toEqual([]);
+  const successExpanded = Bun.stripANSI(
+    renderResult({ content: [{ type: "text", text: settledText }] }, { expanded: true }).render(80).join("\n"),
+  );
+  expect(successExpanded).toContain("Spawned subsession s1");
 
   // Long line truncation must keep ANSI sequences balanced and not cut mid-escape.
   const longLines = renderCall({ action: "spawn", name: "W".repeat(40), prompt: "x".repeat(120) }, { expanded: false }).render(20);

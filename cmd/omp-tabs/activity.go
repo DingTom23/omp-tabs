@@ -73,7 +73,7 @@ func (a *app) activityRow(raw string) string {
 
 func (a *app) activityMouse(p pointer) bool {
 	b := &a.activity
-	hit := b.tab != nil && b.tab == a.active && b.tab.fresh && b.tab.scroll > 0 && p.y == a.h+1 && p.x >= b.left && p.x < b.right
+	hit := b.tab != nil && b.tab == a.active && b.tab.fresh && b.tab.scroll > 0 && p.y == a.h+a.barRows() && p.x >= b.left && p.x < b.right
 	if b.pressed != nil {
 		if p.release {
 			original := b.pressed

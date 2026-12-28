@@ -140,7 +140,7 @@ var agentItem = regexp.MustCompile(`^(?:[│ ]*(?:├|└|⎿|↳)|… (?:[1-9][
 // OMP resolve the actual agent (including nested agents and preview rows).
 func (a *app) clickAgentRow(pressed []string, p pointer) bool {
 	t := a.active
-	y := p.y - 2
+	y := a.paneY(p.y)
 	top := t.scroll + t.fill
 	if p.code != 0 || y <= top || y >= len(a.frames) || len(pressed) != len(a.frames) ||
 		t.vt.IsAltScreen() || t.modes[1000] || t.modes[1002] || t.modes[1003] ||
@@ -170,10 +170,11 @@ func (a *app) clickAgentRow(pressed []string, p pointer) bool {
 			return false
 		}
 		a.backToBottom()
-		p.y = row + 2
-		up := p.sequence()
+		p.y = a.screenY(row)
+		rows := a.barRows()
+		up := p.sequence(rows)
 		p.release = false
-		t.send(append(p.sequence(), up...))
+		t.send(append(p.sequence(rows), up...))
 		return true
 	}
 	return false

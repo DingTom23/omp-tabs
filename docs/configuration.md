@@ -70,6 +70,8 @@ appearance:
   highlightFailures: true
   detailRows: auto
   sidebarWidth: auto
+  tabBarHeight: 1
+  tabWidth: normal
 
 forward:
   title: off
@@ -89,6 +91,8 @@ admin:
 - `scroll.page` moves through chat history by a screen with two rows of overlap (`full`) or half a screen (`half`).
 - `appearance.detailRows` follows the window height by default (`auto`). Set it to 3–40 for a fixed page size, limited by window height. The command summary sits above the output.
 - `appearance.sidebarWidth` accepts `auto` or 20–80 columns. Chat keeps at least 40 columns when shown alongside the sidebar. Below 82 columns the sidebar uses the whole screen.
+- `appearance.tabBarHeight` accepts `1`, `2` or `3` rows (default `1`). Two rows add a full-width rule with a bold blue bar under the active tab; three rows add an extra active fill row above the tab strip. Very short windows fall back to one row so the content keeps at least three rows. All bar rows share the same click targets.
+- `appearance.tabWidth` accepts `compact`, `normal` (default) or `wide`. Compact hugs titles; normal gives regular tabs a comfortable minimum of 24 cells (soft cap 38); wide uses 30 cells (soft cap 44). When space tightens, padding shrinks back to natural title widths before close buttons are hidden.
 - `sound.chimes` accepts `on` or `off`. Set `sound.after` to 0–600 seconds to mute shorter turns. Zero allows turns of any length. The environment variables `OMP_TABS_SOUND=off` and `PI_NOTIFICATIONS=off` take priority.
 
 ## Voice input
@@ -157,9 +161,11 @@ Keys are written as in `keybindings.yml`, in any letter case. Modifiers are `Ctr
 
 ### Tab bar and statuses
 
-The top bar adapts to the available width. Short titles keep their natural width; spare cells go to longer titles and the active tab. Inactive close buttons are dimmed when room is plentiful and disappear first when space is tight, while the active tab and close confirmations keep theirs. Pinned tabs stay compact and never show a close button. Left and right overflow counters (`‹N` / `N›`) mark hidden tabs and use the most urgent status colour among them.
+The top bar adapts to the available width. In the default `normal` width mode regular tabs keep a comfortable minimum of 24 cells (soft cap 38) with breathing room before a right-aligned ×, and `wide` raises that to 30 cells (soft cap 44); `compact` hugs titles. When space tightens, padding is reclaimed smoothly back to natural title widths before inactive close buttons dim and disappear; the active tab and close confirmations keep theirs. Pinned tabs stay compact without a close button. Adjacent tabs are separated by one blank cell while room allows. Left and right overflow counters (`‹N` / `N›`) mark hidden tabs and use the most urgent status colour among them. The add button is a compact ` + `.
 
-The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet (dim) and **·** idle (dim). **♪** marks the tab capturing voice input. The active tab uses a lighter fill, bold text and an underline; close confirmations temporarily replace the tab title in amber.
+`appearance.tabBarHeight` switches between one, two and three bar rows. One row keeps the active fill, bold text and underline. Two rows put the tab strip above a thin rule with a bold blue indicator under the active tab (amber for a close confirmation). Three rows add an active-fill padding row above the strip without taking extra horizontal space. On short windows the bar falls back to one row.
+
+The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet (dim) and **·** idle (dim, brightened on the active tab for contrast). **♪** marks the tab capturing voice input. Close confirmations temporarily replace the tab title in amber.
 
 ### Tabs: reopen, pin, rename and reorder
 

@@ -26,7 +26,8 @@ const (
 	stateGreen  = "\x1b[38;2;131;205;162m"
 	stateDim    = "\x1b[38;2;105;113;124m"
 	activeBar   = "\x1b[48;2;40;45;58m"
-	activeStyle = activeBar + pale + "\x1b[1m\x1b[4m"
+	activePlain = activeBar + pale + "\x1b[1m"
+	activeStyle = activePlain + "\x1b[4m"
 	barText     = "\x1b[38;2;205;209;215m"
 	hintStyle   = highlight + stateAmber + "\x1b[1m"
 )
@@ -139,8 +140,13 @@ func overflowStyle(tabs []label, from, to int) string {
 func seg(style, s string) string { return reset + bg + style + s }
 
 // tabBody renders one tab except its close button. The caller appends the
-// same-width close segment when showClose is set.
+// same-width close segment when showClose is set. tabBody keeps the one-row
+// underlined active style; multi-row bars use tabBodyRow directly.
 func tabBody(t label, i int, active bool, width int, showClose bool) (string, int) {
+	return tabBodyRow(t, i, active, width, showClose, false)
+}
+
+func tabBodyRow(t label, i int, active bool, width int, showClose bool, multi bool) (string, int) {
 	if width <= 0 {
 		return "", 0
 	}
@@ -152,23 +158,34 @@ func tabBody(t label, i int, active bool, width int, showClose bool) (string, in
 	if bodyW == 0 {
 		return "", 0
 	}
-	mark, color, _ := statusOf(t)
+	mark, color, rank := statusOf(t)
 	num := tabNumber(t, i)
 	numText := " " + strconv.Itoa(num) + " "
 	numW := ansi.StringWidth(numText)
 	markW := ansi.StringWidth(mark)
 	coreW := numW + markW + 1
 	hint := t.closeHint != ""
+	activeText := activeStyle
+	if multi {
+		activeText = activePlain
+	}
 	prefixStyle, titleStyle := barText, barText
 	if active {
-		prefixStyle, titleStyle = activeStyle, activeStyle
+		prefixStyle, titleStyle = activeText, activeText
 	}
 	if hint {
 		prefixStyle, titleStyle = hintStyle, hintStyle
 	}
+	if active && rank == 8 && mark == "·" {
+		// The idle dot needs a little more contrast on the active fill.
+		color = muted
+	}
 	iconStyle := color
 	if active {
-		iconStyle = activeBar + color + "\x1b[1m\x1b[4m"
+		iconStyle = activeBar + color + "\x1b[1m"
+		if !multi {
+			iconStyle += "\x1b[4m"
+		}
 	}
 	if hint {
 		iconStyle = highlight + color + "\x1b[1m"
@@ -207,15 +224,19 @@ func tabBody(t label, i int, active bool, width int, showClose bool) (string, in
 	return b.String(), bodyW
 }
 
-// bar renders the adaptive tab strip. The active tab keeps a clear close
-// target; inactive close buttons are dimmed when room is plentiful and hidden
-// first when space is tight. Pinned tabs never show a close target.
-func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
+// barStrip renders the horizontal tab strip and add button into cols cells.
+// Every bar height shares this renderer; multi-row frames add separator rows
+// around it and drop the active underline in favour of the rule below.
+func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (string, []hit, int) {
 	if cols < 1 || len(tabs) == 0 {
 		return "", nil, 0
 	}
 	cur = min(max(0, cur), len(tabs)-1)
-	window := layout(tabs, cur, cols, previous)
+	window := layout(tabs, cur, cols, previous, mode)
+	activeText := activeStyle
+	if multi {
+		activeText = activePlain
+	}
 	var b strings.Builder
 	var hits []hit
 	used := 0
@@ -255,15 +276,21 @@ func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
 		i := window.start
 		t := tabs[i]
 		cw := window.widths[0]
-		mark, color, _ := statusOf(t)
+		mark, color, rank := statusOf(t)
 		markW := ansi.StringWidth(mark)
 		num := tabNumber(t, i)
 		hint := t.closeHint != ""
-		prefixStyle := activeStyle
+		prefixStyle := activeText
 		if hint {
 			prefixStyle = hintStyle
 		}
-		iconStyle := activeBar + color + "\x1b[1m\x1b[4m"
+		if rank == 8 && mark == "·" {
+			color = muted
+		}
+		iconStyle := activeBar + color + "\x1b[1m"
+		if !multi {
+			iconStyle += "\x1b[4m"
+		}
 		if hint {
 			iconStyle = highlight + color + "\x1b[1m"
 		}
@@ -305,7 +332,7 @@ func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
 			bodyW := mpw + avail
 			writeBody(i, tb.String(), bodyW)
 			if showClose {
-				closeStyle := activeStyle
+				closeStyle := activeText
 				if hint {
 					closeStyle = hintStyle
 				}
@@ -321,17 +348,22 @@ func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
 			i := window.start + j
 			t := tabs[i]
 			showClose := j < len(window.close) && window.close[j]
-			body, bodyW := tabBody(t, i, i == cur, w, showClose)
+			body, bodyW := tabBodyRow(t, i, i == cur, w, showClose, multi)
 			writeBody(i, body, bodyW)
 			if showClose {
 				closeStyle := stateDim
 				if i == cur {
-					closeStyle = activeStyle
+					closeStyle = activeText
 				}
 				if t.closeHint != "" {
 					closeStyle = hintStyle
 				}
 				write(closeBase-i, closeStyle, " × ")
+			}
+			if window.gap && j < len(window.widths)-1 {
+				// One cell of bar background between adjacent tabs; clicks
+				// pass through to nothing rather than a neighbouring tab.
+				write(ignore, "", " ")
 			}
 		}
 	}
@@ -342,12 +374,8 @@ func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
 			rightW = marker(window.after)
 		}
 		avail := cols - used - rightW
-		addText := " + "
-		if avail >= 16 {
-			addText = " + New session  "
-		}
 		if avail >= 3 {
-			write(addTab, pale, addText)
+			write(addTab, pale, " + ")
 		}
 		if window.after > 0 {
 			if pad := cols - used - rightW; pad > 0 {
@@ -359,12 +387,7 @@ func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
 			write(ignore, "", strings.Repeat(" ", pad))
 		}
 	} else if cols >= 4 {
-		avail := cols - used
-		addText := " + "
-		if avail >= 16 {
-			addText = " + New session  "
-		}
-		write(addTab, pale, addText)
+		write(addTab, pale, " + ")
 		if pad := cols - used; pad > 0 {
 			write(ignore, "", strings.Repeat(" ", pad))
 		}
@@ -374,4 +397,237 @@ func bar(tabs []label, cur, cols, previous int) (string, []hit, int) {
 	}
 	b.WriteString(reset)
 	return b.String(), hits, window.start
+}
+
+// bar renders the single-row adaptive tab strip. Optional width mode defaults
+// to "normal".
+func bar(tabs []label, cur, cols, previous int, widthMode ...string) (string, []hit, int) {
+	mode := tabWidthNormal
+	if len(widthMode) > 0 && widthMode[0] != "" {
+		mode = normalizeTabWidth(widthMode[0])
+	}
+	lines, hits, first := renderBarView(tabs, cur, cols, previous, barView{mode: mode, rows: 1})
+	return lines[0], hits, first
+}
+
+// barView carries the launcher overlays painted on the bar's text row.
+type barView struct {
+	mode        string
+	rows        int
+	flash       string
+	flashStyle  string
+	copied      string
+	button      string
+	buttonStyle string
+	notice      string
+	rename      string
+}
+
+// activeColumns returns the column span of the active tab (body plus close
+// button when present) from the bar's horizontal hits.
+func activeColumns(hits []hit, cur int) (int, int, bool) {
+	from, to := -1, -1
+	for _, h := range hits {
+		if h.action != cur && h.action != closeBase-cur {
+			continue
+		}
+		if from < 0 || h.from < from {
+			from = h.from
+		}
+		if h.to > to {
+			to = h.to
+		}
+	}
+	if from < 0 || to <= from {
+		return 0, 0, false
+	}
+	return from, to, true
+}
+
+// barRuleLine paints the full-width light separator with a bold accent bar
+// (amber for a close confirmation) under the active tab's columns.
+func barRuleLine(cols, from, to int, hint bool) string {
+	cols = max(0, cols)
+	from = max(0, min(cols, from))
+	to = max(from, min(cols, to))
+	color := stateBlue
+	if hint {
+		color = stateAmber
+	}
+	var b strings.Builder
+	b.WriteString(reset + bg + stateDim)
+	if from > 0 {
+		b.WriteString(strings.Repeat("─", from))
+	}
+	if to > from {
+		b.WriteString(reset + bg + color + strings.Repeat("━", to-from))
+	}
+	if to < cols {
+		b.WriteString(reset + bg + stateDim + strings.Repeat("─", cols-to))
+	}
+	b.WriteString(reset)
+	return b.String()
+}
+
+// barTopLine paints the extra top padding row of a three-row bar with the
+// active tab's column span filled in the active background.
+func barTopLine(cols, from, to int) string {
+	cols = max(0, cols)
+	from = max(0, min(cols, from))
+	to = max(from, min(cols, to))
+	var b strings.Builder
+	b.WriteString(reset + bg)
+	if from > 0 {
+		b.WriteString(strings.Repeat(" ", from))
+	}
+	if to > from {
+		b.WriteString(reset + activeBar + strings.Repeat(" ", to-from))
+	}
+	if to < cols {
+		b.WriteString(reset + bg + strings.Repeat(" ", cols-to))
+	}
+	b.WriteString(reset)
+	return b.String()
+}
+
+// renderBarView builds a 1, 2 or 3 row bar frame. All rows are cols cells wide
+// (notice and rename lines keep their historical shorter form). The same
+// horizontal hits apply across every bar row.
+func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, []hit, int) {
+	rows := v.rows
+	if rows < 1 {
+		rows = 1
+	}
+	if rows > 3 {
+		rows = 3
+	}
+	if cols < 1 || len(tabs) == 0 {
+		return make([]string, rows), nil, 0
+	}
+	cur = min(max(0, cur), len(tabs)-1)
+	mode := normalizeTabWidth(v.mode)
+	button := ""
+	bw := cols
+	if v.button != "" && cols >= 52 {
+		button = v.button
+		bw = cols - ansi.StringWidth(button)
+		if bw < 1 {
+			bw = 1
+		}
+	}
+	line, hits, first := barStrip(tabs, cur, bw, previous, mode, rows > 1)
+	if v.rename != "" {
+		line = v.rename
+		hits = nil
+	} else {
+		if v.copied != "" && len(hits) > 0 {
+			cw := ansi.StringWidth(v.copied)
+			if bw-hits[len(hits)-1].to >= cw {
+				line = ansi.Cut(line, 0, bw-cw) + reset + bg + stateGreen + v.copied + reset
+			}
+		}
+		if v.flash != "" {
+			line = flashBar(line, bw, v.flash, v.flashStyle)
+			hits = visibleBarHits(hits, bw, v.flash)
+		}
+		if button != "" {
+			line += bg + v.buttonStyle + button + reset
+			hits = append(hits, hit{bw, cols, toggleSidebar})
+		}
+		if v.notice != "" {
+			text := cut(v.notice, cols)
+			line = "\x1b[33m" + text + reset + strings.Repeat(" ", max(0, cols-ansi.StringWidth(text)))
+			hits = nil
+		}
+	}
+	from, to, _ := activeColumns(hits, cur)
+	hint := tabs[cur].closeHint != ""
+	textIdx := 0
+	if rows == 3 {
+		textIdx = 1
+	}
+	out := make([]string, rows)
+	for r := range rows {
+		switch {
+		case r == textIdx:
+			out[r] = line
+		case rows == 3 && r == 0:
+			out[r] = barTopLine(cols, from, to)
+		case r == rows-1:
+			out[r] = barRuleLine(cols, from, to, hint)
+		default:
+			out[r] = reset + bg + strings.Repeat(" ", cols) + reset
+		}
+	}
+	return out, hits, first
+}
+
+// barLines renders a bar frame without launcher overlays, for tests and
+// pure layout checks.
+func barLines(tabs []label, cur, cols, previous int, mode string, rows int) ([]string, []hit, int) {
+	return renderBarView(tabs, cur, cols, previous, barView{mode: mode, rows: rows})
+}
+
+// barFrame renders the launcher bar, including flash, copied marker, sidebar
+// toggle, notice and rename overlays.
+func (a *app) barFrame(labels []label) ([]string, []hit, int) {
+	v := barView{
+		mode:       a.settings.appearance.TabWidth,
+		rows:       a.barRows(),
+		flash:      a.flash,
+		flashStyle: a.flashStyle,
+		notice:     a.notice,
+	}
+	if !a.copiedUntil.IsZero() {
+		v.copied = local("✓ 已复制  ", "✓ Copied  ")
+	}
+	if a.total >= 52 {
+		v.button = a.panelButton()
+		v.buttonStyle = muted
+		if a.side.open {
+			v.buttonStyle = highlight + accent
+		}
+	}
+	if a.rename != nil {
+		v.rename = a.renameBar(a.total)
+	}
+	return renderBarView(labels, a.current, a.total, a.first, v)
+}
+
+// barRows is the number of terminal rows the top bar currently occupies.
+// Multi-row bars fall back to one row on very short windows so the content
+// pane always keeps at least three rows.
+func (a *app) barRows() int {
+	rows := a.settings.appearance.TabBarHeight
+	if rows < 1 {
+		rows = 1
+	}
+	if rows > 3 {
+		rows = 3
+	}
+	full := a.fullH
+	if full <= 0 {
+		// Tests and callers that only track the pane height: assume the
+		// historical one-row bar plus the requested rows.
+		full = a.h + rows
+	}
+	if rows > 1 && full-rows < 3 {
+		return 1
+	}
+	return rows
+}
+
+// onBar reports whether a 1-based terminal row belongs to the top bar.
+func (a *app) onBar(screenY int) bool {
+	return screenY >= 1 && screenY <= a.barRows()
+}
+
+// paneY maps a 1-based terminal row to the 0-based content pane row.
+func (a *app) paneY(screenY int) int {
+	return screenY - a.barRows() - 1
+}
+
+// screenY maps a 0-based content pane row to a 1-based terminal row.
+func (a *app) screenY(paneRow int) int {
+	return paneRow + a.barRows() + 1
 }

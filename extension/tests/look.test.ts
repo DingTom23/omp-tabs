@@ -39,6 +39,7 @@ function setup(lang = "zh", history = []) {
     fire,
     toggle,
     ask,
+    present,
     look,
     text: (id, opts) => plain(draw(look(id), opts).rows),
     start: (id, args = {}, name = "bash") =>
@@ -319,4 +320,117 @@ test("paintLabel skips compact look rows when a tool node is expanded", () => {
   expect(paintLabel(() => {}, expanded, { width: 80, theme, now: () => 0, reduceMotion: true })).toBeUndefined();
   paintLabel.truncate = (s) => s;
   expect(paintLabel(() => {}, compact, { width: 80, theme, now: () => 0, reduceMotion: true }).rows[0]).toContain("compact");
+});
+
+test("subsession calls fold into one-line #N cards and reveal prompts and results on open", async () => {
+  const s = setup("zh");
+  await s.fire("session_start");
+  const spawnArgs = {
+    action: "spawn",
+    name: "Worker",
+    prompt: "line one\nline two",
+    model: "p/m",
+    reasoning_effort: "high",
+  };
+  const renderSub = (id, args, result, extra = {}) =>
+    s.present({ type: "toolCall", toolName: "subsession", id, args, result, ...extra });
+  const rowsOf = (block, opts) => plain(draw(block.compact.label[0].look, opts).rows);
+  const textOf = (block, opts) => rowsOf(block, opts).join("\n");
+
+  // Running: a single quiet-dot card without leaking the prompt.
+  const running = renderSub("sub1", spawnArgs, undefined, { isPartial: true });
+  expect(running.compact.rows).toBeUndefined();
+  expect(running.compact.label[0].look.rows[0].dot).toBe("quiet");
+  const runningText = textOf(running);
+  expect(runningText).toBe("● 子会话  启动 Worker  #N1 ▸");
+  expect(runningText).not.toContain("line one");
+  expect(runningText).not.toContain("Spawned subsession");
+
+  // Settled success: green dot, compact single line; English output too.
+  const spawnResult = {
+    content: [{ type: "text", text: 'Spawned subsession s1 "Worker" (p/m · high). It runs in the background.' }],
+  };
+  const spawn = renderSub("sub1", spawnArgs, spawnResult);
+  expect(spawn.compact.label[0].look.rows[0].dot).toBe("done");
+  const spawnText = textOf(spawn);
+  expect(spawnText).toBe("● 子会话  启动 Worker  #N1 ▸");
+  expect(spawnText).not.toContain("line one");
+  expect(spawnText).not.toContain("Spawned subsession");
+  expect(spawn.compact.rows).toBeUndefined();
+
+  // Opening through the #N reference shows full parameters and result text.
+  s.toggle("N1");
+  const opened = renderSub("sub1", spawnArgs, spawnResult);
+  expect(opened.compact.label[0].look.rows[0].open).toBe(true);
+  const openedText = textOf(opened);
+  expect(openedText).toContain("line one");
+  expect(openedText).toContain("line two");
+  expect(openedText).toContain("prompt");
+  expect(openedText).toContain("model");
+  expect(openedText).toContain("reasoning_effort");
+  expect(openedText).toContain("Spawned subsession");
+  s.toggle("N1");
+
+  // Send, stop and list are independent records with their own numbers.
+  const sendResult = { content: [{ type: "text", text: "Message queued for s1." }] };
+  const send = renderSub("sub2", { action: "send", id: "s1", message: "secret message" }, sendResult);
+  expect(send.compact.label[0].look.rows[0].dot).toBe("done");
+  const sendText = textOf(send);
+  expect(sendText).toBe("● 子会话  发消息 → s1  #N2 ▸");
+  expect(sendText).not.toContain("secret message");
+  expect(sendText).not.toContain("Message queued");
+  s.toggle("N2");
+  const sendOpen = renderSub("sub2", { action: "send", id: "s1", message: "secret message" }, sendResult);
+  expect(textOf(sendOpen)).toContain("secret message");
+  expect(textOf(sendOpen)).toContain("Message queued");
+  s.toggle("N2");
+
+  const stop = renderSub("sub3", { action: "stop", name: "Worker" }, { content: [{ type: "text", text: "Stopping s1." }] });
+  expect(textOf(stop)).toBe("● 子会话  停止 Worker  #N3 ▸");
+
+  const listResult = { content: [{ type: "text", text: "s1 Worker running" }] };
+  const list = renderSub("sub4", { action: "list" }, listResult);
+  expect(textOf(list)).toBe("● 子会话  查看列表  #N4 ▸");
+  expect(textOf(list)).not.toContain("s1 Worker running");
+  s.toggle("N4");
+  expect(textOf(renderSub("sub4", { action: "list" }, listResult))).toContain("s1 Worker running");
+
+  // Failure: red dot, failure marker, red error detail when opened.
+  const failArgs = { action: "spawn", name: "Bad", prompt: "hidden fail prompt" };
+  const failResult = { content: [{ type: "text", text: "Model not found." }] };
+  const failed = renderSub("sub5", failArgs, failResult, { isError: true });
+  expect(failed.compact.label[0].look.rows[0].dot).toBe("fail");
+  const failedText = textOf(failed);
+  expect(failedText).toContain("● 子会话  启动 Bad");
+  expect(failedText).toContain("失败");
+  expect(failedText).toMatch(/#N5 ▸$/);
+  expect(failedText).not.toContain("hidden fail prompt");
+  expect(failedText).not.toContain("Model not found.");
+  expect(failed.compact.rows).toBeUndefined();
+  s.toggle("N5");
+  const failedOpen = renderSub("sub5", failArgs, failResult, { isError: true });
+  const failedOpenText = textOf(failedOpen);
+  expect(failedOpenText).toContain("hidden fail prompt");
+  expect(failedOpenText).toContain("Model not found.");
+  const errorRow = failedOpen.compact.label[0].look.rows.find((r) => r.spans?.some((p) => p.t?.includes("Model not found")));
+  expect(errorRow?.spans.some((p) => p.s === "error")).toBe(true);
+  s.fire("session_shutdown");
+});
+
+test("English subsession cards keep their action summaries", async () => {
+  const s = setup("en");
+  await s.fire("session_start");
+  const renderSub = (id, args, result) => s.present({ type: "toolCall", toolName: "subsession", id, args, result });
+  const head = (id, args, result, extra) => {
+    const block = renderSub(id, args, result, extra);
+    return plain(draw(block.compact.label[0].look).rows)[0];
+  };
+  const ok = (text) => ({ content: [{ type: "text", text }] });
+  expect(head("en1", { action: "spawn", name: "Worker" }, ok("Spawned subsession s1."))).toBe(
+    "● Subsession  Spawn Worker  #N1 ▸",
+  );
+  expect(head("en2", { action: "send", id: "s1" }, ok("queued"))).toBe("● Subsession  Send → s1  #N2 ▸");
+  expect(head("en3", { action: "stop", id: "s1" }, ok("stopping"))).toBe("● Subsession  Stop s1  #N3 ▸");
+  expect(head("en4", { action: "list" }, ok("none"))).toBe("● Subsession  List  #N4 ▸");
+  s.fire("session_shutdown");
 });

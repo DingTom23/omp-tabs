@@ -178,6 +178,9 @@ type appearanceSettings struct {
 	OutputPreview     int    `json:"outputPreview"`
 	HighlightFailures bool   `json:"highlightFailures"`
 	DetailRows        int    `json:"detailRows"` // 0 follows the window height
+	// Launcher-only top bar preferences. They never reach the extension's .look.
+	TabBarHeight int    `json:"-"`
+	TabWidth     string `json:"-"`
 }
 
 // look is what the extension in each tab needs to know.
@@ -201,7 +204,7 @@ func parseSettings(data []byte) (settings, []error) {
 	chosen := map[int][]chord{}
 	where := map[int]*yaml.Node{}
 	var result settings
-	result.appearance = appearanceSettings{"subtle", "auto", 2, true, 0}
+	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, TabBarHeight: 1, TabWidth: "normal"}
 	result.sound.after = 5
 	result.voice = voiceSettings{Key: "Alt+X", Trigger: "both", Model: "whisper-large-v3-turbo", Language: "zh", Preview: true}
 	var voiceKeyNode *yaml.Node
@@ -380,6 +383,16 @@ func parseSettings(data []byte) (settings, []error) {
 				switch v {
 				case "true", "on", "false", "off":
 					result.appearance.HighlightFailures = v == "on" || v == "true"
+					return
+				}
+			case "tabbarheight":
+				if n, ok := number(value, 1, 3, "", 0); ok {
+					result.appearance.TabBarHeight = n
+					return
+				}
+			case "tabwidth":
+				if v == "compact" || v == "normal" || v == "wide" {
+					result.appearance.TabWidth = v
 					return
 				}
 			default:

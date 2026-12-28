@@ -1052,7 +1052,7 @@ func TestProjectTabs(t *testing.T) {
 	t.Log("running", header())
 	clickNewTab()
 	wait("second session", func() bool {
-		return strings.Count(header(), "×") == 2 && strings.Contains(header(), "+ New session") && strings.Contains(view(), "Local Probe") && !strings.Contains(view(), "tab-one-123")
+		return strings.Count(header(), "×") == 2 && strings.Contains(header(), " + ") && strings.Contains(view(), "Local Probe") && !strings.Contains(view(), "tab-one-123")
 	})
 	t.Log("new", header())
 	clickClose(1)

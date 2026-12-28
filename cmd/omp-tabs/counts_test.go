@@ -51,8 +51,9 @@ func TestSidebarCounts(t *testing.T) {
 	}
 	for _, n := range []int{10, 20, 25, 30, 37, 40} {
 		a.side.width = n
-		if got := ansi.StringWidth(a.panelCounts()); got != n {
-			t.Fatalf("width %d got %d", n, got)
+		want := n - 1 // split mode reserves the last column for the border
+		if got := ansi.StringWidth(a.panelCounts()); got != want {
+			t.Fatalf("width %d got %d, want %d", n, got, want)
 		}
 	}
 }

@@ -35,12 +35,24 @@ func (a *app) reloadSettings(stamp string) {
 		return
 	}
 	prev := a.settings
+	oldRows := a.barRows()
 	a.settings, a.keys = s, s.keys
 	a.dirty, a.barDirty = true, true
-	if a.side.open && prev.sidebar != s.sidebar {
+	heightChanged := prev.appearance.TabBarHeight > 0 && s.appearance.TabBarHeight != prev.appearance.TabBarHeight
+	widthChanged := prev.appearance.TabWidth != "" && s.appearance.TabWidth != prev.appearance.TabWidth
+	if heightChanged {
+		if a.fullH <= 0 {
+			a.fullH = a.h + oldRows
+		}
+		a.fit(a.total, a.fullH-a.barRows())
+	} else if a.side.open && prev.sidebar != s.sidebar {
 		a.fit(a.total, a.h)
 	}
-	if prev.appearance == s.appearance && prev.sound.after == s.sound.after {
+	if widthChanged && !heightChanged {
+		a.barDirty = true
+		a.hits = nil
+	}
+	if prev.sameLook(s) {
 		return
 	}
 	data := s.look()
@@ -58,6 +70,18 @@ func (a *app) reloadSettings(stamp string) {
 			a.alert(err.Error())
 		}
 	}
+}
+
+// sameLook reports whether only settings sent to the extension's .look file
+// differ. The launcher-only tab bar preferences skip that broadcast.
+func (s settings) sameLook(other settings) bool {
+	a, b := s.appearance, other.appearance
+	return a.Motion == b.Motion &&
+		a.LiveGroup == b.LiveGroup &&
+		a.OutputPreview == b.OutputPreview &&
+		a.HighlightFailures == b.HighlightFailures &&
+		a.DetailRows == b.DetailRows &&
+		s.sound.after == other.sound.after
 }
 
 type settingsPage struct {
@@ -150,6 +174,8 @@ func (a *app) preferences() []preference {
 		choice("scroll", "page", local("对话翻页", "Chat page size"), local("用翻页键浏览对话历史时每次移动的距离。", "How far page keys move through conversation history."), page, "full", "half")
 		number("appearance", "detailRows", local("详情每页行数", "Detail page size"), local("自动跟随窗口高度。命令摘要不占输出行数。", "Auto follows window height. The command summary stays above the output."), s.appearance.DetailRows, 3, 40, lines, "auto")
 		number("appearance", "sidebarWidth", local("侧边栏宽度", "Sidebar width"), local("自动约为窗口的四分之一。窄窗口中侧边栏占满屏幕。", "Auto uses about a quarter of the window. Narrow windows use full screen."), s.sidebar, 20, 80, local(" 列", " cols"), "auto")
+		number("appearance", "tabBarHeight", local("顶栏行数", "Tab bar rows"), local("1 行最紧凑；2、3 行加高以显示活动标签底条。矮窗口会自动回退到 1 行。", "One row is most compact; 2 or 3 rows add an active underline rule. Short windows fall back to one row."), s.appearance.TabBarHeight, 1, 3, lines, "")
+		choice("appearance", "tabWidth", local("标签宽度", "Tab width"), local("宽裕时标签的舒适宽度：紧凑贴合标题，标准至少 24 列，宽松至少 30 列。", "Comfortable width when space allows: compact hugs titles, normal starts at 24 cells, wide at 30."), s.appearance.TabWidth, "compact", "normal", "wide")
 	case 1:
 		choice("appearance", "motion", local("动效", "Motion"), local("控制状态点、工作指示和流光。OMP 的减少动效设置优先。", "Animate status dots and highlights. OMP reduced motion takes priority."), s.appearance.Motion, "off", "subtle", "full")
 		choice("appearance", "liveGroup", local("最新命令组", "Latest group"), local("新命令组是否自动展开。手动展开的详情保留。", "Open new groups automatically or keep them collapsed."), s.appearance.LiveGroup, "auto", "collapsed")
@@ -214,6 +240,7 @@ func (r preference) display() string {
 	}
 	return map[string]string{
 		"on": local("开启", "On"), "off": local("关闭", "Off"), "auto": local("自动", "Auto"), "half": local("半页", "Half page"), "collapsed": local("折叠", "Collapsed"), "subtle": local("轻微", "Subtle"), "full": local("完整", "Full"),
+		"compact": local("紧凑", "Compact"), "normal": local("标准", "Normal"), "wide": local("宽松", "Wide"),
 	}[r.value]
 }
 
@@ -488,14 +515,14 @@ func (a *app) settingsRows() []string {
 
 func (a *app) settingsMouse(m pointer) bool {
 	p := a.page
-	if p == nil || m.y < 2 || a.clickBar {
+	if p == nil || a.onBar(m.y) || a.clickBar {
 		return false
 	}
 	if m.release {
 		return true
 	}
 	left, w, top, h := a.settingsLayout()
-	x, y := m.x-1-left, m.y-2
+	x, y := m.x-1-left, a.paneY(m.y)
 	if m.code == 0 && y == 0 && x >= w-8 && x < w {
 		a.closeSettings()
 		return true

@@ -114,8 +114,8 @@ func TestLibraryView(t *testing.T) {
 	if b, _ := os.ReadFile(active.channel + ".catalog"); string(b) != "list" {
 		t.Fatal("the library was not requested")
 	}
-	if got := ansi.StringWidth(a.panelCounts()); got != 30 || !strings.Contains(ansi.Strip(a.panelCounts()), "…") {
-		t.Fatalf("chips %q", ansi.Strip(a.panelCounts()))
+	if got := ansi.StringWidth(a.panelCounts()); got != 29 || !strings.Contains(ansi.Strip(a.panelCounts()), "…") {
+		t.Fatalf("chips %q width %d", ansi.Strip(a.panelCounts()), got)
 	}
 	a.panelKey("\x1b[D")
 	a.panelKey("\x1b[D")
