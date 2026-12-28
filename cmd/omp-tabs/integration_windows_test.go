@@ -1147,7 +1147,8 @@ func TestProjectTabs(t *testing.T) {
 	clickTab(2)
 	has("Tab two received.")
 	// Display of the underlying OMP controls remains usable through the overlay.
-	send("\x1bp")
+	// Alt+P belongs to the quick switcher, so open OMP's model picker by command.
+	send("/model\r")
 	has("Switch Model")
 	send("Other Choice")
 	time.Sleep(400 * time.Millisecond)

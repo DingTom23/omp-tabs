@@ -111,12 +111,13 @@ func TestKeyboardProtocols(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Shift+Enter, Ctrl+J, Ctrl+C, Alt+P, text and Esc as each terminal
-	// spells them, and what each program may see.
+	// Shift+Enter, Ctrl+J, Ctrl+C, Alt+K, text and Esc as each terminal
+	// spells them, and what each program may see. Alt+K is unbound; Alt+P is
+	// the quick switcher shortcut.
 	type keys []string
-	kitty := keys{"\x1b[13;2u", "\x1b[106;5u", "\x1b[99;5u", "\x1b[112;3u", "中", "\x1b[27u"}
-	xterm := keys{"\x1b[27;2;13~", "\n", "\x03", "\x1bp", "中", "\x1b"}
-	plain := keys{"\r", "\n", "\x03", "\x1bp", "中", "\x1b"}
+	kitty := keys{"\x1b[13;2u", "\x1b[106;5u", "\x1b[99;5u", "\x1b[107;3u", "中", "\x1b[27u"}
+	xterm := keys{"\x1b[27;2;13~", "\n", "\x03", "\x1bk", "中", "\x1b"}
+	plain := keys{"\r", "\n", "\x03", "\x1bk", "中", "\x1b"}
 	for _, tc := range []struct {
 		name, inside, ready string
 		kitty               bool
