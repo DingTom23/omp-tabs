@@ -307,7 +307,7 @@ func TestProjectTabs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for file, data := range map[string]string{"config.yml": config, "models.yml": string(models), "last-changelog-version": "19.8.6"} {
+	for file, data := range map[string]string{"config.yml": config, "models.yml": string(models), "last-changelog-version": "19.8.6", "omp-tabs.yml": "keys:\n  switcher: \"\"\n"} {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -1147,8 +1147,8 @@ func TestProjectTabs(t *testing.T) {
 	clickTab(2)
 	has("Tab two received.")
 	// Display of the underlying OMP controls remains usable through the overlay.
-	// Alt+P belongs to the quick switcher, so open OMP's model picker by command.
-	send("/model\r")
+	// The test config returns Alt+P to OMP by clearing keys.switcher.
+	send("\x1bp")
 	has("Switch Model")
 	send("Other Choice")
 	time.Sleep(400 * time.Millisecond)
