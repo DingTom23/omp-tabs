@@ -37,6 +37,13 @@ func (a *app) tabLabel(t *tab) label {
 	if l.name == "" {
 		l.name = t.caption
 	}
+	if t.buddy {
+		l.buddy = true
+		l.buddyPaused = t.buddyPaused || a.buddy.Paused
+		if a.buddyLoaded {
+			l.customName = a.buddyDisplayName()
+		}
+	}
 	if a.voiceMarkFor(t) {
 		l.voice = true
 	}

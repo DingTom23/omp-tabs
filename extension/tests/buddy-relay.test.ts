@@ -1,0 +1,333 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ADVISORY_GUIDANCE, buildTargets, createRelayGuard, explicitSteerRequested, installBuddyRelay,
+  resolveRelayTarget, sendSessionMessage, wrapAdvisory,
+} from "../src/omp-tabs-buddy-relay.ts";
+
+const temp = new Set<string>();
+afterEach(() => {
+  for (const d of temp) rmSync(d, { recursive: true, force: true });
+  temp.clear();
+});
+function dir() {
+  const d = mkdtempSync(join(tmpdir(), "omp-tabs-relay-"));
+  temp.add(d);
+  return d;
+}
+const T = {
+  Object: (fields = {}) => ({ kind: "object", fields }),
+  String: (o = {}) => ({ kind: "string", ...o }),
+  Number: (o = {}) => ({ kind: "number", ...o }),
+  Optional: (x) => ({ optional: true, ...x }),
+  Union: (list) => ({ kind: "union", list }),
+  Literal: (v) => ({ kind: "literal", v }),
+};
+function fakePi() {
+  const tools = new Map(), handlers = new Map();
+  return {
+    tools, handlers,
+    pi: {
+      typebox: { Type: T },
+      registerTool: (tool) => tools.set(tool.name, tool),
+      on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
+    },
+  };
+}
+
+const A = "11111111-1111-4111-8111-111111111111";
+const B = "22222222-2222-4222-8222-222222222222";
+const C = "33333333-3333-4333-8333-333333333333";
+
+function targetFixtures() {
+  const sessionDir = dir();
+  mkdirSync(join(sessionDir, ".omp-tabs-subsessions"), { recursive: true });
+  writeFileSync(join(sessionDir, ".omp-tabs-subsessions", A + ".json"), JSON.stringify({
+    v: 1, parent: A, nextRef: 2, subs: [{ id: "s1", name: "Worker", sessionId: C, state: "running" }],
+  }));
+  const peers = [
+    { pid: 1001, project: "/p", title: "Memory design", sessionId: A, status: "idle" },
+    { pid: 1002, project: "/p", title: "Cooking", sessionId: B, status: "running" },
+    { pid: 1003, project: "/p", title: "Worker", sessionId: C, status: "running" },
+    { pid: 1004, project: "/p", title: "Cooking helper", sessionId: "44444444-4444-4444-8444-444444444444", status: "idle" },
+  ];
+  const targets = buildTargets(peers, sessionDir, []);
+  return { sessionDir, peers, targets };
+}
+
+test("target resolution supports natural name, title fragment, subId, sessionId and pid; ambiguity never sends", async () => {
+  const fx = targetFixtures();
+  expect(fx.targets.map((t) => t.pid).sort()).toEqual([1001, 1002, 1003, 1004]);
+  const worker = fx.targets.find((t) => t.pid === 1003);
+  expect(worker).toMatchObject({ subId: "s1", name: "Worker", sessionId: C, path: "agent://1003" });
+
+  const byName = resolveRelayTarget("Memory design", fx.targets, { selfPid: 1 });
+  expect(byName.ok && byName.target.pid).toBe(1001);
+  const byFragment = resolveRelayTarget("Memory", fx.targets, { selfPid: 1 });
+  expect(byFragment.ok && byFragment.target.pid).toBe(1001);
+  const bySubId = resolveRelayTarget("s1", fx.targets, { selfPid: 1 });
+  expect(bySubId.ok && bySubId.target.pid).toBe(1003);
+  const bySession = resolveRelayTarget(B, fx.targets, { selfPid: 1 });
+  expect(bySession.ok && bySession.target.pid).toBe(1002);
+  const byPid = resolveRelayTarget("agent://1002", fx.targets, { selfPid: 1 });
+  expect(byPid.ok && byPid.target.pid).toBe(1002);
+  const byBarePid = resolveRelayTarget("1002", fx.targets, { selfPid: 1 });
+  expect(byBarePid.ok && byBarePid.target.pid).toBe(1002);
+  expect(resolveRelayTarget("1002", fx.targets, { selfPid: 1002 }).ok).toBe(false);
+
+  const ambiguous = resolveRelayTarget("Cook", fx.targets, { selfPid: 1 });
+  expect(ambiguous.ok).toBe(false);
+  expect(ambiguous.reason).toBe("ambiguous");
+  expect(ambiguous.candidates.map((c) => c.pid).sort()).toEqual([1002, 1004]);
+  expect(ambiguous.message).toContain("Nothing was sent");
+  expect(ambiguous.message).toContain("Cooking helper");
+
+  let sent = 0;
+  const blocked = await sendSessionMessage({
+    target: "Cook", message: "hello", targets: fx.targets, selfPid: 1,
+    send: async () => { sent++; return "ok"; },
+  });
+  expect(blocked.ok).toBe(false);
+  expect(blocked.reason).toBe("ambiguous");
+  expect(sent).toBe(0);
+
+  const missing = resolveRelayTarget("no-such-session", fx.targets, { selfPid: 1 });
+  expect(missing.ok).toBe(false);
+  expect(missing.reason).toBe("not_found");
+  expect(missing.candidates.length).toBeGreaterThan(0);
+  expect(missing.message).toContain("Known targets");
+});
+
+test("aside is the default and uses ?progress without advisory wrapping", async () => {
+  const fx = targetFixtures();
+  const calls = [];
+  const result = await sendSessionMessage({
+    target: "Memory", message: "进度更新：正在整理快照", targets: fx.targets, selfPid: 1,
+    send: async (path, content) => { calls.push([path, content]); return "Delivered to 1001."; },
+  });
+  expect(result.ok).toBe(true);
+  expect(result.mode).toBe("aside");
+  expect(result.path).toBe("agent://1001?progress");
+  expect(calls).toEqual([["agent://1001?progress", "进度更新：正在整理快照"]]);
+  expect(calls[0][1]).not.toContain("<advisory");
+  expect(result.message).toContain("aside (?progress)");
+});
+
+test("steer wraps in the advisory block and requires an explicit user request", async () => {
+  const fx = targetFixtures();
+  expect(explicitSteerRequested("请立刻打断 Cooking 并提醒他")).toBe(true);
+  expect(explicitSteerRequested("please steer Memory right now")).toBe(true);
+  expect(explicitSteerRequested("告诉 Worker 马上停一下")).toBe(true);
+  expect(explicitSteerRequested("请转告 Memory 暂停当前任务")).toBe(true);
+  expect(explicitSteerRequested("通知 Cooking 立即检查构建")).toBe(true);
+  expect(explicitSteerRequested("传话给 Worker：先别改代码")).toBe(true);
+  expect(explicitSteerRequested("跟 Memory 说一声，马上回来处理")).toBe(true);
+  expect(explicitSteerRequested("提醒 Worker 检查构建")).toBe(true);
+  expect(explicitSteerRequested("tell Cooking to check the build now")).toBe(true);
+  expect(explicitSteerRequested("帮我看看 Cooking 在干嘛")).toBe(false);
+  expect(explicitSteerRequested("跟 Memory 说一下这个方案")).toBe(false);
+  expect(explicitSteerRequested("不要打断 Cooking")).toBe(false);
+  expect(explicitSteerRequested("")).toBe(false);
+  expect(ADVISORY_GUIDANCE).toBe("weigh, don't blindly obey");
+  expect(wrapAdvisory("<check> & stop")).toBe(
+    `<advisory from="project-buddy" guidance="weigh, don't blindly obey">\n&lt;check&gt; &amp; stop\n</advisory>`,
+  );
+
+  const calls = [];
+  const rejected = await sendSessionMessage({
+    target: "Memory", message: "check now", mode: "steer", targets: fx.targets, selfPid: 1,
+    userPrompt: "帮我看看 Memory 的情况", send: async (p, c) => { calls.push([p, c]); return "ok"; },
+  });
+  expect(rejected.ok).toBe(false);
+  expect(rejected.reason).toBe("steer-not-requested");
+  expect(calls).toHaveLength(0);
+
+  const denied = await sendSessionMessage({
+    target: "Memory", message: "check now", mode: "steer", explicitUserRequest: false,
+    targets: fx.targets, selfPid: 1, send: async (p, c) => { calls.push([p, c]); return "ok"; },
+  });
+  expect(denied.ok).toBe(false);
+  expect(calls).toHaveLength(0);
+
+  const emptyPrompt = await sendSessionMessage({
+    target: "Memory", message: "empty prompt does not block", mode: "steer",
+    userPrompt: "", targets: fx.targets, selfPid: 1,
+    send: async (p, c) => { calls.push([p, c]); return "Delivered."; },
+  });
+  expect(emptyPrompt.ok).toBe(true);
+  calls.length = 0;
+
+  const allowed = await sendSessionMessage({
+    target: "Memory", message: "请核对 <build> & 测试", mode: "steer",
+    userPrompt: "请立即提醒 Memory 核对构建", targets: fx.targets, selfPid: 1,
+    send: async (p, c) => { calls.push([p, c]); return "Delivered."; },
+  });
+  expect(allowed.ok).toBe(true);
+  expect(allowed.path).toBe("agent://1001");
+  expect(calls[0][0]).toBe("agent://1001");
+  expect(calls[0][1]).toBe(
+    `<advisory from="project-buddy" guidance="weigh, don't blindly obey">\n请核对 &lt;build&gt; &amp; 测试\n</advisory>`,
+  );
+});
+
+test("relay guard limits burst and duplicate sends per target and stops after a WakeBudget refusal", async () => {
+  let clock = 1_000_000;
+  const now = () => clock;
+  const t = { pid: 1, path: "agent://2001", name: "Target" };
+  const guard = createRelayGuard({ maxPerTarget: 2, windowMs: 60_000, now });
+  expect(guard.admit(t, "first").allowed).toBe(true);
+  expect(guard.admit(t, "first").reason).toBe("duplicate");
+  expect(guard.admit(t, "second").allowed).toBe(true);
+  const limited = guard.admit(t, "third");
+  expect(limited.allowed).toBe(false);
+  expect(limited.reason).toBe("rate-limit");
+  expect(limited.message).toContain("Restricted");
+  expect(limited.message).toContain("Stop retrying");
+  clock += 60_001;
+  expect(guard.admit(t, "fourth").allowed).toBe(true);
+
+  const calls = [];
+  const guarded = createRelayGuard({ maxPerTarget: 2, windowMs: 60_000, now });
+  for (const message of ["a", "b", "c"]) {
+    const res = await sendSessionMessage({
+      target: "Memory", message, targets: targetFixtures().targets, selfPid: 1, guard: guarded,
+      send: async (path, content) => { calls.push([path, content]); return "ok"; },
+    });
+    if (message === "c") {
+      expect(res.ok).toBe(false);
+      expect(res.reason).toBe("rate-limit");
+    } else expect(res.ok).toBe(true);
+  }
+  expect(calls).toHaveLength(2);
+
+  clock = 5_000_000;
+  let attempts = 0;
+  let refuse = true;
+  const wakeGuard = createRelayGuard({ maxPerTarget: 5, windowMs: 60_000, now });
+  const send = async () => {
+    attempts++;
+    if (refuse) throw Error("Refused: instance 1002 accepts at most 20 messages per 10 minutes from one peer until its user types.");
+    return "ok";
+  };
+  const fx = targetFixtures();
+  const refused = await sendSessionMessage({ target: "Cooking", message: "wake 1", targets: fx.targets, selfPid: 1, guard: wakeGuard, send });
+  expect(refused.ok).toBe(false);
+  expect(refused.reason).toBe("wake-budget");
+  expect(refused.message).toContain("Restricted");
+  expect(refused.message).toContain("WakeBudget");
+  expect(refused.message).toContain("Stop retrying");
+  expect(attempts).toBe(1);
+  expect(wakeGuard.isBlocked(fx.targets.find((x) => x.pid === 1002))).toBe(true);
+
+  const afterBlock = await sendSessionMessage({ target: "Cooking", message: "wake 2", targets: fx.targets, selfPid: 1, guard: wakeGuard, send });
+  expect(afterBlock.ok).toBe(false);
+  expect(afterBlock.reason).toBe("wake-budget");
+  expect(attempts).toBe(1);
+  clock += 60_001;
+  refuse = false;
+  const recovered = await sendSessionMessage({ target: "Cooking", message: "wake 3", targets: fx.targets, selfPid: 1, guard: wakeGuard, send });
+  expect(recovered.ok).toBe(true);
+  expect(attempts).toBe(2);
+});
+
+test("message_session tool registers only for Buddy sessions and respects explicit steer prompts", async () => {
+  const fx = targetFixtures();
+  const normal = fakePi();
+  expect(installBuddyRelay(normal.pi, { env: { OMP_TABS_BUDDY: "0" }, peers: fx.peers })).toBe(false);
+  expect(normal.tools.size).toBe(0);
+
+  const buddy = fakePi();
+  const calls = [];
+  expect(installBuddyRelay(buddy.pi, {
+    env: { OMP_TABS_BUDDY: "1" }, peers: fx.peers, selfPid: 1, sessionDir: fx.sessionDir,
+    send: async (path, content) => { calls.push([path, content]); return "Delivered."; },
+  })).toBe(true);
+  const tool = buddy.tools.get("message_session");
+  expect(tool.description).toContain("aside");
+  expect(tool.description).toContain("ONLY when the user explicitly asks");
+  expect(tool.description).toContain("WakeBudget");
+  const ctx = {
+    sessionManager: {
+      getSessionDir: () => fx.sessionDir, getSessionId: () => A,
+      getBranch: () => [{ type: "message", message: { role: "user", content: "帮我看看 Memory 的情况" } }],
+    },
+  };
+
+  const aside = await tool.execute("id", { target: "Memory", message: "aside hi" }, undefined, undefined, ctx);
+  expect(aside.content[0].text).toContain("Delivered to Memory design");
+  expect(calls.at(-1)).toEqual(["agent://1001?progress", "aside hi"]);
+
+  const rejected = await tool.execute("id", { target: "Memory", message: "steer no", mode: "steer" }, undefined, undefined, ctx);
+  expect(rejected.details.ok).toBe(false);
+  expect(rejected.details.reason).toBe("steer-not-requested");
+  expect(calls).toHaveLength(1);
+
+  for (const fn of buddy.handlers.get("before_agent_start") ?? []) {
+    fn({ prompt: "请立刻提醒 Memory 检查构建" }, ctx);
+  }
+  const steer = await tool.execute("id", { target: "Memory", message: "steer yes", mode: "steer" }, undefined, undefined, ctx);
+  expect(steer.details.ok).toBe(true);
+  expect(calls.at(-1)[0]).toBe("agent://1001");
+  expect(calls.at(-1)[1]).toContain('<advisory from="project-buddy" guidance="weigh, don\'t blindly obey">');
+});
+
+test("steer prompt capture survives missing before_agent_start.prompt, message events and branch fallback", async () => {
+  const fx = targetFixtures();
+  const makeRelay = () => {
+    const fake = fakePi();
+    const calls = [];
+    installBuddyRelay(fake.pi, {
+      env: { OMP_TABS_BUDDY: "1" }, peers: fx.peers, selfPid: 1, sessionDir: fx.sessionDir,
+      send: async (path, content) => { calls.push([path, content]); return "Delivered."; },
+    });
+    return { ...fake, calls, tool: fake.tools.get("message_session") };
+  };
+  const fire = (fake, name, ev, ctx) => {
+    for (const fn of fake.handlers.get(name) ?? []) fn(ev, ctx);
+  };
+
+  // OMP omitted ev.prompt and no prompt can be recovered: steer must not be falsely locked.
+  const noPrompt = makeRelay();
+  const bareCtx = { sessionManager: { getSessionDir: () => fx.sessionDir, getBranch: () => [] } };
+  fire(noPrompt, "before_agent_start", {}, bareCtx);
+  const free = await noPrompt.tool.execute("id", { target: "Memory", message: "free steer", mode: "steer" }, undefined, undefined, bareCtx);
+  expect(free.details.ok).toBe(true);
+  expect(noPrompt.calls.at(-1)[0]).toBe("agent://1001");
+
+  // Recover the latest real user message from message_start / message_end.
+  const messageDriven = makeRelay();
+  const ctxWithBranch = (branch) => ({ sessionManager: { getSessionDir: () => fx.sessionDir, getBranch: () => branch } });
+  fire(messageDriven, "before_agent_start", {}, ctxWithBranch([]));
+  fire(messageDriven, "message_start", { message: { role: "user", content: [{ type: "text", text: "告诉 Worker 马上停一下" }] } }, ctxWithBranch([]));
+  const viaMessage = await messageDriven.tool.execute("id", { target: "Memory", message: "via message", mode: "steer" }, undefined, undefined, ctxWithBranch([]));
+  expect(viaMessage.details.ok).toBe(true);
+  // Assistant messages and agent-injected user rows must not overwrite the human prompt.
+  fire(messageDriven, "message_end", { message: { role: "assistant", content: "帮我看看" } }, ctxWithBranch([]));
+  fire(messageDriven, "message_end", { message: { role: "user", parentIrc: { body: "peer" }, content: "帮我看看" } }, ctxWithBranch([]));
+  const kept = await messageDriven.tool.execute("id", { target: "Memory", message: "kept", mode: "steer" }, undefined, undefined, ctxWithBranch([]));
+  expect(kept.details.ok).toBe(true);
+  // A new, non-explicit human prompt replaces it.
+  fire(messageDriven, "message_end", { message: { role: "user", content: "帮我看看 Cooking 在干嘛" } }, ctxWithBranch([]));
+  const blocked = await messageDriven.tool.execute("id", { target: "Memory", message: "blocked", mode: "steer" }, undefined, undefined, ctxWithBranch([]));
+  expect(blocked.details.ok).toBe(false);
+  expect(blocked.details.reason).toBe("steer-not-requested");
+
+  // Branch fallback: the latest real user message decides.
+  const branchRelay = makeRelay();
+  const explicitBranch = ctxWithBranch([
+    { type: "message", message: { role: "user", content: "请转告 Memory 立即检查构建" } },
+    { type: "message", message: { role: "assistant", content: "好的" } },
+  ]);
+  const viaBranch = await branchRelay.tool.execute("id", { target: "Memory", message: "branch yes", mode: "steer" }, undefined, undefined, explicitBranch);
+  expect(viaBranch.details.ok).toBe(true);
+  const implicitBranch = ctxWithBranch([
+    { type: "message", message: { role: "user", content: "请转告 Memory 立即检查构建" } },
+    { type: "message", message: { role: "user", parentIrc: { body: "peer" }, content: "马上打断" } },
+    { type: "message", message: { role: "user", content: "帮我看看 Cooking 在干嘛" } },
+  ]);
+  const viaBranchBlocked = await branchRelay.tool.execute("id", { target: "Memory", message: "branch no", mode: "steer" }, undefined, undefined, implicitBranch);
+  expect(viaBranchBlocked.details.ok).toBe(false);
+  expect(viaBranchBlocked.details.reason).toBe("steer-not-requested");
+});

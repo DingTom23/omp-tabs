@@ -191,7 +191,7 @@ func TestSettings(t *testing.T) {
 	}
 	all := "\x11\x1bt\x1bT\x1bw\x1bb\x1b[1;3D\x1b[1;3C\x1b,\x1b.\x1b3\x1b[116;6u\x1b[27;5;113~\x1b[113;5u\x1b[98;3u\x1b[5~"
 	events, typed, problems := run("", all)
-	if fmt.Sprint(events) != fmt.Sprint([]int{recentTab, addTab, addTab, closeActive, toggleSidebar, prevTab, nextTab, prevTab, nextTab, 2, addTab, recentTab, recentTab, toggleSidebar}) || typed != "\x1b[5~" || problems != nil {
+	if fmt.Sprint(events) != fmt.Sprint([]int{recentTab, addTab, addTab, closeActive, toggleSidebar, prevTab, nextTab, prevTab, nextTab, jumpTabBase - 2, addTab, recentTab, recentTab, toggleSidebar}) || typed != "\x1b[5~" || problems != nil {
 		t.Fatalf("defaults %v %q %v", events, typed, problems)
 	}
 	// Commented-out sections and an empty file are both fine.
@@ -202,7 +202,7 @@ func TestSettings(t *testing.T) {
 	}
 	yml := "keys:\n  recent: Ctrl+T\n  prevTab: \"\"\n  nextTab: []\n  sidebar: [F2, alt+q]\n  closeTab: ctrl+q # was recent\n  jump: ctrl+alt\n"
 	events, typed, problems = run(yml, "a\x14b\x11\x1b[1;3D\x1b,\x1b[1;3C\x1bb\x1bOQ\x1bq\x1b1\x1b[49;7u")
-	if fmt.Sprint(events) != fmt.Sprint([]int{recentTab, closeActive, toggleSidebar, toggleSidebar, 0}) || typed != "ab\x1b[1;3D\x1b,\x1b[1;3C\x1bb\x1b1" || problems != nil {
+	if fmt.Sprint(events) != fmt.Sprint([]int{recentTab, closeActive, toggleSidebar, toggleSidebar, jumpTabBase}) || typed != "ab\x1b[1;3D\x1b,\x1b[1;3C\x1bb\x1b1" || problems != nil {
 		t.Fatalf("custom %v %q %v", events, typed, problems)
 	}
 	// Each mistake is reported with its line and costs only itself.

@@ -62,7 +62,7 @@ func normalizeTabName(s string) string {
 }
 
 func (a *app) rememberClosed(t *tab, idx int) {
-	if t == nil || !sessionUUID.MatchString(t.id) {
+	if t == nil || t.buddy || !sessionUUID.MatchString(t.id) {
 		return
 	}
 	entry := closedTab{ID: t.id, Index: idx, Pinned: t.pinned, CustomName: t.customName, Title: tabTitle(t)}
@@ -124,7 +124,7 @@ func (a *app) reopenClosedAt(ci int) {
 		a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
 		return
 	}
-	t := &tab{id: entry.ID, label: label{number: len(a.tabs) + 1, pinned: entry.Pinned, customName: entry.CustomName}}
+	t := &tab{id: entry.ID, label: label{number: a.ordinaryTabCount() + 1, pinned: entry.Pinned, customName: entry.CustomName}}
 	if err := a.startTab(t); err != nil {
 		a.alert(err.Error())
 		return
@@ -132,7 +132,7 @@ func (a *app) reopenClosedAt(ci int) {
 	a.closed = slices.Delete(a.closed, ci, ci+1)
 	pinnedCount := 0
 	for _, x := range a.tabs {
-		if x.pinned {
+		if x.buddy || x.pinned {
 			pinnedCount++
 		}
 	}
@@ -151,6 +151,9 @@ func (a *app) moveTabTo(from, to int) bool {
 	if from < 0 || from >= len(a.tabs) || to < 0 || to >= len(a.tabs) || from == to {
 		return false
 	}
+	if a.tabs[from].buddy || a.tabs[to].buddy {
+		return false
+	}
 	moving := a.tabs[from]
 	if from < to {
 		copy(a.tabs[from:to], a.tabs[from+1:to+1])
@@ -164,9 +167,7 @@ func (a *app) moveTabTo(from, to int) bool {
 // tabsChanged updates numbering, active index and persistence after any
 // reorder, pin or insert operation.
 func (a *app) tabsChanged() {
-	for i, t := range a.tabs {
-		t.number = i + 1
-	}
+	a.renumberTabs()
 	if a.active != nil {
 		if idx := slices.Index(a.tabs, a.active); idx >= 0 {
 			a.current = idx
@@ -184,12 +185,16 @@ func (a *app) togglePinTab(i int) {
 		return
 	}
 	t := a.tabs[i]
+	if t.buddy {
+		a.flashNotice(local("Buddy 是常驻标签", "Buddy is always pinned here"), accent)
+		return
+	}
 	t.pinned = !t.pinned
 	// Both pin and unpin place the tab at the boundary of its new zone:
-	// right after every other pinned tab.
+	// right after every other pinned tab (and the Buddy slot).
 	target := 0
 	for _, o := range a.tabs {
-		if o != t && o.pinned {
+		if o != t && (o.pinned || o.buddy) {
 			target++
 		}
 	}
@@ -209,11 +214,11 @@ func (a *app) moveActiveTab(delta int) {
 			i = idx
 		}
 	}
-	if i < 0 || i >= len(a.tabs) {
+	if i < 0 || i >= len(a.tabs) || a.tabs[i].buddy {
 		return
 	}
 	j := i + delta
-	if j < 0 || j >= len(a.tabs) || a.tabs[i].pinned != a.tabs[j].pinned {
+	if j < 0 || j >= len(a.tabs) || a.tabs[j].buddy || a.tabs[i].pinned != a.tabs[j].pinned {
 		return
 	}
 	if a.moveTabTo(i, j) {
@@ -284,8 +289,18 @@ func (a *app) commitRename() {
 	r := a.rename
 	a.rename = nil
 	if r != nil && slices.Contains(a.tabs, r.tab) {
-		r.tab.customName = normalizeTabName(r.draft)
-		a.checkpoint()
+		name := normalizeTabName(r.draft)
+		if r.tab.buddy {
+			if name == "" {
+				name = "Buddy"
+			}
+			r.tab.customName = name
+			a.buddy.Name = name
+			a.saveBuddy()
+		} else {
+			r.tab.customName = name
+			a.checkpoint()
+		}
 	}
 	a.dirty, a.barDirty = true, true
 }
@@ -350,7 +365,7 @@ func (a *app) renameBar(width int) string {
 		return ""
 	}
 	title := ""
-	if slices.Contains(a.tabs, r.tab) {
+	if slices.Contains(a.tabs, r.tab) && !r.tab.buddy && r.tab.number > 0 {
 		title = fmt.Sprintf("#%d", r.tab.number)
 	}
 	prefix := " ✎ " + local("重命名标签", "Rename tab")

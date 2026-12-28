@@ -1,0 +1,363 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_ONBOARDING_MARKER, BUDDY_PROMPT, BUDDY_PROMPT_MARKER,
+  buddyConfigPath, buddyStatusSummary, buildBuddyContext, installBuddy, markBuddyOnboarded, parseBuddyAction,
+  readBuddyConfig, readBuddyOnboarded,
+} from "../src/omp-tabs-buddy.ts";
+import { appendMemoryEntry, readMemoryEntries } from "../src/omp-tabs-buddy-memory.ts";
+
+const temp = new Set<string>();
+afterEach(() => {
+  for (const dir of temp) rmSync(dir, { recursive: true, force: true });
+  temp.clear();
+});
+function dir() {
+  const d = mkdtempSync(join(tmpdir(), "omp-tabs-buddy-"));
+  temp.add(d);
+  return d;
+}
+const T = {
+  Object: (fields = {}) => ({ kind: "object", fields }),
+  String: (o = {}) => ({ kind: "string", ...o }),
+  Number: (o = {}) => ({ kind: "number", ...o }),
+  Optional: (x) => ({ optional: true, ...x }),
+  Union: (list) => ({ kind: "union", list }),
+  Literal: (v) => ({ kind: "literal", v }),
+};
+
+function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-555555555555", env = {}, kind = "main", mode = "tui", options = {} } = {}) {
+  const handlers = new Map();
+  const commands = new Map();
+  const tools = new Map();
+  const notices = [];
+  const customViews = [];
+  const pi = {
+    typebox: { Type: T },
+    on: (name, fn) => {
+      handlers.set(name, [...(handlers.get(name) ?? []), fn]);
+      return pi;
+    },
+    registerCommand: (name, command) => commands.set(name, command),
+    registerTool: (tool) => tools.set(tool.name, tool),
+  };
+  const channel = join(dir(), "tab.close");
+  installBuddy(pi, channel, env, options);
+  const ctx = {
+    mode,
+    agent: { kind },
+    cwd: dir(),
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getSessionDir: () => sessionDir,
+      getCwd: () => ctx.cwd,
+    },
+    ui: {
+      notify: (text, level) => notices.push({ text, level }),
+      custom: (factory) => {
+        const view = factory({ requestRender() {}, size: () => ({ rows: 20 }) }, { fg: (_c, s) => s }, {}, () => {});
+        customViews.push(view);
+        return undefined;
+      },
+    },
+  };
+  const run = async (args, override) => {
+    const c = override ?? ctx;
+    await commands.get("buddy").handler(args, c);
+  };
+  const fire = (name, ev = {}, override) => {
+    let last;
+    for (const fn of handlers.get(name) ?? []) {
+      const result = fn(ev, override ?? ctx);
+      if (result !== undefined) last = result;
+    }
+    return last;
+  };
+  return { channel, commands, tools, notices, customViews, ctx, run, fire };
+}
+
+test("buddy command writes atomic control packets for every lifecycle action", async () => {
+  const h = host();
+  expect(h.commands.get("buddy")?.description).toBe("Open or manage the project Buddy");
+  const cases = [
+    ["", "open"],
+    ["open", "open"],
+    ["pause", "pause"],
+    ["resume", "resume"],
+    ["reset", "reset"],
+    ["delete", "delete"],
+    ["delete --purge", "purge"],
+    ["  RESET  ", "reset"],
+  ];
+  for (const [args, action] of cases) {
+    await h.run(args);
+    const file = h.channel + ".buddy";
+    expect(existsSync(file)).toBe(true);
+    expect(existsSync(file + ".tmp")).toBe(false);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+      v: 1,
+      action,
+      sessionDir: h.ctx.sessionManager.getSessionDir(),
+    });
+    rmSync(file);
+  }
+  expect(h.notices).toEqual([]);
+});
+
+test("buddy command rejects unknown arguments and ignores subagents or non-tui sessions", async () => {
+  const h = host();
+  await h.run("delete --everything");
+  await h.run("nonsense");
+  expect(existsSync(h.channel + ".buddy")).toBe(false);
+  expect(h.notices.map((n) => n.text)).toEqual([
+    "/buddy [open|memory|pause|resume|reset|delete [--purge]|status]",
+    "/buddy [open|memory|pause|resume|reset|delete [--purge]|status]",
+  ]);
+  expect(h.notices.every((n) => n.level === "warning")).toBe(true);
+  h.notices.length = 0;
+
+  await h.run("open", { ...h.ctx, agent: { kind: "sub" } });
+  await h.run("open", { ...h.ctx, mode: "print" });
+  expect(existsSync(h.channel + ".buddy")).toBe(false);
+
+  await h.run("status", { ...h.ctx, agent: { kind: "sub" } });
+  expect(h.notices).toEqual([]);
+});
+
+test("parseBuddyAction accepts only the documented subcommands", () => {
+  expect(parseBuddyAction(undefined)).toBe("open");
+  expect(parseBuddyAction("")).toBe("open");
+  expect(parseBuddyAction("pause")).toBe("pause");
+  expect(parseBuddyAction("resume")).toBe("resume");
+  expect(parseBuddyAction("reset")).toBe("reset");
+  expect(parseBuddyAction("memory")).toBe("memory");
+  expect(parseBuddyAction("memory now")).toBeUndefined();
+  expect(parseBuddyAction("status")).toBe("status");
+  expect(parseBuddyAction("delete")).toBe("delete");
+  expect(parseBuddyAction("delete --purge")).toBe("purge");
+  expect(parseBuddyAction("purge")).toBe("purge");
+  expect(parseBuddyAction("open now")).toBeUndefined();
+  expect(parseBuddyAction("delete --keep")).toBeUndefined();
+  expect(parseBuddyAction("other")).toBeUndefined();
+});
+
+test("status reports name, proactivity, pause state and storage path without touching control files", async () => {
+  const sessionDir = dir();
+  mkdirSync(join(sessionDir, ".omp-tabs-buddy"), { recursive: true });
+  writeFileSync(
+    buddyConfigPath(sessionDir),
+    JSON.stringify({
+      version: 1,
+      enabled: true,
+      sessionId: "11111111-2222-3333-4444-555555555555",
+      name: "小伴",
+      proactivity: "quiet",
+      paused: true,
+      createdAt: 1,
+    })
+  );
+  expect(readBuddyConfig(sessionDir)).toEqual({
+    name: "小伴",
+    proactivity: "quiet",
+    paused: true,
+    enabled: true,
+  });
+  const h = host({ sessionDir });
+  await h.run("status");
+  const statusFile = h.channel + ".buddy";
+  expect(existsSync(statusFile)).toBe(true);
+  expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({ v: 1, action: "status", sessionDir });
+  rmSync(statusFile);
+  expect(h.notices).toHaveLength(1);
+  expect(h.notices[0].level).toBe("info");
+  const text = h.notices[0].text;
+  expect(text).toContain("小伴");
+  expect(text).toContain("quiet");
+  expect(text).toContain("paused: yes");
+  expect(text).toContain(join(sessionDir, ".omp-tabs-buddy"));
+
+  const zh = host({ sessionDir, env: { OMP_TABS_LANG: "zh" } });
+  expect(zh.commands.get("buddy")?.description).toBe("打开或管理项目搭档 Buddy");
+  await zh.run("status");
+  expect(zh.notices[0].text).toContain("主动程度：安静（quiet）");
+  expect(zh.notices[0].text).toContain("已暂停：是");
+  expect(zh.notices[0].text).toContain(join(sessionDir, ".omp-tabs-buddy"));
+  expect(existsSync(zh.channel + ".buddy")).toBe(true);
+  rmSync(zh.channel + ".buddy");
+
+  // Missing or corrupt files fall back to safe defaults.
+  const empty = dir();
+  expect(readBuddyConfig(empty)).toEqual({ name: "Buddy", proactivity: "balanced", paused: false, enabled: false });
+  mkdirSync(join(empty, ".omp-tabs-buddy"), { recursive: true });
+  writeFileSync(buddyConfigPath(empty), "{not json");
+  expect(buddyStatusSummary(empty, true)).toContain("Buddy");
+  expect(buddyStatusSummary(empty, true)).toContain("balanced");
+  expect(buddyStatusSummary(empty, true)).toContain("storage:");
+});
+
+test("the Buddy process gets a concise identity prompt, normal sessions do not", () => {
+  const buddy = host({ env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" } });
+  const base = { systemPrompt: ["base prompt"] };
+  const out = buddy.fire("before_agent_start", base);
+  expect(out.systemPrompt.slice(0, 2)).toEqual(["base prompt", BUDDY_PROMPT]);
+  expect(out.systemPrompt[2]).toContain(BUDDY_CONTEXT_MARKER);
+  expect(BUDDY_PROMPT).toContain(BUDDY_PROMPT_MARKER);
+  expect(BUDDY_PROMPT).toContain("long-lived companion");
+  expect(BUDDY_PROMPT.toLowerCase()).toContain("project progress");
+  expect(BUDDY_PROMPT.toLowerCase()).toContain("continuity");
+  // Already injected and unchanged: never duplicate on later turns.
+  expect(buddy.fire("before_agent_start", out)).toBeUndefined();
+  // Subagents and malformed prompts are left alone.
+  expect(buddy.fire("before_agent_start", base, { ...buddy.ctx, agent: { kind: "sub" } })).toBeUndefined();
+  expect(buddy.fire("before_agent_start", { systemPrompt: "base" })).toBeUndefined();
+
+  const normal = host({ env: { OMP_TABS_LANG: "en" } });
+  expect(normal.fire("before_agent_start", base)).toBeUndefined();
+  const other = host({ env: { OMP_TABS_BUDDY: "0" } });
+  expect(other.fire("before_agent_start", base)).toBeUndefined();
+
+  // Existing unrelated blocks are preserved when appending.
+  const tagged = host({ env: { OMP_TABS_BUDDY: "1" } });
+  const res = tagged.fire("before_agent_start", { systemPrompt: ["a", "b"] });
+  expect(res.systemPrompt.slice(0, 2)).toEqual(["a", "b"]);
+  expect(res.systemPrompt[2]).toBe(BUDDY_PROMPT);
+  expect(res.systemPrompt[3]).toContain(BUDDY_CONTEXT_MARKER);
+});
+
+test("/buddy memory opens a five-file read-only viewer without touching launcher control files", async () => {
+  const sessionDir = dir();
+  appendMemoryEntry(sessionDir, "decisions", {
+    title: "Use sessionDir", text: "Keep Buddy state out of the Git root.",
+    source: "s#1", confirmation: "user",
+  });
+  const h = host({ sessionDir, env: { OMP_TABS_LANG: "en" } });
+  await h.run("memory");
+  expect(existsSync(h.channel + ".buddy")).toBe(false);
+  expect(h.customViews).toHaveLength(1);
+  const view = h.customViews[0];
+  const first = view.render(100).join("\n");
+  expect(first).toContain("Buddy memory (5)");
+  expect(first).toContain("Identity");
+  expect(first).toContain("Decisions");
+  expect(first).toContain("WorkThreads");
+  // Tabs order: identity, project, decisions, open, later.
+  view.handleInput("\x1b[C");
+  view.handleInput("\x1b[C");
+  const decisions = view.render(100).join("\n");
+  expect(decisions).toContain("Use sessionDir");
+  expect(decisions).toContain("Keep Buddy state out of the Git root.");
+});
+
+test("Buddy context injects snapshot, memory summary and onboarding, then stops onboarding once marked", () => {
+  const sessionDir = dir();
+  mkdirSync(join(sessionDir, ".omp-tabs-buddy"), { recursive: true });
+  writeFileSync(buddyConfigPath(sessionDir), JSON.stringify({
+    version: 1, enabled: true, sessionId: "11111111-2222-3333-4444-555555555555",
+    name: "小伴", proactivity: "balanced", paused: false, onboarded: false, createdAt: 1,
+  }));
+  appendMemoryEntry(sessionDir, "decisions", {
+    title: "Storage boundary", text: "Never write json into the project root.",
+    source: "sess#2", confirmation: "user",
+  });
+  appendMemoryEntry(sessionDir, "decisions", {
+    title: "Cache idea", text: "Agent suggested a cache.", source: "sess#3", confirmation: "agent",
+  });
+  appendMemoryEntry(sessionDir, "open", {
+    title: "Phase 2 modules", goal: "Ship four decoupled modules", conclusion: "In progress",
+    questions: "Relay limits", sessions: "sess#1", source: "sess#4", confirmation: "user",
+  });
+  const h = host({
+    sessionDir, env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" },
+    options: {
+      selfPid: 1, maxContextChars: 1800,
+      git: { isRepo: true, branch: "feat/buddy", dirty: 1, changes: ["a.go"], recent: ["abc1234 2026-12-28 add snapshot"] },
+    },
+  });
+  const controlDir = dirname(h.channel);
+  writeFileSync(join(controlDir, "1.close.id"), "aaaaaaaa-1111-4111-8111-111111111111");
+  writeFileSync(join(controlDir, "1.close.state"), JSON.stringify({ v: 1, seq: 1, state: "working", mode: "working", recent: [] }));
+  const out = h.fire("before_agent_start", { systemPrompt: ["base"] });
+  const dynamic = out.systemPrompt.find((block) => block.includes(BUDDY_CONTEXT_MARKER));
+  expect(dynamic).toBeTruthy();
+  expect(dynamic.length).toBeLessThanOrEqual(1800);
+  expect(dynamic).toContain("Branch: feat/buddy · dirty 1 (a.go)");
+  expect(dynamic).toContain("[active]");
+  expect(dynamic).toContain("abc1234 2026-12-28 add snapshot");
+  expect(dynamic).toContain("Storage boundary");
+  expect(dynamic).toContain("user-confirmed=用户明确确认");
+  expect(dynamic).toContain("Cache idea");
+  expect(dynamic).toContain("Phase 2 modules");
+  expect(dynamic).toContain(BUDDY_ONBOARDING_MARKER);
+  expect(dynamic).toContain("project_overview");
+  expect(dynamic).toContain("search_sessions");
+  expect(dynamic).toContain("README");
+  expect(dynamic).toContain("project.md");
+  expect(dynamic).toContain("open.md");
+  expect(out.systemPrompt.filter((block) => String(block).includes(BUDDY_CONTEXT_MARKER))).toHaveLength(1);
+
+  // Repeated turns replace the volatile block rather than stacking snapshots.
+  const second = h.fire("before_agent_start", out);
+  if (second) {
+    expect(second.systemPrompt.filter((block) => String(block).includes(BUDDY_CONTEXT_MARKER))).toHaveLength(1);
+  }
+
+  // Huge memory files stay bounded by maxChars.
+  appendMemoryEntry(sessionDir, "project", { title: "Huge", text: "x".repeat(20000), source: "u" });
+  const bounded = buildBuddyContext({
+    sessionDir, cwd: h.ctx.cwd, controlDir, env: { OMP_TABS_BUDDY: "1" },
+    git: { isRepo: true, branch: "main", dirty: 0, changes: [], recent: [] }, maxChars: 900,
+  });
+  expect(bounded.length).toBeLessThanOrEqual(900);
+  expect(bounded).toContain(BUDDY_CONTEXT_MARKER);
+
+  expect(readBuddyOnboarded(sessionDir)).toBe(false);
+  expect(markBuddyOnboarded(sessionDir)).toBe(true);
+  expect(readBuddyOnboarded(sessionDir)).toBe(true);
+  const after = h.fire("before_agent_start", { systemPrompt: ["base"] });
+  const afterDynamic = after.systemPrompt.find((block) => block.includes(BUDDY_CONTEXT_MARKER));
+  expect(afterDynamic).not.toContain(BUDDY_ONBOARDING_MARKER);
+  expect(afterDynamic).toContain("Branch: feat/buddy");
+  expect(BUDDY_CONTEXT_MAX_CHARS).toBeGreaterThanOrEqual(1800);
+});
+
+test("first-run onboarding marks buddy.json onboarded after initial project/open notes are saved", async () => {
+  const sessionDir = dir();
+  mkdirSync(join(sessionDir, ".omp-tabs-buddy"), { recursive: true });
+  writeFileSync(buddyConfigPath(sessionDir), JSON.stringify({
+    version: 1, enabled: true, sessionId: "11111111-2222-3333-4444-555555555555",
+    name: "小伴", proactivity: "quiet", paused: true, onboarded: false, createdAt: 7,
+  }));
+  const h = host({ sessionDir, env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" } });
+  expect(h.tools.has("project_memory")).toBe(true);
+  const tool = h.tools.get("project_memory");
+  const call = async (params) => tool.execute("id", params, undefined, undefined, h.ctx);
+  await call({ action: "append", file: "project", title: "Overview", text: "Go launcher + Bun extension.", source: "README", confirmation: "agent" });
+  expect(readBuddyOnboarded(sessionDir)).toBe(false);
+  await call({ action: "append", file: "open", title: "Current work", goal: "Ship Phase 2", source: "s#1", confirmation: "user" });
+  expect(readBuddyOnboarded(sessionDir)).toBe(true);
+  const saved = JSON.parse(readFileSync(buddyConfigPath(sessionDir), "utf8"));
+  expect(saved.onboarded).toBe(true);
+  expect(saved.name).toBe("小伴");
+  expect(saved.proactivity).toBe("quiet");
+  expect(saved.paused).toBe(true);
+  expect(readMemoryEntries(sessionDir, "project")).toHaveLength(1);
+  // Onboarding block is gone on the next turn.
+  const out = h.fire("before_agent_start", { systemPrompt: ["base"] });
+  expect(out.systemPrompt.at(-1)).not.toContain(BUDDY_ONBOARDING_MARKER);
+});
+
+test("normal sessions register no Buddy tools and receive no Buddy context", () => {
+  const normal = host({ env: { OMP_TABS_LANG: "en" } });
+  expect(normal.tools.size).toBe(0);
+  expect(normal.fire("before_agent_start", { systemPrompt: ["base"] })).toBeUndefined();
+  const off = host({ env: { OMP_TABS_BUDDY: "0" } });
+  expect(off.tools.size).toBe(0);
+  expect(off.fire("before_agent_start", { systemPrompt: ["base"] })).toBeUndefined();
+
+  const buddy = host({ env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" } });
+  expect([...buddy.tools.keys()].sort()).toEqual([
+    "buddy_decisions", "buddy_stay_silent", "message_session", "project_memory", "project_overview", "read_session", "search_sessions",
+  ]);
+});

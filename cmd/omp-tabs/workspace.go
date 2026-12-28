@@ -25,6 +25,10 @@ type checkpoint struct {
 	Sidebar bool              `json:"sidebar"`
 	Pinned  []string          `json:"pinned,omitempty"`
 	Names   map[string]string `json:"names,omitempty"`
+	// Buddy records the project Buddy session owned by this window so another
+	// window can detect cross-window ownership without storing Buddy as an
+	// ordinary tab.
+	Buddy string `json:"buddy,omitempty"`
 }
 type workspace struct {
 	file       string
@@ -104,6 +108,9 @@ func loadCheckpoint(file string) checkpoint {
 	}
 	if !seen[saved.Active] && len(valid) > 0 {
 		saved.Active = valid[0]
+	}
+	if !sessionUUID.MatchString(saved.Buddy) {
+		saved.Buddy = ""
 	}
 	return saved
 }
@@ -215,7 +222,8 @@ func (w *workspace) ownedElsewhere(id string) bool {
 		if file == w.file || !isWindowSlot(entry.Name()) || entry.IsDir() {
 			continue
 		}
-		if !slices.Contains(loadCheckpoint(file).Tabs, id) {
+		saved := loadCheckpoint(file)
+		if saved.Buddy != id && !slices.Contains(saved.Tabs, id) {
 			continue
 		}
 		if f, err := lockSlot(file); err != nil {
@@ -246,9 +254,16 @@ func (a *app) saveLayout(active *tab) {
 		return
 	}
 	s := checkpoint{Version: 1, Sidebar: a.side.open, Tabs: []string{}}
+	if a.buddyLoaded && a.buddy.Enabled && sessionUUID.MatchString(a.buddy.SessionID) {
+		// A dormant placeholder belongs to another live window; this window
+		// only claims Buddy ownership once it actually runs the process.
+		if t := a.buddyTab(); t == nil || !t.dormant {
+			s.Buddy = a.buddy.SessionID
+		}
+	}
 	names := map[string]string{}
 	for _, t := range a.tabs {
-		if !sessionUUID.MatchString(t.id) {
+		if t.buddy || !sessionUUID.MatchString(t.id) {
 			continue
 		}
 		s.Tabs = append(s.Tabs, t.id)
@@ -285,8 +300,15 @@ func (a *app) restore(saved checkpoint) error {
 			number: len(a.tabs) + 1, pinned: pinned[id], customName: saved.Names[id],
 		}})
 	}
-	// Pin zone is always the leftmost partition, even for older layout files.
+	// Buddy is leftmost, then the pin zone, then ordinary tabs, even for older
+	// layout files.
 	slices.SortStableFunc(a.tabs, func(p, q *tab) int {
+		if p.buddy != q.buddy {
+			if p.buddy {
+				return -1
+			}
+			return 1
+		}
 		if p.pinned == q.pinned {
 			return 0
 		}
@@ -295,9 +317,7 @@ func (a *app) restore(saved checkpoint) error {
 		}
 		return 1
 	})
-	for i, t := range a.tabs {
-		t.number = i + 1
-	}
+	a.renumberTabs()
 	if len(a.tabs) == 0 {
 		return a.spawn()
 	}

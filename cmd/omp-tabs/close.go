@@ -23,6 +23,10 @@ func (a *app) requestTabClose(i int, allowConfirm bool) {
 		return
 	}
 	t := a.tabs[i]
+	if t.buddy {
+		a.alert(local("Buddy 是常驻标签，请用右键菜单或 /buddy delete 删除", "Buddy stays here. Use its context menu or /buddy delete."))
+		return
+	}
 	if t.pinned {
 		a.alert(local("标签已固定，先取消固定再关闭", "Tab is pinned. Unpin it before closing."))
 		return
@@ -70,6 +74,13 @@ func (a *app) checkClose(now time.Time) {
 				a.alert(local("OMP 仍在关闭，可再点 × 重试或输入 /exit", "OMP is still closing. Press × again or try /exit."))
 			}
 		} else if string(b) == "draft" || string(b) == "working" {
+			if t.buddy {
+				// Buddy deletion/reset is explicit; confirm immediately so a
+				// busy or drafting companion cannot strand the lifecycle action.
+				_ = os.WriteFile(t.channel, []byte(fmt.Sprintf("confirm %d", now.UnixMilli())), 0600)
+				a.barDirty = true
+				continue
+			}
 			t.closeSent = time.Time{}
 			t.confirm = now.Add(4500 * time.Millisecond)
 			t.closeHint = local("有草稿 · 再点 × 关闭", "Draft · × again to close")
@@ -121,6 +132,8 @@ func (a *app) cleanup() {
 	for _, t := range a.tabs {
 		if filepath.Dir(t.channel) == a.controlDir {
 			t.removeChannel()
+			_ = os.Remove(t.channel + ".buddy")
+			_ = os.Remove(t.channel + ".buddy.tmp")
 		}
 	}
 	_ = os.Remove(a.controlDir)

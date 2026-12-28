@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve, normalize } from "node:path";
 import { installAdmin } from "./omp-tabs-admin.ts";
+import { installBuddy } from "./omp-tabs-buddy.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
 import { installLibrary } from "./omp-tabs-library.ts";
 import { installWatch } from "./omp-tabs-views.ts";
@@ -279,6 +280,8 @@ export function createStateBeacon(emit) {
 
 export function installStateBeacon(pi, emit, options = {}) {
   const beacon = createStateBeacon(emit);
+  const allowAlert = () => options.shouldMarkDone?.() !== false && options.suppressCompletion?.() !== true;
+  const allowMessage = () => allowAlert() && options.shouldMarkMessage?.() !== false;
   const runtime = typeof options.runtime === "function" ? options.runtime : () => "idle";
   const waiting = new Set();
   let retrying = false,
@@ -388,18 +391,24 @@ export function installStateBeacon(pi, emit, options = {}) {
     paused = stopped = false;
     if (!last) {
       sync();
+      options.onTurnSettled?.();
       return;
     }
     if (last.stopReason === "error") beacon.event("error");
     else if (cancelled || last.stopReason === "aborted" || last.stopReason === "toolUse") beacon.sync("idle");
-    else beacon.event("done");
+    else if (allowAlert()) beacon.event("done");
+    else beacon.sync("idle");
     // A managed subsession or async job may still keep the tab working;
     // done/working are separate log events, so neither observation is lost.
     sync();
+    options.onTurnSettled?.();
   });
   return {
     sync,
-    message: () => beacon.event("message"),
+    message: () => {
+      if (!allowMessage()) return;
+      beacon.event("message");
+    },
     event: (kind) => beacon.event(kind),
     waiting: () => waiting.size > 0,
   };
@@ -526,6 +535,8 @@ export default function tabHost(pi) {
   const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
+  const buddyGate = { suppressCompletion: false };
+  installBuddy(pi, channel, process.env, { proactiveGate: buddyGate });
   installShellGuidance(pi);
   let subsessions, active, timer, confirmUntil = 0;
   const state = installStateBeacon(
@@ -539,6 +550,9 @@ export default function tabHost(pi) {
       }
     },
     {
+      shouldMarkDone: () => !buddyGate.suppressCompletion,
+      shouldMarkMessage: () => !buddyGate.suppressCompletion,
+      onTurnSettled: () => { buddyGate.suppressCompletion = false; },
       runtime: () => {
         if (!active) return "idle";
         if (

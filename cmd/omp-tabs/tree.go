@@ -252,14 +252,14 @@ func (a *app) treeModel() treeModel {
 		return n
 	}
 	for i, t := range a.tabs {
-		if t == nil || t.id == "" {
+		if t == nil || t.id == "" || t.buddy {
 			continue
 		}
 		n := add(&treeNode{ID: t.id, Kind: "session", Order: 100000 + i})
 		n.Tab = t
 	}
 	for i, e := range a.side.history {
-		if e.ID == "" {
+		if e.ID == "" || a.isBuddySessionID(e.ID) || a.isBuddySessionID(e.OwnerID) {
 			continue
 		}
 		n := add(&treeNode{ID: e.ID, Title: e.Title, Modified: e.Modified, Kind: "session", Order: i})
@@ -285,7 +285,7 @@ func (a *app) treeModel() treeModel {
 		}
 	}
 	for _, t := range a.tabs {
-		if t == nil || t.id == "" || t.subs.data.Session != t.id || len(t.subs.data.Subs) == 0 {
+		if t == nil || t.buddy || t.id == "" || t.subs.data.Session != t.id || len(t.subs.data.Subs) == 0 {
 			continue
 		}
 		for _, sub := range t.subs.data.Subs {
@@ -359,15 +359,38 @@ func (m treeModel) children(parent string) []*treeNode {
 	return m.byParent[parent]
 }
 
+// isBuddySessionID reports whether id belongs to this project's Buddy session,
+// which the sidebar and switcher list in their own dedicated slot.
+func (a *app) isBuddySessionID(id string) bool {
+	if id == "" {
+		return false
+	}
+	if a.buddy.SessionID != "" && id == a.buddy.SessionID {
+		return true
+	}
+	for _, t := range a.tabs {
+		if t != nil && t.buddy && t.id == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) tabPosition(t *tab) int {
-	if t == nil {
+	if t == nil || t.buddy {
 		return 0
 	}
 	if t.number > 0 {
 		return t.number
 	}
 	if i := slices.Index(a.tabs, t); i >= 0 {
-		return i + 1
+		n := 0
+		for _, o := range a.tabs[:i+1] {
+			if o != nil && !o.buddy {
+				n++
+			}
+		}
+		return n
 	}
 	return 0
 }

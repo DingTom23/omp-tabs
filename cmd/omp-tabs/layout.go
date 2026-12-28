@@ -70,26 +70,68 @@ func displayName(t label) string {
 	if t.name != "" {
 		return t.name
 	}
+	if t.buddy {
+		return "Buddy"
+	}
 	return "New session"
 }
 
 func tabNumber(t label, i int) int {
+	if t.buddy {
+		return 0
+	}
 	if t.number > 0 {
 		return t.number
 	}
 	return i + 1
 }
 
+// normalizeTabNumbers fills missing ordinary numbers while skipping Buddy, so
+// direct layout/bar callers that only pass labels still number ordinary tabs
+// from 1.
+func normalizeTabNumbers(tabs []label) []label {
+	need := false
+	for _, t := range tabs {
+		if !t.buddy && t.number <= 0 {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return tabs
+	}
+	out := append([]label(nil), tabs...)
+	n := 0
+	for i := range out {
+		if out[i].buddy {
+			out[i].number = 0
+			continue
+		}
+		if out[i].number > 0 {
+			n = out[i].number
+			continue
+		}
+		n++
+		out[i].number = n
+	}
+	return out
+}
+
 type tabSize struct {
 	num, digits int
 	core, title int
 	pinned      bool
+	buddy       bool
 }
 
 func sizeTab(t label, i int) tabSize {
+	mark, _, _ := statusOf(t)
+	if t.buddy {
+		// Leading space, icon, space: " ◇ ".
+		return tabSize{core: ansi.StringWidth(mark) + 2, title: ansi.StringWidth(displayName(t)), buddy: true}
+	}
 	num := tabNumber(t, i)
 	digits := len(strconv.Itoa(num))
-	mark, _, _ := statusOf(t)
 	// Leading space, number, space, status icon, space.
 	return tabSize{num: num, digits: digits, core: digits + ansi.StringWidth(mark) + 3, title: ansi.StringWidth(displayName(t)), pinned: t.pinned}
 }
@@ -120,6 +162,7 @@ func closeReserve(nonPinned, hints int) int {
 // comfortable widths do not fit, breathing room shrinks smoothly back to the
 // natural title widths before the tight close-hiding flow takes over.
 func layout(tabs []label, cur, available, previous int, widthMode ...string) strip {
+	tabs = normalizeTabNumbers(tabs)
 	mode := tabWidthNormal
 	if len(widthMode) > 0 && widthMode[0] != "" {
 		mode = normalizeTabWidth(widthMode[0])
@@ -137,12 +180,21 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 		sizes[i] = sizeTab(tabs[i], i)
 	}
 	desiredTitle := func(s tabSize) int {
+		if s.buddy {
+			return s.title
+		}
 		if s.pinned {
 			return min(s.title, pinTitleCap)
 		}
 		return s.title
 	}
+	// buddyExtra is the trailing space plus the dim "│" separator that always
+	// closes the Buddy slot.
+	const buddyExtra = 2
 	fitWidth := func(s tabSize) int {
+		if s.buddy {
+			return s.core + min(desiredTitle(s), minTabTitle) + buddyExtra
+		}
 		// A hidden close button still leaves one cell of separation after the
 		// title; reserved close buttons replace that gap with " × ".
 		return s.core + min(desiredTitle(s), minTabTitle) + gapWidth
@@ -165,7 +217,7 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 			s := sizes[end]
 			nextUsed := used + fitWidth(s)
 			nextNonPinned, nextHints := nonPinned, hints
-			if !s.pinned {
+			if !s.pinned && !s.buddy {
 				nextNonPinned++
 				if tabs[end].closeHint != "" {
 					nextHints++
@@ -227,19 +279,21 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 	widths := make([]int, m)
 	shown := make([]bool, m)
 	desired := make([]int, m)
-	sumCore, allClose, pinnedTabs, hints := 0, 0, 0, 0
+	sumCore, allClose, pinnedExtra, hints := 0, 0, 0, 0
 	for j := range m {
 		i := start + j
 		s := sizes[i]
 		sumCore += s.core
 		desired[j] = desiredTitle(s)
-		if !s.pinned {
+		if s.buddy {
+			pinnedExtra += buddyExtra
+		} else if !s.pinned {
 			allClose += closeWidth
 			if tabs[i].closeHint != "" {
 				hints++
 			}
 		} else {
-			pinnedTabs++
+			pinnedExtra += gapWidth
 		}
 	}
 	sumDesired := 0
@@ -253,14 +307,22 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 	if mode != tabWidthCompact {
 		minTotal, maxTotal := widthDefaults(mode)
 		gaps := 0
-		if m > 1 {
-			gaps = m - 1
+		for j := 0; j+1 < m; j++ {
+			// Buddy's own width already ends with its "│" separator.
+			if !sizes[start+j].buddy {
+				gaps++
+			}
 		}
 		natural := make([]int, m)
 		comfort := make([]int, m)
 		for j := range m {
 			i := start + j
 			s := sizes[i]
+			if s.buddy {
+				natural[j] = s.core + desired[j] + buddyExtra
+				comfort[j] = natural[j]
+				continue
+			}
 			if s.pinned {
 				// Pinned tabs stay compact and never show a close button; the
 				// trailing cell keeps one cell of breathing room.
@@ -287,7 +349,7 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 			// button and pads the title toward the right-aligned ×.
 			for j := range m {
 				widths[j] = comfort[j]
-				shown[j] = !sizes[start+j].pinned
+				shown[j] = !sizes[start+j].pinned && !sizes[start+j].buddy
 			}
 			return strip{start: start, after: n - end, widths: widths, close: shown, gap: gaps > 0}
 		}
@@ -297,7 +359,7 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 			// until the comfortable widths would be reached.
 			for j := range m {
 				widths[j] = natural[j]
-				shown[j] = !sizes[start+j].pinned
+				shown[j] = !sizes[start+j].pinned && !sizes[start+j].buddy
 			}
 			remaining := content - sumNatural - gaps
 			for remaining > 0 {
@@ -318,14 +380,19 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 			}
 			return strip{start: start, after: n - end, widths: widths, close: shown, gap: gaps > 0}
 		}
-	} else if content >= sumCore+sumDesired+allClose+pinnedTabs*gapWidth {
+	} else if content >= sumCore+sumDesired+allClose+pinnedExtra {
 		// Compact mode's historical ample layout: every non-pinned tab shows
 		// a quiet close button; pinned tabs never show one and keep a
 		// separating trailing cell.
 		for j := range m {
 			i := start + j
-			w := sizes[i].core + desired[j]
-			if !sizes[i].pinned {
+			s := sizes[i]
+			if s.buddy {
+				widths[j] = s.core + desired[j] + buddyExtra
+				continue
+			}
+			w := s.core + desired[j]
+			if !s.pinned {
 				w += closeWidth
 				shown[j] = true
 			} else {
@@ -341,13 +408,20 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 	// (plus any confirmation hint's close) claims its reserved cells. Every
 	// tab reserves one trailing cell; showing " × " costs two more cells.
 	nonPinned := 0
-	for _, s := range sizes[start:end] {
+	trailing := 0
+	for j := range m {
+		s := sizes[start+j]
+		if s.buddy {
+			trailing += buddyExtra
+			continue
+		}
+		trailing += gapWidth
 		if !s.pinned {
 			nonPinned++
 		}
 	}
 	reserveCloses := closeReserve(nonPinned, hints)
-	titleBudget := content - sumCore - m*gapWidth - 2*reserveCloses
+	titleBudget := content - sumCore - trailing - 2*reserveCloses
 	alloc := make([]int, m)
 	minSum := 0
 	for j := range alloc {
@@ -373,8 +447,13 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 	}
 	for j := range m {
 		i := start + j
-		w := sizes[i].core + alloc[j]
-		if !sizes[i].pinned && (i == cur || tabs[i].closeHint != "") {
+		s := sizes[i]
+		if s.buddy {
+			widths[j] = s.core + alloc[j] + buddyExtra
+			continue
+		}
+		w := s.core + alloc[j]
+		if !s.pinned && (i == cur || tabs[i].closeHint != "") {
 			w += closeWidth
 			shown[j] = true
 		} else {

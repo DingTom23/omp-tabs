@@ -138,9 +138,30 @@ export async function inspectPrompt(ctx, snapshot, apply, en, page) {
   });
 }
 
-// Follow the persisted branch only. In particular, never open a writable
-// SessionManager to look at another tab, or display thinking or raw tool data.
-export function transcript(entries, id, en) {
+// Lenient JSONL reader shared by transcript/search readers. OMP's own loader
+// remains the primary source; this only avoids a second branch parser.
+export function parseSessionJsonl(text) {
+  const entries = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      entries.push(JSON.parse(line));
+    } catch {
+      /* skip a truncated tail line */
+    }
+  }
+  if (entries[0]?.type === "title") {
+    const slot = entries.shift();
+    if (entries[0]?.type === "session" && typeof slot.title === "string" && slot.title) {
+      entries[0] = { ...entries[0], title: slot.title };
+    }
+  }
+  return entries;
+}
+
+// Follow the persisted active branch only. Pure so read-only views and Buddy
+// search use the exact same branch walk; tool data and thinking stay private.
+export function sessionBranch(entries, id) {
   if (entries[0]?.type !== "session" || entries[0].id !== id) throw Error("Session changed");
   const byID = new Map();
   let leaf;
@@ -153,8 +174,11 @@ export function transcript(entries, id, en) {
   while (byID.has(leaf)) {
     const e = byID.get(leaf);
     byID.delete(leaf);
-    if (e.type === "message" && e.message) branch.push(e.message);
-    else if (e.type === "custom_message") {
+    if (e.type === "message" && e.message) {
+      branch.push(e.message.timestamp === undefined && e.timestamp !== undefined
+        ? { ...e.message, timestamp: e.timestamp }
+        : e.message);
+    } else if (e.type === "custom_message") {
       branch.push({
         role: "custom",
         customType: e.customType,
@@ -169,15 +193,24 @@ export function transcript(entries, id, en) {
         summary: e.summary || e.shortSummary || "",
         tokensBefore: e.tokensBefore,
         tokensAfter: e.tokensAfter,
+        timestamp: e.timestamp,
       });
     } else if (e.type === "branch_summary") {
       branch.push({
         role: "branchSummary",
         summary: e.summary || "",
+        timestamp: e.timestamp,
       });
     }
     leaf = e.parentId;
   }
+  return branch.reverse();
+}
+
+// Display the persisted branch. In particular, never open a writable
+// SessionManager to look at another tab, or show thinking or raw tool data.
+export function transcript(entries, id, en) {
+  const branch = sessionBranch(entries, id);
   const ircTypes = new Set(["irc:incoming", "irc:autoreply", "irc:relay", "irc:workpool"]);
   const textOf = (content) =>
     typeof content === "string"
@@ -186,7 +219,7 @@ export function transcript(entries, id, en) {
         ? content.map((p) => (p?.type === "text" && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("\n")
         : "";
   const lines = [];
-  for (const m of branch.reverse()) {
+  for (const m of branch) {
     if (m.role === "compactionSummary") {
       const suffix = m.tokensBefore > 0 && m.tokensAfter !== undefined
         ? ` · ${m.tokensBefore} → ${m.tokensAfter} tokens`

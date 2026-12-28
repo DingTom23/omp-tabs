@@ -72,7 +72,7 @@ func (t *tab) removeChannel() {
 		_ = t.claim.Close()
 		t.claim = nil
 	}
-	for _, suffix := range []string{".peek", ".peek.tmp", ".query", ".query.tmp", ".answer", ".answer.tmp", ".look", ".look.tmp", ".look.read"} {
+	for _, suffix := range []string{".peek", ".peek.tmp", ".query", ".query.tmp", ".answer", ".answer.tmp", ".look", ".look.tmp", ".look.read", ".buddy", ".buddy.tmp", ".tree", ".state", ".state.tmp"} {
 		_ = os.Remove(t.channel + suffix)
 	}
 	if dir := filepath.Dir(t.channel); dir != "" && dir != "." {

@@ -22,6 +22,9 @@ const (
 	pageUp   = -20
 	pageDown = -21
 	toBottom = -22
+	// Alt+1..9 (or the configured jump modifier) address ordinary tabs by
+	// ordinal, independently of their index in a.tabs (Buddy stays unnumbered).
+	jumpTabBase = -30
 )
 
 var keyActions = []struct {
@@ -594,7 +597,7 @@ func parseSettings(data []byte) (settings, []error) {
 	if jump != 0 {
 		for i, c := range jumpKeys(jump) {
 			if _, taken := m.actions[c]; !taken {
-				_ = m.bind(i, []chord{c})
+				_ = m.bind(jumpTabBase-i, []chord{c})
 			}
 		}
 	}

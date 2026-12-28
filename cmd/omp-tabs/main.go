@@ -139,6 +139,15 @@ type app struct {
 	barClick                  *tab
 	barClickX                 int
 	barClickAt                time.Time
+
+	buddySessionDir   string // OMP session directory that owns buddy.json
+	buddyDir          string // <sessionDir>/.omp-tabs-buddy
+	buddy             buddyConfig
+	buddyLoaded       bool
+	buddyBootstrapped bool
+	buddyResetPending bool
+	buddyPurgePending bool
+	buddyReturn       *tab
 }
 
 // Keep both sides of each PTY serviced even when another tab has focus.
@@ -214,11 +223,12 @@ func (a *app) openTab(id string) error {
 	if a.storage.ownedElsewhere(id) {
 		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
 	}
-	t := &tab{id: id, label: label{number: len(a.tabs) + 1}}
+	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}}
 	if err := a.startTab(t); err != nil {
 		return err
 	}
 	a.tabs = append(a.tabs, t)
+	a.renumberTabs()
 	a.selectTab(len(a.tabs) - 1)
 	return nil
 }
@@ -250,7 +260,7 @@ func (a *app) startTab(t *tab) error {
 	cmd.Dir = a.cwd
 	env := slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		name, _, _ := strings.Cut(pair, "=")
-		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ADMIN_SOCKET") || strings.EqualFold(name, "OMP_TABS_ROLE") || strings.EqualFold(name, "OMP_TABS_APPEARANCE")
+		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ADMIN_SOCKET") || strings.EqualFold(name, "OMP_TABS_ROLE") || strings.EqualFold(name, "OMP_TABS_APPEARANCE") || strings.EqualFold(name, "OMP_TABS_BUDDY") || strings.EqualFold(name, "OMP_TABS_BUDDY_DIR")
 	})
 	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OMP="+a.exe, "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
 	if a.chimes != nil {
@@ -258,6 +268,7 @@ func (a *app) startTab(t *tab) error {
 	}
 	cmd.Env = append(cmd.Env, "OMP_TABS_APPEARANCE="+string(a.settings.look()))
 	cmd.Env = append(cmd.Env, roleEnv...)
+	cmd.Env = append(cmd.Env, a.tabExtraEnv(t)...)
 	// The extension gives each conversation its own interactive terminals and,
 	// with admin.mode set, its own Administrator channel.
 	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
@@ -376,6 +387,9 @@ func (a *app) selectTab(i int) {
 	}
 	if a.active != nil && a.active != a.tabs[i] {
 		a.focus(false)
+		if a.tabs[i].buddy && !a.active.buddy {
+			a.buddyReturn = a.active
+		}
 	}
 	a.active = a.tabs[i]
 	a.active.scrollEsc = time.Time{}
@@ -402,6 +416,12 @@ func (a *app) selectTab(i int) {
 	a.checkpoint()
 }
 func (a *app) action(i int) {
+	if i <= jumpTabBase && i >= jumpTabBase-8 {
+		if idx := a.ordinaryTabIndex(jumpTabBase - i); idx >= 0 {
+			a.selectTab(idx)
+		}
+		return
+	}
 	switch i {
 	case openSettings:
 		a.toggleSettings()
@@ -466,6 +486,16 @@ func (a *app) action(i int) {
 		i = (a.current + 1) % len(a.tabs)
 	case prevTab:
 		i = (a.current + len(a.tabs) - 1) % len(a.tabs)
+	}
+	if i >= 0 && i < len(a.tabs) && a.tabs[i].buddy && a.active == a.tabs[i] {
+		// A second click on the active Buddy slot returns to the previous
+		// working tab instead of being a no-op.
+		if prev := a.buddyReturn; prev != nil && prev != a.tabs[i] && !prev.buddy {
+			if idx := slices.Index(a.tabs, prev); idx >= 0 {
+				a.selectTab(idx)
+				return
+			}
+		}
 	}
 	if i != a.current || (a.active != nil && a.subviewActive(a.active)) {
 		a.selectTab(i)
@@ -863,7 +893,7 @@ func (a *app) pointer(p pointer) {
 	// Selecting a compressed tab can put its newly visible close button
 	// under the pointer. Resolve the stationary double click first.
 	if a.onBar(p.y) && p.code == 0 && !p.release && a.barClick != nil &&
-		a.barClick == a.active && p.x == a.barClickX && time.Since(a.barClickAt) <= doubleClickWindow &&
+		a.barClick == a.active && !a.active.buddy && p.x == a.barClickX && time.Since(a.barClickAt) <= doubleClickWindow &&
 		a.tabIndexAtHit(p.x-1) == a.current {
 		a.barClick = nil
 		a.startRename(a.active)
@@ -899,6 +929,7 @@ func (a *app) pointer(p pointer) {
 			dst := tabAt(a.hits, p.x-1)
 			from := slices.Index(a.tabs, a.dragSource)
 			if dst >= 0 && dst < len(a.tabs) && from >= 0 && dst != from &&
+				!a.tabs[from].buddy && !a.tabs[dst].buddy &&
 				a.tabs[dst].pinned == a.tabs[from].pinned && a.moveTabTo(from, dst) {
 				a.tabsChanged()
 			}
@@ -916,12 +947,16 @@ func (a *app) pointer(p pointer) {
 			a.dragMoved = false
 			if id >= 0 && id < len(a.tabs) {
 				a.barClickX = p.x
-				if a.noteBarClick(a.tabs[id], time.Now()) {
+				// A second click on Buddy returns to the previous tab instead of
+				// starting an in-place rename; rename lives in its context menu.
+				if !a.tabs[id].buddy && a.noteBarClick(a.tabs[id], time.Now()) {
 					a.clickBar = false
 					a.startRename(a.tabs[id])
 					return
 				}
-				a.dragSource = a.tabs[id]
+				if !a.tabs[id].buddy {
+					a.dragSource = a.tabs[id]
+				}
 			} else {
 				a.barClick, a.barClickAt = nil, time.Time{}
 			}
@@ -1038,7 +1073,11 @@ func (a *app) exited(t *tab, err error) {
 	if a.side.open {
 		a.requestHistory()
 	}
-	a.alert(fmt.Sprintf("Tab %d: %v", t.number, err))
+	if t.buddy {
+		a.alert("Buddy: " + err.Error())
+	} else {
+		a.alert(fmt.Sprintf("Tab %d: %v", t.number, err))
+	}
 }
 
 func (a *app) remove(t *tab, err error) {
@@ -1046,6 +1085,8 @@ func (a *app) remove(t *tab, err error) {
 	if idx < 0 {
 		return
 	}
+	wasActive := t == a.active
+	wasBuddy := t.buddy
 	if a.attentionAnchor == t {
 		a.clearAttentionTour()
 	}
@@ -1068,15 +1109,16 @@ func (a *app) remove(t *tab, err error) {
 	}
 	a.cycle = nil
 	a.tabs = slices.Delete(a.tabs, idx, idx+1)
-	for i, remaining := range a.tabs {
-		remaining.number = i + 1
+	a.renumberTabs()
+	if a.buddyReturn == t {
+		a.buddyReturn = nil
 	}
 	a.hits = nil
 	a.barDirty = true
 	if a.switcher != nil {
 		a.dirty = true
 	}
-	if t == a.active {
+	if wasActive {
 		next := a.selectAfterExit(min(idx, len(a.tabs)-1))
 		// A restored tab may now be in use elsewhere. Keep the remaining
 		// tabs reachable without automatically restarting a crashed one.
@@ -1088,13 +1130,24 @@ func (a *app) remove(t *tab, err error) {
 	} else if idx < a.current {
 		a.current--
 	}
+	if wasBuddy && a.buddyResetPending && a.buddyEnabled() {
+		a.buddyResetPending = false
+		a.openBuddyTab(wasActive)
+	}
+	if wasBuddy && a.buddyPurgePending {
+		a.finishBuddyPurge()
+	}
 	a.side.cursor = a.current
 	a.checkpoint()
 	if a.side.open {
 		a.requestHistory()
 	}
 	if err != nil {
-		a.alert(fmt.Sprintf("Tab %d: %v", t.number, err))
+		if t.buddy {
+			a.alert("Buddy: " + err.Error())
+		} else {
+			a.alert(fmt.Sprintf("Tab %d: %v", t.number, err))
+		}
 	}
 }
 
@@ -1381,6 +1434,8 @@ var launcherAssets = []string{
 	"omp-tabs-progress.ts", "omp-tabs-admin.ts", "omp-tabs-library.ts", "omp-tabs-look.ts",
 	"omp-tabs-views.ts", "omp-tabs-terminals.ts", "omp-tabs-subsessions.ts", "omp-tabs-child.ts",
 	"omp-tabs-voice.ts", "omp-tabs-irc.ts", "omp-tabs-tree.ts", "omp-tabs-mesh.ts",
+	"omp-tabs-buddy.ts", "omp-tabs-buddy-observe.ts", "omp-tabs-buddy-search.ts",
+	"omp-tabs-buddy-memory.ts", "omp-tabs-buddy-relay.ts", "omp-tabs-buddy-proactive.ts",
 }
 
 func run() error {

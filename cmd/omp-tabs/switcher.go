@@ -242,6 +242,10 @@ func (a *app) allSwitcherItems() []switcherItem {
 		}
 		pendingTabs[t] = true
 		mark, color := pendingMark(kind)
+		if t.buddy {
+			// Buddy's switcher glyph follows its four diamond states.
+			mark, color, _ = statusOf(l)
+		}
 		num := t.number
 		if num <= 0 {
 			num = i + 1
@@ -249,9 +253,14 @@ func (a *app) allSwitcherItems() []switcherItem {
 		title := switcherTabTitle(t)
 		status := pendingStatusText(kind)
 		detail := fmt.Sprintf("#%d · %s", num, status)
+		words := switchLabelWords(l)
+		if t.buddy {
+			detail = status
+			words += " buddy 搭档"
+		}
 		search := switcherSearch(
 			[]string{title, t.customName, t.name, t.caption, fmt.Sprintf("#%d", num), fmt.Sprintf("%d", num)},
-			switchLabelWords(l), status, "pending attention 待处理事件 待处理 事件")
+			words, status, "pending attention 待处理事件 待处理 事件")
 		pending = append(pending, pendingEntry{
 			item: switcherItem{
 				section: switchPending, tab: t, id: t.id, preview: t.id,
@@ -275,12 +284,20 @@ func (a *app) allSwitcherItems() []switcherItem {
 
 	// 2. Open tabs in bar order.
 	openIDs := map[string]bool{}
+	if a.buddyEnabled() && a.buddy.SessionID != "" {
+		openIDs[a.buddy.SessionID] = true
+	}
 	for i, t := range a.tabs {
 		if t == nil {
 			continue
 		}
 		if t.id != "" {
 			openIDs[t.id] = true
+		}
+		if t.buddy {
+			// Buddy keeps its own persistent bar slot and never mixes into the
+			// ordinary open-tab list; it only shows up above when pending.
+			continue
 		}
 		if pendingTabs[t] {
 			continue
@@ -308,7 +325,7 @@ func (a *app) allSwitcherItems() []switcherItem {
 	// 3. Active subsessions (running, waiting or asking for input).
 	activeSubSessions := map[string]bool{}
 	for i, host := range a.tabs {
-		if host == nil || host.dormant || host.subs.data.Session != host.id {
+		if host == nil || host.buddy || host.dormant || host.subs.data.Session != host.id {
 			continue
 		}
 		hostNum := host.number
@@ -378,7 +395,7 @@ func (a *app) allSwitcherItems() []switcherItem {
 
 	// 5. Saved history sessions not already open, closed or live as a child.
 	for _, e := range a.side.history {
-		if e.ID == "" || openIDs[e.ID] || closedIDs[e.ID] || activeSubSessions[e.ID] {
+		if e.ID == "" || openIDs[e.ID] || closedIDs[e.ID] || activeSubSessions[e.ID] || a.isBuddySessionID(e.ID) || a.isBuddySessionID(e.OwnerID) {
 			continue
 		}
 		title := historyEntryTitle(e)

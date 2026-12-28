@@ -179,7 +179,7 @@ func TestInputAndPaste(t *testing.T) {
 		for i := 0; i < len(s); i += step {
 			k.feed(&r, []byte(s[i:min(i+step, len(s))]))
 		}
-		if fmt.Sprint(r.events) != "[-1 1]" || r.input.String() != "中文\x1bt\x1b[<0;5;1M字\x1b[A" || fmt.Sprint(r.pastes) != "[true false]" {
+		if fmt.Sprint(r.events) != fmt.Sprint([]int{addTab, jumpTabBase - 1}) || r.input.String() != "中文\x1bt\x1b[<0;5;1M字\x1b[A" || fmt.Sprint(r.pastes) != "[true false]" {
 			t.Fatalf("step=%d %#v", step, r)
 		}
 		if len(r.mice) != 2 || string(r.mice[1].sequence()) != "\x1b[<0;6;3m" {

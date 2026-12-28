@@ -9,12 +9,16 @@ import (
 
 // Context menu for a tab in the top bar (right click).
 type tabMenuState struct {
-	tab     *tab
-	anchorX int
-	index   int
+	tab          *tab
+	anchorX      int
+	index        int
+	buddyConfirm bool
 }
 
 func tabMenuItems(t *tab) []string {
+	if t != nil && t.buddy {
+		return buddyMenuItems(t)
+	}
 	pin := local("固定", "Pin")
 	if t != nil && t.pinned {
 		pin = local("取消固定", "Unpin")
@@ -26,6 +30,41 @@ func tabMenuItems(t *tab) []string {
 		local("关闭右侧标签", "Close right"),
 		local("关闭当前标签", "Close current"),
 	}
+}
+
+func buddyMenuItems(t *tab) []string {
+	pausedLabel := local("暂停主动联系", "Pause outreach")
+	if t != nil && t.buddyPaused {
+		pausedLabel = local("恢复主动联系", "Resume outreach")
+	}
+	return []string{
+		local("修改名字", "Rename"),
+		local("切换主动程度", "Cycle proactivity"),
+		pausedLabel,
+		local("重置对话", "Reset conversation"),
+		local("删除搭档", "Delete buddy"),
+	}
+}
+
+func buddyConfirmItems() []string {
+	return []string{
+		local("取消", "Cancel"),
+		local("保留记忆删除", "Delete (keep memory)"),
+		local("彻底清除", "Purge everything"),
+	}
+}
+
+func (a *app) menuItemsFor(m *tabMenuState) []string {
+	if m == nil {
+		return nil
+	}
+	if m.tab != nil && m.tab.buddy {
+		if m.buddyConfirm {
+			return buddyConfirmItems()
+		}
+		return buddyMenuItems(m.tab)
+	}
+	return tabMenuItems(m.tab)
 }
 
 func (a *app) openTabMenu(i, x int) {
@@ -52,7 +91,7 @@ func (a *app) tabMenuLayout() (left, width int, items []string) {
 	if a.menu == nil || a.menu.tab == nil {
 		return 0, 0, nil
 	}
-	items = tabMenuItems(a.menu.tab)
+	items = a.menuItemsFor(a.menu)
 	maxW := 0
 	for _, item := range items {
 		maxW = max(maxW, ansi.StringWidth(item))
@@ -153,7 +192,7 @@ func (a *app) menuKey(k press) bool {
 		return true
 	}
 	if c, ok := readChord(seq); ok {
-		n := len(tabMenuItems(m.tab))
+		n := len(a.menuItemsFor(m))
 		switch {
 		case c == (chord{keyEsc, 0}):
 			a.closeTabMenu()
@@ -176,11 +215,48 @@ func (a *app) runTabMenuItem(i int) {
 		return
 	}
 	t := m.tab
-	a.menu = nil
-	a.dirty, a.barDirty = true, true
 	if t == nil || !slices.Contains(a.tabs, t) {
+		a.menu = nil
+		a.dirty, a.barDirty = true, true
 		return
 	}
+	if t.buddy {
+		if m.buddyConfirm {
+			a.menu = nil
+			a.dirty, a.barDirty = true, true
+			switch i {
+			case 0:
+				// Cancel: nothing changes.
+			case 1:
+				a.deleteBuddy(false)
+			case 2:
+				a.deleteBuddy(true)
+			}
+			return
+		}
+		if i == 4 {
+			// Delete asks for a second, explicit choice inside the same menu.
+			m.buddyConfirm = true
+			m.index = 1 // default: keep memory, only disable Buddy
+			a.dirty, a.barDirty = true, true
+			return
+		}
+		a.menu = nil
+		a.dirty, a.barDirty = true, true
+		switch i {
+		case 0:
+			a.startRename(t)
+		case 1:
+			a.cycleBuddyProactivity()
+		case 2:
+			a.toggleBuddyPaused()
+		case 3:
+			a.resetBuddy()
+		}
+		return
+	}
+	a.menu = nil
+	a.dirty, a.barDirty = true, true
 	idx := slices.Index(a.tabs, t)
 	switch i {
 	case 0:
@@ -199,7 +275,7 @@ func (a *app) runTabMenuItem(i int) {
 func (a *app) closeOtherTabs(keep *tab) {
 	var targets []*tab
 	for _, t := range a.tabs {
-		if t != keep && !t.pinned {
+		if t != keep && !t.pinned && !t.buddy {
 			targets = append(targets, t)
 		}
 	}
@@ -217,7 +293,7 @@ func (a *app) closeTabsRight(target *tab) {
 	}
 	var targets []*tab
 	for _, t := range a.tabs[idx+1:] {
-		if !t.pinned {
+		if !t.pinned && !t.buddy {
 			targets = append(targets, t)
 		}
 	}

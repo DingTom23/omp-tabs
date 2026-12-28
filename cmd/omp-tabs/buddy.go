@@ -1,0 +1,699 @@
+package main
+
+// Project Buddy: a project-scoped, always-present companion session.
+// Phase 1 owns the launcher lifecycle, its dedicated tab slot in the top bar
+// and sidebar, and the small extension bridge that creates/controls it.
+//
+// Metadata lives in <sessionDir>/.omp-tabs-buddy/, next to
+// <sessionDir>/.omp-tabs-subsessions/ and never in the project Git root.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	buddyStateDir  = ".omp-tabs-buddy"
+	buddyConfigSrc = "buddy.json"
+
+	buddyProactivityQuiet    = "quiet"
+	buddyProactivityBalanced = "balanced"
+	buddyProactivityActive   = "active"
+)
+
+type buddyConfig struct {
+	Version     int    `json:"version"` // 1
+	Enabled     bool   `json:"enabled"`
+	SessionID   string `json:"sessionId"` // fixed UUID, resumes the same OMP conversation
+	Name        string `json:"name"`      // default "Buddy"
+	Model       string `json:"model,omitempty"`
+	Effort      string `json:"effort,omitempty"`
+	Proactivity string `json:"proactivity"` // quiet | balanced | active
+	Paused      bool   `json:"paused"`
+	Role        string `json:"role,omitempty"`
+	Onboarded   bool   `json:"onboarded"`
+	CreatedAt   int64  `json:"createdAt"`
+}
+
+func buddyStateDirFor(sessionDir string) string {
+	return filepath.Join(sessionDir, buddyStateDir)
+}
+
+func buddyConfigPath(sessionDir string) string {
+	return filepath.Join(buddyStateDirFor(sessionDir), buddyConfigSrc)
+}
+
+func buddyMemoryDir(sessionDir string) string {
+	return filepath.Join(buddyStateDirFor(sessionDir), "memory")
+}
+
+func normalizeBuddyName(s string) string {
+	name := normalizeTabName(s)
+	if name == "" {
+		return "Buddy"
+	}
+	return name
+}
+
+func normalizeBuddyProactivity(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case buddyProactivityQuiet:
+		return buddyProactivityQuiet
+	case buddyProactivityActive:
+		return buddyProactivityActive
+	default:
+		return buddyProactivityBalanced
+	}
+}
+
+func nextBuddyProactivity(s string) string {
+	switch normalizeBuddyProactivity(s) {
+	case buddyProactivityQuiet:
+		return buddyProactivityBalanced
+	case buddyProactivityActive:
+		return buddyProactivityQuiet
+	default:
+		return buddyProactivityActive
+	}
+}
+
+func buddyProactivityLabel(s string) string {
+	switch normalizeBuddyProactivity(s) {
+	case buddyProactivityQuiet:
+		return local("安静", "quiet")
+	case buddyProactivityActive:
+		return local("积极", "active")
+	default:
+		return local("适中", "balanced")
+	}
+}
+
+func normalizeBuddyConfig(c buddyConfig) buddyConfig {
+	if c.Version != 1 {
+		c.Version = 1
+	}
+	c.Name = normalizeBuddyName(c.Name)
+	c.Proactivity = normalizeBuddyProactivity(c.Proactivity)
+	if c.CreatedAt <= 0 {
+		c.CreatedAt = time.Now().Unix()
+	}
+	if !sessionUUID.MatchString(c.SessionID) {
+		c.SessionID = newID()
+	}
+	return c
+}
+
+func defaultBuddyConfig() buddyConfig {
+	return normalizeBuddyConfig(buddyConfig{
+		Version:     1,
+		Name:        "Buddy",
+		Proactivity: buddyProactivityBalanced,
+		CreatedAt:   time.Now().Unix(),
+	})
+}
+
+// loadBuddyConfig reads buddy.json. Missing, corrupt or foreign-version files
+// yield (zero, false) without touching disk.
+func loadBuddyConfig(sessionDir string) (buddyConfig, bool) {
+	if sessionDir == "" {
+		return buddyConfig{}, false
+	}
+	data, err := os.ReadFile(buddyConfigPath(sessionDir))
+	if err != nil || len(data) > 1024*1024 {
+		return buddyConfig{}, false
+	}
+	var cfg buddyConfig
+	if json.Unmarshal(data, &cfg) != nil || cfg.Version != 1 {
+		return buddyConfig{}, false
+	}
+	return normalizeBuddyConfig(cfg), true
+}
+
+// saveBuddyConfig writes buddy.json atomically (tmp -> rename) with 0600.
+func saveBuddyConfig(sessionDir string, cfg buddyConfig) error {
+	if sessionDir == "" {
+		return fmt.Errorf("buddy session directory is missing")
+	}
+	cfg = normalizeBuddyConfig(cfg)
+	dir := buddyStateDirFor(sessionDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := buddyConfigPath(sessionDir) + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0600)
+	var renameErr error
+	for range 5 {
+		if renameErr = os.Rename(tmp, buddyConfigPath(sessionDir)); renameErr == nil || runtime.GOOS != "windows" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if renameErr != nil {
+		_ = os.Remove(tmp)
+		return renameErr
+	}
+	return nil
+}
+
+// enableBuddy creates buddy.json on first use, or flips an existing saved
+// config back on while keeping its SessionID, name and memory directory.
+func enableBuddy(sessionDir string, now int64) (buddyConfig, bool, error) {
+	if sessionDir == "" {
+		return buddyConfig{}, false, fmt.Errorf("buddy session directory is missing")
+	}
+	cfg, existed := loadBuddyConfig(sessionDir)
+	if !existed {
+		cfg = defaultBuddyConfig()
+		cfg.CreatedAt = now
+	} else if cfg.CreatedAt <= 0 {
+		cfg.CreatedAt = now
+	}
+	cfg.Version = 1
+	cfg.Enabled = true
+	cfg = normalizeBuddyConfig(cfg)
+	if err := os.MkdirAll(buddyMemoryDir(sessionDir), 0700); err != nil {
+		return buddyConfig{}, false, err
+	}
+	if err := saveBuddyConfig(sessionDir, cfg); err != nil {
+		return buddyConfig{}, false, err
+	}
+	return cfg, !existed, nil
+}
+
+// softDeleteBuddy disables Buddy while preserving its SessionID and memory/.
+func softDeleteBuddy(sessionDir string) (buddyConfig, error) {
+	cfg, ok := loadBuddyConfig(sessionDir)
+	if !ok {
+		return buddyConfig{Version: 1}, nil
+	}
+	cfg.Enabled = false
+	cfg = normalizeBuddyConfig(cfg)
+	return cfg, saveBuddyConfig(sessionDir, cfg)
+}
+
+// purgeBuddy removes <sessionDir>/.omp-tabs-buddy entirely.
+func purgeBuddy(sessionDir string) error {
+	if sessionDir == "" {
+		return nil
+	}
+	return os.RemoveAll(buddyStateDirFor(sessionDir))
+}
+
+// resetBuddySession assigns a fresh SessionID while preserving memory/.
+func resetBuddySession(sessionDir string, cfg buddyConfig) (buddyConfig, error) {
+	cfg.SessionID = newID()
+	cfg = normalizeBuddyConfig(cfg)
+	return cfg, saveBuddyConfig(sessionDir, cfg)
+}
+
+func (a *app) buddyEnabled() bool {
+	return a.buddyLoaded && a.buddy.Enabled && sessionUUID.MatchString(a.buddy.SessionID)
+}
+
+func (a *app) buddyDisplayName() string {
+	return normalizeBuddyName(a.buddy.Name)
+}
+
+func (a *app) buddyTab() *tab {
+	for _, t := range a.tabs {
+		if t != nil && t.buddy {
+			return t
+		}
+	}
+	return nil
+}
+
+func (a *app) buddySessionRoot() string {
+	if a.buddySessionDir != "" {
+		return a.buddySessionDir
+	}
+	if a.buddyDir != "" {
+		return filepath.Dir(a.buddyDir)
+	}
+	return ""
+}
+
+// tabExtraEnv adds the Buddy-only launch environment. Normal tabs never see it.
+func (a *app) tabExtraEnv(t *tab) []string {
+	if t == nil || !t.buddy {
+		return nil
+	}
+	dir := a.buddyDir
+	if dir == "" {
+		if root := a.buddySessionRoot(); root != "" {
+			dir = buddyStateDirFor(root)
+		}
+	}
+	if dir == "" {
+		return []string{"OMP_TABS_BUDDY=1"}
+	}
+	return []string{"OMP_TABS_BUDDY=1", "OMP_TABS_BUDDY_DIR=" + dir}
+}
+
+func (a *app) renumberTabs() {
+	n := 0
+	for _, t := range a.tabs {
+		if t == nil {
+			continue
+		}
+		if t.buddy {
+			t.number = 0
+			continue
+		}
+		n++
+		t.number = n
+	}
+}
+
+// ordinaryTabIndex maps a 0-based ordinary-tab ordinal (Alt+1..9) to its
+// actual index in a.tabs, skipping Buddy.
+func (a *app) ordinaryTabIndex(ordinal int) int {
+	if ordinal < 0 {
+		return -1
+	}
+	n := 0
+	for i, t := range a.tabs {
+		if t == nil || t.buddy {
+			continue
+		}
+		if n == ordinal {
+			return i
+		}
+		n++
+	}
+	return -1
+}
+
+func (a *app) ordinaryTabCount() int {
+	n := 0
+	for _, t := range a.tabs {
+		if t != nil && !t.buddy {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *app) newBuddyTab(dormant bool) *tab {
+	return &tab{
+		id:      a.buddy.SessionID,
+		dormant: dormant,
+		label: label{
+			buddy:       true,
+			customName:  a.buddyDisplayName(),
+			buddyPaused: a.buddy.Paused,
+		},
+	}
+}
+
+// learnBuddySessionDir binds the launcher to the session directory OMP itself
+// reports (via the extension's .tree/.buddy control files). Reading buddy.json
+// can then restore the Buddy tab without guessing profile-specific paths.
+func (a *app) learnBuddySessionDir(sessionDir string) {
+	sessionDir = strings.TrimSpace(sessionDir)
+	if sessionDir == "" {
+		return
+	}
+	if abs, err := filepath.Abs(sessionDir); err == nil {
+		sessionDir = abs
+	}
+	sessionDir = filepath.Clean(sessionDir)
+	if sessionDir == a.buddySessionDir {
+		return
+	}
+	a.buddySessionDir = sessionDir
+	a.buddyDir = buddyStateDirFor(sessionDir)
+	a.buddyLoaded = true
+	a.buddyBootstrapped = false
+	a.buddyResetPending = false
+	if cfg, ok := loadBuddyConfig(sessionDir); ok {
+		a.buddy = cfg
+	} else {
+		a.buddy = buddyConfig{Version: 1, Name: "Buddy", Proactivity: buddyProactivityBalanced}
+	}
+	for _, t := range a.tabs {
+		if t != nil && t.buddy {
+			t.customName = a.buddyDisplayName()
+			t.buddyPaused = a.buddy.Paused
+			t.number = 0
+		}
+	}
+	a.maybeRestoreBuddy()
+	a.barDirty, a.dirty = true, true
+}
+
+// noteBuddyInsertedLeft adjusts the bar's remembered overflow window after a
+// Buddy tab is inserted at index 0 without selecting it. Otherwise the visible
+// ordinary tabs would shift left by one slot once the bar re-lays out.
+func (a *app) noteBuddyInsertedLeft(selectIt bool) {
+	if !selectIt && a.first > 0 {
+		a.first++
+	}
+}
+
+// maybeRestoreBuddy runs once per resolved session directory at window start
+// (and once again if the directory changes). Cross-window ownership keeps the
+// tab visible as a read-only placeholder instead of launching a second process.
+func (a *app) maybeRestoreBuddy() {
+	if a.buddyBootstrapped || !a.buddyEnabled() {
+		return
+	}
+	a.buddyBootstrapped = true
+	if a.buddyTab() != nil {
+		return
+	}
+	if a.storage != nil && a.storage.ownedElsewhere(a.buddy.SessionID) {
+		t := a.newBuddyTab(true)
+		a.noteBuddyInsertedLeft(false)
+		a.tabs = slices.Insert(a.tabs, 0, t)
+		if a.active != nil {
+			if idx := slices.Index(a.tabs, a.active); idx >= 0 {
+				a.current = idx
+				a.side.cursor = idx
+			}
+		}
+		a.renumberTabs()
+		a.hits = nil
+		a.barDirty, a.dirty = true, true
+		a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
+		return
+	}
+	a.openBuddyTab(false)
+}
+
+// openBuddyTab ensures the enabled Buddy has a tab and starts/selects it.
+// When selectIt is false (window restore), the current active tab is kept.
+func (a *app) openBuddyTab(selectIt bool) *tab {
+	if !a.buddyEnabled() {
+		return nil
+	}
+	if t := a.buddyTab(); t != nil {
+		if selectIt {
+			if idx := slices.Index(a.tabs, t); idx >= 0 {
+				a.selectTab(idx)
+			}
+		}
+		return t
+	}
+	if a.storage != nil && a.storage.ownedElsewhere(a.buddy.SessionID) {
+		t := a.newBuddyTab(true)
+		a.noteBuddyInsertedLeft(selectIt)
+		a.tabs = slices.Insert(a.tabs, 0, t)
+		if a.active != nil {
+			if idx := slices.Index(a.tabs, a.active); idx >= 0 {
+				a.current = idx
+				a.side.cursor = idx
+			}
+		}
+		a.renumberTabs()
+		a.hits = nil
+		a.barDirty, a.dirty = true, true
+		a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
+		return t
+	}
+	t := a.newBuddyTab(false)
+	if err := a.startTab(t); err != nil {
+		a.alert(err.Error())
+		return nil
+	}
+	a.noteBuddyInsertedLeft(selectIt)
+	a.tabs = slices.Insert(a.tabs, 0, t)
+	if selectIt {
+		a.selectTab(0)
+		return t
+	}
+	if a.active != nil {
+		if idx := slices.Index(a.tabs, a.active); idx >= 0 {
+			a.current = idx
+			a.side.cursor = idx
+		}
+	}
+	a.renumberTabs()
+	a.hits = nil
+	a.barDirty, a.dirty = true, true
+	a.checkpoint()
+	return t
+}
+
+// activateBuddy is the /buddy and sidebar entry point: create on first use,
+// otherwise switch straight into the existing Buddy tab.
+func (a *app) activateBuddy() {
+	if a.buddyPurgePending {
+		a.alert(local("Buddy 正在退出，请稍后再试", "Buddy is still exiting. Try again shortly."))
+		return
+	}
+	root := a.buddySessionRoot()
+	if root == "" {
+		a.alert(local("尚未找到 OMP 会话目录", "OMP session directory is not ready yet"))
+		return
+	}
+	if a.buddyDir == "" {
+		a.buddyDir = buddyStateDirFor(root)
+	}
+	if !a.buddyLoaded || !a.buddy.Enabled || !sessionUUID.MatchString(a.buddy.SessionID) {
+		cfg, _, err := enableBuddy(root, time.Now().Unix())
+		if err != nil {
+			a.alert(err.Error())
+			return
+		}
+		a.buddy = cfg
+		a.buddyLoaded = true
+		a.buddyBootstrapped = true
+	}
+	a.openBuddyTab(true)
+}
+
+// preserveBuddyOnboarded keeps the extension-written onboarding bit when the
+// launcher saves menu settings from an older in-memory copy of buddy.json.
+func (a *app) preserveBuddyOnboarded(root string) {
+	if disk, ok := loadBuddyConfig(root); ok && disk.Onboarded {
+		a.buddy.Onboarded = true
+	}
+}
+
+// saveBuddy persists the live config and updates Buddy tab labels.
+func (a *app) saveBuddy() bool {
+	root := a.buddySessionRoot()
+	if root == "" {
+		return false
+	}
+	a.preserveBuddyOnboarded(root)
+	if err := saveBuddyConfig(root, a.buddy); err != nil {
+		a.alert(local("无法保存 Buddy 设置：", "Could not save Buddy settings: ") + err.Error())
+		return false
+	}
+	for _, t := range a.tabs {
+		if t != nil && t.buddy {
+			t.customName = a.buddyDisplayName()
+			t.buddyPaused = a.buddy.Paused
+		}
+	}
+	a.barDirty, a.dirty = true, true
+	return true
+}
+
+func (a *app) cycleBuddyProactivity() {
+	if !a.buddyEnabled() {
+		return
+	}
+	a.buddy.Proactivity = nextBuddyProactivity(a.buddy.Proactivity)
+	if a.saveBuddy() {
+		a.flashNotice(local("主动程度：", "Proactivity: ")+buddyProactivityLabel(a.buddy.Proactivity), accent)
+	}
+}
+
+func (a *app) toggleBuddyPaused() {
+	if !a.buddyEnabled() {
+		return
+	}
+	a.buddy.Paused = !a.buddy.Paused
+	if a.saveBuddy() {
+		if a.buddy.Paused {
+			a.flashNotice(local("已暂停主动联系", "Buddy outreach paused"), accent)
+		} else {
+			a.flashNotice(local("已恢复主动联系", "Buddy outreach resumed"), accent)
+		}
+	}
+}
+
+// buddyRequestClose asks OMP to shut a Buddy tab down without the user-facing
+// pinned/close guards. checkClose auto-confirms when OMP reports work or a draft.
+func (a *app) buddyRequestClose(t *tab) {
+	if t == nil {
+		return
+	}
+	if t.dormant {
+		a.remove(t, nil)
+		return
+	}
+	if !t.closeSent.IsZero() {
+		return
+	}
+	if t.channel == "" {
+		a.remove(t, nil)
+		return
+	}
+	now := time.Now()
+	if err := os.WriteFile(t.channel, fmt.Appendf(nil, "close %d", now.UnixMilli()), 0600); err != nil {
+		// A dead or missing channel cannot be asked politely; drop the tab.
+		a.remove(t, nil)
+		return
+	}
+	t.closeSent = now
+	t.closeHint = ""
+	a.barDirty = true
+}
+
+func (a *app) resetBuddy() {
+	if !a.buddyEnabled() {
+		return
+	}
+	root := a.buddySessionRoot()
+	a.preserveBuddyOnboarded(root)
+	cfg, err := resetBuddySession(root, a.buddy)
+	if err != nil {
+		a.alert(local("无法重置 Buddy 对话：", "Could not reset Buddy: ") + err.Error())
+		return
+	}
+	a.buddy = cfg
+	a.buddyResetPending = true
+	if t := a.buddyTab(); t != nil {
+		a.buddyRequestClose(t)
+		return
+	}
+	a.buddyResetPending = false
+	a.openBuddyTab(true)
+}
+
+// finishBuddyPurge removes the state directory once its owning Buddy process
+// has exited, so a closing process cannot race the delete by flushing memory or
+// state files (or recreating the directory on Windows).
+func (a *app) finishBuddyPurge() {
+	if !a.buddyPurgePending {
+		return
+	}
+	a.buddyPurgePending = false
+	if err := purgeBuddy(a.buddySessionRoot()); err != nil {
+		a.alert(local("无法清除 Buddy 数据：", "Could not purge Buddy data: ") + err.Error())
+	}
+}
+
+func (a *app) deleteBuddy(purge bool) {
+	root := a.buddySessionRoot()
+	if root == "" {
+		return
+	}
+	if purge {
+		t := a.buddyTab()
+		if t != nil && t.dormant {
+			// A dormant placeholder owns no process; remove it synchronously
+			// and delete the directory right away.
+			a.buddyRequestClose(t)
+			t = nil
+		}
+		if t != nil {
+			// Keep the directory until the live Buddy process exits in remove().
+			// It may still flush state.json or memory/*.md while shutting down.
+			a.buddyPurgePending = true
+			a.buddy = buddyConfig{Version: 1, Name: "Buddy", Proactivity: buddyProactivityBalanced}
+			a.buddyLoaded = true
+			a.buddyBootstrapped = true
+			a.buddyRequestClose(t)
+		} else {
+			if err := purgeBuddy(root); err != nil {
+				a.alert(local("无法清除 Buddy 数据：", "Could not purge Buddy data: ") + err.Error())
+				return
+			}
+			a.buddy = buddyConfig{Version: 1, Name: "Buddy", Proactivity: buddyProactivityBalanced}
+			a.buddyLoaded = true
+			a.buddyBootstrapped = true
+		}
+	} else {
+		cfg, err := softDeleteBuddy(root)
+		if err != nil {
+			a.alert(local("无法删除 Buddy：", "Could not delete Buddy: ") + err.Error())
+			return
+		}
+		a.buddy = cfg
+		a.buddyLoaded = true
+		a.buddyBootstrapped = true
+		if t := a.buddyTab(); t != nil {
+			a.buddyRequestClose(t)
+		}
+	}
+	if a.buddyReturn != nil && a.buddyReturn.buddy {
+		a.buddyReturn = nil
+	}
+	a.checkpoint()
+	a.hits = nil
+	a.barDirty, a.dirty = true, true
+	if purge {
+		a.flashNotice(local("已彻底清除 Buddy", "Buddy purged"), accent)
+	} else {
+		a.flashNotice(local("已删除 Buddy（保留记忆）", "Buddy deleted (memory kept)"), accent)
+	}
+}
+
+type buddyRequest struct {
+	V          int    `json:"v,omitempty"`
+	Action     string `json:"action"`
+	Purge      bool   `json:"purge,omitempty"`
+	SessionDir string `json:"sessionDir,omitempty"`
+}
+
+// handleBuddyRequest consumes channel + ".buddy" written by the extension.
+func (a *app) handleBuddyRequest(data []byte) {
+	raw := strings.TrimSpace(string(data))
+	if raw == "" {
+		return
+	}
+	var req buddyRequest
+	if strings.HasPrefix(raw, "{") {
+		if json.Unmarshal([]byte(raw), &req) != nil {
+			return
+		}
+	} else {
+		req.Action = raw
+	}
+	if req.SessionDir != "" {
+		a.learnBuddySessionDir(req.SessionDir)
+	}
+	action := strings.ToLower(strings.Join(strings.Fields(req.Action), " "))
+	if strings.HasPrefix(action, "delete") && strings.Contains(action, "--purge") {
+		req.Purge = true
+	}
+	switch action {
+	case "open", "create":
+		a.activateBuddy()
+	case "pause":
+		if a.buddyEnabled() && !a.buddy.Paused {
+			a.toggleBuddyPaused()
+		}
+	case "resume":
+		if a.buddyEnabled() && a.buddy.Paused {
+			a.toggleBuddyPaused()
+		}
+	case "reset":
+		a.resetBuddy()
+	case "delete", "remove", "soft-delete":
+		a.deleteBuddy(req.Purge)
+	case "delete --purge", "purge", "delete purge":
+		a.deleteBuddy(true)
+	case "status":
+		// The extension shows the status summary; nothing to change here.
+	}
+}

@@ -56,6 +56,8 @@ type label struct {
 	stateWaiting          bool // extension beacon reports a pending approval/input
 	stateError            bool // background turn failed, not viewed yet
 	stateMessage          bool // background message arrived, not viewed yet
+	buddy                 bool // project Buddy: leftmost, unnumbered, never closable
+	buddyPaused           bool // Buddy outreach paused (dim diamond)
 }
 
 func clean(s string) string {
@@ -103,6 +105,9 @@ func tabAt(hits []hit, col int) int {
 // statusOf picks the most urgent state a tab carries. Lower rank wins; the
 // icon and colour are shared with the sidebar and overflow indicators.
 func statusOf(t label) (mark, color string, rank int) {
+	if t.buddy {
+		return buddyStatusOf(t)
+	}
 	switch {
 	case t.closeHint != "":
 		return "!", stateAmber, 2
@@ -122,6 +127,30 @@ func statusOf(t label) (mark, color string, rank int) {
 		return "○", stateDim, 7
 	default:
 		return "·", stateDim, 8
+	}
+}
+
+// buddyStatusOf maps Buddy onto the four diamond states:
+//
+//	◇ dim    idle (or paused)
+//	◈ blue   thinking / working
+//	◆ purple or green  unseen messages / unseen progress
+//	! amber  waiting for the user's decision or approval
+func buddyStatusOf(t label) (mark, color string, rank int) {
+	if t.buddyPaused {
+		return "◇", stateDim, 8
+	}
+	switch {
+	case t.waiting || t.asking || t.stateWaiting || t.stateError:
+		return "!", stateAmber, 2
+	case t.stateMessage:
+		return "◆", statePurple, 4
+	case t.unread:
+		return "◆", stateGreen, 6
+	case t.busy || t.working:
+		return "◈", stateBlue, 5
+	default:
+		return "◇", stateDim, 8
 	}
 }
 
@@ -149,6 +178,9 @@ func tabBody(t label, i int, active bool, width int, showClose bool) (string, in
 func tabBodyRow(t label, i int, active bool, width int, showClose bool, multi bool) (string, int) {
 	if width <= 0 {
 		return "", 0
+	}
+	if t.buddy {
+		return buddyBody(t, active, width, multi)
 	}
 	suffix := 0
 	if showClose {
@@ -224,6 +256,66 @@ func tabBodyRow(t label, i int, active bool, width int, showClose bool, multi bo
 	return b.String(), bodyW
 }
 
+// buddyBody renders the Buddy slot body without its trailing separator:
+// " ◇ <Name>", reserving two cells for the dim " │" that barStrip paints
+// separately with an ignore hit. It never carries a number or a close button.
+func buddyBody(t label, active bool, width int, multi bool) (string, int) {
+	if width <= 0 {
+		return "", 0
+	}
+	mark, color, _ := statusOf(t)
+	markW := ansi.StringWidth(mark)
+	activeText := activeStyle
+	if multi {
+		activeText = activePlain
+	}
+	prefixStyle, titleStyle := barText, barText
+	if active {
+		prefixStyle, titleStyle = activeText, activeText
+	}
+	iconStyle := color
+	if active {
+		iconStyle = activeBar + color + "\x1b[1m"
+		if !multi {
+			iconStyle += "\x1b[4m"
+		}
+	}
+	var b strings.Builder
+	// Reserve the two separator cells only when they fit; below that the icon
+	// and title survive without a separator.
+	sep := 2
+	if width < markW+2+sep {
+		sep = 0
+	}
+	bodyW := width - sep
+	if bodyW <= 0 {
+		return "", 0
+	}
+	prefix := " " + mark + " "
+	prefixW := ansi.StringWidth(prefix)
+	if prefixW > bodyW {
+		plain := cut(prefix, bodyW)
+		b.WriteString(seg(prefixStyle, plain))
+		if pad := bodyW - ansi.StringWidth(plain); pad > 0 {
+			b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+		}
+		return b.String(), bodyW
+	}
+	b.WriteString(seg(prefixStyle, " "))
+	b.WriteString(seg(iconStyle, mark))
+	b.WriteString(seg(prefixStyle, " "))
+	textW := bodyW - prefixW
+	title := cut(displayName(t), textW)
+	tw := ansi.StringWidth(title)
+	b.WriteString(seg(titleStyle, title))
+	if pad := textW - tw; pad > 0 {
+		b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+	}
+	// The trailing " │" separator is emitted by barStrip as an ignore hit so the
+	// Buddy click region and active underline stay pixel-aligned with its body.
+	return b.String(), bodyW
+}
+
 // barStrip renders the horizontal tab strip and add button into cols cells.
 // Every bar height shares this renderer; multi-row frames add separator rows
 // around it and drop the active underline in favour of the rule below.
@@ -231,6 +323,7 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 	if cols < 1 || len(tabs) == 0 {
 		return "", nil, 0
 	}
+	tabs = normalizeTabNumbers(tabs)
 	cur = min(max(0, cur), len(tabs)-1)
 	window := layout(tabs, cur, cols, previous, mode)
 	activeText := activeStyle
@@ -276,71 +369,79 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 		i := window.start
 		t := tabs[i]
 		cw := window.widths[0]
-		mark, color, rank := statusOf(t)
-		markW := ansi.StringWidth(mark)
-		num := tabNumber(t, i)
-		hint := t.closeHint != ""
-		prefixStyle := activeText
-		if hint {
-			prefixStyle = hintStyle
-		}
-		if rank == 8 && mark == "·" {
-			color = muted
-		}
-		iconStyle := activeBar + color + "\x1b[1m"
-		if !multi {
-			iconStyle += "\x1b[4m"
-		}
-		if hint {
-			iconStyle = highlight + color + "\x1b[1m"
-		}
-		minPrefix := " " + strconv.Itoa(num) + mark
-		mpw := 1 + len(strconv.Itoa(num)) + markW
-		showClose := !t.pinned && cw >= mpw+2
-		closeW := 0
-		closeText := ""
-		if showClose {
-			closeW, closeText = 2, " ×"
-		}
-		if cw <= 0 {
-			// Nothing fits; the caller still pads the bar to cols.
-		} else if cw < mpw+closeW {
-			plain := cut(minPrefix, cw)
-			w := ansi.StringWidth(plain)
-			b.WriteString(seg(prefixStyle, plain))
-			if pad := cw - w; pad > 0 {
-				b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+		if t.buddy {
+			body, bodyW := buddyBody(t, true, cw, multi)
+			writeBody(i, body, bodyW)
+			if bodyW < cw {
+				write(ignore, stateDim, " │")
 			}
-			hits = append(hits, hit{used, used + cw, i})
-			used += cw
 		} else {
-			avail := cw - mpw - closeW
-			title := ""
-			if avail > 0 {
-				title = cut(displayName(t), avail)
+			mark, color, rank := statusOf(t)
+			markW := ansi.StringWidth(mark)
+			num := tabNumber(t, i)
+			hint := t.closeHint != ""
+			prefixStyle := activeText
+			if hint {
+				prefixStyle = hintStyle
 			}
-			tw := ansi.StringWidth(title)
-			var tb strings.Builder
-			tb.WriteString(seg(prefixStyle, " "+strconv.Itoa(num)))
-			tb.WriteString(seg(iconStyle, mark))
-			if title != "" {
-				tb.WriteString(seg(prefixStyle, title))
+			if rank == 8 && mark == "·" {
+				color = muted
 			}
-			if pad := avail - tw; pad > 0 {
-				tb.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+			iconStyle := activeBar + color + "\x1b[1m"
+			if !multi {
+				iconStyle += "\x1b[4m"
 			}
-			bodyW := mpw + avail
-			writeBody(i, tb.String(), bodyW)
+			if hint {
+				iconStyle = highlight + color + "\x1b[1m"
+			}
+			minPrefix := " " + strconv.Itoa(num) + mark
+			mpw := 1 + len(strconv.Itoa(num)) + markW
+			showClose := !t.pinned && cw >= mpw+2
+			closeW := 0
+			closeText := ""
 			if showClose {
-				closeStyle := activeText
-				if hint {
-					closeStyle = hintStyle
+				closeW, closeText = 2, " ×"
+			}
+			if cw <= 0 {
+				// Nothing fits; the caller still pads the bar to cols.
+			} else if cw < mpw+closeW {
+				plain := cut(minPrefix, cw)
+				w := ansi.StringWidth(plain)
+				b.WriteString(seg(prefixStyle, plain))
+				if pad := cw - w; pad > 0 {
+					b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
 				}
-				if action := closeBase - i; action != ignore {
-					hits = append(hits, hit{used, used + closeW, action})
+				hits = append(hits, hit{used, used + cw, i})
+				used += cw
+			} else {
+				avail := cw - mpw - closeW
+				title := ""
+				if avail > 0 {
+					title = cut(displayName(t), avail)
 				}
-				b.WriteString(seg(closeStyle, closeText))
-				used += closeW
+				tw := ansi.StringWidth(title)
+				var tb strings.Builder
+				tb.WriteString(seg(prefixStyle, " "+strconv.Itoa(num)))
+				tb.WriteString(seg(iconStyle, mark))
+				if title != "" {
+					tb.WriteString(seg(prefixStyle, title))
+				}
+				if pad := avail - tw; pad > 0 {
+					tb.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+				}
+				bodyW := mpw + avail
+				writeBody(i, tb.String(), bodyW)
+				if showClose {
+					closeStyle := activeText
+					if hint {
+						closeStyle = hintStyle
+					}
+					if action := closeBase - i; action != ignore {
+						hits = append(hits, hit{used, used + closeW, action})
+					}
+					b.WriteString(seg(closeStyle, closeText))
+					used += closeW
+				}
 			}
 		}
 	} else {
@@ -350,6 +451,9 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 			showClose := j < len(window.close) && window.close[j]
 			body, bodyW := tabBodyRow(t, i, i == cur, w, showClose, multi)
 			writeBody(i, body, bodyW)
+			if t.buddy && bodyW < w {
+				write(ignore, stateDim, " │")
+			}
 			if showClose {
 				closeStyle := stateDim
 				if i == cur {
@@ -360,7 +464,7 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 				}
 				write(closeBase-i, closeStyle, " × ")
 			}
-			if window.gap && j < len(window.widths)-1 {
+			if window.gap && j < len(window.widths)-1 && !t.buddy {
 				// One cell of bar background between adjacent tabs; clicks
 				// pass through to nothing rather than a neighbouring tab.
 				write(ignore, "", " ")

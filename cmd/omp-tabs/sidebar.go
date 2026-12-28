@@ -74,6 +74,9 @@ type panelItem struct {
 	tab                   *tab
 	item                  *libraryItem
 	section, note         bool
+	divider               bool
+	buddy                 bool
+	status                string
 	depth                 int
 	hasChildren           bool
 	collapsed             bool
@@ -83,6 +86,10 @@ type panelItem struct {
 	promoted              bool
 	parentID              string
 	moveKey               string
+}
+
+func selectablePanelRow(row panelItem) bool {
+	return !row.section && !row.note && !row.divider
 }
 
 func panelWidth(open bool, total, want int) int {
@@ -164,7 +171,7 @@ func (a *app) pollPanel() {
 	}
 	for _, entry := range entries {
 		suffix := filepath.Ext(entry.Name())
-		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" && suffix != ".tree" && suffix != ".open" && suffix != ".state" {
+		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" && suffix != ".tree" && suffix != ".open" && suffix != ".state" && suffix != ".buddy" {
 			continue
 		}
 		path := filepath.Join(a.controlDir, entry.Name())
@@ -188,6 +195,9 @@ func (a *app) pollPanel() {
 				a.side.treeFile = file
 				a.side.treeStamp = ""
 				a.refreshTree(true)
+				// tree.json lives at <sessionDir>/.omp-tabs-subsessions/tree.json;
+				// the extension has just told us the exact OMP session directory.
+				a.learnBuddySessionDir(filepath.Dir(filepath.Dir(file)))
 			}
 			continue
 		}
@@ -197,6 +207,11 @@ func (a *app) pollPanel() {
 		}
 		if suffix == ".state" {
 			a.applyStateBeacon(t, b)
+			continue
+		}
+		if suffix == ".buddy" {
+			_ = os.Remove(path)
+			a.handleBuddyRequest(b)
 			continue
 		}
 		if os.Remove(path) != nil {
@@ -430,7 +445,7 @@ func (a *app) panelRows() []panelItem {
 	if s.view == viewOpen {
 		var roots []*treeNode
 		for _, t := range a.tabs {
-			if t != nil && t.id != "" {
+			if t != nil && !t.buddy && t.id != "" {
 				if n := model.nodes[t.id]; n != nil {
 					roots = append(roots, n)
 				}
@@ -445,7 +460,7 @@ func (a *app) panelRows() []panelItem {
 		for _, r := range roots {
 			emit(r, 0, true)
 		}
-		return rows
+		return a.withBuddyRows(rows)
 	}
 	roots := model.children("")
 	a.sortTreeNodes(roots)
@@ -457,7 +472,65 @@ func (a *app) panelRows() []panelItem {
 		}
 		emit(r, 0, false)
 	}
-	return rows
+	return a.withBuddyRows(rows)
+}
+
+// withBuddyRows puts the dedicated Buddy entry and its hairline divider at the
+// top of the ordinary tree when this project has Buddy enabled.
+func (a *app) withBuddyRows(rows []panelItem) []panelItem {
+	block := a.buddyPanelRows()
+	if len(block) == 0 {
+		return rows
+	}
+	return append(block, rows...)
+}
+
+func (a *app) buddyStatusText(l label) string {
+	if l.buddyPaused {
+		return local("已暂停", "paused")
+	}
+	if t := a.buddyTab(); t != nil && t.dormant {
+		if a.storage != nil && a.storage.ownedElsewhere(a.buddy.SessionID) {
+			return local("其他窗口", "other window")
+		}
+		return local("休眠", "dormant")
+	}
+	switch {
+	case l.waiting || l.asking || l.stateWaiting:
+		return local("等待决定", "needs a decision")
+	case l.stateError:
+		return local("需要处理", "needs attention")
+	case l.stateMessage:
+		return local("有新消息", "new message")
+	case l.unread:
+		return local("有新进展", "new progress")
+	case l.busy || l.working:
+		return local("思考中", "thinking")
+	default:
+		return local("空闲", "idle")
+	}
+}
+
+func (a *app) buddyPanelRows() []panelItem {
+	if !a.buddyEnabled() {
+		return nil
+	}
+	l := label{buddy: true, buddyPaused: a.buddy.Paused, customName: a.buddyDisplayName()}
+	var bt *tab
+	if t := a.buddyTab(); t != nil {
+		bt = t
+		l = a.tabLabel(t)
+		l.customName = a.buddyDisplayName()
+	}
+	mark, color, _ := statusOf(l)
+	return []panelItem{
+		{
+			id: a.buddy.SessionID, buddy: true, tab: bt,
+			name: displayName(l), icon: mark, color: color,
+			status: a.buddyStatusText(l),
+		},
+		{divider: true},
+	}
 }
 
 func (a *app) movePanelRows() []panelItem {
@@ -489,6 +562,28 @@ func (a *app) showView(view int) {
 	s.cursor = a.current
 	if s.view == viewLibrary {
 		s.cursor = 0
+	} else if s.open {
+		rows := a.panelRows()
+		if len(rows) > 0 {
+			s.cursor = max(0, min(s.cursor, len(rows)-1))
+			if a.active != nil {
+				for i, r := range rows {
+					if r.tab == a.active || (r.buddy && a.active.buddy) {
+						s.cursor = i
+						break
+					}
+				}
+			}
+			if !selectablePanelRow(rows[s.cursor]) {
+				if j := a.nextSelectableRow(rows, s.cursor, 1); j >= 0 {
+					s.cursor = j
+				} else if j := a.nextSelectableRow(rows, s.cursor, -1); j >= 0 {
+					s.cursor = j
+				}
+			}
+		} else {
+			s.cursor = 0
+		}
 	}
 	s.top = max(0, s.cursor-a.panelHeight()+1)
 	a.barDirty = true
@@ -501,6 +596,17 @@ func (a *app) showView(view int) {
 	if s.view == viewLibrary && !s.libLoading {
 		a.requestLibrary()
 	}
+}
+
+// nextSelectableRow returns the nearest selectable row from start (exclusive)
+// in the given direction, or -1 when none exists.
+func (a *app) nextSelectableRow(rows []panelItem, start, step int) int {
+	for j := start + step; j >= 0 && j < len(rows); j += step {
+		if selectablePanelRow(rows[j]) {
+			return j
+		}
+	}
+	return -1
 }
 
 func (a *app) panelCounts() string {
@@ -532,7 +638,7 @@ func (a *app) panelCounts() string {
 		return reset + style + fillLine(strings.Repeat(" ", indent)+txt, width)
 	}
 	return chip(local("全部", "All"), all, n, s.view == viewAll) +
-		chip(local("已打开", "Open"), fmt.Sprint(len(a.tabs)), n, s.view == viewOpen) +
+		chip(local("已打开", "Open"), fmt.Sprint(a.ordinaryTabCount()), n, s.view == viewOpen) +
 		chip(local("提示词", "Prompts"), lib, w-2*n, s.view == viewLibrary)
 }
 func fillLine(text string, w int) string {
@@ -552,6 +658,9 @@ func padVisible(raw string, width int) string {
 	return raw
 }
 func (a *app) activeSidebarRow(row panelItem) bool {
+	if row.buddy {
+		return a.active != nil && a.active.buddy
+	}
 	if a.active != nil && a.subviewActive(a.active) {
 		sub := subByID(a.active.subs.data, a.active.subs.view)
 		if sub != nil && sub.SessionID != "" {
@@ -638,6 +747,10 @@ func (a *app) paintPanel(out *strings.Builder) {
 				line = panelBG + muted + fillLine(" ─ "+row.name+" ", inner)
 				break
 			}
+			if row.divider {
+				line = panelBG + muted + fillLine(" "+strings.Repeat("─", max(0, inner-2))+" ", inner)
+				break
+			}
 			s.hits[y] = i
 			style, fg := panelBG, "\x1b[38;2;210;211;216m"
 			if a.activeSidebarRow(row) {
@@ -647,6 +760,28 @@ func (a *app) paintPanel(out *strings.Builder) {
 			if s.focus && i == s.cursor {
 				style = "\x1b[48;2;45;65;85m"
 				fg = pale
+			}
+			if row.buddy {
+				prefix := " " + row.icon + " "
+				status := row.status
+				avail := inner - 4
+				if status != "" {
+					if need := ansi.StringWidth(status) + 1; avail-need >= 6 {
+						avail -= need
+					} else {
+						status = ""
+					}
+				}
+				if avail < 1 {
+					avail = 1
+				}
+				line = style + row.color + prefix + fg + fillLine(row.name, avail)
+				if status != "" {
+					line += reset + style + muted + " " + status + " "
+				} else {
+					line += reset + style + " "
+				}
+				break
 			}
 			d := row.depth
 			if inner < 16 {
@@ -665,7 +800,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 			prefix := " " + strings.Repeat(" ", 2*d) + arrow + " " + row.icon + " "
 			s.rows[i].arrowCol = 2 + 2*d
 			badge := ""
-			if row.tab != nil && inner >= 20 {
+			if row.tab != nil && !row.buddy && inner >= 20 {
 				badge = fmt.Sprintf("  #%d", a.tabPosition(row.tab))
 			}
 			avail := inner - ansi.StringWidth(prefix) - ansi.StringWidth(badge) - 1
@@ -687,7 +822,7 @@ func (a *app) pickPanel(i int) { a.pickPanelAt(i, 0) }
 
 func (a *app) panelRowIndex(id string) int {
 	for i, row := range a.side.rows {
-		if row.id == id && !row.section && !row.note && row.moveKey == "" {
+		if row.id == id && selectablePanelRow(row) && row.moveKey == "" {
 			return i
 		}
 	}
@@ -849,7 +984,7 @@ func (a *app) pickPanelAt(i, x int) {
 		a.togglePanel()
 		return
 	default:
-		if i < 0 || i >= len(s.rows) || s.rows[i].section || s.rows[i].note {
+		if i < 0 || i >= len(s.rows) || !selectablePanelRow(s.rows[i]) {
 			return
 		}
 		row := s.rows[i]
@@ -861,7 +996,15 @@ func (a *app) pickPanelAt(i, x int) {
 			}
 			return
 		}
-		if row.item != nil {
+		if row.buddy {
+			if idx := slices.Index(a.tabs, row.tab); row.tab != nil && idx >= 0 {
+				a.selectTab(idx)
+			} else {
+				a.activateBuddy()
+			}
+			a.barDirty = true
+			a.dirty = true
+		} else if row.item != nil {
 			if e := a.useLibrary(row.item); e != nil {
 				a.alert(e.Error())
 				return
@@ -942,7 +1085,7 @@ func (a *app) panelKey(key string) bool {
 	}
 	switch key {
 	case "v", "V":
-		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || s.rows[s.cursor].section || s.rows[s.cursor].note {
+		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || !selectablePanelRow(s.rows[s.cursor]) || s.rows[s.cursor].buddy {
 			return true
 		}
 		if err := a.viewSession(s.rows[s.cursor].id); err != nil {
@@ -984,7 +1127,7 @@ func (a *app) panelKey(key string) bool {
 		}
 		a.showView(s.view + 1)
 	case "m", "M":
-		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || s.rows[s.cursor].section || s.rows[s.cursor].note || s.rows[s.cursor].id == "" {
+		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || !selectablePanelRow(s.rows[s.cursor]) || s.rows[s.cursor].buddy || s.rows[s.cursor].id == "" {
 			return true
 		}
 		row := s.rows[s.cursor]
@@ -995,7 +1138,7 @@ func (a *app) panelKey(key string) bool {
 		a.barDirty = true
 		a.dirty = true
 	case "p", "P":
-		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || s.rows[s.cursor].section || s.rows[s.cursor].note {
+		if s.view == viewLibrary || s.cursor < 0 || s.cursor >= len(s.rows) || !selectablePanelRow(s.rows[s.cursor]) || s.rows[s.cursor].buddy {
 			return true
 		}
 		a.promotePanelRow(s.rows[s.cursor])
@@ -1008,8 +1151,12 @@ func (a *app) panelKey(key string) bool {
 			step = -1
 		}
 		target := max(0, min(len(s.rows)-1, s.cursor+step*a.panelHeight()))
-		if s.rows[target].section {
-			target += step
+		if !selectablePanelRow(s.rows[target]) {
+			if j := a.nextSelectableRow(s.rows, target, step); j >= 0 {
+				target = j
+			} else if j := a.nextSelectableRow(s.rows, target, -step); j >= 0 {
+				target = j
+			}
 		}
 		s.cursor = max(0, min(len(s.rows)-1, target))
 		s.top = max(0, min(max(0, len(s.rows)-a.panelHeight()), s.top+step*a.panelHeight()))
@@ -1020,7 +1167,7 @@ func (a *app) panelKey(key string) bool {
 			step = -1
 		}
 		for j := s.cursor + step; j >= 0 && j < len(s.rows); j += step {
-			if !s.rows[j].section {
+			if selectablePanelRow(s.rows[j]) {
 				s.cursor = j
 				break
 			}
