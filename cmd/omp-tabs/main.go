@@ -40,6 +40,7 @@ type tab struct {
 	visited                 uint64
 	channel                 string
 	detailFocus             string
+	cardFocus               string // selected fold card ref, for the local Ctrl+O
 	foldView                *foldAnchor
 	dock                    dockLayout
 	subs                    subsState
@@ -409,6 +410,12 @@ func (a *app) action(i int) {
 	case findAction:
 		a.openFind()
 		return
+	case prevCard:
+		a.moveCardFocus(-1)
+		return
+	case nextCard:
+		a.moveCardFocus(1)
+		return
 	case toggleSidebar:
 		a.togglePanel()
 		return
@@ -529,6 +536,7 @@ func (a *app) scrollKey(seq []byte) int {
 
 // OMP's full-screen pages use these for their own navigation: the model
 // picker switches kinds with Alt+Left/Right, /tree its graph with Alt+B.
+// Alt+Up and Alt+Down (card focus on the conversation) stay OMP's there too.
 func (a *app) owns(c chord) bool {
 	if a.rename != nil || a.switcher != nil || a.menu != nil {
 		return true
@@ -542,7 +550,7 @@ func (a *app) owns(c chord) bool {
 	if a.active == nil || a.active.vt == nil || !a.active.vt.IsAltScreen() || a.side.focus || a.side.open && a.side.width == a.total {
 		return false
 	}
-	return c.mods == altMod && (c.key == keyLeft || c.key == keyRight || c.key == 'b')
+	return c.mods == altMod && (c.key == keyLeft || c.key == keyRight || c.key == keyUp || c.key == keyDown || c.key == 'b')
 }
 
 func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
@@ -632,6 +640,12 @@ func (a *app) typeKey(k press) {
 		a.deliver(t, k)
 		return
 	}
+	focused := t.cardFocus != "" && a.cardFocusable(t)
+	if focused && isEsc(k.seq) && !a.pasting {
+		// Esc drops the card selection first; the next Esc scrolls or reaches OMP.
+		a.setCardFocus(t, "")
+		return
+	}
 	if t.scroll > 0 {
 		if isEsc(k.seq) {
 			arm := !t.busy && !t.waiting && !t.fresh && !t.modes[1000] && !t.modes[1002] && !t.modes[1003]
@@ -663,6 +677,11 @@ func (a *app) typeKey(k press) {
 		return
 	}
 	if c, ok := readChord(k.seq); ok && c == (chord{'o', ctrlMod}) && !a.pasting {
+		if focused {
+			// Toggle just the selected card instead of OMP's global expand.
+			a.sendFold(t, t.cardFocus)
+			return
+		}
 		// Ctrl+O redraws the transcript in place. Let history tracking keep
 		// our scroll position, without following a now-hidden compact fold.
 		t.foldView, t.detailFocus, a.foldDown = nil, "", nil
@@ -674,11 +693,14 @@ func (a *app) typeKey(k press) {
 		elapsed := time.Since(t.scrollEsc)
 		t.scrollEsc = time.Time{}
 		if elapsed <= doubleEscWindow && !t.busy && !t.waiting && !t.modes[1000] && !t.modes[1002] && !t.modes[1003] {
+			a.setCardFocus(t, "")
 			a.deliver(t, k)
 		}
 	} else {
 		t.scrollEsc = time.Time{}
 	}
+	// Typing or any other input leaves card focus and goes to OMP as usual.
+	a.setCardFocus(t, "")
 	a.deliver(t, k)
 }
 
@@ -1269,6 +1291,11 @@ func (a *app) paint() {
 		if findOn {
 			findDelta = a.find.delta
 		}
+		// Pane rows belonging to the selected card get a soft focus band.
+		var focusRows map[int]bool
+		if !subview && !t.vt.IsAltScreen() && t.cardFocus != "" {
+			focusRows = a.cardFocusMask(t, lines, visibleHistory)
+		}
 		for y := 0; y < a.h; y++ {
 			line := ""
 			// While searching, slot 0 is the bar and the pane keeps its
@@ -1295,6 +1322,9 @@ func (a *app) paint() {
 				if findOn {
 					line = a.findHighlight(t, line, findBase+t.dock.sourceY(source))
 				}
+			}
+			if subRows == nil && !subview && !(findOn && y == 0) && focusRows[pane] {
+				line = paintCardFocus(line, a.w)
 			}
 			if !t.painted && time.Since(t.started) < 2*time.Second && y == 1 && subRows == nil {
 				line = muted + "  Starting omp…" + reset

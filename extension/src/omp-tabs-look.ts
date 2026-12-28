@@ -19,8 +19,9 @@ export const appearance = (() => {
 const wrapped = new Map();
 
 /** Chain `apply` after the painter of `role`. Returns a function that ends it, or undefined. */
-export async function wrapPainter(kind, role, apply, { prefix = false, probe = role } = {}) {
-  const { painterFor, defineRolePainter, rolePainterRegistrations } = await import("@oh-my-pi/pi-tui/term/paint");
+export async function wrapPainter(kind, role, apply, { prefix = false, probe = role, api } = {}) {
+  const { painterFor, defineRolePainter, rolePainterRegistrations } =
+    api ?? (await import("@oh-my-pi/pi-tui/term/paint"));
   const key = kind + "|" + role + (prefix ? ".*" : "");
   let chain = wrapped.get(key);
   if (!chain) {
@@ -81,6 +82,8 @@ function palette(theme) {
     warning: get("warning", "#f0bb6b"),
     muted: get("muted", "#8b99ab"),
     dim: get("dim", "#5d6877"),
+    // IRC notices carry their own soft violet; themes have no key for it.
+    notice: dark ? "#c696ff" : "#8250df",
   };
 }
 
@@ -135,13 +138,14 @@ export function paintRows(look, width, theme, clock, wall = Date.now(), motion =
   const now = moving ? clock(true) : 0;
   const ink = (hex, token, text) => {
     if (!text) return "";
-    if (!full) return theme.fg(token, text);
+    // Themes don't define `notice`; 16-color terminals fall back to accent.
+    if (!full) return theme.fg(token === "notice" ? "accent" : token, text);
     return `\x1b[38;2;${rgb(hex).join(";")}m${text}\x1b[39m`;
   };
   const strong = (text) => "\x1b[1m" + text + "\x1b[22m";
   // Without truecolor there is nothing to fade through: pulse between two tokens.
   const dot = (state, at) => {
-    const token = { run: "accent", work: "warning", done: "success", fail: "error", warn: "warning", info: "accent", say: "text", quiet: "dim" }[state] ?? "dim";
+    const token = { run: "accent", work: "warning", done: "success", fail: "error", warn: "warning", info: "accent", notice: "notice", say: "text", quiet: "dim" }[state] ?? "dim";
     if (state === "say") return ink(colors.strong, "text", DOT);
     const base = colors[token];
     if ((state === "run" || state === "work") && live) {

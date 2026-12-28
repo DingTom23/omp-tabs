@@ -1,0 +1,309 @@
+import { expect, test } from "bun:test";
+import { installFolds, ircPaintedCard, sectionPaintedCard } from "../src/omp-tabs-folds.ts";
+import { installIrc } from "../src/omp-tabs-irc.ts";
+import { wrapPainter } from "../src/omp-tabs-look.ts";
+
+function collect(card) {
+  const lines = [];
+  card.detail((text) => lines.push(String(text)));
+  return lines.join("\n");
+}
+
+test("painted native card builders keep IRC and section summaries, details and identity", () => {
+  const ts = Date.parse("2026-12-27T10:05:00Z");
+  const incoming = ircPaintedCard(
+    { kind: "incoming", from: "agent_a", to: "main", body: "hello from peer\nsecond line", timestamp: ts },
+    true,
+  );
+  expect(incoming.card.name).toBe("IRC");
+  expect(incoming.card.summary).toBe("agent_a → main · hello from peer");
+  const incomingText = collect(incoming.card);
+  expect(incomingText).toContain("◇ agent_a → main");
+  expect(incomingText).toContain("incoming");
+  expect(incomingText).toContain("hello from peer\nsecond line");
+
+  const relay = ircPaintedCard({ kind: "relay", from: "agent_a", to: "agent_b", body: "relay payload", replyTo: true, timestamp: ts }, true);
+  expect(relay.card.summary).toBe("agent_a → agent_b · reply · relay payload");
+  const auto = ircPaintedCard({ kind: "autoreply", from: "agent_a", to: "main", body: "auto ack", timestamp: ts }, true);
+  expect(auto.card.summary).toBe("agent_a → main · auto · auto ack");
+  expect(auto.card.ink).not.toBe(relay.card.ink);
+  const pool = ircPaintedCard(
+    { kind: "workpool", from: "pool:review", pool: "review", to: "agent_b", body: "take task 2", mode: "broadcast", timestamp: ts },
+    true,
+  );
+  expect(pool.card.summary).toBe("pool:review → agent_b · broadcast · take task 2");
+  expect(ircPaintedCard({ kind: "incoming", from: "a", body: "   " }, true)).toBeUndefined();
+  // The same message keeps its ref across repaints; a changed body is a new card.
+  const again = ircPaintedCard({ kind: "relay", from: "agent_a", to: "agent_b", body: "relay payload", replyTo: true, timestamp: ts }, true);
+  expect(again.key).toBe(relay.key);
+  expect(ircPaintedCard({ kind: "relay", from: "agent_a", to: "agent_b", body: "other", replyTo: true, timestamp: ts }, true).key).not.toBe(relay.key);
+
+  const comp = sectionPaintedCard("omp.compaction", { label: "Compacted from 12,345 tokens", detail: "**Summary** earlier work" }, true);
+  expect(comp.card.name).toBe("Compaction");
+  expect(comp.card.summary).toBe("Compacted from 12,345 tokens");
+  expect(collect(comp.card)).toContain("Summary earlier work");
+  expect(collect(comp.card)).not.toContain("**");
+  const warned = sectionPaintedCard("omp.compaction", { label: "Compacted", warning: true, detail: "text" }, true);
+  expect(collect(warned.card)).toContain("warning");
+  const branch = sectionPaintedCard("omp.branch", { label: "branch", detail: "**Branch summary** fixed the parser" }, true);
+  expect(branch.card.name).toBe("Branch summary");
+  expect(branch.card.summary).toBe("fixed the parser");
+  const handoff = sectionPaintedCard("omp.handoff", { label: "Handoff", detail: "**Handoff context**\nContinue the migration" }, true);
+  expect(handoff.card.name).toBe("Handoff");
+  expect(handoff.card.summary).toBe("Continue the migration");
+  expect(collect(handoff.card)).toContain("Handoff context");
+  expect(collect(handoff.card)).toContain("Continue the migration");
+  expect(sectionPaintedCard("omp.task.context", { label: "x" }, true)).toBeUndefined();
+});
+
+test("wrapPainter takes over IRC, compaction, branch and handoff cards and chains with omp-tabs-irc", async () => {
+  // A minimal stand-in for @oh-my-pi/pi-tui/term/paint (not installed in the
+  // test tree) with the same role lookup and prefix rules, so the real
+  // wrapPainter chain composition is exercised.
+  const painters = new Map();
+  const counts = new Map();
+  const fakePaint = {
+    rolePainterRegistrations: () => counts,
+    defineRolePainter: (kind, role, paint, opts = {}) => {
+      const key = `${kind}|${role}${opts.prefix ? ".*" : ""}`;
+      painters.set(key, paint);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    },
+    painterFor: (node) => {
+      const role = node.props().role;
+      const direct = painters.get(`${node.kind}|${role}`);
+      if (direct) return direct;
+      for (let i = role.lastIndexOf("."); i > 0; i = role.lastIndexOf(".", i - 1)) {
+        const prefixed = painters.get(`${node.kind}|${role.slice(0, i)}.*`);
+        if (prefixed) return prefixed;
+      }
+      return undefined;
+    },
+  };
+  const wrap = (kind, role, apply, opts = {}) => wrapPainter(kind, role, apply, { ...opts, api: fakePaint });
+  let nativeCalls = 0;
+  fakePaint.defineRolePainter("card", "omp.irc", (_node, _cx) => {
+    nativeCalls++;
+    return { rows: ["NATIVE IRC CARD"] };
+  }, { prefix: true });
+  for (const role of ["omp.compaction", "omp.branch", "omp.handoff"]) {
+    fakePaint.defineRolePainter("section", role, (node, _cx) => {
+      nativeCalls++;
+      return { rows: ["NATIVE " + node.props().role] };
+    });
+  }
+
+  const theme = {
+    dark: true,
+    depth: "truecolor",
+    hex: () => "",
+    fg: (_token, text) => `\x1b[36m${text}\x1b[39m`,
+    style: (_tokens, text) => `\x1b[35m${text}\x1b[39m`,
+  };
+  const nowCalls = [];
+  let now = 1_700_000_000_000;
+  const cx = {
+    width: 80,
+    height: undefined,
+    theme,
+    reduceMotion: true,
+    now: (fast) => {
+      nowCalls.push(!!fast);
+      return now;
+    },
+    focused: () => false,
+    hovered: () => undefined,
+    hyperlinks: false,
+    textSizing: false,
+    images: {},
+  };
+
+  const handlers = new Map();
+  const commands = new Map();
+  const notified = [];
+  const copied = [];
+  let draw;
+  let inputHandler;
+  let expanded = false;
+  const pi = {
+    on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
+    registerCommand: (name, cmd) => commands.set(name, cmd),
+    registerTranscriptPresenter: (fn) => {
+      draw = fn;
+    },
+    getAllTools: () => [],
+  };
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => [] },
+    ui: {
+      setWidget() {},
+      refreshTranscript() {},
+      getToolsExpanded: () => expanded,
+      onTerminalInput: (fn) => {
+        inputHandler = fn;
+        return () => {
+          inputHandler = undefined;
+        };
+      },
+    },
+  };
+  const toggle = installFolds(pi, "en", async (text) => {
+    copied.push(String(text));
+  }, async () => ({ labels: true, dispose() {} }), wrap);
+  const irc = installIrc(pi, {
+    lang: "en",
+    onMessage: (entry) => notified.push(entry),
+    wrap,
+  });
+  const fire = async (name, ev = {}) => {
+    for (const fn of handlers.get(name) ?? []) await fn({ type: name, ...ev }, ctx);
+  };
+  await fire("session_start");
+
+  // Resolve the composed painter on every paint: wrapPainter may replace the
+  // registered role painter while session_start handlers attach.
+  const painted = (node) => {
+    const res = fakePaint.painterFor(node)(node, cx);
+    return (res?.rows ?? []).map((row) => Bun.stripANSI(row).trimEnd());
+  };
+  const ircNode = (message) => ({
+    kind: "card",
+    props: () => ({ role: "omp.irc." + message.kind, term: { message, expanded: false }, head: [] }),
+  });
+  const ts = Date.parse("2026-12-27T10:05:00Z");
+  const incoming = { kind: "incoming", from: "agent_a", to: "main", body: "hello from peer\nsecond line", timestamp: ts };
+  const node = ircNode(incoming);
+  const folded = async (target) => {
+    const end = Date.now() + 1000;
+    let out = painted(target);
+    while (!out.some((row) => /#N\d+ [▸▾]$/.test(row)) && Date.now() < end) {
+      await Bun.sleep(10);
+      out = painted(target);
+    }
+    return out;
+  };
+
+  // Native IRC cards become folded #N cards; omp-tabs-irc still collects them.
+  let out = await folded(node);
+  expect(out[0]).toContain("● IRC");
+  expect(out[0]).toContain("agent_a → main · hello from peer");
+  expect(out[0]).toMatch(/#N1 ▸$/);
+  expect(irc.getEntries()).toHaveLength(1);
+  expect(notified).toHaveLength(1);
+  expect(notified[0]).toMatchObject({ kind: "incoming", body: "hello from peer\nsecond line" });
+  expect(nativeCalls).toBeGreaterThan(0);
+  // The wrapper tracks OMP's clock and asks for a fast tick when woken.
+  expect(nowCalls).toContain(false);
+
+  // Clicking / local Ctrl+O sends N1 through the existing fold channel.
+  toggle("N1");
+  await Bun.sleep(30);
+  expect(nowCalls).toContain(true);
+  out = painted(node);
+  expect(out[0]).toMatch(/#N1 ▾$/);
+  expect(out.some((row) => row.startsWith("│ ") && row.includes("hello from peer"))).toBe(true);
+  expect(out.some((row) => row.startsWith("│ ") && row.includes("incoming"))).toBe(true);
+  expect(out.at(-1)).toMatch(/^╰ .*#N1$/);
+
+  // Detail paging controls and copy reuse paintDetails/copyDetail.
+  await toggle("N1:copy");
+  expect(copied[0]).toContain("hello from peer");
+  expect(copied[0]).toContain("second line");
+  out = painted(node);
+  expect(out.at(-1)).toContain("Copied");
+
+  toggle("N1");
+  out = painted(node);
+  expect(out).toHaveLength(1);
+  expect(out[0]).toMatch(/#N1 ▸$/);
+
+  // Relay, autoreply and workpool flow through the same painter.
+  const relay = ircNode({ kind: "relay", from: "agent_a", to: "agent_b", body: "relay payload", replyTo: true, timestamp: ts + 1 });
+  const auto = ircNode({ kind: "autoreply", from: "agent_a", to: "main", body: "auto ack", timestamp: ts + 2 });
+  const pool = ircNode({ kind: "workpool", from: "pool:review", pool: "review", to: "agent_b", body: "take task 2", mode: "broadcast", timestamp: ts + 3 });
+  expect(painted(relay)[0]).toContain("agent_a → agent_b · reply · relay payload");
+  expect(painted(relay)[0]).toMatch(/#N2 ▸$/);
+  expect(painted(auto)[0]).toContain("agent_a → main · auto · auto ack");
+  expect(painted(pool)[0]).toContain("pool:review → agent_b · broadcast · take task 2");
+  expect(irc.getEntries()).toHaveLength(4);
+  expect(notified.map((entry) => entry.kind)).toEqual(["incoming", "relay", "workpool"]);
+
+  // Compaction, branch and handoff sections become folded cards too.
+  const compNode = {
+    kind: "section",
+    props: () => ({
+      role: "omp.compaction",
+      collapsible: true,
+      collapsed: () => true,
+      term: () => ({ label: "Compacted from 12,345 tokens", warning: false, detail: "**Summary** earlier work", marks: [] }),
+    }),
+  };
+  out = painted(compNode);
+  expect(out[0]).toContain("Compaction");
+  expect(out[0]).toContain("Compacted from 12,345 tokens");
+  const compRef = out[0].match(/#(N\d+) ▸$/)[1];
+  toggle(compRef);
+  out = painted(compNode);
+  expect(out[0]).toMatch(new RegExp(`#${compRef} ▾$`));
+  expect(out.join("\n")).toContain("Summary earlier work");
+  expect(out.at(-1)).toMatch(new RegExp(`^╰ .*#${compRef}$`));
+
+  const branchNode = {
+    kind: "section",
+    props: () => ({
+      role: "omp.branch",
+      collapsible: true,
+      collapsed: () => true,
+      term: { glyph: "icon.branch", label: "branch", detail: "**Branch summary** fixed the parser", marks: [] },
+    }),
+  };
+  out = painted(branchNode);
+  expect(out[0]).toContain("Branch summary");
+  expect(out[0]).toContain("fixed the parser");
+  const branchRef = out[0].match(/#(N\d+) ▸$/)[1];
+  toggle(branchRef);
+  expect(painted(branchNode).join("\n")).toContain("Branch summary fixed the parser");
+
+  const handoffNode = {
+    kind: "section",
+    props: () => ({
+      role: "omp.handoff",
+      collapsible: true,
+      collapsed: () => true,
+      term: () => ({ label: "Handoff", detail: "**Handoff context**\nContinue the migration", marks: [] }),
+    }),
+  };
+  out = painted(handoffNode);
+  expect(out[0]).toContain("Handoff");
+  expect(out[0]).toContain("Continue the migration");
+  const handoffRef = out[0].match(/#(N\d+) ▸$/)[1];
+  toggle(handoffRef);
+  out = painted(handoffNode);
+  expect(out[0]).toMatch(new RegExp(`#${handoffRef} ▾$`));
+  expect(out.join("\n")).toContain("Handoff context");
+  expect(out.join("\n")).toContain("Continue the migration");
+
+  // Global Ctrl+O (OMP's tools expanded) switches every wrapped card back to
+  // its native painter; collapsing restores the folded cards and their state.
+  expanded = true;
+  toggle.syncExpanded();
+  expect(painted(node)).toEqual(["NATIVE IRC CARD"]);
+  expect(painted(compNode)).toEqual(["NATIVE omp.compaction"]);
+  expect(painted(handoffNode)).toEqual(["NATIVE omp.handoff"]);
+  expect(irc.getEntries()).toHaveLength(4);
+  expanded = false;
+  toggle.syncExpanded();
+  expect(painted(node)[0]).toMatch(/#N1 ▸$/);
+  out = painted(compNode);
+  expect(out[0]).toMatch(new RegExp(`#${compRef} ▾$`));
+  expect(out.join("\n")).toContain("Summary earlier work");
+
+  // Paste / typing must not break the composed chain.
+  inputHandler("plain text");
+  await fire("session_shutdown");
+  expect(inputHandler).toBeUndefined();
+  expect(painted(node)).toEqual(["NATIVE IRC CARD"]);
+  expect(irc.getEntries()).toHaveLength(0);
+});

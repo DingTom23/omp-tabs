@@ -1,6 +1,6 @@
 // Display only: events reference OMP's records. Closing a detail clears
 // its wrapped text cache. Neither session data nor tool execution changes.
-import { appearance, attachLook, cut, elapsed } from "./omp-tabs-look.ts";
+import { appearance, attachLook, cut, elapsed, paintLabel, paintRows, wrapPainter } from "./omp-tabs-look.ts";
 import {
   concealed,
   elevated,
@@ -28,13 +28,24 @@ const families = new Map([
   ["js", "执行"],
   ["read", "读取"],
   ["ls", "读取"],
+  ["video_read", "读取"],
   ["glob", "搜索"],
   ["find", "搜索"],
   ["grep", "搜索"],
+  ["ast_grep", "搜索"],
   ["search", "搜索"],
   ["web_search", "搜索"],
 ]);
 const isMcp = (name) => typeof name === "string" && name.startsWith("mcp__");
+// IRC traffic between sessions. These custom messages fold into compact IRC
+// cards here; omp-tabs-irc.ts collects the same messages for the ✉ beacon,
+// Ctrl+Q jumps and the /irc reader.
+export const IRC_TYPES = new Set([
+  "irc:incoming",
+  "irc:autoreply",
+  "irc:relay",
+  "irc:workpool",
+]);
 // Outgoing agent:// peer messages (not /model or /effort controls) keep their
 // native IRC card so inter-session communication stays visible on the main page.
 export function isAgentMessage(name, args) {
@@ -44,7 +55,9 @@ export function isAgentMessage(name, args) {
   const base = raw.split(/[?#]/, 1)[0];
   return !/\/(?:model|effort)\/?$/i.test(base);
 }
-// Outgoing agent://, proc://, and cfg:// writes keep their native OMP cards.
+// Outgoing agent://, proc://, and cfg:// writes are special write targets
+// rather than files. They stay out of command groups and render as standalone
+// record cards (IRC / Process / Config) in recordCard below.
 export function isNativeWrite(name, args) {
   if (isAgentMessage(name, args)) return true;
   if (name !== "write" || typeof args?.path !== "string") return false;
@@ -177,6 +190,21 @@ const recordTools = new Map([
   ["apply_patch", "Patch"],
   ["task", "Task"],
   ["subsession", "Subsession"],
+  ["lsp", "LSP"],
+  ["checkpoint", "Checkpoint"],
+  ["rewind", "Rewind"],
+  ["context_notes", "Context Notes"],
+  ["new_context", "New Context"],
+  ["security_scan", "Security Scan"],
+  ["wait", "Wait"],
+  ["memory_edit", "Memory Edit"],
+  ["retain", "Retain"],
+  ["recall", "Recall"],
+  ["reflect", "Reflect"],
+  ["learn", "Learn"],
+  ["manage_skill", "Skills"],
+  ["yield", "Yield"],
+  ["think", "Think"],
 ]);
 
 function todoSummary(result, failed, en) {
@@ -249,6 +277,252 @@ function subsessionCard(block, en) {
   };
 }
 
+const ircKinds = {
+  "irc:incoming": "incoming",
+  "irc:autoreply": "autoreply",
+  "irc:relay": "relay",
+  "irc:workpool": "workpool",
+};
+
+function ircTime(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const d = new Date(n);
+  const p = (v) => String(v).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+// Messages between sessions stay one calm line: direction, a short preview of
+// the first line and the usual fold reference. The open card shows the whole
+// message, who sent it to whom, when, and its metadata (mode, reply, id).
+function ircCard(fields, en) {
+  const { kind = "relay", replyTo, mode, id, timestamp, failed } = fields;
+  const body = String(fields.body ?? "").trim();
+  if (!body) return;
+  const main = en ? "main" : "主会话";
+  const from = clean(fields.from, 40) || "?";
+  const to = clean(fields.to || main, 40) || main;
+  const receipt = String(fields.receipt ?? "").trim();
+  const tags = [];
+  if (kind === "autoreply") tags.push("auto");
+  if (kind === "workpool" && mode) tags.push(clean(mode, 24));
+  if (replyTo) tags.push("reply");
+  if (failed) tags.push(en ? "failed" : "失败");
+  const first = body.replace(/\r\n?/g, "\n").split("\n").find((line) => line.trim()) ?? body;
+  const summary = [`${from} → ${to}`, ...tags, clean(first, 96)].filter(Boolean).join(" · ");
+  return {
+    name: "IRC",
+    summary,
+    ink: failed ? red : kind === "autoreply" ? green : kind === "relay" || kind === "outgoing" ? blue : purple,
+    detail(put) {
+      put(`◇ ${from} → ${to}`, failed ? red : blue);
+      const meta = [];
+      const time = ircTime(timestamp);
+      if (time) meta.push(time);
+      meta.push(kind);
+      if (mode) meta.push("mode " + clean(mode, 24));
+      if (replyTo) meta.push("reply");
+      if (id) meta.push("id " + clean(id, 40));
+      if (failed) meta.push(en ? "failed" : "失败");
+      put(meta.join(" · "), failed ? red : muted);
+      put(body, failed ? red : "text");
+      if (receipt) put(receipt, failed ? red : muted);
+    },
+  };
+}
+
+function ircCardFromMessage(m, d, en) {
+  const kind = ircKinds[m.customType] ?? "relay";
+  const body = String(
+    (kind === "incoming" ? d.message : d.body) ?? d.message ?? d.body ?? textParts(m).join("\n") ?? "",
+  );
+  if (!body.trim()) return;
+  const fromRaw = kind === "workpool" ? `pool:${d.pool || d.from || "?"}` : d.fromLabel || d.from || "?";
+  const toRaw = kind === "incoming" ? d.to || "" : d.toLabel || d.to || "";
+  return ircCard({
+    kind,
+    from: fromRaw,
+    to: toRaw,
+    body,
+    replyTo: !!d.replyTo,
+    mode: d.mode || "",
+    id: d.id || "",
+    timestamp: m.timestamp,
+    failed: !!(m.isError || d.isError || d.error || d.failed || d.deliveryError || d.status === "failed"),
+  }, en);
+}
+
+// A folded card for an IRC message painted by OMP's native `card|omp.irc`
+// painter. OMP hands the painter the same fields omp-tabs-irc.ts collects.
+export function ircPaintedCard(message, en = true) {
+  if (!message || typeof message !== "object") return;
+  const kind = ["incoming", "autoreply", "relay", "workpool", "outgoing"].includes(message.kind) ? message.kind : "relay";
+  const body = String(message.body ?? "");
+  if (!body.trim()) return;
+  const rawFrom = kind === "workpool"
+    ? (String(message.from ?? "").startsWith("pool:")
+      ? String(message.from)
+      : `pool:${message.pool || message.from || "?"}`)
+    : message.from || "?";
+  const rawTo = message.toLabel || message.to || "";
+  const ts = Number(message.timestamp) || 0;
+  const mode = typeof message.mode === "string" ? message.mode : "";
+  const card = ircCard({
+    kind,
+    from: rawFrom,
+    to: rawTo,
+    body,
+    replyTo: !!message.replyTo,
+    mode,
+    timestamp: ts,
+    failed: !!message.error,
+  }, en);
+  if (!card) return;
+  let key;
+  try {
+    key = "irc:" + Bun.hash(JSON.stringify([kind, rawFrom, rawTo, message.pool ?? "", mode, !!message.replyTo, ts, body])).toString(36);
+  } catch {
+    key = "irc:" + kind + ":" + ts + ":" + clean(body, 80);
+  }
+  return { key, card };
+}
+
+function specialWrite(args) {
+  const path = typeof args?.path === "string" ? args.path.trim() : "";
+  const m = /^(agent|proc|cfg):\/\/+(.+)$/i.exec(path);
+  if (!m) return;
+  const scheme = m[1].toLowerCase();
+  // agent://<id>/model and /effort are model controls, not messages; they
+  // keep folding as ordinary write calls.
+  if (scheme === "agent" && !isAgentMessage("write", args)) return;
+  return { scheme, rest: m[2] };
+}
+
+function writePreview(content) {
+  const first = String(content ?? "").replace(/\r\n?/g, "\n").split("\n").find((line) => line.trim());
+  return clean(first ?? "", 96);
+}
+
+// Outgoing agent:// messages, proc:// controls and cfg:// writes render as
+// their own compact record cards: IRC / Process / Config.
+function specialWriteCard(block, en) {
+  const args = block.args && typeof block.args === "object" ? block.args : {};
+  const info = specialWrite(args);
+  if (!info) return;
+  const result = block.result;
+  const failed = !!(block.isError || result?.isError || result?.details?.isError);
+  const running = !failed && (block.isPartial || !result);
+  const receipt = textParts(result).join("\n").trim();
+  const content = typeof args.content === "string" ? args.content : args.content == null ? "" : String(args.content);
+  const timestamp = Number(block.timestamp) || 0;
+  const state = failed ? (en ? "failed" : "失败") : running ? (en ? "running…" : "执行中…") : "";
+  if (info.scheme === "agent") {
+    const target = info.rest.split(/[?#]/, 1)[0].replace(/\/+$/, "");
+    return ircCard({
+      kind: "outgoing",
+      from: en ? "main" : "主会话",
+      to: target || "?",
+      body: content,
+      timestamp,
+      failed,
+      receipt,
+    }, en);
+  }
+  const path = clean(info.rest.split(/[?#]/, 1)[0], 80) || "?";
+  if (info.scheme === "proc") {
+    const [rawTarget, ...segs] = info.rest.split(/[?#]/, 1)[0].split("/");
+    const target = clean(rawTarget || "?", 40) || "?";
+    const action = (segs[0] || "stdin").toLowerCase();
+    const verb = action === "kill" ? (en ? "Stop" : "停止") : action === "mode" ? (en ? "Mode" : "模式") : (en ? "Input" : "输入");
+    const preview = writePreview(content);
+    return {
+      name: en ? "Process" : "进程",
+      summary: [target, verb, preview, failed ? (en ? "failed" : "失败") : ""].filter(Boolean).join(" · "),
+      ink: failed ? red : running ? muted : blue,
+      detail(put) {
+        put(`◇ proc://${path}`, failed ? red : blue);
+        put([verb, state].filter(Boolean).join(" · "), failed ? red : muted);
+        if (content) put(content, failed ? red : "text");
+        if (receipt) put(receipt, failed ? red : muted);
+        else if (running && !content) put(en ? "Running…" : "执行中…", muted);
+      },
+    };
+  }
+  const preview = writePreview(content);
+  return {
+    name: en ? "Config" : "配置",
+    summary: [path, preview, failed ? (en ? "failed" : "失败") : ""].filter(Boolean).join(" · "),
+    ink: failed ? red : running ? muted : blue,
+    detail(put) {
+      put(`◇ cfg://${path}`, failed ? red : blue);
+      put(state || (en ? "written" : "已写入"), failed ? red : muted);
+      if (content) put(content, failed ? red : "text");
+      if (receipt) put(receipt, failed ? red : muted);
+      else if (running && !content) put(en ? "Running…" : "执行中…", muted);
+    },
+  };
+}
+
+function mdPlain(text) {
+  return String(text ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/\*\*|__/g, "");
+}
+
+function mdPreview(text, skipFirst = false) {
+  let lines = mdPlain(text)
+    .split("\n")
+    .map((line) => line.replace(/`/g, "").trim())
+    .filter((line) => line && !/^[-*_=]{3,}$/.test(line));
+  if (skipFirst && lines.length > 1) lines = lines.slice(1);
+  return clean(lines[0] ?? "", 96);
+}
+
+// Folded cards for OMP's native section cards: compaction summaries, branch
+// summaries and handoff context. `term` is the resolved section term.
+export function sectionPaintedCard(role, term, en = true) {
+  if (role !== "omp.compaction" && role !== "omp.handoff" && role !== "omp.branch") return;
+  if (!term || typeof term !== "object") return;
+  const detail = typeof term.detail === "string" ? term.detail : "";
+  const label = clean(term.label ?? "", 100);
+  if (!label && !detail.trim()) return;
+  let name, summary, ink = blue;
+  if (role === "omp.compaction") {
+    name = en ? "Compaction" : "压缩摘要";
+    summary = label || mdPreview(detail) || name;
+    if (term.warning) ink = amber;
+  } else if (role === "omp.handoff") {
+    name = en ? "Handoff" : "交接";
+    ink = purple;
+    summary = mdPreview(detail, /^\s*handoff context\b/i.test(mdPlain(detail))) || label || name;
+  } else {
+    name = en ? "Branch summary" : "分支摘要";
+    summary = mdPreview(mdPlain(detail).replace(/^\s*branch summary[:\s-]*/i, "")) || label || name;
+  }
+  let key;
+  try {
+    key = role + ":" + Bun.hash(JSON.stringify([label, detail])).toString(36);
+  } catch {
+    key = role + ":" + clean(label + detail, 120);
+  }
+  return {
+    key,
+    card: {
+      name,
+      summary,
+      ink,
+      detail(put) {
+        if (term.warning) put(en ? "OMP recorded a warning for this compaction." : "此次压缩带有警告。", amber);
+        const text = mdPlain(detail).trim();
+        if (text) put(text, "text");
+        else if (label) put(label, "text");
+      },
+    },
+  };
+}
+
 function recordCard(block, en) {
   // Subsession traffic has its own compact rows and renders its reports itself,
   // rather than folding them into generic background-job notices.
@@ -291,6 +565,10 @@ function recordCard(block, en) {
     return;
   }
   if (block.type === "toolCall") {
+    if (block.toolName === "write") {
+      const special = specialWriteCard(block, en);
+      if (special) return special;
+    }
     const name = recordTools.get(block.toolName);
     if (!name) return;
     if (block.toolName === "subsession") return subsessionCard(block, en);
@@ -299,7 +577,8 @@ function recordCard(block, en) {
     if (running && block.toolName === "task") return;
     const args = block.args ?? {};
     const failed = block.isError || result?.details?.isError;
-    const target = args.op ?? args.action ?? args.intent ?? args.i ?? args.path ?? args.objective ?? args.agent;
+    const target = args.op ?? args.action ?? args.intent ?? args.i ?? args.path ?? args.objective ?? args.agent ??
+      args.query ?? args.name ?? args.key ?? args.file ?? args.tool ?? args.skill ?? args.ids;
     return {
       name,
       todoError: failed && name === "Todo" ? clean(textParts(result)[0], 200) : undefined,
@@ -329,6 +608,7 @@ function recordCard(block, en) {
   const m = block.message;
   if (!m || m.display === false || m.role !== "custom") return;
   const d = m.details ?? {};
+  if (IRC_TYPES.has(m.customType)) return ircCardFromMessage(m, d, en);
   if (m.customType === "lsp-late-diagnostic" && d.files?.length) {
     const failed = d.files.some((file) => file.errored);
     return {
@@ -1046,6 +1326,7 @@ function itemRow(entry, ref) {
 }
 const muted = "#8b99ab",
   blue = "#84baf1",
+  purple = "#c696ff",
   green = "#83cda2",
   red = "#f28580",
   amber = "#f0bb6b";
@@ -1060,7 +1341,20 @@ const roles = new Map([
   ["key", "accent"],
   ["dim", "dim"],
 ]);
+// The look painter has a violet token for IRC notices. Native spans keep the
+// explicit RGB foreground only, since themes have no such role.
+const lookInk = (fg) => (fg === purple ? "notice" : roles.get(fg));
 const span = (t, fg) => ({ t, fg: fg.startsWith("#") ? fg : undefined, s: roles.get(fg) });
+
+// The look rows of a folded notice/record card: its one-line heading with the
+// `#N ▸` reference, followed by the painted detail rows when open. Shared by
+// presenter-backed notices and painter-backed native cards.
+function noticeLook(item, ref, rows) {
+  const ink = lookInk(item.card.ink);
+  const dot = { error: "fail", success: "done", warning: "warn", accent: "info", notice: "notice" }[ink] ?? "quiet";
+  const spans = [{ t: item.card.name, c: ink }, { t: "  " + clean(item.card.summary), c: "text", give: 2 }];
+  return { still: true, rows: [{ dot, spans, ref, open: item.open }, ...rows.map((r) => ({ native: true, spans: r }))] };
+}
 
 // OMP records bash/eval file effects on the parent result, not as toolCall
 // messages. A write here specifically means the file did not exist before.
@@ -1306,7 +1600,7 @@ async function copyDetailText(text) {
   await copyToClipboard(text);
 }
 
-export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = copyDetailText, attach = attachLook) {
+export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = copyDetailText, attach = attachLook, wrap = wrapPainter) {
   const en = lang === "en";
   const terminals = terminalHistory();
   function toolInfo(name) {
@@ -1337,6 +1631,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     todoErrors = new Set(),
     groups = new Map(),
     notices = new Map(),
+    painted = new Map(),
     fileCards = new Set(),
     seenIds = new Set(),
     // Calls that started before their reply's message_end confirmed them.
@@ -1353,7 +1648,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     replied, // timestamp of the last reply that ended
     timer,
     nativeExpanded = false,
-    unlistenInput;
+    unlistenInput,
+    restorePainters;
   const expandKey = /\x0f|\x1b\[(?:111|79);(?:5|6|13|14)(?::[12])?u|\x1b\[79;\d+;\d+;1;[^_]*_/;
   function syncExpanded() {
     if (!owner?.ui?.getToolsExpanded) return;
@@ -1363,6 +1659,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     clearTimeout(timer);
     timer = undefined;
     dirty.clear();
+    wakePainted();
     const ids = new Set(seenIds);
     for (const id of calls.keys()) ids.add(id);
     for (const id of fileCards) ids.add(id);
@@ -1430,12 +1727,120 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       const ids = [];
       for (const g of dirty)
         for (const item of g.items) {
+          // Painter-backed cards have no presenter id; wake their next paint.
+          if (item.painted) {
+            try {
+              item.wake?.();
+            } catch {}
+            continue;
+          }
           ids.push(item.id);
           if (item.hasFileCards) ids.push(item.id + ":changes");
         }
       dirty.clear();
       if (ids.length) owner?.ui.refreshTranscript(ids);
     }, 20);
+  }
+  function wakePainted() {
+    for (const item of painted.values()) {
+      try {
+        item.wake?.();
+      } catch {}
+    }
+  }
+  // One card per `#N` group: the same notices map, noticeSerial and toggle
+  // actions serve both presenter-backed notices and painter-backed native
+  // cards (IRC, compaction/branch summaries, handoff context).
+  function paintedItem(entry) {
+    let item = painted.get(entry.key);
+    if (!item) {
+      const group = { seq: "N" + ++noticeSerial, items: [], open: false };
+      item = { painted: true, key: entry.key, group, offset: 0, open: false, card: entry.card, name: entry.card.name };
+      group.items.push(item);
+      notices.set(group.seq, group);
+      painted.set(entry.key, item);
+    } else {
+      if (entry.card.summary !== item.card?.summary || entry.card.ink !== item.card?.ink || entry.card.name !== item.card?.name)
+        item.cache = undefined;
+      item.card = entry.card;
+      item.name = entry.card.name;
+    }
+    return item;
+  }
+  function paintPainted(entry, cx, native) {
+    if (nativeExpanded || !look?.labels || !cx || !(cx.width > 0)) return native ?? { rows: [] };
+    const item = paintedItem(entry);
+    const ref = item.group.seq;
+    const rows = [];
+    if (item.open) paintDetails(rows, item, ref, en, "");
+    const lookRows = noticeLook(item, ref, rows);
+    // Track OMP's clock (its spinner interval) so the card repaints when the
+    // frame ticks; toggles and copy status wake a fast tick through `wake`.
+    let wall = Date.now();
+    const now = typeof cx.now === "function" ? (fast) => cx.now(fast) : undefined;
+    try {
+      if (now) {
+        item.wake = () => now(true);
+        wall = Number(now(false)) || wall;
+      }
+    } catch {}
+    const out = paintRows(
+      lookRows,
+      cx.width,
+      cx.theme,
+      now ?? (() => wall),
+      wall,
+      cx.reduceMotion ? "off" : appearance.motion,
+    );
+    const truncate = paintLabel.truncate;
+    const rowsOut = truncate ? out.map((row) => truncate(row, cx.width)) : out;
+    return { ...(native && typeof native === "object" ? native : {}), rows: rowsOut };
+  }
+  const ircPaintApply = (next, node, cx) => {
+    const native = next(node, cx);
+    try {
+      const props = node?.props?.() ?? {};
+      const entry = ircPaintedCard(props.term?.message, en);
+      if (entry) return paintPainted(entry, cx, native);
+    } catch {
+      /* keep the native card if its props don't match */
+    }
+    return native;
+  };
+  const sectionPaintApply = (role) => (next, node, cx) => {
+    const native = next(node, cx);
+    try {
+      const props = node?.props?.() ?? {};
+      const raw = props.term;
+      const entry = sectionPaintedCard(role, typeof raw === "function" ? raw() : raw, en);
+      if (entry) return paintPainted(entry, cx, native);
+    } catch {
+      /* keep the native section if its props don't match */
+    }
+    return native;
+  };
+  async function attachPainted() {
+    const off = [];
+    const add = async (register) => {
+      try {
+        const undo = await register();
+        if (typeof undo === "function") off.push(undo);
+      } catch {
+        /* role painter missing on this OMP version */
+      }
+    };
+    await add(() => wrap("card", "omp.irc", ircPaintApply, { prefix: true, probe: "omp.irc.incoming" }));
+    // Compaction, handoff and branch summaries are section cards in OMP.
+    for (const role of ["omp.compaction", "omp.branch", "omp.handoff"]) {
+      await add(() => wrap("section", role, sectionPaintApply(role)));
+    }
+    return () => {
+      for (const undo of off.splice(0)) {
+        try {
+          undo();
+        } catch {}
+      }
+    };
   }
   // Only live work opens by itself. Restored groups start as one line.
   function bringUp(group) {
@@ -1713,6 +2118,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const shown = [...records.values()];
     for (const item of shown) dirty.delete(item.group);
     records.clear();
+    painted.clear();
     notices.clear();
     todoErrors.clear();
     seenIds.clear();
@@ -1723,7 +2129,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     clearCommands();
     const shown = keepNotices ? [] : clearNotices();
     owner = ctx;
+    const wasExpanded = nativeExpanded;
     nativeExpanded = Boolean(ctx?.ui?.getToolsExpanded?.());
+    if (nativeExpanded !== wasExpanded && keepNotices) wakePainted();
     // Rebuild on /resume and /chats, including old sessions made before
     // this extension. No session files or model-visible messages are edited.
     for (const entry of ctx.sessionManager.getBranch()) {
@@ -1760,6 +2168,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     } catch {
       /* OMP draws the labels on versions without these painters. */
     }
+    if (look?.labels) {
+      restorePainters ??= await attachPainted();
+    }
     restoreWarnings ??= await foldTodoWarnings(todoErrors);
   });
   on("session_shutdown", () => {
@@ -1768,6 +2179,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     nativeExpanded = false;
     restoreWarnings?.();
     restoreWarnings = undefined;
+    restorePainters?.();
+    restorePainters = undefined;
     look?.dispose();
     look = undefined;
     clearCommands();
@@ -1849,7 +2262,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   });
   for (const event of ["ttsr_triggered", "todo_reminder"]) on(event, () => { last = undefined; });
   pi.on("agent_view_changed", () => {
-    if (owner?.ui?.getToolsExpanded) nativeExpanded = Boolean(owner.ui.getToolsExpanded());
+    if (!owner?.ui?.getToolsExpanded) return;
+    const next = Boolean(owner.ui.getToolsExpanded());
+    if (next === nativeExpanded) return;
+    nativeExpanded = next;
+    wakePainted();
   });
 
   // Message ids are millisecond timestamps and can collide, and OMP rebuilds
@@ -1907,12 +2324,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       ];
       const rows = [];
       if (item.open) paintDetails(rows, item, ref, en, look?.labels ? "" : "  ");
-      if (look?.labels) {
-        const ink = roles.get(card.ink);
-        const dot = { error: "fail", success: "done", warning: "warn", accent: "info" }[ink] ?? "quiet";
-        const spans = [{ t: card.name, c: ink }, { t: "  " + clean(card.summary), c: "text", give: 2 }];
-        label[0].look = { still: true, rows: [{ dot, spans, ref, open: item.open }, ...rows.map((r) => ({ native: true, spans: r }))] };
-      }
+      if (look?.labels) label[0].look = noticeLook(item, ref, rows);
       return { compact: item.open ? { label, rows } : { label } };
     }
     if (block.type !== "toolCall") return;
