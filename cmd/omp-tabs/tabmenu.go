@@ -118,6 +118,7 @@ func (a *app) menuMouse(p pointer) {
 		return
 	}
 	if p.code == 2 && p.y == 1 {
+		a.ensureBarHits()
 		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
 			a.menu = nil
 			a.openTabMenu(i, p.x)

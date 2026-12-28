@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -387,6 +388,39 @@ func TestSwitcherClosedAndHistoryOpenSpawn(t *testing.T) {
 		t.Fatal("opened history session still listed as history")
 	}
 	a.closeSwitcher()
+}
+
+func TestSwitcherHistoryOwnedElsewherePreviews(t *testing.T) {
+	f := newSwitcherFixture(t)
+	a := f.app
+	dir := t.TempDir()
+	otherSlot := filepath.Join(dir, "window-2.json")
+	otherLock, err := lockSlot(otherSlot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherLock.Close()
+	data, _ := json.Marshal(checkpoint{Version: 1, Tabs: []string{f.histID}, Active: f.histID})
+	if err := os.WriteFile(otherSlot, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.storage = &workspace{file: filepath.Join(dir, "window-1.json")}
+
+	a.openSwitcher()
+	items := a.switcherItems()
+	idx := switcherIndex(items, func(it switcherItem) bool { return it.section == switchHistory && it.id == f.histID })
+	if idx < 0 {
+		t.Fatalf("owned history item missing: %v", switcherTitles(items))
+	}
+	a.switcher.cursor = idx
+	a.typeIn([]byte("\r"))
+	if data, err := os.ReadFile(f.main.channel + ".peek"); err != nil || string(data) != f.histID {
+		t.Fatalf("owned history preview = %q %v", string(data), err)
+	}
+	if a.switcher != nil || len(a.tabs) != 8 || a.active != f.main || a.notice != "" {
+		t.Fatalf("owned history activation changed state: switcher=%v tabs=%d active=%v notice=%q",
+			a.switcher != nil, len(a.tabs), a.active == f.main, a.notice)
+	}
 }
 
 func TestSwitcherOwnsKeyboardAndMouse(t *testing.T) {

@@ -506,6 +506,20 @@ func TestTabMenuActionsAndMiddleClick(t *testing.T) {
 		t.Fatal("Esc did not close menu")
 	}
 
+	// Right-clicking another tab still works after the hit map was cleared
+	// (for example by a resize or close since the menu opened).
+	g := makeMenuApp()
+	g.pointer(pointer{code: 2, x: 25, y: 1})
+	if g.menu == nil || g.menu.tab != g.active {
+		t.Fatal("initial right click did not open tab menu")
+	}
+	g.hits = nil
+	g.pointer(pointer{code: 2, x: 3, y: 1})
+	if g.menu == nil || g.menu.tab != g.tabs[0] {
+		t.Fatalf("second right click with cleared hits: menu=%+v tabs=%v", g.menu, tabNames(g.tabs))
+	}
+	g.typeIn([]byte("\x1b"))
+
 	// Pin via menu flips the tab and keeps the pin zone leftmost.
 	a.pointer(pointer{code: 2, x: 25, y: 1})
 	a.typeIn([]byte("\x1b[B"))
@@ -520,7 +534,7 @@ func TestTabMenuActionsAndMiddleClick(t *testing.T) {
 		t.Fatalf("pinned menu label = %q", got)
 	}
 	// Pinning a later normal tab moves it to the right edge of the pin zone.
-	g := makeMenuApp()
+	g = makeMenuApp()
 	g.pointer(pointer{code: 2, x: 70, y: 1})
 	g.typeIn([]byte("\x1b[B"))
 	g.typeIn([]byte("\r"))

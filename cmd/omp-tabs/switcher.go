@@ -635,7 +635,13 @@ func (a *app) switcherActivate(it switcherItem, preview bool) {
 	case switchClosed:
 		a.reopenClosedID(it.id)
 	case switchHistory:
-		if err := a.openTab(it.id); err != nil {
+		var err error
+		if a.storage != nil && a.storage.ownedElsewhere(it.id) {
+			err = a.viewSession(it.id)
+		} else {
+			err = a.openTab(it.id)
+		}
+		if err != nil {
 			a.alert(err.Error())
 		}
 	}
