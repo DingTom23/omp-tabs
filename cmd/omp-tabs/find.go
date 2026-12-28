@@ -387,6 +387,9 @@ func (a *app) findUpdate(f *findState, pick bool) {
 	f.matcher = m
 	f.err = ""
 	f.rows, f.base, f.evicted = rows, base, f.tab.evicted
+	// Keep card focus on the card owning the focused match (or clear it when
+	// the match sits in ordinary conversation text).
+	defer a.syncFindCard(f)
 	if err != nil {
 		f.err = local("正则无效", "invalid regex")
 		f.matches = nil
@@ -479,7 +482,97 @@ func (a *app) findStep(dir int) {
 		n := len(f.matches)
 		f.current = ((f.current+dir)%n + n) % n
 	}
+	a.syncFindCard(f)
 	a.findReveal()
+	a.dirty = true
+}
+
+// findCardRef resolves the foldable card a search hit row belongs to. A
+// heading row is its own card; a detail rail or footer belongs to the card
+// that opens it; rows indented directly under a card heading belong to that
+// card. Ordinary conversation rows return "".
+func findCardRef(rows []string, row int) string {
+	if row < 0 || row >= len(rows) {
+		return ""
+	}
+	line := rows[row]
+	if ref := foldHeading(line); ref != "" {
+		return ref
+	}
+	if m := detailFooter.FindStringSubmatch(line); m != nil {
+		return m[1]
+	}
+	if onRail(line) {
+		// The footer below names the detail's card exactly.
+		for j := row; j < len(rows) && j <= row+detailRows+1; j++ {
+			if m := detailFooter.FindStringSubmatch(rows[j]); m != nil {
+				return m[1]
+			}
+			if j > row && !onRail(rows[j]) {
+				break
+			}
+		}
+		// The heading may be above a footer that fell out of the scan.
+		for j := row; j >= 0 && onRail(rows[j]); j-- {
+			if j > 0 {
+				if ref := foldHeading(rows[j-1]); ref != "" {
+					return ref
+				}
+			}
+		}
+		return ""
+	}
+	// Output previews, group branches and other indented rows directly under
+	// a card heading belong to it; unindented prose does not.
+	if !cardChildRow(line) {
+		return ""
+	}
+	for j := row - 1; j >= 0; j-- {
+		if ref := foldHeading(rows[j]); ref != "" {
+			return ref
+		}
+		if !cardChildRow(rows[j]) {
+			break
+		}
+	}
+	return ""
+}
+
+// cardChildRow reports whether line reads as part of a card's body rather
+// than prose: a detail rail, an output preview or branch, or an indented row.
+func cardChildRow(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	if onRail(line) || strings.HasPrefix(trimmed, "⎿") || strings.HasPrefix(trimmed, "├") || strings.HasPrefix(trimmed, "└") {
+		return true
+	}
+	return indent(line) >= 2
+}
+
+// syncFindCard points card focus at the card owning the focused match.
+func (a *app) syncFindCard(f *findState) {
+	if f == nil || f.tab == nil || f.tab != a.active || a.find != f {
+		return
+	}
+	ref := ""
+	if f.current >= 0 && f.current < len(f.matches) {
+		ref = findCardRef(f.rows, f.matches[f.current].row)
+	}
+	a.setCardFocus(f.tab, ref)
+}
+
+// findToggleCard folds or unfolds the card under the focused match while the
+// search bar stays open, then rescans so match indices follow the new rows
+// without scrolling the reading position.
+func (a *app) findToggleCard(f *findState) {
+	if f == nil || f.tab == nil || f.tab != a.active || f.tab.cardFocus == "" || f.tab.vt == nil || f.tab.vt.IsAltScreen() {
+		return
+	}
+	t := f.tab
+	a.sendFold(t, t.cardFocus)
+	a.findUpdate(f, false)
 	a.dirty = true
 }
 
@@ -591,6 +684,10 @@ func (a *app) findKey(k press) bool {
 		case c == chord{keyEsc, 0}:
 			a.closeFind()
 			return true
+		case c == (chord{'o', ctrlMod}):
+			// Toggle just the card under the focused match; the bar owns Ctrl+O.
+			a.findToggleCard(f)
+			return true
 		case c.key == keyEnter && c.mods == 0, c.key == keyF1-2 && c.mods == 0:
 			a.findStep(1)
 			return true
@@ -625,9 +722,18 @@ func (a *app) findKey(k press) bool {
 			}
 			return true
 		}
-		if action, bound := a.shortcuts().actions[c]; bound && action == findAction {
-			a.closeFind()
-			return true
+		if action, bound := a.shortcuts().actions[c]; bound {
+			switch action {
+			case findAction:
+				a.closeFind()
+				return true
+			case prevCard:
+				a.findStep(-1)
+				return true
+			case nextCard:
+				a.findStep(1)
+				return true
+			}
 		}
 	}
 	if text, ok := findTyped(seq); ok {

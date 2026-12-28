@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
+import { installFolds } from "../src/omp-tabs-folds.ts";
 import {
+  IRC_TYPES,
   WIDGET_KEY,
   extractIrcFromCard,
   extractIrcFromMessage,
@@ -293,6 +295,73 @@ test("numeric pids resolve to readable session and subsession names in every IRC
     resolve,
   );
   expect(toSelf.from).toBe("main");
+});
+
+test("IRC collection and onMessage keep working while folds present the cards", async () => {
+  const handlers = new Map();
+  const commands = new Map();
+  const notified = [];
+  let draw;
+  let customView;
+  const pi = {
+    on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
+    registerCommand: (name, cmd) => commands.set(name, cmd),
+    getAllTools: () => [],
+    registerTranscriptPresenter: (fn) => {
+      draw = fn;
+    },
+  };
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => [] },
+    ui: {
+      setWidget: () => {},
+      refreshTranscript: () => {},
+      custom: (factory) => {
+        customView = factory({ requestRender() {}, size: () => ({ rows: 20 }) }, { fg: (_, s) => s }, {}, () => {});
+      },
+    },
+  };
+  const toggle = installFolds(pi, "en", undefined, async () => ({ labels: false, dispose() {} }));
+  const irc = installIrc(pi, {
+    lang: "en",
+    onMessage: (entry) => notified.push(entry),
+    wrap: async () => () => {},
+  });
+  const fire = async (name, ev = {}) => {
+    for (const fn of handlers.get(name) ?? []) await fn({ type: name, ...ev }, ctx);
+  };
+  await fire("session_start");
+
+  expect([...IRC_TYPES].sort()).toEqual(["irc:autoreply", "irc:incoming", "irc:relay", "irc:workpool"]);
+  const relay = {
+    role: "custom",
+    customType: "irc:relay",
+    display: true,
+    details: { from: "agent_a", to: "agent_b", body: "relay payload\nwith details" },
+    timestamp: Date.now(),
+  };
+  await fire("message_end", { message: relay });
+  // Folds take over the visible card as one compact line.
+  const closed = draw({ type: "message", id: "irc-relay-1", message: relay });
+  expect(closed.compact.label.map((s) => s.t).join("")).toContain("#N1");
+  expect(closed.compact.label.map((s) => s.t).join("")).toContain("agent_a → agent_b · relay payload");
+  expect(closed.compact.rows).toBeUndefined();
+  // The IRC host still collects it, de-duplicates it and notifies the ✉ beacon.
+  await fire("message_end", { message: relay });
+  expect(irc.getEntries()).toHaveLength(1);
+  expect(notified).toHaveLength(1);
+  expect(notified[0]).toMatchObject({ kind: "relay", body: "relay payload\nwith details" });
+  // Opening the folded card shows the full message; the /irc reader still has it.
+  toggle("N1");
+  const open = draw({ type: "message", id: "irc-relay-1", message: relay })
+    .compact.rows.map((row) => row.map((s) => s.t).join(""))
+    .join("\n");
+  expect(open).toContain("with details");
+  await commands.get("irc").handler("", ctx);
+  expect(Bun.stripANSI(customView.render(80).join("\n"))).toContain("relay payload");
+  await fire("session_shutdown");
 });
 
 test("main IRC card and /irc reader unify child, sibling and cross-project traffic without duplicates", async () => {

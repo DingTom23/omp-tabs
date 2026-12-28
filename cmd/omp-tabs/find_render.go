@@ -113,6 +113,15 @@ func (a *app) findBar() string {
 	head := b.String()
 	hint := local("  Enter ↓  Shift+Enter ↑  Alt+C 大小写  Alt+R 正则  Esc 关闭", "  Enter ↓  Shift+Enter ↑  Alt+C case  Alt+R regex  Esc close")
 	if room := w - ansi.StringWidth(head); room > 4 {
+		// Show the local Ctrl+O hint first, and only when the match selects a
+		// card and the whole hint fits.
+		if f.tab != nil && f.tab.cardFocus != "" {
+			toggle := local("  Ctrl+O 展开", "  Ctrl+O toggle")
+			if tw := ansi.StringWidth(toggle); tw+4 <= room {
+				head += accent + toggle + reset + findBarBG
+				room -= tw
+			}
+		}
 		head += muted + ansi.Truncate(hint, room, "") + reset + findBarBG
 	}
 	line := cut(head, w)

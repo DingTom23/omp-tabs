@@ -43,6 +43,8 @@ var keyActions = []struct {
 	{"moveTabRight", moveTabRightAction, []string{"Alt+Shift+Right"}},
 	{"prevTab", prevTab, []string{"Alt+Left", "Alt+,"}},
 	{"nextTab", nextTab, []string{"Alt+Right", "Alt+."}},
+	{"prevCard", prevCard, []string{"Alt+Up"}},
+	{"nextCard", nextCard, []string{"Alt+Down"}},
 	{"sidebar", toggleSidebar, []string{"Alt+B", "Alt+Shift+B"}},
 	{"pageUp", pageUp, []string{"PageUp"}},
 	{"pageDown", pageDown, []string{"PageDown"}},

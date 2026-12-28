@@ -4,18 +4,15 @@
 // outgoing agent:// writes, and session history without writing to session
 // JSONL or changing model context. No persistent widget is mounted above the
 // editor; only stale widgets from older versions are cleaned up.
-import { isAgentMessage } from "./omp-tabs-folds.ts";
+import { IRC_TYPES, isAgentMessage } from "./omp-tabs-folds.ts";
 import { cut, wrapPainter } from "./omp-tabs-look.ts";
 import { labelParty } from "./omp-tabs-mesh.ts";
 import { reader } from "./omp-tabs-views.ts";
 
 export const WIDGET_KEY = "omp-tabs-irc";
-export const IRC_TYPES = new Set([
-  "irc:incoming",
-  "irc:autoreply",
-  "irc:relay",
-  "irc:workpool",
-]);
+// The card types live in the folds module, which presents them as folded
+// cards. Kept exported here for callers that already import it from IRC.
+export { IRC_TYPES };
 const MAX_IRC = 80;
 const WIDGET_LIMIT = 4;
 const PREVIEW_WIDTH = 64;

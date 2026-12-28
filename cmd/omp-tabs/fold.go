@@ -111,7 +111,17 @@ func (a *app) pinFold(t *tab, ref string) {
 		// A second click may land while the old frame is still on screen.
 		top = max(0, p.index-p.row)
 	}
+	// The search bar takes the pane's first row and shifts the window by
+	// find.delta, so a frame row maps to a different pane row while searching.
+	findOn := a.find != nil && a.find.tab == t
 	for row, frame := range a.frames {
+		paneRow := row
+		if findOn {
+			if row == 0 {
+				continue // the search bar
+			}
+			paneRow = row - 1 + a.find.delta
+		}
 		line := ansi.Strip(frame)
 		heading := foldHeading(line) == ref
 		// PgUp/PgDn can target a detail whose header is above the viewport.
@@ -120,7 +130,7 @@ func (a *app) pinFold(t *tab, ref string) {
 		if !heading && !footer {
 			continue
 		}
-		p := &foldAnchor{ref: ref, row: row, index: top + row, footer: footer, live: t.scroll == 0}
+		p := &foldAnchor{ref: ref, row: paneRow, index: top + paneRow, footer: footer, live: t.scroll == 0}
 		if heading && foldClosed(line) {
 			p.opening, p.reveal = time.Now().Add(3*time.Second), t.scroll > 0
 			if t.scroll == 0 {
@@ -338,6 +348,11 @@ func (a *app) foldedAt(p pointer) string {
 	return foldHeading(line)
 }
 func (a *app) handleFold(p pointer) bool {
+	if a.active != nil && a.active.vt != nil && !p.release && p.code == 0 && p.y > a.barRows() && !a.active.vt.IsAltScreen() && a.closeDown == nil && !a.clickBar {
+		// A press selects the card under the pointer (or clears the selection
+		// on an ordinary row) so Ctrl+O can toggle the card just clicked.
+		a.clickCardFocus(p)
+	}
 	if a.active != nil && p.y > a.barRows() && !p.release && p.code == 0 {
 		a.active.detailFocus, _ = a.detailAt(a.paneY(p.y))
 	}

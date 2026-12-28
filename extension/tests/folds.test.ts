@@ -887,7 +887,7 @@ test("a write that touches no file neither ends the run nor reads as a file", ()
   expect(labelText(restored.show("bash", "a"))).not.toContain("agent://");
 });
 
-test("outgoing agent://, proc://, cfg:// writes stay native and subsession folds independently while model/effort controls still fold", () => {
+test("outgoing agent://, proc://, cfg:// writes fold as standalone IRC/Process/Config cards while model/effort controls still fold", () => {
   expect(isAgentMessage("write", { path: "agent://reviewer_0" })).toBe(true);
   expect(isAgentMessage("write", { path: "agent://12345" })).toBe(true);
   expect(isAgentMessage("write", { path: "agent://all?foo=1" })).toBe(true);
@@ -896,6 +896,7 @@ test("outgoing agent://, proc://, cfg:// writes stay native and subsession folds
   expect(isAgentMessage("write", { path: "agent://reviewer_0/model?x=1" })).toBe(false);
   expect(isAgentMessage("write", { path: "proc://1/stdin" })).toBe(false);
 
+  // These stay out of command groups even though recordCard now shows them.
   expect(isNativeWrite("write", { path: "agent://reviewer_0" })).toBe(true);
   expect(isNativeWrite("write", { path: "proc://1/stdin" })).toBe(true);
   expect(isNativeWrite("write", { path: "proc://1/kill" })).toBe(true);
@@ -908,7 +909,7 @@ test("outgoing agent://, proc://, cfg:// writes stay native and subsession folds
   const live = setup("en", {}, tools);
   live.fire("tool_execution_start", { toolCallId: "a", toolName: "bash", args: { command: "echo a" } });
   live.fire("tool_execution_end", { toolCallId: "a", result: { text: "a" } });
-  live.fire("tool_execution_start", { toolCallId: "msg", toolName: "write", args: { path: "agent://reviewer_0", content: "hi" } });
+  live.fire("tool_execution_start", { toolCallId: "msg", toolName: "write", args: { path: "agent://reviewer_0", content: "hi\nsecond line" } });
   live.fire("tool_execution_end", { toolCallId: "msg", result: { text: "Sent", details: { touchesNoFiles: true } } });
   live.fire("tool_execution_start", { toolCallId: "proc", toolName: "write", args: { path: "proc://1/stdin", content: "y\n" } });
   live.fire("tool_execution_end", { toolCallId: "proc", result: { text: "ok", details: { touchesNoFiles: true } } });
@@ -921,9 +922,42 @@ test("outgoing agent://, proc://, cfg:// writes stay native and subsession folds
   live.fire("tool_execution_start", { toolCallId: "b", toolName: "bash", args: { command: "echo b" } });
   live.fire("tool_execution_end", { toolCallId: "b", result: { text: "b" } });
 
-  expect(live.show("write", "msg", { args: { path: "agent://reviewer_0", content: "hi" } })).toBeUndefined();
-  expect(live.show("write", "proc", { args: { path: "proc://1/stdin", content: "y\n" } })).toBeUndefined();
-  expect(live.show("write", "cfg", { args: { path: "cfg://tui/motion", content: "off" } })).toBeUndefined();
+  const msg = live.show("write", "msg", { args: { path: "agent://reviewer_0", content: "hi\nsecond line" }, result: { text: "Sent", details: { touchesNoFiles: true } } });
+  expect(labelText(msg)).toContain("#N1");
+  expect(labelText(msg)).toContain("IRC");
+  expect(labelText(msg)).toContain("main → reviewer_0");
+  expect(labelText(msg)).toContain("hi");
+  expect(labelText(msg)).not.toContain("second line");
+  expect(msg.compact.rows).toBeUndefined();
+  live.toggle("N1");
+  const msgOpen = bodyText(live.show("write", "msg", { args: { path: "agent://reviewer_0", content: "hi\nsecond line" }, result: { text: "Sent", details: { touchesNoFiles: true } } }));
+  expect(msgOpen).toContain("◇ main → reviewer_0");
+  expect(msgOpen).toContain("outgoing");
+  expect(msgOpen).toContain("second line");
+  expect(msgOpen).toContain("Sent");
+
+  const procArgs = { args: { path: "proc://1/stdin", content: "y\n" }, result: { text: "ok", details: { touchesNoFiles: true } } };
+  const proc = live.show("write", "proc", procArgs);
+  expect(labelText(proc)).toContain("#N2");
+  expect(labelText(proc)).toContain("Process");
+  expect(labelText(proc)).toContain("1 · Input · y");
+  live.toggle("N2");
+  const procOpen = bodyText(live.show("write", "proc", procArgs));
+  expect(procOpen).toContain("◇ proc://1/stdin");
+  expect(procOpen).toContain("Input");
+  expect(procOpen).toContain("ok");
+
+  const cfgArgs = { args: { path: "cfg://tui/motion", content: "off" }, result: { text: "ok", details: { touchesNoFiles: true } } };
+  const cfg = live.show("write", "cfg", cfgArgs);
+  expect(labelText(cfg)).toContain("#N3");
+  expect(labelText(cfg)).toContain("Config");
+  expect(labelText(cfg)).toContain("tui/motion · off");
+  live.toggle("N3");
+  const cfgOpen = bodyText(live.show("write", "cfg", cfgArgs));
+  expect(cfgOpen).toContain("◇ cfg://tui/motion");
+  expect(cfgOpen).toContain("written");
+  expect(cfgOpen).toContain("off");
+
   const sub = live.show("subsession", "sub", { args: { action: "send", id: "s1", message: "ping" } });
   expect(labelText(sub)).toContain("Subsession");
   expect(labelText(sub)).toContain("Send → s1");
@@ -1088,11 +1122,12 @@ test("Ctrl+O passes explicit seen block IDs to refreshTranscript and flips both 
     id: "bashExec1",
     message: { role: "bashExecution", command: "ls", output: "a\nb" },
   };
+  // An interactive ask card stays a native OMP block.
   const msgBlock = {
     type: "toolCall",
     id: "msg1",
-    toolName: "write",
-    args: { path: "agent://peer", content: "hello" },
+    toolName: "ask",
+    args: { questions: [{ question: "Ship it?" }] },
   };
   expect(draw({ type: "toolCall", toolName: "bash", id: "b1" })?.compact).toBeTruthy();
   expect(draw({ type: "toolCall", toolName: "write", id: "b1:change:0" })).toBe("hidden");
@@ -1271,6 +1306,130 @@ test("full command stays collapsible across pages and restores the output positi
   }
 });
 
+test("IRC messages fold into clickable one-line cards for every type and expand to the full message", async () => {
+  const copied = [];
+  const { call, draw, fire, show, toggle } = setup("en", {}, [], (s) => copied.push(s));
+  const time = Date.parse("2026-12-27T10:05:00Z");
+  const msg = (customType, details, extra = {}) => ({
+    role: "custom",
+    customType,
+    display: true,
+    timestamp: time,
+    details,
+    ...extra,
+  });
+  const block = (id, message) => ({ type: "message", id, message });
+
+  // Commands before and after IRC keep their own groups: an IRC card never
+  // joins a bash/file run.
+  call("bash", "a");
+  fire("tool_execution_end", { toolCallId: "a", result: { text: "a out" } });
+  const incoming = block("irc1", msg("irc:incoming", { id: "m1", from: "4242", fromLabel: "Reviewer", message: "found a bug\nsecond line of the report" }));
+  const relay = block("irc2", msg("irc:relay", { from: "agent_a", to: "agent_b", body: "relay payload", replyTo: true }));
+  const autoreply = block("irc3", msg("irc:autoreply", { from: "agent_a", to: "main", body: "automatic ack" }));
+  const workpool = block("irc4", msg("irc:workpool", { pool: "review", to: "agent_b", body: "take task 2", mode: "broadcast" }));
+  const failed = block("irc5", msg("irc:relay", { from: "agent_a", to: "agent_b", body: "could not deliver", error: true }));
+  for (const b of [incoming, relay, autoreply, workpool, failed]) {
+    fire("message_end", { message: b.message });
+    expect(draw(b).compact.rows).toBeUndefined();
+  }
+
+  const n1 = labelText(draw(incoming));
+  expect(n1).toContain("#N1");
+  expect(n1).toContain("IRC");
+  expect(n1).toContain("Reviewer → main · found a bug");
+  expect(n1).not.toContain("second line");
+  const n2 = labelText(draw(relay));
+  expect(n2).toContain("#N2");
+  expect(n2).toContain("agent_a → agent_b · reply · relay payload");
+  const n3 = labelText(draw(autoreply));
+  expect(n3).toContain("#N3");
+  expect(n3).toContain("agent_a → main · auto · automatic ack");
+  const n4 = labelText(draw(workpool));
+  expect(n4).toContain("#N4");
+  expect(n4).toContain("pool:review → agent_b · broadcast · take task 2");
+  const n5 = labelText(draw(failed));
+  expect(n5).toContain("#N5");
+  expect(n5).toContain("× IRC");
+  expect(n5).toContain("failed");
+
+  // Opening incoming shows the whole body, direction, time and metadata.
+  toggle("N1");
+  const openIncoming = bodyText(draw(incoming));
+  expect(openIncoming).toContain("◇ Reviewer → main");
+  expect(openIncoming).toContain("found a bug");
+  expect(openIncoming).toContain("second line of the report");
+  expect(openIncoming).toMatch(/incoming/);
+  expect(openIncoming).toContain("id m1");
+  expect(openIncoming).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+  expect(openIncoming).toContain("#N1");
+  await toggle("N1:copy");
+  expect(copied[0]).toContain("found a bug");
+  expect(copied[0]).toContain("second line of the report");
+
+  // Relay metadata (reply), workpool mode and failures stay in the detail.
+  toggle("N2");
+  const openRelay = bodyText(draw(relay));
+  expect(openRelay).toMatch(/relay · reply/);
+  expect(openRelay).toContain("relay payload");
+  toggle("N4");
+  const openPool = bodyText(draw(workpool));
+  expect(openPool).toContain("pool:review → agent_b");
+  expect(openPool).toContain("mode broadcast");
+  expect(openPool).toContain("take task 2");
+  toggle("N5");
+  expect(bodyText(draw(failed))).toContain("could not deliver");
+
+  call("bash", "b");
+  fire("tool_execution_end", { toolCallId: "b", result: { text: "b out" } });
+  expect(labelText(show("bash", "a"))).toContain("#1.1");
+  expect(labelText(show("bash", "b"))).toContain("#2.1");
+  fire("session_shutdown");
+});
+
+test("IRC cards use violet, blue and green look rows and a red dot on failure", async () => {
+  const events = new Map();
+  let draw;
+  const toggle = installFolds(
+    {
+      on: (name, fn) => events.set(name, fn),
+      getAllTools: () => [],
+      registerTranscriptPresenter: (fn) => {
+        draw = fn;
+      },
+    },
+    "en",
+    undefined,
+    async () => ({ labels: true, dispose() {} }),
+  );
+  const ctx = { mode: "tui", agent: { kind: "main" }, sessionManager: { getBranch: () => [] }, ui: { refreshTranscript() {} } };
+  await events.get("session_start")({}, ctx);
+  const block = (id, customType, details, extra = {}) => ({
+    type: "message",
+    id,
+    message: { role: "custom", customType, display: true, details, timestamp: 1000, ...extra },
+  });
+  const first = (b) => draw(b).compact.label[0].look.rows[0];
+  const incomingBlock = block("i1", "irc:incoming", { from: "a", message: "hi" });
+  const incoming = first(incomingBlock);
+  expect(incoming.dot).toBe("notice");
+  expect(incoming.spans[0]).toEqual({ t: "IRC", c: "notice" });
+  expect(first(block("i2", "irc:relay", { from: "a", body: "hi" })).dot).toBe("info");
+  expect(first(block("i3", "irc:autoreply", { from: "a", body: "hi" })).dot).toBe("done");
+  expect(first(block("i4", "irc:workpool", { pool: "p", body: "hi" })).dot).toBe("notice");
+  const bad = first(block("i5", "irc:relay", { from: "a", body: "hi", error: true }));
+  expect(bad.dot).toBe("fail");
+  expect(bad.spans[0].c).toBe("error");
+
+  // Opening the card adds the native rail rows under the same look label.
+  toggle("N1");
+  const rows = draw(incomingBlock).compact.label[0].look.rows;
+  expect(rows.length).toBeGreaterThan(2);
+  expect(rows[1].native).toBe(true);
+  expect(rows[1].spans[0].t).toBe("│ ");
+  events.get("session_shutdown")({}, ctx);
+});
+
 test("uncertain shell syntax keeps literal lines, even echo dividers", () => {
   const { fire, show, toggle } = setup("en");
   fire("tool_execution_start", { toolCallId: "p", toolName: "bash", args: { command: "cat <<END\necho ===\nEND" } });
@@ -1279,5 +1438,64 @@ test("uncertain shell syntax keeps literal lines, even echo dividers", () => {
   expect(bodyText(show("bash", "p"))).toContain("echo ===");
   expect(bodyText(show("bash", "p"))).toContain("│ ===");
   expect(commandSteps("[[ x && y ]]; z")).toBeUndefined();
+  fire("session_shutdown");
+});
+
+test("the remaining OMP 19.8 builtin tools fold as record cards or command items", () => {
+  const { fire, show, toggle } = setup("en");
+  const cards = [
+    ["lsp", "LSP"],
+    ["checkpoint", "Checkpoint"],
+    ["rewind", "Rewind"],
+    ["context_notes", "Context Notes"],
+    ["new_context", "New Context"],
+    ["security_scan", "Security Scan"],
+    ["wait", "Wait"],
+    ["memory_edit", "Memory Edit"],
+    ["retain", "Retain"],
+    ["recall", "Recall"],
+    ["reflect", "Reflect"],
+    ["learn", "Learn"],
+    ["manage_skill", "Skills"],
+    ["yield", "Yield"],
+    ["think", "Think"],
+  ];
+  for (const [tool, name] of cards) {
+    const extra = {
+      args: { op: "sample-op" },
+      result: { content: [{ type: "text", text: tool + " output" }] },
+    };
+    const view = () => show(tool, "id-" + tool, extra);
+    const text = labelText(view());
+    expect(text).toContain(name);
+    expect(text).toContain("sample-op");
+    expect(text).toContain("#N");
+    expect(view().compact.rows).toBeUndefined();
+    const ref = text.match(/#(N\d+)/)[1];
+    toggle(ref);
+    const open = bodyText(view());
+    expect(open).toContain(tool + " output");
+    expect(open).toContain("sample-op");
+  }
+  // Search-like and read-like tools ride in the existing command groups.
+  fire("tool_execution_start", { toolCallId: "ag", toolName: "ast_grep", args: { pattern: "foo(" } });
+  fire("tool_execution_end", { toolCallId: "ag", result: { text: "a.ts:1" } });
+  const ag = show("ast_grep", "ag", { args: { pattern: "foo(" }, result: { text: "a.ts:1" } });
+  expect(labelText(ag)).toContain("#1.1");
+  expect(labelText(ag)).toContain("ast_grep");
+  expect(labelText(ag)).toContain("foo(");
+  expect(labelText(ag)).not.toContain("#N");
+  fire("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Next." }] } });
+  fire("tool_execution_start", { toolCallId: "vr", toolName: "video_read", args: { path: "clip.mp4" } });
+  fire("tool_execution_end", { toolCallId: "vr", result: { text: "frames" } });
+  const vr = show("video_read", "vr", { args: { path: "clip.mp4" }, result: { text: "frames" } });
+  expect(labelText(vr)).toContain("#2.1");
+  expect(labelText(vr)).toContain("video_read");
+  expect(labelText(vr)).toContain("clip.mp4");
+  expect(labelText(vr)).not.toContain("#N");
+
+  // Interactive ask and a running task keep their native cards.
+  expect(show("ask", "ask1", { args: { questions: [] }, result: { content: [] } })).toBeUndefined();
+  expect(show("task", "task-run", { args: { prompt: "work" }, isPartial: true })).toBeUndefined();
   fire("session_shutdown");
 });

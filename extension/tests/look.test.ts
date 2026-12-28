@@ -434,3 +434,31 @@ test("English subsession cards keep their action summaries", async () => {
   expect(head("en4", { action: "list" }, ok("none"))).toBe("● Subsession  List  #N4 ▸");
   s.fire("session_shutdown");
 });
+
+test("IRC notice rows paint with the violet notice dot and fall back to accent without truecolor", async () => {
+  const s = setup("en");
+  await s.fire("session_start");
+  const block = s.present({
+    type: "message",
+    id: "irc-look-1",
+    message: {
+      role: "custom",
+      customType: "irc:incoming",
+      display: true,
+      details: { from: "agent_a", to: "main", message: "heads up" },
+      timestamp: 1000,
+    },
+  });
+  const look = block.compact.label[0].look;
+  const rows = plain(draw(look).rows);
+  expect(rows).toEqual(["● IRC  agent_a → main · heads up  #N1 ▸"]);
+  const [line] = paintRows(look, 60, theme, () => 0, 1000);
+  expect(line).toContain("38;2;198;150;255mIRC");
+  // 16-colour themes have no notice key: paint with accent instead of failing.
+  const seen = [];
+  const lowColor = { dark: true, depth: "ansi", hex: () => "", style: (_, t) => t, fg: (token, text) => (seen.push(token), text) };
+  const [flat] = paintRows(look, 60, lowColor, () => 0, 1000);
+  expect(Bun.stripANSI(flat)).toContain("● IRC  agent_a → main · heads up");
+  expect(seen).not.toContain("notice");
+  s.fire("session_shutdown");
+});

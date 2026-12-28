@@ -36,6 +36,8 @@ keys:
   moveTabRight: Alt+Shift+Right
   prevTab: [Alt+Left, "Alt+,"]
   nextTab: [Alt+Right, Alt+.]
+  prevCard: Alt+Up
+  nextCard: Alt+Down
   sidebar: [Alt+B, Alt+Shift+B]
   jump: Alt
   pageUp: PageUp
@@ -148,6 +150,7 @@ keys:
 | `renameTab` | Rename the current tab in place | |
 | `moveTabLeft`, `moveTabRight` | Move the current tab left or right within its zone | |
 | `prevTab`, `nextTab` | Switch to the tab on the left or right | Move by word. Ctrl+Left / Right also does this in OMP |
+| `prevCard`, `nextCard` | Select the previous or next foldable card and scroll it into view. With nothing selected, they start from the viewport edges | |
 | `sidebar` | Toggle the sidebar | Move back one word |
 | `settings` | Toggle OMP Tabs settings | |
 | `jump` | Go straight to a tab, together with 1 to 9. Takes modifiers only | |
@@ -155,9 +158,18 @@ keys:
 | `bottom` | Return from history to the latest output | Taken only while viewing history |
 | `find` | Search the current tab's scrollback and screen | Nothing by default (OMP doesn't bind Ctrl+Shift+F). While the bar is open it owns every key |
 
-On full-screen pages such as `/model` and `/tree`, **Alt+Left / Right and Alt+B** go to OMP automatically.
+On full-screen pages such as `/model` and `/tree`, **Alt+Left / Right, Alt+Up / Down and Alt+B** go to OMP automatically.
 
 Keys are written as in `keybindings.yml`, in any letter case. Modifiers are `Ctrl`, `Alt`, `Shift` and `Super`. Other key names are `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete` and `F1` to `F12`. A key that types text needs Ctrl, Alt or Super. Ctrl+C can't be reassigned.
+
+### Card focus and local Ctrl+O
+
+Every foldable card in the conversation — a command group, a command detail, a sub-session tool card or an IRC notice — can be selected on its own. **Alt+Up** / **Alt+Down** (`keys.prevCard` / `keys.nextCard`) move the selection between cards in scrollback and on screen and scroll just enough to keep the selected heading visible; with nothing selected they pick the nearest card from the viewport edge (nextCard from the top down, prevCard from the bottom up). The selected card gets a soft background band over its heading and, once open, its detail rail and footer.
+
+- **Ctrl+O** with a card selected expands or collapses only that card through the folding host instead of asking OMP to expand the whole transcript. With no card selected, Ctrl+O keeps its original OMP behaviour.
+- **Esc** clears the selection and is consumed instead of interrupting OMP; typing any text or other key into OMP also clears it. While reading history, the first Esc only drops the selection and the next one returns to the bottom as before.
+- Clicking a card heading, its detail rail, footer or buttons selects that card; clicking any other conversation row clears the selection.
+- Card focus is inactive on OMP's full-screen pages and while settings, prompts, subsessions, the switcher or rename menus are open.
 
 ### Tab bar and statuses
 
@@ -199,7 +211,8 @@ While open, the switcher owns every key and paste: nothing reaches OMP, and the 
 
 - **Enter** / **F3** jumps to the next match and **Shift+Enter** / **Shift+F3** to the previous one, wrapping at the ends and scrolling the match into a clear part of the pane.
 - **Alt+C** toggles case-sensitive matching and **Alt+R** toggles regular expressions. An invalid pattern shows a short notice and `0/0` instead of failing.
-- **Backspace** deletes the last character, **Ctrl+U** clears the query and **Esc** closes the bar while keeping the current scroll position.
+- **Backspace** deletes the last character, **Ctrl+U** clears the query and **Esc** closes the bar while keeping the current scroll position and the selected card.
+- When the focused match lies in a card — its heading, an open detail's rail or footer, or an indented preview under a heading — that card becomes the selected card. **Ctrl+O** then toggles it right from the search bar and rescans the matches without moving the view. **Alt+Up** / **Alt+Down** step to the previous or next match, like Shift+Enter / Enter. Closing the bar keeps the card selected so Ctrl+O or the highlight still applies; the next **Esc** or typing clears it. The bar shows a short `Ctrl+O toggle` hint when a card is selected and there is room.
 - While the bar is open it owns every key, so nothing typed while searching reaches OMP. The mouse wheel still scrolls the content without changing the focused match; other pointer actions stay with the bar. Switching or closing the searched tab closes the bar; resizing or new output rescans without out-of-range rows or stale highlights, and if a full 4,096-line ring drops rows, the same occurrence stays focused (or the nearest one after it if that row was dropped) without scrolling.
 
 ## Terminal forwarding
