@@ -14,23 +14,41 @@ export const appearance = (() => {
   }
 })();
 
-// Painters are shared by every session in the process. Wrap each role once
-// and only where OMP registered exactly one painter of its own.
-const wrapped = new Map();
+// Painters are shared by every session in the process. Keep one chain per role
+// in a store shared across /reload module loads, keyed by the painter module
+// instance itself. Never gate on rolePainterRegistrations counts: those only
+// ever increment, so they exceed 1 after any wrap or restore.
+const WRAP_PAINTERS_KEY = Symbol.for("omp-tabs.wrapPainter.registries.v1");
+
+function painterChains(painters) {
+  let registries = Reflect.get(globalThis, WRAP_PAINTERS_KEY);
+  if (!registries) {
+    registries = new WeakMap();
+    Reflect.set(globalThis, WRAP_PAINTERS_KEY, registries);
+  }
+  let store = registries.get(painters);
+  if (!store) {
+    store = { chains: new Map(), knownPaints: new Map() };
+    registries.set(painters, store);
+  }
+  return store;
+}
 
 /** Chain `apply` after the painter of `role`. Returns a function that ends it, or undefined. */
 export async function wrapPainter(kind, role, apply, { prefix = false, probe = role, api } = {}) {
-  const { painterFor, defineRolePainter, rolePainterRegistrations } =
-    api ?? (await import("@oh-my-pi/pi-tui/term/paint"));
+  // pi-tui is provided by the host runtime and is absent from node_modules in tests.
+  const painters = api ?? (await import("@oh-my-pi/pi-tui/term/paint"));
+  const { painterFor, defineRolePainter } = painters;
+  const store = painterChains(painters);
   const key = kind + "|" + role + (prefix ? ".*" : "");
-  let chain = wrapped.get(key);
+  let chain = store.chains.get(key);
   if (!chain) {
-    if (rolePainterRegistrations().get(key) !== 1) return;
-    const original = painterFor({ kind, props: () => ({ role: probe }) });
-    if (!original) return;
-    chain = { original, applies: new Set() };
-    wrapped.set(key, chain);
-    const paint = (node, cx) => {
+    let original = painterFor({ kind, props: () => ({ role: probe }) });
+    // Unwrap any painter from an earlier chain of ours before saving `original`.
+    while (store.knownPaints.has(original)) original = store.knownPaints.get(original).original;
+    if (typeof original !== "function") return;
+    chain = { kind, role, prefix, original, applies: new Set(), paint: null, registered: false };
+    chain.paint = (node, cx) => {
       // Later wrappers are outermost: each one gets the rest as `next`.
       let next = chain.original;
       for (const fn of chain.applies) {
@@ -45,11 +63,30 @@ export async function wrapPainter(kind, role, apply, { prefix = false, probe = r
       }
       return next(node, cx);
     };
-    if (prefix) defineRolePainter(kind, role, paint, { prefix: true });
-    else defineRolePainter(kind, role, paint);
+    store.chains.set(key, chain);
+    store.knownPaints.set(chain.paint, chain);
+  }
+  if (!prefix) {
+    // painterFor on an exact role returns that exact role's registered painter.
+    const current = painterFor({ kind, props: () => ({ role }) });
+    if (current !== chain.paint) {
+      if (chain.applies.size === 0 && typeof current === "function" && !store.knownPaints.has(current)) {
+        chain.original = current;
+      }
+      defineRolePainter(kind, role, chain.paint);
+      chain.registered = true;
+    }
+  } else if (!chain.registered || chain.applies.size === 0) {
+    defineRolePainter(kind, role, chain.paint, { prefix: true });
+    chain.registered = true;
   }
   chain.applies.add(apply);
-  return () => chain.applies.delete(apply);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    chain.applies.delete(apply);
+  };
 }
 
 const rgb = (hex) => [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16));

@@ -275,7 +275,7 @@ export function installProgress(pi, channel) {
     active = false;
   const on = (name, fn) =>
     pi.on(name, (ev, ctx) => {
-      if (ctx.mode === "tui" && ctx.agent.kind === "main") return fn(ev, ctx);
+      if (ctx?.mode === "tui" && ctx?.agent?.kind === "main") return fn(ev, ctx);
     });
   function refresh() {
     const next = meter.sample();
