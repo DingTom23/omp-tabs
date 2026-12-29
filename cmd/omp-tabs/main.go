@@ -625,7 +625,8 @@ func (a *app) scrollKey(seq []byte) int {
 
 // OMP's full-screen pages use these for their own navigation: the model
 // picker switches kinds with Alt+Left/Right, /tree its graph with Alt+B.
-// Alt+Up and Alt+Down (card focus on the conversation) stay OMP's there too.
+// Alt+Up and Alt+Down have no default binding and always stay OMP's (Alt+↑
+// restores a queued message in chat and moves turns on /tree).
 func (a *app) owns(c chord) bool {
 	if a.rename != nil || a.switcher != nil || a.menu != nil {
 		return true

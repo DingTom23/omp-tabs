@@ -84,12 +84,12 @@ func TestCardFocusPrevNextTraversesCardsAndScrolls(t *testing.T) {
 
 	// With no selection, nextCard starts at the viewport top, prevCard from
 	// its bottom. The only card in view is the command group.
-	sendKeys(t, a, "\x1b[1;3B")
+	sendKeys(t, a, "\x1b[19;3~") // Alt+F8 (nextCard)
 	if tab.cardFocus != "2" || tab.scroll != 0 {
 		t.Fatalf("nextCard from the live edge: focus=%q scroll=%d", tab.cardFocus, tab.scroll)
 	}
 	// At the end of the list, nextCard stays put.
-	sendKeys(t, a, "\x1b[1;3B")
+	sendKeys(t, a, "\x1b[19;3~")
 	if tab.cardFocus != "2" || tab.scroll != 0 {
 		t.Fatalf("nextCard at the end moved: focus=%q scroll=%d", tab.cardFocus, tab.scroll)
 	}
@@ -104,7 +104,7 @@ func TestCardFocusPrevNextTraversesCardsAndScrolls(t *testing.T) {
 		{"N1", "IRC", 14},
 		{"1.1", "echo alpha", 21},
 	} {
-		sendKeys(t, a, "\x1b[1;3A")
+		sendKeys(t, a, "\x1b[18;3~") // Alt+F7 (prevCard)
 		if tab.cardFocus != step.ref || tab.scroll != step.scroll {
 			t.Fatalf("prevCard: focus=%q scroll=%d, want %q scroll=%d", tab.cardFocus, tab.scroll, step.ref, step.scroll)
 		}
@@ -125,13 +125,13 @@ func TestCardFocusPrevNextTraversesCardsAndScrolls(t *testing.T) {
 		}
 	}
 	// Before the first card, prevCard stays on it.
-	sendKeys(t, a, "\x1b[1;3A")
+	sendKeys(t, a, "\x1b[18;3~")
 	if tab.cardFocus != "1.1" || tab.scroll != 21 {
 		t.Fatalf("prevCard at the start moved: focus=%q scroll=%d", tab.cardFocus, tab.scroll)
 	}
 
 	// Going down again scrolls the IRC card back into view.
-	sendKeys(t, a, "\x1b[1;3B")
+	sendKeys(t, a, "\x1b[19;3~")
 	if tab.cardFocus != "N1" || tab.scroll != 14 {
 		t.Fatalf("nextCard back down: focus=%q scroll=%d", tab.cardFocus, tab.scroll)
 	}
@@ -142,7 +142,7 @@ func TestCardFocusPrevNextTraversesCardsAndScrolls(t *testing.T) {
 	}
 
 	// With a selection, prevCard walks to the previous card, not the top row.
-	sendKeys(t, a, "\x1b[1;3A")
+	sendKeys(t, a, "\x1b[18;3~")
 	if tab.cardFocus != "1.1" {
 		t.Fatalf("prevCard from N1: focus=%q", tab.cardFocus)
 	}
@@ -156,7 +156,7 @@ func TestCardFocusCtrlOTogglesOnlySelectedCard(t *testing.T) {
 	a.repaint(t)
 
 	// Select the IRC card with keyboard navigation.
-	sendKeys(t, a, "\x1b[1;3B")
+	sendKeys(t, a, "\x1b[19;3~") // Alt+F8 (nextCard)
 	if tab.cardFocus != "N1" {
 		t.Fatalf("no card selected: %q", tab.cardFocus)
 	}
@@ -229,7 +229,7 @@ func TestCardFocusEscAndTypingClearFocus(t *testing.T) {
 	a.repaint(t)
 
 	// Typing clears the selection and reaches OMP unchanged.
-	sendKeys(t, a, "\x1b[1;3A") // prevCard from the viewport bottom picks the visible group
+	sendKeys(t, a, "\x1b[18;3~") // Alt+F7 prevCard from the viewport bottom picks the visible group
 	if tab.cardFocus != "2" {
 		t.Fatalf("setup focus %q", tab.cardFocus)
 	}
@@ -472,18 +472,18 @@ func TestFindLinksCardFocusAndSearchCtrlO(t *testing.T) {
 	if f.current != 1 || tab.cardFocus != "" {
 		t.Fatalf("plain match: current=%d focus=%q", f.current, tab.cardFocus)
 	}
-	// Alt+Up (prevCard) / Alt+Down (nextCard) step matches while searching.
-	sendKeys(t, a, "\x1b[1;3A")
+	// Alt+F7 (prevCard) / Alt+F8 (nextCard) step matches while searching.
+	sendKeys(t, a, "\x1b[18;3~")
 	if f.current != 0 || tab.cardFocus != "N1" || a.find == nil {
-		t.Fatalf("Alt+Up in search: current=%d focus=%q", f.current, tab.cardFocus)
+		t.Fatalf("Alt+F7 in search: current=%d focus=%q", f.current, tab.cardFocus)
 	}
-	sendKeys(t, a, "\x1b[1;3B")
+	sendKeys(t, a, "\x1b[19;3~")
 	if f.current != 1 || tab.cardFocus != "" {
-		t.Fatalf("Alt+Down in search: current=%d focus=%q", f.current, tab.cardFocus)
+		t.Fatalf("Alt+F8 in search: current=%d focus=%q", f.current, tab.cardFocus)
 	}
-	sendKeys(t, a, "\x1b[1;3A")
+	sendKeys(t, a, "\x1b[18;3~")
 	if f.current != 0 || tab.cardFocus != "N1" {
-		t.Fatalf("Alt+Up back: current=%d focus=%q", f.current, tab.cardFocus)
+		t.Fatalf("Alt+F7 back: current=%d focus=%q", f.current, tab.cardFocus)
 	}
 
 	// Closing the bar keeps the card selected; the next Esc clears it.
@@ -562,35 +562,41 @@ func TestCardFocusKeySettings(t *testing.T) {
 	if len(problems) != 0 {
 		t.Fatal(problems)
 	}
-	if s.keys.labels[prevCard] != "Alt+Up" || s.keys.labels[nextCard] != "Alt+Down" {
+	if s.keys.labels[prevCard] != "Alt+F7" || s.keys.labels[nextCard] != "Alt+F8" {
 		t.Fatalf("default labels %q %q", s.keys.labels[prevCard], s.keys.labels[nextCard])
 	}
-	if _, action, bound := s.keys.lookup([]byte("\x1b[1;3A")); !bound || action != prevCard {
-		t.Fatalf("Alt+Up lookup: bound=%v action=%d", bound, action)
+	if _, action, bound := s.keys.lookup([]byte("\x1b[18;3~")); !bound || action != prevCard {
+		t.Fatalf("Alt+F7 lookup: bound=%v action=%d", bound, action)
 	}
-	if _, action, bound := s.keys.lookup([]byte("\x1b[1;3B")); !bound || action != nextCard {
-		t.Fatalf("Alt+Down lookup: bound=%v action=%d", bound, action)
+	if _, action, bound := s.keys.lookup([]byte("\x1b[19;3~")); !bound || action != nextCard {
+		t.Fatalf("Alt+F8 lookup: bound=%v action=%d", bound, action)
+	}
+	// OMP's native Alt+Up / Alt+Down must stay unbound by default.
+	for _, seq := range []string{"\x1b[1;3A", "\x1b[1;3B"} {
+		if _, action, bound := s.keys.lookup([]byte(seq)); bound {
+			t.Fatalf("%q still bound by default to %d", seq, action)
+		}
 	}
 
-	custom, problems := parseSettings([]byte("keys:\n  prevCard: Alt+K\n  nextCard: [Alt+J, Alt+Shift+K]\n"))
+	custom, problems := parseSettings([]byte("keys:\n  prevCard: Alt+K\n  nextCard: [Ctrl+F6, Ctrl+Shift+F6]\n"))
 	if len(problems) != 0 {
 		t.Fatal(problems)
 	}
-	if custom.keys.labels[prevCard] != "Alt+K" || custom.keys.labels[nextCard] != "Alt+J" {
+	if custom.keys.labels[prevCard] != "Alt+K" || custom.keys.labels[nextCard] != "Ctrl+F6" {
 		t.Fatalf("custom labels %q %q", custom.keys.labels[prevCard], custom.keys.labels[nextCard])
 	}
 	if _, action, bound := custom.keys.lookup([]byte("\x1bk")); !bound || action != prevCard {
 		t.Fatal("Alt+K doesn't trigger prevCard")
 	}
-	if _, action, bound := custom.keys.lookup([]byte("\x1bj")); !bound || action != nextCard {
-		t.Fatal("Alt+J doesn't trigger nextCard")
+	if _, action, bound := custom.keys.lookup([]byte("\x1b[17;5~")); !bound || action != nextCard {
+		t.Fatal("Ctrl+F6 doesn't trigger nextCard")
 	}
-	if _, action, bound := custom.keys.lookup([]byte("\x1b[107;4u")); !bound || action != nextCard {
-		t.Fatal("Alt+Shift+K doesn't trigger nextCard")
+	if _, action, bound := custom.keys.lookup([]byte("\x1b[17;6~")); !bound || action != nextCard {
+		t.Fatal("Ctrl+Shift+F6 doesn't trigger nextCard")
 	}
 	// The default is replaced, not layered on top.
-	if _, action, bound := custom.keys.lookup([]byte("\x1b[1;3A")); bound && action == prevCard {
-		t.Fatal("Alt+Up still bound after being overridden")
+	if _, action, bound := custom.keys.lookup([]byte("\x1b[18;3~")); bound && action == prevCard {
+		t.Fatal("Alt+F7 still bound after being overridden")
 	}
 	if _, problems := parseSettings([]byte("keys:\n  prevCard: Alt+G\n  find: Alt+G\n")); len(problems) == 0 {
 		t.Fatal("conflicting card shortcuts accepted")
@@ -600,7 +606,7 @@ func TestCardFocusKeySettings(t *testing.T) {
 	// lists the new actions with labels.
 	var r recorder
 	k := parser{keys: s.keys}
-	k.feed(&r, []byte("\x1b[1;3A\x1b[1;3B"))
+	k.feed(&r, []byte("\x1b[18;3~\x1b[19;3~"))
 	if len(r.events) != 2 || r.events[0] != prevCard || r.events[1] != nextCard {
 		t.Fatalf("parser events %v", r.events)
 	}
@@ -645,6 +651,258 @@ func TestCardFocusKeysStayWithOMPOnFullScreenPages(t *testing.T) {
 		default:
 			t.Fatalf("%q was swallowed on a full-screen page", want)
 		}
+	}
+	// The card defaults never move card focus on a full-screen page either.
+	sendKeys(t, a, "\x1b[18;3~", "\x1b[19;3~")
+	if tab.cardFocus != "N1" || len(tab.out) != 0 {
+		t.Fatalf("card defaults disturbed full-screen page: focus=%q writes=%d", tab.cardFocus, len(tab.out))
+	}
+}
+
+func TestCardFocusDefaultsRoundTripAndUnique(t *testing.T) {
+	prevChord, err := parseChord("Alt+F7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextChord, err := parseChord("Alt+F8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prevChord.String() != "Alt+F7" || nextChord.String() != "Alt+F8" {
+		t.Fatalf("chord names %q %q", prevChord, nextChord)
+	}
+	for _, c := range []chord{prevChord, nextChord} {
+		if c.mods != altMod {
+			t.Fatalf("card default %+v must be plain Alt (no Shift/Ctrl/AltGr)", c)
+		}
+	}
+
+	s, problems := parseSettings(nil)
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if s.keys.labels[prevCard] != "Alt+F7" || s.keys.labels[nextCard] != "Alt+F8" {
+		t.Fatalf("default labels %q %q", s.keys.labels[prevCard], s.keys.labels[nextCard])
+	}
+
+	// Every default chord across keyActions plus Alt+1..9 jump keys is distinct:
+	// none silently drops out of the default keymap on a collision.
+	seen := map[chord]string{}
+	total := len(jumpKeys(altMod))
+	for _, k := range keyActions {
+		for _, d := range k.defaults {
+			c, err := parseChord(d)
+			if err != nil {
+				t.Fatalf("default %s (%s): %v", d, k.name, err)
+			}
+			if other, dup := seen[c]; dup {
+				t.Fatalf("default %s (%s) collides with %s", d, k.name, other)
+			}
+			seen[c] = k.name
+			total++
+			if action, bound := s.keys.actions[c]; !bound || action != k.action {
+				t.Fatalf("default %s not bound to %s in default keymap", d, k.name)
+			}
+		}
+	}
+	if len(s.keys.actions) != total {
+		t.Fatalf("bound chord count %d, want %d", len(s.keys.actions), total)
+	}
+	// Hardcoded local chords outside keyActions stay free too (subsession Alt+J, voice Alt+X).
+	for _, hc := range []chord{{'j', altMod}, s.voice.chord()} {
+		if _, taken := s.keys.actions[hc]; taken {
+			t.Fatalf("default keys collide with local %s", hc)
+		}
+	}
+	for _, old := range []string{"Alt+Up", "Alt+Down", "Alt+[", "Alt+]"} {
+		c, err := parseChord(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, bound := s.keys.actions[c]; bound {
+			t.Fatalf("%s is still bound by default", old)
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		action   int
+		want     chord
+		vt       string
+		vk, scan int
+	}{
+		{"Alt+F7", prevCard, prevChord, "\x1b[18;3~", 118, 0x41},
+		{"Alt+F8", nextCard, nextChord, "\x1b[19;3~", 119, 0x44},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vtChord, ok := readChord([]byte(tc.vt))
+			if !ok || vtChord != tc.want {
+				t.Fatalf("readChord VT %q = %+v, %v; want %+v", tc.vt, vtChord, ok, tc.want)
+			}
+			// Plain left/right Alt, plus ENHANCED_KEY flag as Windows consoles report F-keys.
+			for _, state := range []int{altState, 0x1, altState | 0x100} {
+				r := keyRecord{vk: tc.vk, scan: tc.scan, char: 0, down: 1, state: state, repeat: 1}
+				seq := r.sequence()
+				if seq != tc.vt {
+					t.Fatalf("keyRecord %+v sequence = %q, want VT %q", r, seq, tc.vt)
+				}
+				recChord, ok := readChord([]byte(seq))
+				if !ok || recChord != tc.want || recChord != vtChord {
+					t.Fatalf("round trip for %+v gave %+v (%v), want %+v", r, recChord, ok, tc.want)
+				}
+				if _, action, bound := s.keys.lookup([]byte(seq)); !bound || action != tc.action {
+					t.Fatalf("lookup(%q) = %d, %v; want action %d", seq, action, bound, tc.action)
+				}
+			}
+		})
+	}
+}
+
+func TestAltArrowsReachChatPTYInsteadOfCardFocus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vt   string
+		vk   int
+	}{
+		{"Alt+Up", "\x1b[1;3A", 38},
+		{"Alt+Down", "\x1b[1;3B", 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Plain VT bytes on a normal (non-AltScreen) chat view.
+			a := livePane(t, 60, 8, cardFocusScreen())
+			findSetup(t, a)
+			tab := a.active
+			a.repaint(t)
+			if tab.vt.IsAltScreen() {
+				t.Fatal("expected normal non-AltScreen chat view")
+			}
+			sendKeys(t, a, tc.vt)
+			if tab.cardFocus != "" {
+				t.Fatalf("%s moved card focus to %q instead of reaching OMP", tc.name, tab.cardFocus)
+			}
+			if len(tab.out) != 1 || string(<-tab.out) != tc.vt {
+				t.Fatalf("PTY did not receive exact VT bytes %q", tc.vt)
+			}
+
+			// 2. Windows physical keyRecord with win32-input-mode: raw record goes to PTY.
+			b := livePane(t, 60, 8, cardFocusScreen())
+			findSetup(t, b)
+			tabB := b.active
+			tabB.modes[9001] = true
+			b.repaint(t)
+			down := keyRecord{vk: tc.vk, scan: 72, char: 0, down: 1, state: altState, repeat: 1}.String()
+			up := keyRecord{vk: tc.vk, scan: 72, char: 0, down: 0, state: altState, repeat: 1}.String()
+			kr := parser{keys: defaultKeys, records: true}
+			kr.feed(b, []byte(down))
+			if tabB.cardFocus != "" {
+				t.Fatalf("physical %s record moved card focus to %q", tc.name, tabB.cardFocus)
+			}
+			if len(tabB.out) != 1 || string(<-tabB.out) != down {
+				t.Fatalf("win32 PTY did not receive exact raw record %q", down)
+			}
+			kr.feed(b, []byte(up))
+			if len(tabB.out) != 1 || string(<-tabB.out) != up {
+				t.Fatalf("win32 PTY did not receive key release %q", up)
+			}
+
+			// 3. Windows physical keyRecord when the tab itself reads plain VT sequences.
+			c := livePane(t, 60, 8, cardFocusScreen())
+			findSetup(t, c)
+			tabC := c.active
+			c.repaint(t)
+			kc := parser{keys: defaultKeys, records: true}
+			kc.feed(c, []byte(down))
+			if tabC.cardFocus != "" || len(tabC.out) != 1 || string(<-tabC.out) != tc.vt {
+				t.Fatalf("record to VT fallback: focus=%q writes=%d", tabC.cardFocus, len(tabC.out))
+			}
+		})
+	}
+}
+
+func TestCardFocusNewDefaultsTriggerAndYAMLSettings(t *testing.T) {
+	// New default keys trigger prevCard / nextCard over VT input.
+	a := livePane(t, 60, 8, cardFocusScreen())
+	findSetup(t, a)
+	tab := a.active
+	a.repaint(t)
+	sendKeys(t, a, "\x1b[19;3~") // Alt+F8 -> nextCard
+	if tab.cardFocus != "2" {
+		t.Fatalf("Alt+F8 nextCard focus = %q, want %q", tab.cardFocus, "2")
+	}
+	sendKeys(t, a, "\x1b[18;3~") // Alt+F7 -> prevCard
+	if tab.cardFocus != "N2" {
+		t.Fatalf("Alt+F7 prevCard focus = %q, want %q", tab.cardFocus, "N2")
+	}
+	if len(tab.out) != 0 {
+		t.Fatalf("card focus keys leaked %d writes to PTY", len(tab.out))
+	}
+
+	// And over Windows physical keyRecords.
+	b := livePane(t, 60, 8, cardFocusScreen())
+	findSetup(t, b)
+	tabB := b.active
+	b.repaint(t)
+	kb := parser{records: true}
+	kb.feed(b, []byte(keyRecord{vk: 119, scan: 0x44, char: 0, down: 1, state: altState, repeat: 1}.String()))
+	if tabB.cardFocus != "2" {
+		t.Fatalf("Alt+F8 record nextCard focus = %q, want %q", tabB.cardFocus, "2")
+	}
+	kb.feed(b, []byte(keyRecord{vk: 118, scan: 0x41, char: 0, down: 1, state: altState, repeat: 1}.String()))
+	if tabB.cardFocus != "N2" {
+		t.Fatalf("Alt+F7 record prevCard focus = %q, want %q", tabB.cardFocus, "N2")
+	}
+	if len(tabB.out) != 0 {
+		t.Fatalf("card focus records leaked %d writes to PTY", len(tabB.out))
+	}
+
+	// Explicit YAML bindings win over defaults, and blank entries unbind.
+	s, problems := parseSettings([]byte("keys:\n  prevCard: Alt+Up\n  nextCard: \"\"\n"))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if s.keys.labels[prevCard] != "Alt+Up" || s.keys.labels[nextCard] != "" || len(s.keys.names(nextCard)) != 0 {
+		t.Fatalf("YAML labels prevCard=%q nextCard=%q names=%v", s.keys.labels[prevCard], s.keys.labels[nextCard], s.keys.names(nextCard))
+	}
+	if _, action, bound := s.keys.lookup([]byte("\x1b[18;3~")); bound && action == prevCard {
+		t.Fatal("default Alt+F7 still bound to prevCard after explicit YAML override")
+	}
+	// Even binding Alt+Up explicitly works again on normal chat because the user asked for it.
+	c := livePane(t, 60, 8, cardFocusScreen())
+	findSetup(t, c)
+	tabC := c.active
+	c.settings.keys = s.keys
+	c.repaint(t)
+	sendKeys(t, c, "\x1b[1;3A")
+	if tabC.cardFocus != "2" || len(tabC.out) != 0 {
+		t.Fatalf("explicit Alt+Up override: focus=%q writes=%d, want card focus", tabC.cardFocus, len(tabC.out))
+	}
+	// Unbound nextCard gives Alt+F8 straight back to the chat PTY.
+	sendKeys(t, c, "\x1b[19;3~")
+	if tabC.cardFocus != "" || len(tabC.out) != 1 {
+		t.Fatalf("unbound nextCard: focus=%q writes=%d", tabC.cardFocus, len(tabC.out))
+	}
+	if got := string(<-tabC.out); got != "\x1b[19;3~" {
+		t.Fatalf("unbound nextCard PTY got %q", got)
+	}
+
+	// Both actions left empty (`""` or `[]`) release both default keys to OMP.
+	both, problems := parseSettings([]byte("keys:\n  prevCard: \"\"\n  nextCard: []\n"))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	d := livePane(t, 60, 8, cardFocusScreen())
+	findSetup(t, d)
+	tabD := d.active
+	d.settings.keys = both.keys
+	d.repaint(t)
+	kd := parser{keys: both.keys}
+	kd.feed(d, []byte("\x1b[18;3~\x1b[19;3~"))
+	if tabD.cardFocus != "" || len(tabD.out) != 2 {
+		t.Fatalf("blank unbind kept card keys: focus=%q writes=%d", tabD.cardFocus, len(tabD.out))
+	}
+	g1, g2 := string(<-tabD.out), string(<-tabD.out)
+	if g1 != "\x1b[18;3~" || g2 != "\x1b[19;3~" {
+		t.Fatalf("blank unbind PTY got %q, %q", g1, g2)
 	}
 }
 
