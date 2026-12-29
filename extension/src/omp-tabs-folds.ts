@@ -664,6 +664,33 @@ export function sectionPaintedCard(role, term, en = true) {
   };
 }
 
+// OMP follows a finished compaction card with a short status line
+// (Soft compacted, Shaken...). When that text only repeats the card's
+// own label, the status block is dropped so no bare line hangs below the
+// folded card. Extra details keep their own notice.
+function compactionLabelKey(text) {
+  return clean(String(text ?? ""))
+    .normalize("NFKC")
+    .replace(/^[^\p{L}\p{N}]+/u, "")
+    .toLowerCase();
+}
+
+const compactionDoneStatus = /^(?:compacted|soft compacted|server compacted|snapcompacted|handed off|smolscanned)(?: · (?:while idle|on model switch)| \[cold\])?$/;
+
+export function redundantCompactionStatus(cardLabel, statusMessage) {
+  const card = compactionLabelKey(cardLabel);
+  const status = compactionLabelKey(statusMessage);
+  if (!card || !status) return false;
+  return card === status || card.startsWith(status + " ") || card.startsWith(status + " ·");
+}
+
+// The status toast can be painted before the compaction section on a frame.
+// These completion labels always belong to a compaction/compaction summary
+// card, so they are folded away even when that card has not painted yet.
+export function compactionStatusLabel(statusMessage) {
+  return compactionDoneStatus.test(compactionLabelKey(statusMessage));
+}
+
 function messageSessionCard(block, en, formatParty) {
   const args = block.args && typeof block.args === "object" ? block.args : {};
   const result = block.result;
@@ -1857,6 +1884,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     early = new Set(),
     noticeKeys = new WeakMap();
   let last,
+    lastCompaction = "",
     serial = 0,
     noticeSerial = 0,
     run = 0,
@@ -2055,10 +2083,26 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     try {
       const props = node?.props?.() ?? {};
       const raw = props.term;
-      const entry = sectionPaintedCard(role, typeof raw === "function" ? raw() : raw, en);
-      if (entry) return paintPainted(entry, cx, native);
+      const term = typeof raw === "function" ? raw() : raw;
+      const entry = sectionPaintedCard(role, term, en);
+      if (entry) {
+        if (role === "omp.compaction") lastCompaction = typeof term?.label === "string" ? term.label : "";
+        return paintPainted(entry, cx, native);
+      }
     } catch {
       /* keep the native section if its props don't match */
+    }
+    return native;
+  };
+  const statusPaintApply = (next, node, cx) => {
+    const native = next(node, cx);
+    try {
+      const raw = node?.props?.()?.term;
+      const term = typeof raw === "function" ? raw() : raw;
+      if (redundantCompactionStatus(lastCompaction, term?.message) || compactionStatusLabel(term?.message))
+        return { ...native, rows: [] };
+    } catch {
+      /* keep the native status line */
     }
     return native;
   };
@@ -2077,6 +2121,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     for (const role of ["omp.compaction", "omp.branch", "omp.handoff"]) {
       await add(() => wrap("section", role, sectionPaintApply(role)));
     }
+    // OMP shows the compaction completion as a dock status line right below
+    // the summary card. When it only repeats that card, fold it away.
+    for (const kind of ["col", "toast"]) await add(() => wrap(kind, "omp.toast.status", statusPaintApply));
     return () => {
       for (const undo of off.splice(0)) {
         try {
@@ -2385,7 +2432,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     // this extension. No session files or model-visible messages are edited.
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type === "message") message(entry.message);
-      else if (entry.type === "custom_message" && entry.display) last = undefined;
+      else if (entry.type === "custom_message" && entry.display) {
+        if (entry.id) seenIds.add(entry.id);
+        last = undefined;
+      } else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") last = undefined;
+      else if (entry.type === "custom" && entry.data && typeof entry.data === "object" && entry.data.marker) last = undefined;
     }
     last = undefined;
     // Ask again for any row still showing a forgotten notice, so its number
@@ -2438,6 +2489,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     timer = undefined;
     dirty.clear();
     owner = undefined;
+  });
+  // A compaction rewrites the conversation between two model requests.
+  // Tools issued before it stay in the older run; anything after it starts a
+  // new run (and the restored branch reads the compaction entry the same way).
+  on("session_compact", () => {
+    last = undefined;
+    early.clear();
   });
   on("agent_start", () => {
     run++;
@@ -2541,7 +2599,17 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   }
 
   pi.registerTranscriptPresenter((block) => {
-    if (block?.id) seenIds.add(block.id);
+    if (block?.id) {
+      // A visible custom notice sent without triggerTurn is delivered live
+      // with detached message events, so no message_end reaches this
+      // extension. Its first presentation is the live boundary the persisted
+      // custom_message entry gives load(). Repaints of the same block keep
+      // the run intact.
+      const m = block.message;
+      if (!seenIds.has(block.id) && block.type === "message" && m?.display && (m.role === "custom" || m.role === "hookMessage"))
+        last = undefined;
+      seenIds.add(block.id);
+    }
     // Returning "full" for every seen block flips presentationOf() between
     // compact/hidden/undefined and "full" so OMP's inline host replays retired
     // blocks on Ctrl+O even when a session has no folded commands.

@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { appearance } from "../src/omp-tabs-look.ts";
 import { EOL } from "node:os";
-import { commandSteps, duplicateTodoWarning, installFolds, isAgentMessage, isNativeWrite, requestNoted } from "../src/omp-tabs-folds.ts";
+import { commandSteps, compactionStatusLabel, duplicateTodoWarning, installFolds, isAgentMessage, isNativeWrite, redundantCompactionStatus, requestNoted } from "../src/omp-tabs-folds.ts";
 
 function setup(lang = "zh", session = {}, tools = [], copyText?) {
   const events = new Map();
@@ -725,6 +725,253 @@ test("a hidden custom message never splits a run, live or restored, while a visi
     expect(heads(live.show, ["a", "b", "c"])).toEqual(expected);
     expect(heads(restored.show, ["a", "b", "c"])).toEqual(expected);
   }
+});
+
+// OMP persists a compaction as a `compaction` entry (and, for idle/shake
+// compactions, a `shake-delta-v1` custom entry carrying the marker). The live
+// extension event is `session_compact`. Both paths must end the current run.
+const compactionEntry = (method = "soft", extra = {}) => ({
+  type: "compaction",
+  id: "cmp1",
+  parentId: "leaf",
+  summary: "Summary of earlier work",
+  shortSummary: "Earlier work",
+  firstKeptEntryId: "keep1",
+  tokensBefore: 612000,
+  tokensAfter: 104000,
+  method,
+  ...extra,
+});
+const idleMarker = (method = "soft") => ({
+  method,
+  trigger: "idle-timer",
+  tokensBefore: 612000,
+  tokensAfter: 104000,
+  tokensFreed: 508000,
+});
+const noticeMessage = () => ({
+  role: "custom",
+  customType: "advisor",
+  display: true,
+  content: "Review note",
+  details: { notes: [{ severity: "note", note: "Check boundary" }] },
+  timestamp: 77,
+});
+const branchEntries = (blocks) => {
+  const entries = [];
+  let serial = 0;
+  const id = () => "entry-" + ++serial;
+  for (const block of blocks) {
+    if (block.type === "tools") {
+      entries.push({ type: "message", id: id(), message: run(block.ids) });
+      for (const message of block.ids.map((i) => ran(i))) entries.push({ type: "message", id: id(), message });
+    } else if (block.type === "compact") {
+      entries.push({ ...compactionEntry(block.method, block.extra), id: id() });
+      if (block.marker) {
+        entries.push({
+          type: "custom",
+          id: id(),
+          customType: "shake-delta-v1",
+          data: { at: 1, ops: [], marker: block.marker },
+          timestamp: "2026-12-29T00:00:00.000Z",
+        });
+      }
+    } else if (block.type === "branch") {
+      entries.push({ type: "branch_summary", id: id(), summary: "Branch notes", fromId: "prev", timestamp: "2026-12-29T00:00:00.000Z" });
+    } else if (block.type === "notice") {
+      const message = block.message;
+      entries.push({
+        type: "custom_message",
+        id: block.id ?? id(),
+        customType: message.customType,
+        content: message.content,
+        display: message.display,
+        details: message.details,
+        timestamp: "2026-12-29T00:00:00.000Z",
+      });
+    }
+  }
+  return entries;
+};
+const fireTools = (s, ids) => {
+  s.fire("message_end", { message: run(ids) });
+  for (const id of ids) {
+    s.fire("tool_execution_start", { toolCallId: id, toolName: "bash", args: { command: "echo " + id } });
+    s.fire("tool_execution_end", { toolCallId: id, result: { content: [{ type: "text", text: "out " + id }] } });
+    s.fire("message_end", { message: ran(id) });
+  }
+};
+const replayLive = (blocks) => {
+  const s = setup("en");
+  for (const block of blocks) {
+    if (block.type === "tools") fireTools(s, block.ids);
+    else if (block.type === "compact")
+      s.fire("session_compact", { compactionEntry: compactionEntry(block.method, block.extra), fromExtension: false });
+    else if (block.type === "notice") {
+      if (block.detached) s.draw({ type: "message", id: block.id, message: block.message });
+      else s.fire("message_end", { message: block.message });
+    }
+  }
+  return s;
+};
+const groupsOf = (show, ids) => {
+  const groups = [];
+  for (const id of ids) {
+    const card = show("bash", id);
+    if (typeof card === "object" && card?.compact?.label) {
+      const text = card.compact.label.map((part) => part.t).join("");
+      const match = /#(\d+)(?:\.\d+)?/.exec(text);
+      groups.push({ seq: match ? Number(match[1]) : null, ids: [id] });
+    } else if (card === "hidden" && groups.length) {
+      groups[groups.length - 1].ids.push(id);
+    }
+  }
+  return groups;
+};
+
+// Real OMP soft compaction: three calls, compaction entry (+ shake-delta
+// marker for the idle path), four calls. The live stream and a load() from
+// the persisted branch must produce the same two runs in the same order.
+test("a soft compaction splits the command groups, live and restored alike", () => {
+  const blocks = [
+    { type: "tools", ids: ["a1", "a2", "a3"] },
+    { type: "compact", method: "soft", marker: idleMarker("soft") },
+    { type: "tools", ids: ["b1", "b2", "b3", "b4"] },
+  ];
+  const ids = ["a1", "a2", "a3", "b1", "b2", "b3", "b4"];
+  const live = replayLive(blocks);
+  const restored = setup("en", { getBranch: () => branchEntries(blocks) });
+  const expected = [
+    { seq: 1, ids: ["a1", "a2", "a3"] },
+    { seq: 2, ids: ["b1", "b2", "b3", "b4"] },
+  ];
+  expect(groupsOf(live.show, ids)).toEqual(expected);
+  expect(groupsOf(restored.show, ids)).toEqual(expected);
+  // The live group heading and the restored one are the same object shape.
+  expect(JSON.stringify(groupsOf(live.show, ids))).toBe(JSON.stringify(groupsOf(restored.show, ids)));
+  // In block order the summary card sits between the two runs; the post
+  // group's heading is first painted on b1, never moved above the card.
+  const paintedOrder = [];
+  for (const block of blocks) {
+    if (block.type === "compact") paintedOrder.push("compaction-card");
+    else
+      for (const id of block.ids) {
+        const card = live.show("bash", id);
+        if (typeof card === "object" && card?.compact?.label) {
+          const text = card.compact.label.map((part) => part.t).join("");
+          paintedOrder.push("group:" + /#(\d+)/.exec(text)?.[1] + ":" + id);
+        }
+      }
+  }
+  expect(paintedOrder).toEqual(["group:1:a1", "compaction-card", "group:2:b1"]);
+  const pre = live.show("bash", "a1").compact.label.map((part) => part.t).join("");
+  const post = live.show("bash", "b1").compact.label.map((part) => part.t).join("");
+  expect(pre).toContain("3 commands");
+  expect(pre).toContain("#1");
+  expect(post).toContain("4 commands");
+  expect(post).toContain("#2");
+  expect(post).not.toContain("7 commands");
+  expect(live.show("bash", "b1").compact.label[0].t).not.toContain("#1");
+  live.fire("session_shutdown");
+  restored.fire("session_shutdown");
+});
+
+test("ordinary compaction, handoff and a visible notice keep the same live/restored runs", () => {
+  for (const [method, marker] of [
+    ["handoff", undefined],
+    ["soft", idleMarker("soft")],
+    [undefined, undefined],
+  ]) {
+    const blocks = [
+      { type: "tools", ids: ["a1", "a2"] },
+      { type: "notice", message: noticeMessage() },
+      { type: "tools", ids: ["a3"] },
+      { type: "compact", method, marker },
+      { type: "tools", ids: ["b1", "b2", "b3"] },
+    ];
+    const ids = ["a1", "a2", "a3", "b1", "b2", "b3"];
+    const live = replayLive(blocks);
+    const restored = setup("en", { getBranch: () => branchEntries(blocks) });
+    const expected = [
+      { seq: 1, ids: ["a1", "a2"] },
+      { seq: 2, ids: ["a3"] },
+      { seq: 3, ids: ["b1", "b2", "b3"] },
+    ];
+    expect(groupsOf(live.show, ids)).toEqual(expected);
+    expect(groupsOf(restored.show, ids)).toEqual(expected);
+    expect(groupsOf(live.show, ids)).toEqual(groupsOf(restored.show, ids));
+    live.fire("session_shutdown");
+    restored.fire("session_shutdown");
+  }
+});
+
+test("branch summaries and handoff cards are boundaries in the restored branch", () => {
+  const branch = [
+    { type: "tools", ids: ["a1", "a2"] },
+    { type: "branch" },
+    { type: "tools", ids: ["b1", "b2"] },
+  ];
+  const restored = setup("en", { getBranch: () => branchEntries(branch) });
+  expect(groupsOf(restored.show, ["a1", "a2", "b1", "b2"])).toEqual([
+    { seq: 1, ids: ["a1", "a2"] },
+    { seq: 2, ids: ["b1", "b2"] },
+  ]);
+  restored.fire("session_shutdown");
+
+  const handoff = [
+    { type: "tools", ids: ["a1"] },
+    { type: "compact", method: "handoff" },
+    { type: "tools", ids: ["b1", "b2"] },
+  ];
+  const live = replayLive(handoff);
+  const loaded = setup("en", { getBranch: () => branchEntries(handoff) });
+  expect(groupsOf(live.show, ["a1", "b1", "b2"])).toEqual([{ seq: 1, ids: ["a1"] }, { seq: 2, ids: ["b1", "b2"] }]);
+  expect(groupsOf(loaded.show, ["a1", "b1", "b2"])).toEqual(groupsOf(live.show, ["a1", "b1", "b2"]));
+  live.fire("session_shutdown");
+  loaded.fire("session_shutdown");
+});
+
+// sendMessage with display:true and no triggerTurn emits message_start and
+// message_end with detachExtensions, so the live folds extension only sees the
+// notice when the transcript presenter draws its block. That first draw must
+// split the run like the persisted custom_message entry does, while repainting
+// the same block must not split a newer run.
+test("a detached visible notice splits live runs once, matching its persisted entry", () => {
+  const notice = { type: "notice", id: "notice-1", detached: true, message: noticeMessage() };
+  const blocks = [
+    { type: "tools", ids: ["a1", "a2"] },
+    notice,
+    { type: "tools", ids: ["b1", "b2", "b3"] },
+  ];
+  const ids = ["a1", "a2", "b1", "b2", "b3"];
+  const live = setup("en");
+  fireTools(live, ["a1", "a2"]);
+  const block = { type: "message", id: notice.id, message: notice.message };
+  live.draw(block);
+  fireTools(live, ["b1", "b2"]);
+  live.draw(block);
+  fireTools(live, ["b3"]);
+  const restored = setup("en", { getBranch: () => branchEntries(blocks) });
+  const expected = [
+    { seq: 1, ids: ["a1", "a2"] },
+    { seq: 2, ids: ["b1", "b2", "b3"] },
+  ];
+  expect(groupsOf(live.show, ids)).toEqual(expected);
+  expect(groupsOf(restored.show, ids)).toEqual(expected);
+  live.fire("session_shutdown");
+  restored.fire("session_shutdown");
+});
+
+test("compaction completion notices are folded only when they repeat the compaction card", () => {
+  expect(compactionStatusLabel("🪶 Soft compacted")).toBe(true);
+  expect(compactionStatusLabel("🪶 Soft compacted · while idle")).toBe(true);
+  expect(compactionStatusLabel("Compacted")).toBe(true);
+  expect(compactionStatusLabel("🪶 Soft compacted · extra detail")).toBe(false);
+  expect(compactionStatusLabel("🪶 Shaken")).toBe(false);
+  expect(compactionStatusLabel("Copied to clipboard")).toBe(false);
+  expect(redundantCompactionStatus("🪶 Soft compacted · 14→11K", "🪶 Soft compacted")).toBe(true);
+  expect(redundantCompactionStatus("🪶 Soft compacted · while idle · 14→11K", "🪶 Soft compacted · while idle")).toBe(true);
+  expect(redundantCompactionStatus("🪶 Soft compacted · 14→11K", "🪶 Soft compacted · extra detail")).toBe(false);
 });
 
 // /retry runs a failed batch again under the same ids and OMP draws a new card
