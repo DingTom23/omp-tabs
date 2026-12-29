@@ -279,7 +279,7 @@ export function getLastNativePeersError() {
 
 export async function readNativePeers(pi, ctx, signal, options = {}) {
   const path = options.allProjects === true ? "agent://peers?all&json" : "agent://peers?json";
-  const retries = Math.max(0, Math.min(5, Number(options.retries ?? 1)));
+  const retries = Math.max(0, Math.min(5, Number(options.retries ?? 2)));
   const retryDelayMs = Math.max(0, Number(options.retryDelayMs ?? 80));
   let lastError = "";
 

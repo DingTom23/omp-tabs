@@ -7,7 +7,7 @@ import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { folderKey, folderOf, parseScopedTarget, pidOf, readRoutes, readWindowRoster, resolveRouteTarget } from "./omp-tabs-mesh.ts";
 import { readSubsessionStates } from "./omp-tabs-tree.ts";
-import { contentText, readNativePeers } from "./omp-tabs-buddy-observe.ts";
+import { contentText, getLastNativePeersError, readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
 import { resolveSessionTarget } from "./omp-tabs-buddy-search.ts";
 
@@ -433,6 +433,45 @@ export async function sendSessionMessage(options = {}) {
       }
     }
   }
+  const meshUnreachable = (tab) => {
+    const label = String(
+      tab?.name || tab?.title || String(tab?.id || "").trim().slice(0, 8) ||
+      (Number(tab?.number) > 0 ? `#${tab.number}` : "tab"),
+    ).trim();
+    return {
+      ok: false,
+      reason: "mesh-unreachable",
+      sessionId: String(tab?.id || "").trim(),
+      ...(Number(tab?.number) > 0 ? { tabNumber: Number(tab.number) } : {}),
+      message: `标签「${label}」当前正在窗口中运行，但消息网络（AgentMesh）暂时不可达，未发送消息，也没有触发后台唤醒。请稍候重试，或直接到该标签输入。`,
+    };
+  };
+  const refreshPeersList = typeof options.refreshPeers === "function"
+    ? options.refreshPeers
+    : (typeof options.pollPeers === "function" ? options.pollPeers : null);
+  const refreshAttempts = Math.max(0, Math.min(3, Number(options.refreshAttempts ?? 2)));
+  const refreshDelayMs = Math.max(0, Number(options.refreshDelayMs ?? 120));
+  const tryRefreshResolve = async () => {
+    if (!refreshPeersList || refreshAttempts === 0) return false;
+    for (let i = 0; i < refreshAttempts; i++) {
+      if (options.signal?.aborted) return false;
+      try {
+        const fresh = await refreshPeersList();
+        if (Array.isArray(fresh)) {
+          const targetsNow = buildTargets(fresh, options.sessionDir || "", Array.isArray(options.sessions) ? options.sessions : [], roster);
+          const re = resolveRelayTarget(rawTarget, targetsNow, { ...options, roster });
+          if (re.ok) {
+            resolved = re;
+            return true;
+          }
+        }
+      } catch {}
+      if (i + 1 < refreshAttempts && refreshDelayMs > 0) {
+        await sleep(refreshDelayMs, options.signal);
+      }
+    }
+    return false;
+  };
   if (!resolved.ok && resolved.reason === "not_found") {
     const windowMatch = resolveWindowRosterTarget(rawTarget, roster, {
       selfPid: options.selfPid ?? process.pid,
@@ -441,28 +480,15 @@ export async function sendSessionMessage(options = {}) {
     const zh = (options.env ?? process.env).OMP_TABS_LANG === "zh";
     if (windowMatch.status === "live") {
       const tab = windowMatch.tab;
-      const label = String(
-        tab.name || tab.title || String(tab.id || "").trim().slice(0, 8) ||
-        (Number(tab.number) > 0 ? `#${tab.number}` : "tab"),
-      ).trim();
-      return {
-        ok: false,
-        reason: "mesh-unreachable",
-        sessionId: String(tab.id || "").trim(),
-        ...(Number(tab.number) > 0 ? { tabNumber: Number(tab.number) } : {}),
-        message: zh
-          ? `标签「${label}」当前正在窗口中运行，但消息网络（AgentMesh）暂时不可达，未发送消息，也没有触发后台唤醒。请稍候重试，或直接到该标签输入。`
-          : `Tab "${label}" is running in this window, but its AgentMesh peer is temporarily unreachable. Nothing was sent and no background wake was requested. Retry shortly or type directly in that tab.`,
-      };
-    }
-    if (windowMatch.status === "self") {
+      const recovered = await tryRefreshResolve();
+      if (!recovered || !resolved.ok) return meshUnreachable(tab);
+    } else if (windowMatch.status === "self") {
       return {
         ok: false,
         reason: "self",
         message: zh ? "目标就是当前会话自身，未发送。" : "That target is the current session itself. Nothing was sent.",
       };
-    }
-    if (windowMatch.status === "ambiguous") {
+    } else if (windowMatch.status === "ambiguous") {
       const list = (windowMatch.labels ?? []).slice(0, 8).map((label) => `- ${label}`).join("\n");
       return {
         ok: false,
@@ -481,6 +507,19 @@ export async function sendSessionMessage(options = {}) {
     const hasCatalog = Array.isArray(options.sessions) || typeof options.loadSessions === "function";
     const directWakeId = resolved.wakeSessionId && SESSION_UUID_RE.test(String(resolved.wakeSessionId)) ? String(resolved.wakeSessionId) : "";
     if (wakeSession && (directWakeId || hasCatalog)) {
+      // A transient peer-discovery failure is not proof that the target is closed.
+      const beforeRefreshError = typeof options.getPeersError === "function" ? options.getPeersError() : options.peersError;
+      if (beforeRefreshError) {
+        await tryRefreshResolve();
+      }
+      const peersErrorNow = typeof options.getPeersError === "function" ? options.getPeersError() : options.peersError;
+      if (!resolved.ok && peersErrorNow) {
+        return {
+          ok: false,
+          reason: "peer-lookup-failed",
+          message: `暂时无法读取当前在线会话列表（${peersErrorNow}），未发送消息，也未触发后台唤醒。为避免把运行中的会话误判为休眠，请稍后重试。`,
+        };
+      }
       let catalog = Array.isArray(options.sessions) ? options.sessions : [];
       let sid = directWakeId;
       let wakeLabel = resolved.wakeLabel || sid;
@@ -496,37 +535,50 @@ export async function sendSessionMessage(options = {}) {
         wakeLabel = saved.session?.title || sid;
       }
       if (sid && SESSION_UUID_RE.test(sid) && sid !== options.excludeSessionId) {
-        let opened = false;
-        try { opened = (await wakeSession(sid)) !== false; } catch (err) {
-          return { ok: false, reason: "wake-failed", sessionId: sid, message: `Could not wake session ${sid}: ${err instanceof Error ? err.message : String(err)}` };
-        }
-        if (!opened) return { ok: false, reason: "wake-failed", sessionId: sid, message: `Could not wake session ${sid} through the launcher channel.` };
-        const pollMs = Math.max(10, Number(options.wakePollMs) || DEFAULT_WAKE_POLL_MS);
-        const timeoutMs = Math.max(pollMs, Number(options.wakeTimeoutMs) || DEFAULT_WAKE_TIMEOUT_MS);
-        const deadline = Date.now() + timeoutMs;
-        const selfPid = options.selfPid ?? process.pid;
-        const pollPeers = options.pollPeers ?? (async () => {
-          const injected = typeof options.listPeers === "function"
-            ? await options.listPeers(options.ctx, options.signal, { allProjects: options.scope === "all" })
-            : undefined;
-          return injected !== undefined
-            ? injected
-            : await readNativePeers(options.pi, options.ctx, options.signal, { allProjects: options.scope === "all" });
+        // Never write .open for an id that is already non-dormant in this window's roster.
+        const rosterDir = options.controlDir || (options.channel ? dirname(options.channel) : "");
+        const freshRoster = (rosterDir ? readWindowRoster(rosterDir) : undefined) ?? roster;
+        const liveCheck = resolveWindowRosterTarget(sid, freshRoster, {
+          selfPid: options.selfPid ?? process.pid,
+          excludeSessionId: options.excludeSessionId,
         });
-        let found;
-        while (!options.signal?.aborted) {
-          let fresh = [];
-          try { fresh = await pollPeers(); } catch {}
-          const candidates = buildTargets(fresh, options.sessionDir || "", catalog, roster);
-          found = candidates.find((t) => t.kind === "peer" && t.sessionId === sid && Number(t.pid) !== Number(selfPid));
-          if (found || Date.now() >= deadline) break;
-          await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), options.signal);
+        if (liveCheck.status === "live") {
+          await tryRefreshResolve();
+          if (!resolved.ok || !resolved.target) return meshUnreachable(liveCheck.tab);
         }
-        if (!found) {
-          return { ok: false, reason: "wake-timeout", sessionId: sid, message: `Session ${wakeLabel} was requested to wake in the background, but did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s. Do not retry blindly.` };
+        if (!resolved.ok || !resolved.target) {
+          let opened = false;
+          try { opened = (await wakeSession(sid)) !== false; } catch (err) {
+            return { ok: false, reason: "wake-failed", sessionId: sid, message: `Could not wake session ${sid}: ${err instanceof Error ? err.message : String(err)}` };
+          }
+          if (!opened) return { ok: false, reason: "wake-failed", sessionId: sid, message: `Could not wake session ${sid} through the launcher channel.` };
+          const pollMs = Math.max(10, Number(options.wakePollMs) || DEFAULT_WAKE_POLL_MS);
+          const timeoutMs = Math.max(pollMs, Number(options.wakeTimeoutMs) || DEFAULT_WAKE_TIMEOUT_MS);
+          const deadline = Date.now() + timeoutMs;
+          const selfPid = options.selfPid ?? process.pid;
+          const pollPeers = options.pollPeers ?? (async () => {
+            const injected = typeof options.listPeers === "function"
+              ? await options.listPeers(options.ctx, options.signal, { allProjects: options.scope === "all" })
+              : undefined;
+            return injected !== undefined
+              ? injected
+              : await readNativePeers(options.pi, options.ctx, options.signal, { allProjects: options.scope === "all" });
+          });
+          let found;
+          while (!options.signal?.aborted) {
+            let fresh = [];
+            try { fresh = await pollPeers(); } catch {}
+            const candidates = buildTargets(fresh, options.sessionDir || "", catalog, roster);
+            found = candidates.find((t) => t.kind === "peer" && t.sessionId === sid && Number(t.pid) !== Number(selfPid));
+            if (found || Date.now() >= deadline) break;
+            await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), options.signal);
+          }
+          if (!found) {
+            return { ok: false, reason: "wake-timeout", sessionId: sid, message: `Session ${wakeLabel} was requested to wake in the background, but did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s. Do not retry blindly.` };
+          }
+          resolved = { ok: true, target: found };
+          woke = true;
         }
-        resolved = { ok: true, target: found };
-        woke = true;
       }
     }
   }
@@ -647,17 +699,29 @@ export function installSessionRelay(pi, options = {}) {
       const routes = getRoutes();
       const sessionDir = c?.sessionManager?.getSessionDir?.() || options.sessionDir || "";
       const scope = params?.scope === "all" ? "all" : "project";
+      let peersFetchError = "";
       const fetchPeers = async () => {
+        peersFetchError = "";
         try {
           const injected = typeof options.listPeers === "function"
             ? await options.listPeers(c, signal, { allProjects: scope === "all" })
             : undefined;
           const list = injected !== undefined
             ? injected
-            : await readNativePeers(pi, c, signal, { allProjects: scope === "all" });
+            : await readNativePeers(pi, c, signal, { allProjects: scope === "all", retries: options.retries, retryDelayMs: options.retryDelayMs });
+          if (!Array.isArray(list)) {
+            peersFetchError = getLastNativePeersError() || "peer list source returned non-array data";
+            return [];
+          }
+          if (injected === undefined && list.length === 0 && getLastNativePeersError()) {
+            peersFetchError = getLastNativePeersError();
+          }
           try { options.onPeers?.(list); } catch {}
           return list;
-        } catch { return []; }
+        } catch (err) {
+          peersFetchError = err instanceof Error ? err.message : String(err ?? "peer lookup failed");
+          return [];
+        }
       };
       const peers = Array.isArray(options.peers) ? options.peers : await fetchPeers();
       const loadSessions = async () => {
@@ -684,6 +748,9 @@ export function installSessionRelay(pi, options = {}) {
         wakeSession: role === "child" ? undefined : options.wakeSession,
         wakePollMs: options.wakePollMs, wakeTimeoutMs: options.wakeTimeoutMs,
         pollPeers: options.pollPeers ?? fetchPeers, listPeers: options.listPeers,
+        refreshPeers: options.refreshPeers ?? fetchPeers,
+        refreshAttempts: options.refreshAttempts, refreshDelayMs: options.refreshDelayMs,
+        getPeersError: () => peersFetchError,
         excludeSessionId: c?.sessionManager?.getSessionId?.() || options.excludeSessionId,
         selfPid: options.selfPid, guard, routes, env,
         pi, ctx: c, signal, send,

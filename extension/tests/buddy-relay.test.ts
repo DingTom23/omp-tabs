@@ -816,3 +816,254 @@ test("installSessionRelay child role defaults to parent, supports routes fallbac
   expect(blockedSibling.details.ok).toBe(false);
   expect(blockedSibling.details.reason).toBe("cross-instance-disabled");
 });
+
+test("message_session recovers when readNativePeers hits transient isError and non-JSON (current session registry read)", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const liveId = "8570e92d-3466-472e-b740-c73d811e3e27";
+  writeFileSync(join(work, "roster.json"), JSON.stringify({
+    v: 1,
+    folder: "omp-tabs",
+    tabs: [
+      { number: 0, id: A, pid: 9100, name: "Buddy", buddy: true, serial: 1 },
+      { number: 2, id: liveId, pid: 9101, name: "实现", title: "Impl", buddy: false, serial: 2 },
+    ],
+  }));
+  let readCalls = 0;
+  const mockRead = async () => {
+    readCalls++;
+    if (readCalls === 1) return { isError: true, content: [{ type: "text", text: "temporary mesh read error" }] };
+    if (readCalls === 2) return { content: [{ type: "text", text: "not valid json output" }] };
+    return {
+      content: [{
+        type: "text",
+        text: JSON.stringify([{ pid: 9101, sessionId: liveId, title: "Impl", status: "idle", project: work, cwd: work }]),
+      }],
+    };
+  };
+  const fake = fakePi();
+  fake.pi.pi = {
+    AgentRegistry: {
+      global: () => ({
+        list: () => [{
+          id: "Main",
+          session: {
+            sessionManager: { getSessionId: () => A },
+            getToolByName: (name) => (name === "read" ? { execute: mockRead } : undefined),
+          },
+        }],
+      }),
+    },
+  };
+  const sent = [];
+  installSessionRelay(fake.pi, {
+    role: "buddy",
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel,
+    controlDir: work,
+    retryDelayMs: 0,
+    refreshDelayMs: 0,
+    sessions: [{ id: liveId, title: "Impl" }],
+    selfPid: 9100,
+    send: async (p, content) => { sent.push([p, content]); return "Delivered."; },
+  });
+  const execCtx = { sessionManager: { getSessionId: () => A, getSessionDir: () => work } };
+  const res = await fake.tools.get("message_session").execute("c1", { target: liveId, message: "继续推进" }, undefined, undefined, execCtx);
+  expect(res.details.ok).toBe(true);
+  expect(sent).toEqual([["agent://9101?progress", "继续推进"]]);
+  expect(readCalls).toBe(3);
+  expect(existsSync(channel + ".open")).toBe(false);
+});
+
+test("message_session never writes .open for a live roster tab when readNativePeers keeps failing", async () => {
+  for (const env of [{ OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" }, { OMP_TABS_BUDDY: "1" }]) {
+    const work = dir();
+    const channel = join(work, "1.close");
+    const liveId = "8570e92d-3466-472e-b740-c73d811e3e27";
+    writeFileSync(join(work, "roster.json"), JSON.stringify({
+      v: 1,
+      folder: "omp-tabs",
+      tabs: [
+        { number: 0, id: A, pid: 9100, name: "Buddy", buddy: true, serial: 1 },
+        { number: 2, id: liveId, pid: 9101, name: "实现", title: "Impl", buddy: false, serial: 2 },
+      ],
+    }));
+    let readCalls = 0;
+    const mockRead = async () => {
+      readCalls++;
+      if (readCalls % 2 === 1) return { isError: true, content: [{ type: "text", text: "peer read failed" }] };
+      return { content: [{ type: "text", text: "broken non-json payload" }] };
+    };
+    const fake = fakePi();
+    fake.pi.pi = {
+      AgentRegistry: {
+        global: () => ({
+          list: () => [{
+            id: "Main",
+            session: {
+              sessionManager: { getSessionId: () => A },
+              getToolByName: (name) => (name === "read" ? { execute: mockRead } : undefined),
+            },
+          }],
+        }),
+      },
+    };
+    installSessionRelay(fake.pi, {
+      role: "buddy",
+      env,
+      channel,
+      controlDir: work,
+      retryDelayMs: 0,
+      refreshDelayMs: 0,
+      sessions: [{ id: liveId, title: "Impl" }],
+      selfPid: 9100,
+      wakePollMs: 10,
+      wakeTimeoutMs: 40,
+      send: async () => "should not send",
+    });
+    const execCtx = { sessionManager: { getSessionId: () => A, getSessionDir: () => work } };
+    const res = await fake.tools.get("message_session").execute("c1", { target: liveId, message: "ping" }, undefined, undefined, execCtx);
+    expect(res.details.ok).toBe(false);
+    expect(res.details.reason).toBe("mesh-unreachable");
+    expect(res.details.message).toContain("窗口中运行");
+    expect(res.details.message).toContain("不可达");
+    expect(res.details.message).not.toContain("did not join AgentMesh");
+    expect(res.details.message).not.toContain("Do not retry blindly");
+    expect(existsSync(channel + ".open")).toBe(false);
+    expect(readCalls).toBeGreaterThanOrEqual(3);
+  }
+});
+
+test("message_session refreshes peers on live roster miss and delivers when refresh finds the peer", async () => {
+  const liveId = "8570e92d-3466-472e-b740-c73d811e3e27";
+  const roster = {
+    folder: "omp-tabs",
+    tabs: [
+      { number: 0, id: A, pid: 9100, name: "Buddy", buddy: true, serial: 1 },
+      { number: 2, id: liveId, pid: 9101, name: "实现", title: "Impl", serial: 2 },
+    ],
+  };
+  const sent = [];
+  let refreshes = 0;
+  const res = await sendSessionMessage({
+    target: liveId,
+    message: "刷新后送达",
+    peers: [],
+    roster,
+    selfPid: 9100,
+    excludeSessionId: A,
+    refreshAttempts: 2,
+    refreshDelayMs: 0,
+    refreshPeers: async () => {
+      refreshes++;
+      return [{ pid: 9101, sessionId: liveId, title: "Impl", status: "idle" }];
+    },
+    send: async (p, content) => { sent.push([p, content]); return "Delivered."; },
+  });
+  expect(res.ok).toBe(true);
+  expect(refreshes).toBe(1);
+  expect(sent).toEqual([["agent://9101?progress", "刷新后送达"]]);
+});
+
+test("message_session treats persistent peer-lookup failure as failure, never as closed sessions to wake", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const closedCandidate = "33333333-3333-4333-8333-333333333333";
+  const fake = fakePi();
+  installSessionRelay(fake.pi, {
+    role: "buddy",
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel,
+    controlDir: work,
+    retryDelayMs: 0,
+    refreshDelayMs: 0,
+    listPeers: async () => { throw Error("mesh socket down"); },
+    sessions: [{ id: closedCandidate, title: "Historical" }],
+    selfPid: 9100,
+    wakePollMs: 10,
+    wakeTimeoutMs: 40,
+  });
+  const execCtx = { sessionManager: { getSessionId: () => A, getSessionDir: () => work } };
+  const res = await fake.tools.get("message_session").execute(
+    "c1", { target: closedCandidate, message: "hi" }, undefined, undefined, execCtx,
+  );
+  expect(res.details.ok).toBe(false);
+  expect(res.details.reason).toBe("peer-lookup-failed");
+  expect(res.details.message).toContain("暂时无法读取当前在线会话列表");
+  expect(existsSync(channel + ".open")).toBe(false);
+});
+
+test("create_session never reports created:false when native peer reads fail but launcher roster shows the tab", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  let newId = "";
+  const mockRead = async () => {
+    if (!newId && existsSync(channel + ".buddy")) {
+      newId = JSON.parse(readFileSync(channel + ".buddy", "utf8")).id;
+      writeFileSync(join(work, "roster.json"), JSON.stringify({
+        v: 1,
+        folder: "omp-tabs",
+        tabs: [{ number: 4, id: newId, pid: 6666, name: "新任务", buddy: false, serial: 9 }],
+      }));
+    }
+    return { isError: true, content: [{ type: "text", text: "agent://peers isError" }] };
+  };
+  const fake = fakePi();
+  fake.pi.pi = {
+    AgentRegistry: {
+      global: () => ({
+        list: () => [{
+          id: "Main",
+          session: {
+            sessionManager: { getSessionId: () => A },
+            getToolByName: (name) => (name === "read" ? { execute: mockRead } : undefined),
+          },
+        }],
+      }),
+    },
+  };
+  installCreateSession(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel,
+    controlDir: work,
+    sessionDir: work,
+    selfPid: 9100,
+    createPollMs: 10,
+    createTimeoutMs: 400,
+  });
+  const execCtx = { sessionManager: { getSessionId: () => A, getSessionDir: () => work } };
+  const res = await fake.tools.get("create_session").execute("cr1", { name: "新任务" }, undefined, undefined, execCtx);
+  expect(newId).toBe(res.details.sessionId);
+  expect(res.details.created).toBe(true);
+  expect(res.details.ok).toBe(true);
+  expect(res.details.reason).not.toBe("create-timeout");
+});
+
+test("wake branch re-checks fresh roster by resolved sid before writing .open", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const liveId = "d0428f9d-cef4-4d9d-8744-c752d6d74d3f";
+  writeFileSync(join(work, "roster.json"), JSON.stringify({
+    v: 1,
+    folder: "omp-tabs",
+    tabs: [{ number: 3, id: liveId, pid: 30384, name: "", title: "思考排查", buddy: false, serial: 4 }],
+  }));
+  let wakes = 0;
+  const res = await sendSessionMessage({
+    target: "special-catalog-title",
+    message: "should never wake",
+    peers: [],
+    channel,
+    controlDir: work,
+    sessions: [{ id: liveId, title: "special-catalog-title" }],
+    selfPid: 999999,
+    excludeSessionId: A,
+    refreshDelayMs: 0,
+    wakeSession: async () => { wakes++; return true; },
+    send: async () => "no send",
+  });
+  expect(res.ok).toBe(false);
+  expect(res.reason).toBe("mesh-unreachable");
+  expect(wakes).toBe(0);
+  expect(existsSync(channel + ".open")).toBe(false);
+});
