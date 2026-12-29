@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import tabHost from "../src/omp-tabs-host.ts";
 import {
   computeMcpToolSync,
   discoverProjectMcpServers,
@@ -33,6 +34,94 @@ function dir() {
   const d = mkdtempSync(join(tmpdir(), "omp-tabs-mcp-"));
   temp.add(d);
   return d;
+}
+
+async function until(check, ms = 2000) {
+  for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(20)) if (check()) return true;
+  return check();
+}
+
+function startTabHost({ buddy, activeTools, allTools }) {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const saved = {};
+  const vars = {
+    OMP_TABS_CHANNEL: channel,
+    OMP_TABS_ACTIVE: "1",
+    OMP_TABS_LANG: "en",
+    OMP_TABS_MESSAGES: "classic",
+    OMP_TABS_BUDDY: buddy ? "1" : undefined,
+    OMP_TABS_WORKSPACE: undefined,
+    OMP_TABS_FOLDS: undefined,
+    OMP_TABS_CHIMES: undefined,
+    OMP_TABS_EXE: undefined,
+    OMP_TABS_ADMIN: undefined,
+    OMP_TABS_BUDDY_DIR: undefined,
+  };
+  for (const [k, v] of Object.entries(vars)) {
+    saved[k] = process.env[k];
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  const handlers = new Map();
+  const commands = new Map();
+  const tools = new Map();
+  let active = [...activeTools];
+  const T = {
+    Object: (fields = {}) => ({ kind: "object", fields }),
+    String: (o = {}) => ({ kind: "string", ...o }),
+    Number: (o = {}) => ({ kind: "number", ...o }),
+    Optional: (x) => ({ optional: true, ...x }),
+    Union: (list) => ({ kind: "union", list }),
+    Literal: (v) => ({ kind: "literal", v }),
+  };
+  const pi = {
+    typebox: { Type: T },
+    on: (name, fn) => { handlers.set(name, [...(handlers.get(name) ?? []), fn]); },
+    registerCommand: (name, command) => commands.set(name, command),
+    registerTool: (tool) => tools.set(tool.name, tool),
+    getSessionName: () => "",
+    setSessionName: () => {},
+    getAllTools: () => allTools,
+    getActiveTools: () => [...active],
+    setActiveTools: async (next) => { active = [...next]; },
+    pi: { SessionManager: { listForPicker: async () => ({ complete: Promise.resolve([]) }) } },
+  };
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main", id: "Main" },
+    cwd: work,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    getAsyncJobSnapshot: () => ({ running: [] }),
+    getPendingToolApprovals: () => [],
+    getPendingPlanReview: () => undefined,
+    abort() {},
+    shutdown() {},
+    ui: { getEditorText: () => "", notify() {} },
+    sessionManager: {
+      getSessionId: () => "11111111-1111-4111-8111-111111111111",
+      getCwd: () => work,
+      getSessionDir: () => work,
+    },
+  };
+  tabHost(pi);
+  const fire = (name, ev = {}) => {
+    for (const fn of handlers.get(name) ?? []) fn(ev, ctx);
+  };
+  const stop = () => {
+    fire("session_shutdown");
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(work, { recursive: true, force: true });
+  };
+  return {
+    work, channel, commands, tools, fire, stop,
+    activeTools: () => [...active],
+    setActive: (next) => { active = [...next]; },
+  };
 }
 
 test("parseProjectDisabledMcps and updateProjectConfigDisabledMcps preserve comments and non-mcp entries", () => {
@@ -277,6 +366,79 @@ test("computeMcpToolSync hides disabled tools and restores previously hidden loa
   expect(s3.changed).toBe(true);
   expect(s3.nextActive).toEqual(["read", "mcp__browse_open", "mcp__rea_a", "mcp__rea_b"]);
   expect(s3.hiddenByPmcp.size).toBe(0);
+});
+
+test("Buddy tabHost installs /pmcp, publishes .mcp-state and syncs only active MCP tools", async () => {
+  const allTools = [
+    { name: "project_overview" },
+    { name: "read" },
+    { name: "mcp__browse_go", mcpServerName: "browse" },
+    { name: "mcp__rea_scan", mcpServerName: "rea" },
+  ];
+  const t = startTabHost({ buddy: true, activeTools: ["project_overview", "read"], allTools });
+  try {
+    expect(t.commands.has("pmcp")).toBe(true);
+    expect(t.commands.has("workflow")).toBe(false);
+    expect(t.commands.has("session")).toBe(false);
+    expect(t.tools.has("create_session")).toBe(true);
+
+    t.fire("session_start");
+    expect(existsSync(t.channel + ".mcp-state")).toBe(true);
+    expect(JSON.parse(readFileSync(t.channel + ".mcp-state", "utf8"))).toEqual({
+      loaded: ["browse", "rea"],
+    });
+
+    // A Buddy session can be running an MCP tool in its active set. Disabling
+    // servers removes that tool but never adds the inactive browse tool.
+    t.setActive(["project_overview", "read", "mcp__rea_scan"]);
+    writeFileSync(t.channel + ".mcp", JSON.stringify({ disabled: ["rea", "browse"] }));
+    expect(await until(() => !t.activeTools().includes("mcp__rea_scan"))).toBe(true);
+    expect(t.activeTools()).toEqual(["project_overview", "read"]);
+    expect(t.activeTools()).not.toContain("mcp__browse_go");
+    expect(existsSync(t.channel + ".mcp")).toBe(false);
+
+    // Re-enabling restores only the tool pmcp itself hid, not inactive ones.
+    writeFileSync(t.channel + ".mcp", JSON.stringify({ disabled: [] }));
+    expect(await until(() => t.activeTools().includes("mcp__rea_scan"))).toBe(true);
+    expect(t.activeTools()).toEqual(["project_overview", "read", "mcp__rea_scan"]);
+    expect(t.activeTools()).not.toContain("mcp__browse_go");
+    expect(JSON.parse(readFileSync(t.channel + ".mcp-state", "utf8"))).toEqual({
+      loaded: ["browse", "rea"],
+    });
+  } finally {
+    t.stop();
+  }
+});
+
+test("ordinary tabHost keeps /pmcp, /workflow, /session and original .mcp sync behavior", async () => {
+  const allTools = [
+    { name: "read" },
+    { name: "subsession" },
+    { name: "mcp__browse_go", mcpServerName: "browse" },
+    { name: "mcp__rea_scan", mcpServerName: "rea" },
+  ];
+  const t = startTabHost({ buddy: false, activeTools: ["read", "mcp__browse_go", "mcp__rea_scan"], allTools });
+  try {
+    expect(t.commands.has("pmcp")).toBe(true);
+    expect(t.commands.has("workflow")).toBe(true);
+    expect(t.commands.has("session")).toBe(true);
+    expect(t.tools.has("create_session")).toBe(false);
+
+    t.fire("session_start");
+    expect(JSON.parse(readFileSync(t.channel + ".mcp-state", "utf8"))).toEqual({
+      loaded: ["browse", "rea"],
+    });
+
+    writeFileSync(t.channel + ".mcp", JSON.stringify({ disabled: ["rea"] }));
+    expect(await until(() => !t.activeTools().includes("mcp__rea_scan"))).toBe(true);
+    expect(t.activeTools()).toEqual(["read", "mcp__browse_go", "subsession"]);
+
+    writeFileSync(t.channel + ".mcp", JSON.stringify({ disabled: [] }));
+    expect(await until(() => t.activeTools().includes("mcp__rea_scan"))).toBe(true);
+    expect(t.activeTools()).toEqual(["read", "mcp__browse_go", "subsession", "mcp__rea_scan"]);
+  } finally {
+    t.stop();
+  }
 });
 
 test("discoverProjectMcpServers merges user, project, global disables, and runtime servers", () => {

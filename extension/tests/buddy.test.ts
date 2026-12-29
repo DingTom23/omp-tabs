@@ -3,11 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  BUDDY_ACTIVE_TOOLS, BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_MEMORY_MARKER, BUDDY_ONBOARDING_MARKER,
-  BUDDY_ONBOARDING_TEXT, BUDDY_PROMPT, BUDDY_PROMPT_MARKER, applyBuddySystemPrompt,
+  BUDDY_ACTIVE_TOOLS, BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_ESSENTIAL_TOOLS, BUDDY_MEMORY_MARKER,
+  BUDDY_ONBOARDING_MARKER, BUDDY_ONBOARDING_TEXT, BUDDY_PROMPT, BUDDY_PROMPT_MARKER, applyBuddySystemPrompt,
   buddyConfigPath, buddyStatusSummary, buildBuddyContext, installBuddy, markBuddyOnboarded,
   parseBuddyAction, parseBuddyCommand, readBuddyConfig, readBuddyOnboarded,
 } from "../src/omp-tabs-buddy.ts";
+import { createRelayGuard } from "../src/omp-tabs-buddy-relay.ts";
 import { appendMemoryEntry, readMemoryEntries } from "../src/omp-tabs-buddy-memory.ts";
 import { projectMemoryDir, projectMemoryFile } from "../src/omp-tabs-memory.ts";
 
@@ -30,14 +31,14 @@ const T = {
   Literal: (v) => ({ kind: "literal", v }),
 };
 
-function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-555555555555", env = {}, kind = "main", mode = "tui", options = {}, sessionName: initialName = "" } = {}) {
+function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-555555555555", env = {}, kind = "main", mode = "tui", options = {}, sessionName: initialName = "", activeTools: initialActiveTools } = {}) {
   const handlers = new Map();
   const commands = new Map();
   const tools = new Map();
   const notices = [];
   const customViews = [];
   let sessionName = initialName;
-  let activeTools = [...BUDDY_ACTIVE_TOOLS, "bash", "edit", "write", "task", "mcp__rea_scan"];
+  let activeTools = initialActiveTools ?? [...BUDDY_ACTIVE_TOOLS, "bash", "edit", "write", "task", "mcp__rea_scan"];
   const pi = {
     typebox: { Type: T },
     on: (name, fn) => {
@@ -231,6 +232,9 @@ test("the Buddy process gets a concise identity prompt, normal sessions do not",
   expect(BUDDY_PROMPT).toContain("verify with read-only tools");
   expect(BUDDY_PROMPT).toContain("NOT a generic coding assistant");
   expect(BUDDY_PROMPT).toContain("NEVER recite a brochure/list of your tools");
+  expect(BUDDY_PROMPT).toContain("message_session");
+  expect(BUDDY_PROMPT).toContain("create_session");
+  expect(BUDDY_PROMPT).toContain("self-contained");
   expect(BUDDY_ONBOARDING_TEXT).toContain("Do NOT give a self-introduction");
   expect(BUDDY_ONBOARDING_TEXT).toContain("empty, non-git, or scratch directory");
   // Already injected and unchanged: never duplicate on later turns.
@@ -456,8 +460,11 @@ test("normal sessions register no Buddy tools and receive no Buddy context", () 
 
   const buddy = host({ env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" } });
   expect([...buddy.tools.keys()].sort()).toEqual([
-    "buddy_decisions", "buddy_stay_silent", "message_session", "project_memory", "project_overview", "read_session", "search_sessions",
+    "buddy_decisions", "buddy_stay_silent", "create_session", "message_session", "project_memory", "project_overview",
+    "read_session", "search_sessions",
   ]);
+  expect(BUDDY_ACTIVE_TOOLS).toContain("create_session");
+  expect(BUDDY_ESSENTIAL_TOOLS).toContain("create_session");
 });
 
 test("Buddy sessions are named buddy and narrow active tools to Buddy and read-only tools", () => {
@@ -481,6 +488,64 @@ test("Buddy sessions are named buddy and narrow active tools to Buddy and read-o
   expect(normal.sessionName()).toBe("");
   expect(normal.activeTools()).toContain("bash");
   expect(normal.activeTools()).toContain("mcp__rea_scan");
+});
+
+test("old Buddy sessions gain missing essential tools including create_session on start", () => {
+  const oldTools = BUDDY_ACTIVE_TOOLS.filter((name) => name !== "create_session").concat(["bash", "mcp__rea_scan"]);
+  const h = host({ env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" }, activeTools: oldTools });
+  expect(h.activeTools()).not.toContain("create_session");
+  h.fire("session_start", {}, h.ctx);
+  expect(h.activeTools()).toContain("create_session");
+  for (const name of BUDDY_ESSENTIAL_TOOLS) expect(h.activeTools()).toContain(name);
+  expect(h.activeTools()).not.toContain("bash");
+  expect(h.activeTools()).not.toContain("mcp__rea_scan");
+  expect(h.activeTools().filter((name) => name === "read")).toHaveLength(1);
+
+  const empty = host({ env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" }, activeTools: [] });
+  empty.fire("session_start", {}, empty.ctx);
+  for (const name of BUDDY_ESSENTIAL_TOOLS) expect(empty.activeTools()).toContain(name);
+});
+
+test("create_session and message_session share the relay guard in a Buddy session", async () => {
+  const calls = [];
+  const sessionDir = dir();
+  const h = host({
+    sessionDir,
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" },
+    options: {
+      selfPid: 1,
+      guard: createRelayGuard({ maxPerTarget: 1, windowMs: 60_000 }),
+      createPollMs: 10,
+      createTimeoutMs: 200,
+      listPeers: async () => {
+        const reqPath = h.channel + ".buddy";
+        const req = existsSync(reqPath) ? JSON.parse(readFileSync(reqPath, "utf8")) : null;
+        const base = {
+          pid: 8100, project: h.ctx.cwd, title: "Base",
+          sessionId: "aaaaaaaa-1111-4111-8111-111111111111", status: "idle",
+        };
+        if (!req || req.action !== "create-session") return [base];
+        return [base, { pid: 8101, project: h.ctx.cwd, title: "Fresh work", sessionId: req.id, status: "idle" }];
+      },
+      send: async (path, content) => { calls.push([path, content]); return "Delivered."; },
+    },
+  });
+  const createTool = h.tools.get("create_session");
+  const messageTool = h.tools.get("message_session");
+  expect(createTool).toBeTruthy();
+  expect(messageTool).toBeTruthy();
+  const created = await createTool.execute("c1", { prompt: "Build it" }, undefined, undefined, h.ctx);
+  expect(created.details.ok).toBe(true);
+  expect(created.details.promptDelivered).toBe(true);
+  expect(created.details.pid).toBe(8101);
+  expect(calls).toEqual([["agent://8101?progress", "Build it"]]);
+
+  const follow = await messageTool.execute(
+    "m1", { target: created.details.sessionId, message: "Follow up" }, undefined, undefined, h.ctx,
+  );
+  expect(follow.details.ok).toBe(false);
+  expect(follow.details.reason).toBe("rate-limit");
+  expect(calls).toHaveLength(1);
 });
 
 test("proactive internal wakes never inject first-run onboarding", () => {

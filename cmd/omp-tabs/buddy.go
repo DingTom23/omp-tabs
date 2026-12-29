@@ -658,6 +658,7 @@ type buddyRequest struct {
 	SessionDir  string `json:"sessionDir,omitempty"`
 	Name        string `json:"name,omitempty"`
 	Proactivity string `json:"proactivity,omitempty"`
+	ID          string `json:"id,omitempty"`
 }
 
 // handleBuddyRequest consumes channel + ".buddy" written by the extension.
@@ -684,6 +685,23 @@ func (a *app) handleBuddyRequest(data []byte) {
 	switch action {
 	case "open", "create":
 		a.activateBuddy()
+	case "create-session":
+		id := strings.TrimSpace(req.ID)
+		if !sessionUUID.MatchString(id) {
+			a.alert(local("无法创建会话：无效的会话 ID", "Could not create session: invalid session ID"))
+			return
+		}
+		if err := a.openTabInBackground(id); err != nil {
+			a.alert(err.Error())
+			return
+		}
+		if name := normalizeTabName(req.Name); name != "" {
+			if i := slices.IndexFunc(a.tabs, func(t *tab) bool { return t != nil && t.id == id }); i >= 0 {
+				a.tabs[i].customName = name
+			}
+		}
+		a.checkpoint()
+		a.writeRoster()
 	case "pause":
 		if a.buddyEnabled() && !a.buddy.Paused {
 			a.toggleBuddyPaused()

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ADVISORY_GUIDANCE, buildTargets, createRelayGuard, explicitSteerRequested, installBuddyRelay,
-  installSessionRelay, publishOpenSession, resolveRelayTarget, sendSessionMessage, wrapAdvisory,
+  installCreateSession, installSessionRelay, publishOpenSession, resolveRelayTarget, sendSessionMessage, wrapAdvisory,
 } from "../src/omp-tabs-buddy-relay.ts";
 
 const temp = new Set<string>();
@@ -271,6 +271,183 @@ test("message_session tool registers only for Buddy sessions and respects explic
   expect(steer.details.ok).toBe(true);
   expect(calls.at(-1)[0]).toBe("agent://1001");
   expect(calls.at(-1)[1]).toContain('<advisory from="project-buddy" guidance="weigh, don\'t blindly obey">');
+});
+
+const CREATE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+test("create_session registers only for Buddy sessions with optional name/prompt schema", () => {
+  const normal = fakePi();
+  expect(installCreateSession(normal.pi, { env: { OMP_TABS_BUDDY: "0" }, channel: "/tmp/unused" })).toBe(false);
+  expect(normal.tools.size).toBe(0);
+
+  const buddy = fakePi();
+  expect(installCreateSession(buddy.pi, { env: { OMP_TABS_BUDDY: "1" }, channel: "" })).toBe(true);
+  const tool = buddy.tools.get("create_session");
+  expect(tool.loadMode).toBe("essential");
+  expect(tool.parameters.fields.name.optional).toBe(true);
+  expect(tool.parameters.fields.prompt.optional).toBe(true);
+  expect(tool.description).toContain("background");
+  expect(tool.description).toContain("message_session");
+});
+
+test("create_session writes an atomic .buddy request with UUID and returns created tab details", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const fake = fakePi();
+  let seenRequest;
+  let polls = 0;
+  installCreateSession(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" },
+    channel, sessionDir: work, selfPid: 10,
+    createPollMs: 10, createTimeoutMs: 200,
+    listPeers: async () => {
+      polls++;
+      const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      seenRequest = req;
+      writeFileSync(join(work, "roster.json"), JSON.stringify({
+        v: 1,
+        tabs: [{ number: 3, id: req.id, name: "Review helper", title: "", pid: 5101, buddy: false, dormant: false }],
+      }));
+      if (polls < 2) return [];
+      return [{ pid: 5101, project: work, title: "Review helper", sessionId: req.id, status: "idle" }];
+    },
+  });
+  const res = await fake.tools.get("create_session").execute(
+    "id", { name: "Review helper" }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
+  );
+  expect(polls).toBeGreaterThanOrEqual(2);
+  expect(existsSync(channel + ".buddy")).toBe(true);
+  expect(existsSync(channel + ".buddy.tmp")).toBe(false);
+  expect(seenRequest).toEqual({ action: "create-session", id: seenRequest.id, name: "Review helper" });
+  expect(seenRequest.id).toMatch(CREATE_UUID_RE);
+  expect(res.details.ok).toBe(true);
+  expect(res.details.created).toBe(true);
+  expect(res.details.sessionId).toBe(seenRequest.id);
+  expect(res.details.pid).toBe(5101);
+  expect(res.details.name).toBe("Review helper");
+  expect(res.details.tabNumber).toBe(3);
+  expect(res.details.promptDelivered).toBeUndefined();
+  expect(res.content[0].text).toContain(seenRequest.id);
+  expect(res.content[0].text).toContain("5101");
+  expect(res.content[0].text).toContain("Review helper");
+  expect(res.content[0].text).toContain("message_session");
+});
+
+test("create_session waits for a delayed peer and delivers prompt as an aside to its path", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const fake = fakePi();
+  const calls = [];
+  let polls = 0;
+  let requestId = "";
+  installCreateSession(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1" },
+    channel, sessionDir: work, selfPid: 20,
+    createPollMs: 10, createTimeoutMs: 200,
+    listPeers: async () => {
+      polls++;
+      const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      requestId = req.id;
+      const self = { pid: 20, project: work, title: "self", sessionId: "99999999-9999-4999-8999-999999999999", status: "idle" };
+      if (polls < 3) return [self];
+      return [self, { pid: 6101, project: work, title: "Clean task", sessionId: req.id, status: "idle" }];
+    },
+    send: async (path, content) => { calls.push([path, content]); return "Delivered."; },
+  });
+  const res = await fake.tools.get("create_session").execute(
+    "id", { prompt: "  Fix the failing test  " }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
+  );
+  expect(polls).toBeGreaterThanOrEqual(3);
+  expect(res.details.ok).toBe(true);
+  expect(res.details.created).toBe(true);
+  expect(res.details.promptDelivered).toBe(true);
+  expect(res.details.sessionId).toBe(requestId);
+  expect(res.details.pid).toBe(6101);
+  expect(res.details.path).toBe("agent://6101?progress");
+  expect(calls).toEqual([["agent://6101?progress", "Fix the failing test"]]);
+  expect(JSON.parse(readFileSync(channel + ".buddy", "utf8"))).toEqual({ action: "create-session", id: requestId });
+  expect(res.content[0].text).toContain("prompt");
+  expect(res.content[0].text).toContain(requestId);
+});
+
+test("create_session handles missing channel, peer timeout, and delivery failure/timeout after creation", async () => {
+  // Missing channel: explicit failure and nothing written.
+  const noChannel = fakePi();
+  expect(installCreateSession(noChannel.pi, { env: { OMP_TABS_BUDDY: "1" }, channel: "", listPeers: async () => [] })).toBe(true);
+  const missing = await noChannel.tools.get("create_session").execute("x", { name: "N" }, undefined, undefined, {});
+  expect(missing.details.ok).toBe(false);
+  expect(missing.details.reason).toBe("channel-missing");
+  expect(missing.details.sessionId).toBeUndefined();
+  expect(missing.content[0].text).toContain("channel");
+
+  // Peer never joins AgentMesh.
+  const work1 = dir();
+  const channel1 = join(work1, "1.close");
+  const timers = fakePi();
+  installCreateSession(timers.pi, {
+    env: { OMP_TABS_BUDDY: "1" }, channel: channel1, sessionDir: work1, selfPid: 1,
+    createPollMs: 10, createTimeoutMs: 30, listPeers: async () => [],
+  });
+  const timedOut = await timers.tools.get("create_session").execute("x", {}, undefined, undefined, {});
+  expect(timedOut.details.ok).toBe(false);
+  expect(timedOut.details.reason).toBe("create-timeout");
+  expect(timedOut.details.created).toBe(false);
+  expect(timedOut.details.sessionId).toMatch(CREATE_UUID_RE);
+  expect(timedOut.content[0].text).toContain(timedOut.details.sessionId);
+  expect(timedOut.content[0].text.toLowerCase()).toContain("do not retry blindly");
+
+  // Tab created, then delivery throws.
+  const work2 = dir();
+  const channel2 = join(work2, "1.close");
+  const failing = fakePi();
+  let requestId2 = "";
+  installCreateSession(failing.pi, {
+    env: { OMP_TABS_BUDDY: "1" }, channel: channel2, sessionDir: work2, selfPid: 1,
+    createPollMs: 10, createTimeoutMs: 100,
+    listPeers: async () => {
+      const req = JSON.parse(readFileSync(channel2 + ".buddy", "utf8"));
+      requestId2 = req.id;
+      return [{ pid: 7001, project: work2, title: "Task", sessionId: req.id, status: "idle" }];
+    },
+    send: async () => { throw Error("socket lost"); },
+  });
+  const failed = await failing.tools.get("create_session").execute("x", { prompt: "Do the task" }, undefined, undefined, {});
+  expect(failed.details.ok).toBe(false);
+  expect(failed.details.created).toBe(true);
+  expect(failed.details.sessionId).toBe(requestId2);
+  expect(failed.details.pid).toBe(7001);
+  expect(failed.details.reason).toBe("delivery-failed");
+  expect(failed.content[0].text).toContain(requestId2);
+  expect(failed.content[0].text).toContain("7001");
+  expect(failed.content[0].text).toContain("message_session");
+  expect(failed.content[0].text.toLowerCase()).toContain("do not call create_session again");
+  expect(failed.content[0].text).toContain("socket lost");
+
+  // Tab created, then delivery hangs past its timeout.
+  const work3 = dir();
+  const channel3 = join(work3, "1.close");
+  const hanging = fakePi();
+  let requestId3 = "";
+  installCreateSession(hanging.pi, {
+    env: { OMP_TABS_BUDDY: "1" }, channel: channel3, sessionDir: work3, selfPid: 1,
+    createPollMs: 10, createTimeoutMs: 100, deliveryTimeoutMs: 20,
+    listPeers: async () => {
+      const req = JSON.parse(readFileSync(channel3 + ".buddy", "utf8"));
+      requestId3 = req.id;
+      return [{ pid: 7101, project: work3, title: "Hang", sessionId: req.id, status: "idle" }];
+    },
+    send: () => new Promise(() => {}),
+  });
+  const deliveryTimeout = await hanging.tools.get("create_session").execute("x", { prompt: "Hang" }, undefined, undefined, {});
+  expect(deliveryTimeout.details.ok).toBe(false);
+  expect(deliveryTimeout.details.created).toBe(true);
+  expect(deliveryTimeout.details.reason).toBe("delivery-timeout");
+  expect(deliveryTimeout.details.sessionId).toBe(requestId3);
+  expect(deliveryTimeout.details.pid).toBe(7101);
+  expect(deliveryTimeout.content[0].text).toContain(requestId3);
+  expect(deliveryTimeout.content[0].text).toContain("7101");
+  expect(deliveryTimeout.content[0].text).toContain("message_session");
+  expect(deliveryTimeout.content[0].text.toLowerCase()).toContain("do not call create_session again");
 });
 
 test("steer prompt capture survives missing before_agent_start.prompt, message events and branch fallback", async () => {

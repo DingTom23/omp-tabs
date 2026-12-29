@@ -88,7 +88,7 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 | --- | --- |
 | 点击 + 或 Alt+T | 在启动时的项目目录创建新标签 |
 | **Alt+Shift+S**、侧边栏底部的 **设置** 或 **/tabs settings** | 调整滚轮速度、详情行数、侧边栏宽度、动效、声音、快捷键、本地语音输入和项目 MCP。自动保存 |
-| **/pmcp** | 打开 **设置 → 项目 MCP**，勾选/取消勾选当前项目的 MCP 服务器（仅将禁用项写入 `.omp/config.yml` 的 `disabledExtensions: [mcp:<name>]`）。也支持 `list`、`off <name...>`、`on <name...>`、`only <name...>` 和 `reset` |
+| **/pmcp** | 打开 **设置 → 项目 MCP**，勾选/取消勾选当前项目的 MCP 服务器（仅将禁用项写入 `.omp/config.yml` 的 `disabledExtensions: [mcp:<name>]`）。也支持 `list`、`off <name...>`、`on <name...>`、`only <name...>` 和 `reset`。普通标签与 Project Buddy 标签均可用；`/workflow`、`/session` 仅在普通标签可用 |
 | **/workflow** | 列出或运行保存在 `.omp/workflows/`、`.claude/workflows/`、`~/.omp/workflows/` 或 `~/.claude/workflows/` 的 Claude 风格 workflow 脚本。支持 `list`、`<名称> [参数]` 和 `help` |
 | **Alt+X**（语音快捷键） | 在“设置 → 语音输入”开启后使用本地语音：短按切换、长按说话，**Esc** 取消。默认关闭 |
 | **Ctrl+Q** | 优先跳到需要处理的后台标签——等待审批、执行失败、收到新消息、已完成，同级按最新事件优先——全部处理完后回到出发标签。没有待处理事件时按最近使用顺序轮换。只有一个标签时切换项目侧边栏 |
@@ -123,7 +123,7 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 
 ## Project Buddy 与项目记忆
 
-在任意标签输入 **`/buddy`** 即可打开项目级常驻搭档标签（固定在顶栏最左侧 `◇ Buddy`）。Buddy 使用 `<sessionDir>/.omp-tabs-buddy/memory/` 下的五本可读账本（`identity.md`、`project.md`、`decisions.md`、`open.md`、`later.md`）维护跨会话思考连续性；提供跨历史检索（`search_sessions` / `read_session`）、实时项目快照（`project_overview`）、跨会话传话与后台唤醒休眠/历史会话（`message_session`，传 `scope: "all"` 可达其他项目的活跃会话），以及保留“接着想”、已确认决定、已否决方向与未决问题的专属 `session.compacting` 压缩提示词。稳定的记忆块与易变的实时快照分离以保护 Prompt Cache；涉及代码、配置或历史决定是否真实存在时，Buddy 会先做轻量只读核实再作答。Buddy 会话名为 `buddy`，只保留精简的只读工具集并使用紧凑上下文（记忆摘要加小型实时快照）；没有值得汇报的内容时，主动检查会保持完全静默。
+在任意标签输入 **`/buddy`** 即可打开项目级常驻搭档标签（固定在顶栏最左侧 `◇ Buddy`）。Buddy 使用 `<sessionDir>/.omp-tabs-buddy/memory/` 下的五本可读账本（`identity.md`、`project.md`、`decisions.md`、`open.md`、`later.md`）维护跨会话思考连续性；提供跨历史检索（`search_sessions` / `read_session`）、实时项目快照（`project_overview`）、跨会话传话与后台唤醒休眠/历史会话（`message_session`，传 `scope: "all"` 可达其他项目的活跃会话），还可用 `create_session` 在后台直接新建一个全新上下文的普通编码标签（默认在项目目录，使用普通模型/角色和完整工具集，不抢当前焦点；可附带 `prompt`，在新会话上线后立即投递自包含的初始任务），以及保留“接着想”、已确认决定、已否决方向与未决问题的专属 `session.compacting` 压缩提示词。由于新会话没有当前对话历史，`create_session` 的 `prompt` 必须自包含背景、目标、约束与验收标准；标签创建后若投递失败，请用返回的 `sessionId` 通过 `message_session` 重试，不要重复新建标签。稳定的记忆块与易变的实时快照分离以保护 Prompt Cache；涉及代码、配置或历史决定是否真实存在时，Buddy 会先做轻量只读核实再作答。Buddy 会话名为 `buddy`，只保留精简的只读工具集并使用紧凑上下文（记忆摘要加小型实时快照）；没有值得汇报的内容时，主动检查会保持完全静默。
 
 常用命令：`/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。
 

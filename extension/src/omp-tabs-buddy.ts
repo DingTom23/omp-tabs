@@ -11,7 +11,7 @@ import {
   installMemoryTool, hasOnboardingNotes, memoryPages, memorySummary,
 } from "./omp-tabs-buddy-memory.ts";
 import { installBuddyProactive, isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
-import { installBuddyRelay, publishOpenSession } from "./omp-tabs-buddy-relay.ts";
+import { createRelayGuard, installBuddyRelay, installCreateSession, publishOpenSession } from "./omp-tabs-buddy-relay.ts";
 import { installBuddySearch } from "./omp-tabs-buddy-search.ts";
 import { reader } from "./omp-tabs-views.ts";
 
@@ -25,7 +25,8 @@ export const BUDDY_CONTEXT_MAX_CHARS = 6000;
 export const BUDDY_SESSION_NAME = "buddy";
 export const BUDDY_CONTEXT_MEMORY_CHARS = 2400;
 export const BUDDY_SNAPSHOT_TOKENS = 300;
-export const BUDDY_ACTIVE_TOOLS = ["project_overview", "search_sessions", "read_session", "project_memory", "message_session", "buddy_stay_silent", "buddy_decisions", "read", "read_file", "grep", "glob", "ls"];
+export const BUDDY_ESSENTIAL_TOOLS = ["project_overview", "search_sessions", "read_session", "project_memory", "message_session", "create_session", "buddy_stay_silent", "buddy_decisions"];
+export const BUDDY_ACTIVE_TOOLS = [...BUDDY_ESSENTIAL_TOOLS, "read", "read_file", "grep", "glob", "ls"];
 const BUDDY_ACTIVE_TOOL_SET = new Set(BUDDY_ACTIVE_TOOLS);
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROACTIVITIES = ["quiet", "balanced", "active"];
@@ -33,7 +34,7 @@ const PROACTIVITIES = ["quiet", "balanced", "active"];
 export const BUDDY_PROMPT = [
   BUDDY_PROMPT_MARKER,
   "You are this project's Project Buddy: a long-lived companion and thinking partner for the user, focused on continuity of thought, attention management, decisions, and project progress across sessions.",
-  "- You are NOT a generic coding assistant or customer-service bot. NEVER introduce yourself as a coding assistant (编程助手), NEVER recite a brochure/list of your tools or capabilities, and NEVER offer to run scripts or take over heavy coding unless the user explicitly asks. Relay real implementation work to other sessions with message_session.",
+  "- You are NOT a generic coding assistant or customer-service bot. NEVER introduce yourself as a coding assistant (编程助手), NEVER recite a brochure/list of your tools or capabilities, and NEVER offer to run scripts or take over heavy coding unless the user explicitly asks. Use message_session to assign work to or follow up with existing sessions; use create_session when a brand-new ordinary coding session with clean context is needed (new sessions have no history from this conversation, so the task description must be self-contained with background, goal, constraints and acceptance criteria).",
   "- Keep continuity over time; store durable notes with project_memory, keeping user decisions distinct from agent suggestions.",
   "- Memory notes are historical hints that may lag behind the repo. Before claiming whether a file, symbol, config, feature, branch, process, or past decision exists right now, verify with read-only tools (glob/grep/read, project_overview, search_sessions/read_session). If not found, state plainly what was checked and never invent paths, symbols, or unverified facts.",
   "- During a system-triggered proactive check: if the user need not be interrupted now, call buddy_stay_silent(reason, category) as your only action and write no reply text; otherwise give one concise useful update. Use buddy_decisions to explain past choices.",
@@ -349,9 +350,26 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
     } catch {}
     try {
       const active = pi.getActiveTools?.();
-      if (Array.isArray(active) && active.some((name) => !BUDDY_ACTIVE_TOOL_SET.has(name))) {
-        const next = active.filter((name) => BUDDY_ACTIVE_TOOL_SET.has(name));
-        if (next.length) void Promise.resolve(pi.setActiveTools?.(next)).catch(() => {});
+      if (Array.isArray(active)) {
+        const next = [];
+        const seen = new Set();
+        for (const name of active) {
+          if (BUDDY_ACTIVE_TOOL_SET.has(name) && !seen.has(name)) {
+            seen.add(name);
+            next.push(name);
+          }
+        }
+        // Restored or reloaded Buddy sessions may have persisted an older
+        // activeTools list without newer essential tools (create_session).
+        for (const name of BUDDY_ESSENTIAL_TOOLS) {
+          if (!seen.has(name)) {
+            seen.add(name);
+            next.push(name);
+          }
+        }
+        if (next.length !== active.length || next.some((name, i) => name !== active[i])) {
+          void Promise.resolve(pi.setActiveTools?.(next)).catch(() => {});
+        }
       }
     } catch {}
   };
@@ -452,13 +470,30 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
       ...(options.memory ?? {}), env, getContext, sessionDir: options.sessionDir, memoryDir: options.memoryDir,
       onWrite: (info) => completeOnboarding(info?.sessionDir ? { sessionManager: { getSessionDir: () => info.sessionDir } } : latestCtx, info?.memoryDir),
     });
+    const relayGuard = options.guard ?? options.relay?.guard ?? options.createSession?.guard ??
+      createRelayGuard(options.guardOptions ?? options.relay?.guardOptions ?? options.createSession?.guardOptions);
     installBuddyRelay(pi, {
       ...(options.relay ?? {}), env, channel, getContext, sessionDir: options.sessionDir, sessions: options.sessions,
       listSessions: options.listSessions, peers: options.peers, listPeers: options.listPeers,
       onPeers: options.onPeers ?? options.relay?.onPeers,
       selfPid: options.selfPid, excludeSessionId: options.excludeSessionId,
-      send: options.send, guard: options.guard, routes: options.routes,
+      send: options.send, guard: relayGuard, routes: options.routes,
     });
+    const createSessionOptions = {
+      ...(options.createSession ?? {}),
+      env, channel, getContext,
+      sessionDir: options.sessionDir ?? options.createSession?.sessionDir,
+      controlDir: channel ? dirname(channel) : (options.controlDir ?? options.createSession?.controlDir),
+      listPeers: options.listPeers ?? options.createSession?.listPeers,
+      selfPid: options.selfPid ?? options.createSession?.selfPid,
+      excludeSessionId: options.excludeSessionId ?? options.createSession?.excludeSessionId,
+      send: options.send ?? options.createSession?.send,
+      guard: relayGuard,
+    };
+    if (options.createPollMs !== undefined) createSessionOptions.createPollMs = options.createPollMs;
+    if (options.createTimeoutMs !== undefined) createSessionOptions.createTimeoutMs = options.createTimeoutMs;
+    if (options.deliveryTimeoutMs !== undefined) createSessionOptions.deliveryTimeoutMs = options.deliveryTimeoutMs;
+    installCreateSession(pi, createSessionOptions);
     installBuddyProactive(pi, {
       ...(options.proactive ?? {}), env, getContext, channel,
       controlDir: channel ? dirname(channel) : options.controlDir,

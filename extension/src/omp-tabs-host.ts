@@ -614,15 +614,17 @@ export default function tabHost(pi) {
     onUnknownParty: () => refreshPeers(active),
     onMessage: () => state.message(),
   });
-  // Buddy keeps its own lightweight tool set; subsession delegation and project
-  // MCP loading stay out of its context.
+  // Buddy keeps its own lightweight tool set; subsession delegation and
+  // workflow execution stay out of its context. Project MCP settings and sync
+  // apply to every tab (including Buddy) so disabled servers hide immediately
+  // and .mcp-state reports what the tab actually loaded.
   const buddy = process.env.OMP_TABS_BUDDY === "1";
   subsessions = buddy ? undefined : installSubsessions(pi, channel, {
     irc,
     onMessage: () => state.message(),
   });
   const voice = installVoice(pi, channel);
-  const projectMcp = buddy ? undefined : installProjectMcp(pi, channel);
+  const projectMcp = installProjectMcp(pi, channel);
   if (!buddy) installWorkflow(pi, { env: process.env });
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
@@ -649,7 +651,7 @@ export default function tabHost(pi) {
       library();
       subsessions?.poll();
       voice.poll();
-      projectMcp?.poll();
+      projectMcp.poll();
       state.sync();
       const look = channel + ".look";
       if (existsSync(look)) {

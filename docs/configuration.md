@@ -8,7 +8,7 @@ Under Shortcuts, press **Enter** or click a row, then press the new shortcut. Th
 
 Under Voice, use **←→** to change choices and **Enter** to rebind the voice shortcut or activate Download model, the dictionary editor or Microphone test. The dictionary editor uses **n** to add, **Enter** to edit, **Del** to remove and **Esc** to go back; edits save immediately.
 
-Under Project MCP (or via `/pmcp`), toggle discovered MCP servers with **Space**, **Enter**, **←→** or click. Unchecked servers are saved as `mcp:<name>` entries under `disabledExtensions` in `<project>/.omp/config.yml` (blacklist only, preserving comments and non-`mcp:` items). Disabling hides tools immediately in running tabs; re-enabling a server that was not loaded at startup takes effect after a new tab or `/reload`. **Backspace** clears the project MCP blacklist. `/pmcp` also accepts `list`, `off <name...>`, `on <name...>`, `only <name...>` and `reset`.
+Under Project MCP (or via `/pmcp`, available in both ordinary and Project Buddy tabs; `/workflow` and `/session` remain ordinary-tab only), toggle discovered MCP servers with **Space**, **Enter**, **←→** or click. Unchecked servers are saved as `mcp:<name>` entries under `disabledExtensions` in `<project>/.omp/config.yml` (blacklist only, preserving comments and non-`mcp:` items). Disabling hides tools immediately in running tabs; re-enabling a server that was not loaded at startup takes effect after a new tab or `/reload`. **Backspace** clears the project MCP blacklist. `/pmcp` also accepts `list`, `off <name...>`, `on <name...>`, `only <name...>` and `reset`.
 
 Changes save automatically to the user file below. If it doesn't exist, the defaults apply until you make your first change.
 

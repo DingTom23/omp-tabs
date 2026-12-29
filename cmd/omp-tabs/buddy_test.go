@@ -1419,6 +1419,88 @@ func TestBuddyHandleRenameAndProactivity(t *testing.T) {
 	}
 }
 
+func TestBuddyCreateSessionOpensNamedBackgroundTab(t *testing.T) {
+	buddyTestLocale(t)
+	a, _, one, _, _, _ := newBuddyTestApp(t)
+	dir := t.TempDir()
+	a.storage = &workspace{file: filepath.Join(dir, "window-1.json")}
+	a.exe = os.Args[0]
+	a.controlDir = dir
+	a.config = filepath.Join(dir, "omp-tabs.yml")
+	a.folder = "demo"
+	a.events = make(chan event, 64)
+	a.active, a.current = one, 1
+	defer cleanupSpawnedTabs(a)
+
+	id := newID()
+	raw := "  Review   PR\u200b  "
+	wantName := normalizeTabName(raw)
+	if wantName != "Review PR" {
+		t.Fatalf("normalizeTabName fixture = %q", wantName)
+	}
+	req, err := json.Marshal(buddyRequest{Action: "create-session", ID: id, Name: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.handleBuddyRequest(req)
+
+	idx := slices.IndexFunc(a.tabs, func(tb *tab) bool { return tb.id == id })
+	if idx < 0 {
+		t.Fatalf("tab %s not created: tabs=%d notice=%q", id, len(a.tabs), a.notice)
+	}
+	tb := a.tabs[idx]
+	if tb.buddy || tb.dormant {
+		t.Fatalf("create-session opened wrong tab kind: buddy=%v dormant=%v", tb.buddy, tb.dormant)
+	}
+	if tb.customName != wantName {
+		t.Fatalf("customName = %q, want %q", tb.customName, wantName)
+	}
+	if a.active != one || a.current != 1 {
+		t.Fatalf("create-session stole focus: active=%v current=%d", a.active == one, a.current)
+	}
+
+	saved := loadCheckpoint(a.storage.file)
+	if saved.Names[id] != wantName || !slices.Contains(saved.Tabs, id) || saved.Active != one.id {
+		t.Fatalf("workspace checkpoint = %+v", saved)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, rosterFile))
+	if err != nil {
+		t.Fatalf("read roster: %v", err)
+	}
+	var doc rosterDoc
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("unmarshal roster: %v", err)
+	}
+	entryIdx := slices.IndexFunc(doc.Tabs, func(e rosterEntry) bool { return e.ID == id })
+	if entryIdx < 0 {
+		t.Fatalf("roster missing %s: %+v", id, doc.Tabs)
+	}
+	entry := doc.Tabs[entryIdx]
+	if entry.Buddy || entry.Name != wantName || entry.Number <= 0 || entry.PID <= 0 {
+		t.Fatalf("roster entry = %+v", entry)
+	}
+
+	// A duplicate create-session for a live id must not open a second tab.
+	before := len(a.tabs)
+	dup, _ := json.Marshal(buddyRequest{Action: "create-session", ID: id, Name: "Other"})
+	a.handleBuddyRequest(dup)
+	if len(a.tabs) != before || a.active != one || a.current != 1 {
+		t.Fatalf("duplicate create-session changed tabs: %d -> %d active=%v current=%d", before, len(a.tabs), a.active == one, a.current)
+	}
+
+	// Invalid and empty IDs are rejected with an alert and no new tab.
+	for _, bad := range []string{`{"action":"create-session","id":"not-a-uuid","name":"Bad"}`, `{"action":"create-session","name":"Bad"}`} {
+		a.notice = ""
+		a.handleBuddyRequest([]byte(bad))
+		if len(a.tabs) != before {
+			t.Fatalf("invalid request %s created a tab", bad)
+		}
+		if a.notice == "" {
+			t.Fatalf("invalid request %s did not alert", bad)
+		}
+	}
+}
+
 func TestOpenTabInBackground(t *testing.T) {
 	buddyTestLocale(t)
 	a, _, one, two, _, _ := newBuddyTestApp(t)

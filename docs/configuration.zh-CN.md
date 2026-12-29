@@ -8,7 +8,7 @@
 
 语音输入分组里，用 **←→** 调整选项，按 **Enter** 修改语音快捷键，或开始下载模型、打开术语词典编辑器和麦克风测试。词典编辑器里按 **n** 新增、**Enter** 编辑、**Del** 删除、**Esc** 返回；改动立即保存。
 
-项目 MCP 分组（或输入 `/pmcp`）用方框勾选/取消勾选当前项目可用的 MCP 服务器（按 **Space**、**Enter**、**←→** 或鼠标点击）。仅将禁用的项作为 `mcp:<name>` 写入项目 `.omp/config.yml` 的 `disabledExtensions` 黑名单，保留已有注释和其他非 `mcp:` 条目。禁用会立即隐藏当前会话中的工具；重新启用未在启动时加载的 MCP 需新开标签页或运行 `/reload`。按 **Backspace** 清空本项目 MCP 黑名单。`/pmcp` 也支持 `list`、`off <name...>`、`on <name...>`、`only <name...>` 和 `reset`。
+项目 MCP 分组（或输入 `/pmcp`，普通标签与 Project Buddy 标签均可用；`/workflow`、`/session` 仅在普通标签可用）用方框勾选/取消勾选当前项目可用的 MCP 服务器（按 **Space**、**Enter**、**←→** 或鼠标点击）。仅将禁用的项作为 `mcp:<name>` 写入项目 `.omp/config.yml` 的 `disabledExtensions` 黑名单，保留已有注释和其他非 `mcp:` 条目。禁用会立即隐藏当前会话中的工具；重新启用未在启动时加载的 MCP 需新开标签页或运行 `/reload`。按 **Backspace** 清空本项目 MCP 黑名单。`/pmcp` 也支持 `list`、`off <name...>`、`on <name...>`、`only <name...>` 和 `reset`。
 
 改动自动保存到下面的用户配置文件。没有这个文件时使用默认值，第一次改动时创建。
 

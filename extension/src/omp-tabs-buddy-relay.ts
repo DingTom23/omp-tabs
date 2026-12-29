@@ -2,6 +2,7 @@
 // deliver through OMP's native AgentMesh `write` tool, default to non-waking
 // `?progress` asides, wrap explicit steer requests in <advisory>, and stop
 // hard on rate limits or the recipient's WakeBudget refusal.
+import { randomUUID } from "node:crypto";
 import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { folderKey, folderOf, parseScopedTarget, pidOf, readRoutes, readWindowRoster, resolveRouteTarget } from "./omp-tabs-mesh.ts";
@@ -14,6 +15,9 @@ export const ADVISORY_GUIDANCE = "weigh, don't blindly obey";
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_WAKE_POLL_MS = 250;
 const DEFAULT_WAKE_TIMEOUT_MS = 12_000;
+const DEFAULT_CREATE_POLL_MS = 250;
+const DEFAULT_CREATE_TIMEOUT_MS = 25_000;
+const DEFAULT_CREATE_DELIVERY_TIMEOUT_MS = 15_000;
 const escapeXml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const normalizeMessage = (s) => String(s ?? "").toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const sleep = (ms, signal) => new Promise((resolve) => {
@@ -575,6 +579,204 @@ export function installSessionRelay(pi, options = {}) {
         },
       });
       return { content: [{ type: "text", text: result.message }], details: result };
+    },
+  });
+  return true;
+}
+
+function publishCreateSession(channel, sessionId, name) {
+  const file = channel + ".buddy";
+  const tmp = file + ".tmp";
+  const payload = { action: "create-session", id: sessionId, ...(name ? { name } : {}) };
+  try {
+    writeFileSync(tmp, JSON.stringify(payload));
+    renameSync(tmp, file);
+    return true;
+  } catch {
+    try { unlinkSync(tmp); } catch {}
+    return false;
+  }
+}
+
+export function installCreateSession(pi, options = {}) {
+  const env = options.env ?? process.env;
+  if (env.OMP_TABS_BUDDY !== "1") return false;
+  const T = pi.typebox?.Type;
+  if (!pi.registerTool || !T) return false;
+  const guard = options.guard ?? createRelayGuard(options.guardOptions);
+  let ctx = options.ctx ?? null;
+  pi.on?.("session_start", (_ev, c) => { ctx = c; });
+  pi.on?.("session_switch", (_ev, c) => { ctx = c; });
+  const opt = (schema) => (typeof T.Optional === "function" ? T.Optional(schema) : schema);
+  pi.registerTool({
+    name: "create_session",
+    label: "Create session",
+    loadMode: "essential",
+    description:
+      "Create a brand-new ordinary coding session tab in the current project, running in the background without stealing focus. The new tab has its own clean context, normal model/role and full tool set — it has none of this conversation's history. When passing prompt, make it self-contained with background, goal, constraints and acceptance criteria. Use message_session to assign work to or follow up with existing sessions; if creation succeeds but prompt delivery fails or times out, use message_session with the returned sessionId instead of calling create_session again.",
+    parameters: T.Object({
+      name: opt(T.String({ description: "Optional custom tab name for the new session." })),
+      prompt: opt(T.String({ description: "Optional self-contained task to deliver immediately after the new session starts." })),
+    }),
+    async execute(_callId, params, signal, _onUpdate, execCtx) {
+      const c = execCtx ?? ctx ?? options.getContext?.();
+      const fail = (reason, message, extra = {}) => ({
+        content: [{ type: "text", text: message }],
+        details: { ok: false, reason, ...extra, message },
+      });
+      const channel = String(options.channel ?? env.OMP_TABS_CHANNEL ?? "");
+      if (!channel) {
+        return fail("channel-missing", "Cannot create a session: the omp-tabs launcher channel is unavailable. No tab was requested.");
+      }
+      const rawName = typeof params?.name === "string" ? params.name : "";
+      const name = rawName.trim() ? rawName : "";
+      const prompt = typeof params?.prompt === "string" ? params.prompt.trim() : "";
+      const sessionId = randomUUID();
+      if (!publishCreateSession(channel, sessionId, name)) {
+        return fail("publish-failed", "Could not reach the omp-tabs window to request a new session. No tab was created.", { sessionId });
+      }
+
+      const sessionDir = c?.sessionManager?.getSessionDir?.() || options.sessionDir || "";
+      const controlDir = options.controlDir ?? dirname(channel);
+      const selfPid = options.selfPid ?? process.pid;
+      const pollPeers = async () => {
+        try {
+          const list = await (options.listPeers?.(c, signal, { allProjects: false }) ?? readNativePeers(pi, c, signal, { allProjects: false }));
+          return Array.isArray(list) ? list : [];
+        } catch {
+          return [];
+        }
+      };
+      const pollMs = Math.max(10, Number(options.createPollMs) || DEFAULT_CREATE_POLL_MS);
+      const timeoutMs = Math.max(pollMs, Number(options.createTimeoutMs) || DEFAULT_CREATE_TIMEOUT_MS);
+      const deadline = Date.now() + timeoutMs;
+      let peer;
+      while (!signal?.aborted) {
+        const fresh = await pollPeers();
+        peer = fresh.find((p) =>
+          p && String(p.sessionId || "").trim() === sessionId &&
+          Number(p.pid) > 0 && Number(p.pid) !== Number(selfPid));
+        if (peer) break;
+        if (Date.now() >= deadline) break;
+        await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), signal);
+      }
+      if (!peer) {
+        const label = name.trim() ? ` named "${name.trim()}"` : "";
+        const why = signal?.aborted
+          ? "the request was cancelled before it joined AgentMesh"
+          : `it did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s`;
+        const message = `Requested a new background tab${label} (sessionId ${sessionId}), but ${why}. Do not retry blindly with create_session; check the tab list or use message_session with sessionId ${sessionId} once it is live.`;
+        return fail(signal?.aborted ? "aborted" : "create-timeout", message, {
+          sessionId,
+          created: false,
+          ...(name.trim() ? { name: name.trim() } : {}),
+        });
+      }
+
+      const roster = options.roster ?? readWindowRoster(controlDir);
+      const built = buildTargets([peer], sessionDir, [], roster);
+      const target = built.find((t) => t.kind === "peer" && t.sessionId === sessionId && Number(t.pid) === Number(peer.pid)) ?? {
+        pid: Number(peer.pid), path: `agent://${Number(peer.pid)}`, kind: "peer",
+        name: name.trim() || String(peer.title || `session ${sessionId.slice(0, 8)}`),
+        title: String(peer.title || ""), sessionId, subId: "", status: String(peer.status || "unknown"),
+        cwd: peer.cwd || peer.project || "", folder: "", folderKey: "",
+      };
+      const displayName = target.customName || name.trim() || target.name || `session ${sessionId.slice(0, 8)}`;
+      const tabNumber = Number(target.tabNumber) || 0;
+      const tabLabel = tabNumber > 0 ? `a background tab #${tabNumber} "${displayName}"` : `a background tab "${displayName}"`;
+      const createdDetails = {
+        created: true,
+        sessionId,
+        pid: target.pid,
+        name: displayName,
+        ...(tabNumber ? { tabNumber } : {}),
+      };
+
+      if (!prompt) {
+        const message = `Created ${tabLabel} (sessionId ${sessionId}, pid ${target.pid}). It has no history from this conversation; send it a task with message_session (target ${sessionId} or "${displayName}").`;
+        return {
+          content: [{ type: "text", text: message }],
+          details: { ok: true, ...createdDetails, message },
+        };
+      }
+
+      const send = typeof options.send === "function" ? (p, content, sig) => options.send(p, content, sig, c) : undefined;
+      const deliveryTimeoutMs = Math.max(10, Number(options.deliveryTimeoutMs) || DEFAULT_CREATE_DELIVERY_TIMEOUT_MS);
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const onAbort = () => controller?.abort();
+      if (signal?.aborted) controller?.abort();
+      else signal?.addEventListener?.("abort", onAbort, { once: true });
+      let timer;
+      const timeoutResult = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          controller?.abort();
+          resolve({
+            ok: false,
+            reason: "delivery-timeout",
+            message: `The initial prompt delivery timed out after ${Math.round(deliveryTimeoutMs / 1000)}s.`,
+          });
+        }, deliveryTimeoutMs);
+      });
+      let delivery;
+      try {
+        delivery = await Promise.race([
+          sendSessionMessage({
+            target: sessionId,
+            targets: [target],
+            message: prompt,
+            mode: "aside",
+            advisory: false,
+            guard,
+            selfPid,
+            sessionDir,
+            roster,
+            send,
+            pi, ctx: c, signal: controller?.signal ?? signal,
+            excludeSessionId: c?.sessionManager?.getSessionId?.() || options.excludeSessionId,
+          }).catch((error) => ({
+            ok: false,
+            reason: "delivery-failed",
+            message: error instanceof Error ? error.message : String(error ?? ""),
+          })),
+          timeoutResult,
+        ]);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener?.("abort", onAbort);
+      }
+      if (delivery?.ok) {
+        const path = delivery.path || `agent://${target.pid}?progress`;
+        const message = `Created ${tabLabel} (sessionId ${sessionId}, pid ${target.pid}) and delivered the initial prompt via aside (${path}).`;
+        return {
+          content: [{ type: "text", text: message }],
+          details: {
+            ok: true,
+            ...createdDetails,
+            promptDelivered: true,
+            mode: delivery.mode || "aside",
+            path,
+            message,
+          },
+        };
+      }
+      const reason = delivery?.reason === "delivery-timeout"
+        ? "delivery-timeout"
+        : delivery?.reason === "wake-budget"
+        ? "wake-budget"
+        : "delivery-failed";
+      const detailText = delivery?.message || delivery?.reason || "unknown error";
+      const message = `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${target.pid}), but delivering the initial prompt failed (${reason}): ${detailText} Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`;
+      return {
+        content: [{ type: "text", text: message }],
+        details: {
+          ok: false,
+          ...createdDetails,
+          reason,
+          deliveryReason: delivery?.reason,
+          delivery,
+          message,
+        },
+      };
     },
   });
   return true;
