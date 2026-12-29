@@ -13,8 +13,8 @@ func TestRosterWriteDedupUpdateAndRemove(t *testing.T) {
 		controlDir: dir,
 		folder:     "omp-tabs",
 		tabs: []*tab{
-			{id: "buddy-uuid", label: label{number: 0, customName: "Buddy", buddy: true}, process: &os.Process{Pid: 100}},
-			{id: "tab-1", label: label{number: 1, customName: "登录鉴权", name: "Auth Flow"}, process: &os.Process{Pid: 201}},
+			{id: "buddy-uuid", channel: filepath.Join(dir, "4.close"), label: label{number: 0, customName: "Buddy", buddy: true}, process: &os.Process{Pid: 100}},
+			{id: "tab-1", channel: filepath.Join(dir, "5.close"), label: label{number: 1, customName: "登录鉴权", name: "Auth Flow"}, process: &os.Process{Pid: 201}},
 			{id: "tab-2", label: label{number: 2, name: "Reverse Engineering Research"}, dormant: true, process: &os.Process{Pid: 202}},
 		},
 	}
@@ -32,13 +32,13 @@ func TestRosterWriteDedupUpdateAndRemove(t *testing.T) {
 	if doc.Version != 1 || doc.Folder != "omp-tabs" || len(doc.Tabs) != 3 {
 		t.Fatalf("unexpected roster doc: %+v", doc)
 	}
-	if !doc.Tabs[0].Buddy || doc.Tabs[0].Number != 0 || doc.Tabs[0].PID != 100 {
+	if !doc.Tabs[0].Buddy || doc.Tabs[0].Number != 0 || doc.Tabs[0].PID != 100 || doc.Tabs[0].Serial != 4 {
 		t.Fatalf("unexpected buddy entry: %+v", doc.Tabs[0])
 	}
-	if doc.Tabs[1].Number != 1 || doc.Tabs[1].Name != "登录鉴权" || doc.Tabs[1].PID != 201 {
+	if doc.Tabs[1].Number != 1 || doc.Tabs[1].Name != "登录鉴权" || doc.Tabs[1].PID != 201 || doc.Tabs[1].Serial != 5 {
 		t.Fatalf("unexpected tab 1 entry: %+v", doc.Tabs[1])
 	}
-	if !doc.Tabs[2].Dormant || doc.Tabs[2].PID != 0 || doc.Tabs[2].Number != 2 {
+	if !doc.Tabs[2].Dormant || doc.Tabs[2].PID != 0 || doc.Tabs[2].Number != 2 || doc.Tabs[2].Serial != 0 {
 		t.Fatalf("dormant tab must publish pid 0: %+v", doc.Tabs[2])
 	}
 	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {

@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   SNAPSHOT_MARKER, SNAPSHOT_TOKEN_BUDGET, buildProjectSnapshot, collectTabs, estimateTokens,
-  filterProjectPeers, gitCommonDir, installBuddyObserve, projectOverviewText, readGitState, sameProject, stateStatus,
+  filterProjectPeers, getLastNativePeersError, gitCommonDir, installBuddyObserve, projectOverviewText,
+  readGitState, readNativePeers, sameProject, stateStatus,
 } from "../src/omp-tabs-buddy-observe.ts";
+import { ROSTER_FILE, readWindowRoster } from "../src/omp-tabs-mesh.ts";
 
 const temp = new Set<string>();
 afterEach(() => {
@@ -37,15 +39,15 @@ function fakePi() {
 test("state beacon maps the seven observations to stable statuses", () => {
   const doc = (state, mode, recent = []) => JSON.stringify({ v: 1, seq: 1, state, mode, recent });
   expect(stateStatus("")).toBe("idle");
-  expect(stateStatus(doc("working", "working"))).toBe("active");
+  expect(stateStatus(doc("working", "working"))).toBe("working");
   expect(stateStatus(doc("waiting", "waiting"))).toBe("waiting");
   expect(stateStatus(doc("done", "idle"))).toBe("completed");
   expect(stateStatus(doc("error", "idle"))).toBe("failed");
-  expect(stateStatus(doc("message", "working"))).toBe("active");
+  expect(stateStatus(doc("message", "working"))).toBe("working");
   expect(stateStatus(doc("message", "idle", [{ seq: 1, state: "message" }]))).toBe("message");
   expect(stateStatus(doc("done", "idle", [{ seq: 1, state: "error" }]))).toBe("completed");
   expect(stateStatus(JSON.stringify({ v: 1, seq: 1, state: "bogus", mode: "idle", recent: [{ seq: 1, state: "error" }] }))).toBe("failed");
-  expect(stateStatus("working")).toBe("active");
+  expect(stateStatus("working")).toBe("working");
   expect(stateStatus("waiting")).toBe("waiting");
   expect(stateStatus("done")).toBe("completed");
   expect(stateStatus("error")).toBe("failed");
@@ -77,7 +79,7 @@ test("project snapshot fuses state tabs, subsession tree, peers and git within 4
   writeFileSync(join(sessionDir, ".omp-tabs-subsessions", "tree.json"), JSON.stringify({ version: 1, overrides: {}, collapsed: [] }));
 
   const tabs = collectTabs(controlDir, { sessionDir });
-  expect(tabs.map((t) => t.status)).toEqual(["active", "failed", "completed", "waiting"]);
+  expect(tabs.map((t) => t.status)).toEqual(["working", "failed", "completed", "waiting"]);
   const snapshot = projectOverviewText({
     cwd: "C:\\does-not-exist",
     sessionDir, controlDir, now: Date.parse("2026-12-29T10:00:00Z"),
@@ -87,7 +89,7 @@ test("project snapshot fuses state tabs, subsession tree, peers and git within 4
   });
   expect(snapshot.startsWith(SNAPSHOT_MARKER)).toBe(true);
   expect(snapshot).toContain("Branch: feat/buddy · dirty 2 (a.go, b.ts)");
-  expect(snapshot).toContain("[active] 审查");
+  expect(snapshot).toContain("[working] 审查");
   expect(snapshot).toContain("Reviewer[waiting]");
   expect(snapshot).toContain("[failed]");
   expect(snapshot).toContain("[completed]");
@@ -148,8 +150,153 @@ test("git branch/dirty check and git worktree ownership detection", () => {
   const peers = [
     { pid: 10, project: wt, cwd: wt, title: "Worktree" },
     { pid: 11, project: outside, cwd: outside, title: "Elsewhere" },
+    { pid: 12, project: wt, cwd: wt, title: "Self session", sessionId: "self-session" },
+    { pid: 1, project: wt, cwd: wt, title: "Self pid", sessionId: "other-session" },
   ];
-  expect(filterProjectPeers(peers, repo, { selfPid: 1 }).map((p) => p.pid)).toEqual([10]);
+  expect(filterProjectPeers(peers, repo, { selfPid: 1, excludeSessionId: "self-session" }).map((p) => p.pid)).toEqual([10]);
+});
+
+test("roster is authoritative after one-shot .id files are gone and peers dedupe by id/pid", () => {
+  const controlDir = dir();
+  const sessionDir = dir();
+  const buddyId = "00000000-0000-4000-8000-000000000001";
+  const authId = "11111111-1111-4111-8111-111111111111";
+  const docsId = "22222222-2222-4222-8222-222222222223";
+  const childId = "33333333-3333-4333-8333-333333333334";
+  const buddyPid = 9000;
+  writeFileSync(join(controlDir, ROSTER_FILE), JSON.stringify({
+    v: 1,
+    folder: "omp-tabs",
+    tabs: [
+      { number: 0, id: buddyId, pid: buddyPid, name: "Buddy", title: "Buddy", buddy: true, serial: 1 },
+      { number: 1, id: authId, pid: 9001, name: "登录鉴权", title: "Auth Flow", serial: 7 },
+      { number: 2, id: docsId, pid: 9002, name: "", title: "", serial: 9 },
+    ],
+  }));
+  // The launcher removed every one-shot .id file; state/subs files remain.
+  writeFileSync(join(controlDir, "1.close.state"), JSON.stringify({ v: 1, seq: 1, state: "working", mode: "working", recent: [] }));
+  writeFileSync(join(controlDir, "7.close.state"), JSON.stringify({ v: 1, seq: 1, state: "working", mode: "working", recent: [] }));
+  writeFileSync(join(controlDir, "7.close.subs"), JSON.stringify({
+    v: 1, session: authId, subs: [{ id: "s1", name: "Reviewer", state: "waiting", sessionId: childId, activity: "approval" }],
+  }));
+  writeFileSync(join(controlDir, "9.close.state"), JSON.stringify({ v: 1, seq: 1, state: "waiting", mode: "waiting", recent: [] }));
+  mkdirSync(join(sessionDir, ".omp-tabs-subsessions"), { recursive: true });
+  writeFileSync(join(sessionDir, ".omp-tabs-subsessions", "tree.json"), JSON.stringify({ version: 1, overrides: {}, collapsed: [] }));
+
+  expect(readWindowRoster(controlDir)?.tabs.map((t) => t.serial)).toEqual([1, 7, 9]);
+
+  const peers = [
+    { pid: buddyPid, project: "C:\\proj", cwd: "C:\\proj", title: "Buddy peer", sessionId: buddyId, status: "running" },
+    { pid: 9001, project: "C:\\proj", cwd: "C:\\proj", title: "Auth peer", sessionId: authId, status: "running" },
+    { pid: 9002, project: "C:\\proj", cwd: "C:\\proj", title: "Docs peer", sessionId: docsId, status: "running" },
+  ];
+  const text = projectOverviewText({
+    cwd: "C:\\proj", controlDir, sessionDir,
+    excludeSessionId: buddyId, selfPid: buddyPid,
+    git: { isRepo: false }, filterPeers: false, peers,
+    now: Date.parse("2026-12-29T10:00:00Z"),
+  });
+  const tabLines = text.split("\n").filter((line) => line.startsWith("- ["));
+  expect(tabLines).toEqual([
+    "- [#1 working] 登录鉴权 (11111111) · subs: s1 Reviewer[waiting]",
+    "- [#2 waiting] Docs peer (22222222)",
+  ]);
+  expect(text).toContain("Tabs (2):");
+  expect(text).not.toContain("?");
+  expect(text).not.toContain("◇ Buddy");
+  expect(tabLines).toHaveLength(2);
+
+  const allTabs = collectTabs(controlDir, { sessionDir, selfPid: 123456 });
+  expect(allTabs.map((t) => t.id)).toEqual([buddyId, authId, docsId]);
+  const buddySnapshot = buildProjectSnapshot({
+    at: Date.parse("2026-12-29T10:00:00Z"), git: { isRepo: false }, tabs: allTabs,
+  });
+  expect(buddySnapshot).toContain("- [◇ Buddy working] Buddy (00000000)");
+});
+
+test("readNativePeers prefers current-session invokeTool, retries transient failures and records errors", async () => {
+  let invoked = 0;
+  const invokeCtx = {
+    sessionManager: { getSessionId: () => "buddy-session" },
+    invokeTool: async (name, args) => {
+      invoked++;
+      expect(name).toBe("read");
+      expect(args).toEqual({ path: "agent://peers?json" });
+      return { content: [{ type: "text", text: JSON.stringify([{ pid: 501, title: "Current" }]) }] };
+    },
+  };
+  expect(await readNativePeers({}, invokeCtx, undefined, { retries: 0 }))
+    .toEqual([{ pid: 501, title: "Current" }]);
+  expect(invoked).toBe(1);
+  expect(getLastNativePeersError()).toBe("");
+
+  let calls = 0;
+  let seenCtx = null;
+  const registryPi = {
+    pi: {
+      AgentRegistry: {
+        global: () => ({
+          list: () => [
+            { id: "sub-1", session: { sessionManager: { getSessionId: () => "other" }, getToolByName: () => undefined } },
+            {
+              id: "Main",
+              session: {
+                sessionManager: { getSessionId: () => "buddy-session" },
+                getToolByName: () => ({
+                  execute: async (_callId, params, _signal, _onUpdate, execCtx) => {
+                    calls++;
+                    seenCtx = execCtx;
+                    expect(params).toEqual({ path: "agent://peers?json" });
+                    if (calls === 1) return { isError: true, content: [{ type: "text", text: "mesh temporary error" }] };
+                    if (calls === 2) return { content: [{ type: "text", text: "not json" }] };
+                    return { content: [{ type: "text", text: JSON.stringify([{ pid: 777, title: "Recovered" }]) }] };
+                  },
+                }),
+              },
+            },
+          ],
+        }),
+      },
+    },
+  };
+  const ctx = { sessionManager: { getSessionId: () => "buddy-session" } };
+  expect(await readNativePeers(registryPi, ctx, undefined, { retries: 2, retryDelayMs: 0 }))
+    .toEqual([{ pid: 777, title: "Recovered" }]);
+  expect(calls).toBe(3);
+  expect(seenCtx.programmatic).toBe(true);
+  expect(getLastNativePeersError()).toBe("");
+
+  const errors = [];
+  const failingPi = {
+    pi: {
+      AgentRegistry: {
+        global: () => ({
+          list: () => [{ id: "Main", session: { getToolByName: () => ({
+            execute: async () => ({ content: [{ type: "text", text: "broken" }] }),
+          }) } }],
+        }),
+      },
+    },
+  };
+  expect(await readNativePeers(failingPi, ctx, undefined, {
+    retries: 0, retryDelayMs: 0, onError: (reason) => errors.push(reason),
+  })).toEqual([]);
+  expect(getLastNativePeersError()).toContain("not JSON");
+  expect(errors).toEqual([getLastNativePeersError()]);
+
+  const emptyPi = {
+    pi: {
+      AgentRegistry: {
+        global: () => ({
+          list: () => [{ id: "Main", session: { getToolByName: () => ({
+            execute: async () => ({ content: [{ type: "text", text: "[]" }] }),
+          }) } }],
+        }),
+      },
+    },
+  };
+  expect(await readNativePeers(emptyPi, ctx, undefined, { retries: 0 })).toEqual([]);
+  expect(getLastNativePeersError()).toBe("");
 });
 
 test("project_overview tool registers only for Buddy sessions and returns a fresh snapshot", async () => {
@@ -176,6 +323,6 @@ test("project_overview tool registers only for Buddy sessions and returns a fres
   const result = await tool.execute("call", {}, undefined, undefined, ctx);
   const text = result.content[0].text;
   expect(text).toContain("Branch: main · clean");
-  expect(text).toContain("[active]");
+  expect(text).toContain("[working]");
   expect(text).toContain("[waiting] Other");
 });

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
 const rosterFile = "roster.json"
@@ -16,6 +18,24 @@ type rosterEntry struct {
 	Title   string `json:"title,omitempty"`
 	Buddy   bool   `json:"buddy,omitempty"`
 	Dormant bool   `json:"dormant,omitempty"`
+	Serial  int    `json:"serial,omitempty"`
+}
+
+// tabChannelSerial extracts the launcher's start serial from a tab's control
+// channel (<serial>.close), so extensions can associate roster entries with
+// the matching .state/.subs/.role files without relying on the one-shot .id
+// message file.
+func tabChannelSerial(channel string) int {
+	if channel == "" {
+		return 0
+	}
+	base := filepath.Base(channel)
+	head, _, _ := strings.Cut(base, ".")
+	n, err := strconv.Atoi(head)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 type rosterDoc struct {
@@ -53,6 +73,7 @@ func (a *app) writeRoster() {
 			Title:   t.name,
 			Buddy:   t.buddy,
 			Dormant: t.dormant,
+			Serial:  tabChannelSerial(t.channel),
 		})
 	}
 	data, err := json.Marshal(doc)

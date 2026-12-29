@@ -306,6 +306,7 @@ export function readWindowRoster(controlDir) {
         title: typeof t.title === "string" ? t.title : "",
         buddy: Boolean(t.buddy),
         dormant: Boolean(t.dormant),
+        serial: Number(t.serial) || 0,
       }));
     const doc = { folder: typeof raw.folder === "string" ? raw.folder : "", tabs };
     rosterCache.set(file, { stamp, doc });

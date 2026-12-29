@@ -61,12 +61,12 @@ export function readGitState(cwd) {
 }
 
 const STATUS_WORDS = {
-  working: "active", active: "active", running: "active", busy: "active",
+  working: "working", active: "working", running: "working", busy: "working",
   waiting: "waiting", ask: "waiting", approval: "waiting",
   done: "completed", completed: "completed",
   error: "failed", failed: "failed",
   message: "message", new: "message",
-  idle: "idle", paused: "idle",
+  idle: "idle", paused: "idle", dormant: "dormant",
 };
 
 export function stateStatus(raw) {
@@ -77,7 +77,7 @@ export function stateStatus(raw) {
   if (doc && typeof doc === "object" && !Array.isArray(doc)) {
     const mode = String(doc.mode || doc.state || "").toLowerCase();
     if (mode === "waiting" || doc.state === "waiting") return "waiting";
-    if (mode === "working" || doc.state === "working") return "active";
+    if (mode === "working" || doc.state === "working") return "working";
     const states = [
       ...(Array.isArray(doc.recent) ? doc.recent.map((entry) => String(entry?.state || "")) : []),
       String(doc.state || ""),
@@ -113,27 +113,37 @@ export function collectTabs(controlDir, options = {}) {
   for (const name of names) {
     const m = /^(.*)\.(id|state|subs|role)$/.exec(name);
     if (!m) continue;
-    const g = groups.get(m[1]) ?? {};
+    const g = groups.get(m[1]) ?? { base: m[1], serial: 0 };
     g[m[2]] = join(controlDir, name);
     groups.set(m[1], g);
+  }
+  for (const g of groups.values()) {
+    const m = /^(\d+)(?:\.|$)/.exec(g.base);
+    g.serial = m ? Number(m[1]) : 0;
   }
   const sessionDir = options.sessionDir || "";
   const roster = readWindowRoster(controlDir);
   const rosterTabs = Array.isArray(roster?.tabs) ? roster.tabs : [];
   const states = sessionDir ? readSubsessionStates(sessionDir) : new Map();
   const tree = sessionDir ? readTree(sessionDir) : { overrides: {} };
-  const tabs = [];
-  for (const [base, g] of groups) {
-    let id = "";
-    try { id = g.id ? readFileSync(g.id, "utf8").trim() : ""; } catch {}
-    if (options.excludeSessionId && id === options.excludeSessionId) continue;
-    if (!id && !g.state && !g.subs) continue;
-    let status = "idle";
-    try { status = g.state ? stateStatus(readFileSync(g.state, "utf8")) : "idle"; } catch {}
+  const selfPid = options.selfPid ?? process.pid;
+  const excludeSessionId = String(options.excludeSessionId || "").trim();
+  const isSelfTab = (id, pid) =>
+    Boolean((excludeSessionId && id && id === excludeSessionId) ||
+      (Number(pid) > 0 && Number(selfPid) > 0 && Number(pid) === Number(selfPid)));
+
+  const buildTab = (spec) => {
+    const id = String(spec.id || "").trim();
+    let status = spec.dormant ? "dormant" : "idle";
+    if (!spec.dormant && spec.statePath) {
+      try { status = stateStatus(readFileSync(spec.statePath, "utf8")); } catch {}
+    }
     let role = "";
-    try { role = g.role ? readFileSync(g.role, "utf8").trim() : ""; } catch {}
+    if (spec.rolePath) {
+      try { role = readFileSync(spec.rolePath, "utf8").trim(); } catch {}
+    }
     const subs = [];
-    const snap = g.subs ? readJson(g.subs) : undefined;
+    const snap = spec.subsPath ? readJson(spec.subsPath) : undefined;
     for (const sub of Array.isArray(snap?.subs) ? snap.subs : []) {
       if (!sub || typeof sub !== "object") continue;
       subs.push({
@@ -143,7 +153,7 @@ export function collectTabs(controlDir, options = {}) {
       });
     }
     for (const [sid, state] of states) {
-      if (state.parentId !== id) continue;
+      if (!id || state.parentId !== id) continue;
       if (subs.some((sub) => sub.sessionId === sid || (state.subId && sub.id === state.subId))) continue;
       subs.push({
         id: state.subId || "", name: cleanText(state.name || state.subId || "sub", 60),
@@ -151,21 +161,88 @@ export function collectTabs(controlDir, options = {}) {
         promoted: state.promoted || tree.overrides?.[sid]?.promoted === true,
       });
     }
-    const serial = Number(base.split(".")[0]) || 0;
-    const rTab = id ? rosterTabs.find((r) => r.id === id) : undefined;
-    tabs.push({
-      id, role: cleanText(role, 60), status, subs, serial, base,
-      ...(rTab && !rTab.buddy && rTab.number > 0 ? { number: rTab.number } : {}),
-      ...(rTab?.name ? { customName: cleanText(rTab.name, 60) } : {}),
-    });
+    const number = Number(spec.number) || 0;
+    const pid = Number(spec.pid) || 0;
+    return {
+      id,
+      role: cleanText(role, 60),
+      status,
+      subs,
+      serial: Number(spec.serial) || 0,
+      base: spec.base || "",
+      ...(number > 0 ? { number } : {}),
+      ...(spec.buddy ? { buddy: true } : {}),
+      ...(spec.dormant ? { dormant: true } : {}),
+      ...(pid > 0 ? { pid } : {}),
+      ...(spec.customName ? { customName: cleanText(spec.customName, 60) } : {}),
+      ...(spec.title ? { title: cleanText(spec.title, 60) } : {}),
+    };
+  };
+
+  const tabs = [];
+  const consumed = new Set();
+  const includedIds = new Set();
+  if (rosterTabs.length) {
+    for (const r of rosterTabs) {
+      if (!r || typeof r !== "object") continue;
+      const id = String(r.id || "").trim();
+      const pid = Number(r.pid) || 0;
+      if (isSelfTab(id, pid)) continue;
+      const serial = Number(r.serial) || 0;
+      let group;
+      if (serial > 0) {
+        group = groups.get(`${serial}.close`) ??
+          [...groups.values()].find((g) => g.serial === serial && !consumed.has(g.base));
+      }
+      if (!group && id) {
+        for (const g of groups.values()) {
+          if (consumed.has(g.base)) continue;
+          let gid = "";
+          try { gid = g.id ? readFileSync(g.id, "utf8").trim() : ""; } catch {}
+          if (gid === id) { group = g; break; }
+        }
+      }
+      if (group) consumed.add(group.base);
+      if (id) includedIds.add(id);
+      tabs.push(buildTab({
+        id, rolePath: group?.role, statePath: group?.state, subsPath: group?.subs,
+        serial: serial || group?.serial || 0,
+        base: group?.base || (serial > 0 ? `${serial}.close` : ""),
+        number: r.number, customName: r.name, title: r.title,
+        buddy: r.buddy, dormant: r.dormant, pid,
+      }));
+    }
   }
-  tabs.sort((a, b) => a.serial - b.serial || a.base.localeCompare(b.base));
+  const leftovers = [];
+  for (const [base, g] of groups) {
+    if (consumed.has(base)) continue;
+    let id = "";
+    try { id = g.id ? readFileSync(g.id, "utf8").trim() : ""; } catch {}
+    if (excludeSessionId && id === excludeSessionId) continue;
+    if (id && includedIds.has(id)) continue;
+    // With roster.json present, anonymous state/subs groups are already covered
+    // by roster entries (or their one-shot .id was consumed by the launcher).
+    if (rosterTabs.length && !id) continue;
+    if (!id && !g.state && !g.subs) continue;
+    const rTab = id ? rosterTabs.find((r) => String(r?.id || "").trim() === id) : undefined;
+    if (rTab && isSelfTab(id, Number(rTab.pid) || 0)) continue;
+    if (id) includedIds.add(id);
+    leftovers.push(buildTab({
+      id, rolePath: g.role, statePath: g.state, subsPath: g.subs,
+      serial: g.serial, base, number: rTab?.number, customName: rTab?.name,
+      title: rTab?.title, buddy: rTab?.buddy, dormant: rTab?.dormant, pid: rTab?.pid,
+    }));
+  }
+  leftovers.sort((a, b) => a.serial - b.serial || a.base.localeCompare(b.base));
+  tabs.push(...leftovers);
   return tabs;
 }
 
 export function filterProjectPeers(peers, cwd, options = {}) {
   const current = canonicalPath(cwd || ".");
   const common = options.commonDir === undefined ? gitCommonDir(cwd) : options.commonDir;
+  const selfPid = options.selfPid ?? process.pid;
+  const excludeSessionId = String(options.excludeSessionId || "").trim();
   const out = [], seen = new Set(), cache = new Map();
   const commonOf = (p) => {
     const key = canonicalPath(p);
@@ -175,7 +252,8 @@ export function filterProjectPeers(peers, cwd, options = {}) {
   for (const peer of Array.isArray(peers) ? peers : []) {
     if (!peer || typeof peer !== "object") continue;
     const pid = Number(peer.pid) || 0;
-    if (!pid || (options.includeSelf !== true && pid === (options.selfPid ?? process.pid))) continue;
+    if (!pid || (options.includeSelf !== true && pid === selfPid)) continue;
+    if (excludeSessionId && String(peer.sessionId || "").trim() === excludeSessionId) continue;
     const paths = [peer.project, peer.cwd].filter((p) => typeof p === "string" && p.trim());
     const match = paths.some((p) => canonicalPath(p) === current || Boolean(common && commonOf(p) === common));
     if (!match || seen.has(pid)) continue;
@@ -193,22 +271,88 @@ export function contentText(content) {
     .filter(Boolean).join("\n");
 }
 
+let lastNativePeersError = "";
+
+export function getLastNativePeersError() {
+  return lastNativePeersError;
+}
+
 export async function readNativePeers(pi, ctx, signal, options = {}) {
-  const registry = pi?.pi?.AgentRegistry?.global?.();
-  const entries = registry?.list?.() ?? [];
-  const me = entries.find((e) => e?.id === "Main" && e?.session) ?? entries.find((e) => e?.session);
-  const tool = me?.session?.getToolByName?.("read");
-  if (!tool?.execute) return [];
-  const callId = `omp-tabs-buddy-peers-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const path = options.allProjects === true ? "agent://peers?all&json" : "agent://peers?json";
-  const result = await tool.execute(callId, { path }, signal, undefined, ctx);
-  if (result?.isError) return [];
-  try {
-    const parsed = JSON.parse(contentText(result?.content).trim());
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+  const retries = Math.max(0, Math.min(5, Number(options.retries ?? 1)));
+  const retryDelayMs = Math.max(0, Number(options.retryDelayMs ?? 80));
+  let lastError = "";
+
+  const attempt = async () => {
+    const invokers = [];
+    // OMP exposes ctx.invokeTool when the current invocation can delegate to a
+    // native built-in; prefer it because it is bound to the current session.
+    if (typeof ctx?.invokeTool === "function") {
+      invokers.push(async () => await ctx.invokeTool("read", { path }, { signal }));
+    }
+    const registry = pi?.pi?.AgentRegistry?.global?.();
+    const entries = registry?.list?.() ?? [];
+    const withRead = entries.filter((e) => e?.session?.getToolByName?.("read")?.execute);
+    const currentSessionId = String(ctx?.sessionManager?.getSessionId?.() || ctx?.sessionId || "").trim();
+    const sessionIdOf = (e) => String(e?.session?.sessionManager?.getSessionId?.() || e?.session?.sessionId || "").trim();
+    const chosen = withRead.find((e) => currentSessionId && sessionIdOf(e) === currentSessionId) ??
+      withRead.find((e) => e?.id === "Main" && !e?.parentId) ??
+      withRead.find((e) => e?.id === "Main") ??
+      withRead.find((e) => e?.kind === "main") ??
+      withRead[0];
+    if (chosen) {
+      const tool = chosen.session.getToolByName("read");
+      const callId = `omp-tabs-buddy-peers-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      invokers.push(async () => await tool.execute(callId, { path }, signal, undefined, {
+        ...(ctx && typeof ctx === "object" ? ctx : {}),
+        programmatic: true,
+      }));
+    }
+    if (!invokers.length) {
+      lastError = "no current-session read tool is available for agent://peers";
+      return undefined;
+    }
+    for (const invoke of invokers) {
+      let result;
+      try {
+        result = await invoke();
+      } catch (err) {
+        lastError = `reading agent://peers failed: ${err instanceof Error ? err.message : String(err ?? "")}`;
+        continue;
+      }
+      if (result?.isError) {
+        lastError = `reading agent://peers returned an error: ${contentText(result?.content).trim().slice(0, 200) || "unknown error"}`;
+        continue;
+      }
+      const text = contentText(result?.content).trim();
+      try {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) {
+          lastError = "";
+          return parsed;
+        }
+        lastError = "agent://peers response was not a JSON array";
+      } catch {
+        lastError = `agent://peers response was not JSON: ${text.slice(0, 120)}`;
+      }
+    }
+    return undefined;
+  };
+
+  for (let i = 0; i <= retries; i++) {
+    if (signal?.aborted) break;
+    const peers = await attempt();
+    if (Array.isArray(peers)) {
+      lastNativePeersError = "";
+      return peers;
+    }
+    if (i < retries && retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
   }
+  lastNativePeersError = lastError || "agent://peers lookup failed";
+  try { options.onError?.(lastNativePeersError); } catch {}
+  return [];
 }
 
 function gitFor(cwd, options) {
@@ -220,24 +364,37 @@ function gitFor(cwd, options) {
 export function collectProjectObservation(options = {}) {
   const cwd = options.cwd || process.cwd();
   const sessionDir = options.sessionDir || "";
-  const tabs = collectTabs(options.controlDir || "", { sessionDir, excludeSessionId: options.excludeSessionId });
+  const selfPid = options.selfPid ?? process.pid;
+  const excludeSessionId = String(options.excludeSessionId || "").trim();
+  const tabs = collectTabs(options.controlDir || "", { sessionDir, excludeSessionId, selfPid });
   const peers = Array.isArray(options.peers)
-    ? (options.filterPeers === false ? options.peers : filterProjectPeers(options.peers, cwd, options))
+    ? (options.filterPeers === false
+      ? options.peers
+      : filterProjectPeers(options.peers, cwd, { ...options, selfPid, excludeSessionId }))
     : [];
   const live = tabs.map((tab) => ({ ...tab }));
   for (const peer of peers) {
+    if (!peer || typeof peer !== "object") continue;
     const pid = Number(peer.pid) || 0;
-    const sessionId = String(peer.sessionId || "");
-    const existing = live.find((tab) => sessionId && tab.id === sessionId);
+    const sessionId = String(peer.sessionId || "").trim();
+    if (sessionId && sessionId === excludeSessionId) continue;
+    if (pid && pid === Number(selfPid)) continue;
+    const existing = live.find((tab) =>
+      (sessionId && tab.id === sessionId) ||
+      (pid && (Number(tab.peerPid) === pid || Number(tab.pid) === pid)));
     if (existing) {
-      if (!existing.role && peer.title) existing.title = cleanText(peer.title, 60);
+      if (!existing.title && peer.title) existing.title = cleanText(peer.title, 60);
       existing.peerPid = pid;
-      existing.status = existing.status === "idle" ? peerStatus(peer) : existing.status;
+      if (existing.status === "idle" || existing.status === "dormant") {
+        existing.status = peerStatus(peer);
+        delete existing.dormant;
+      }
       continue;
     }
     live.push({
       id: sessionId || `pid:${pid}`, role: "", title: cleanText(peer.title || "", 60),
-      status: peerStatus(peer), subs: [], peerPid: pid, peerCwd: peer.cwd || peer.project || "",
+      status: peerStatus(peer), subs: [], peerPid: pid, ...(pid ? { pid } : {}),
+      peerCwd: peer.cwd || peer.project || "",
     });
   }
   return {
@@ -293,7 +450,9 @@ export function buildProjectSnapshot(observation, options = {}) {
     const subs = (tab.subs ?? []).slice(0, 4).map((sub) => `${sub.id ? sub.id + " " : ""}${sub.name}[${sub.state}${sub.promoted ? ",promoted" : ""}]`);
     if ((tab.subs?.length ?? 0) > 4) subs.push(`+${tab.subs.length - 4}`);
     const id = String(tab.id || "").replace(/-/g, "").slice(0, 8);
-    const badge = tab.number > 0 ? `#${tab.number} ${tab.status}` : tab.status;
+    const badge = tab.buddy
+      ? `◇ Buddy ${tab.status}`
+      : tab.number > 0 ? `#${tab.number} ${tab.status}` : tab.status;
     lines.push(`- [${badge}] ${label}${id ? ` (${id})` : ""}${subs.length ? ` · subs: ${subs.join("; ")}` : ""}`);
   }
   if (tabs.length > 12) lines.push(`- … +${tabs.length - 12} more tabs`);
@@ -325,21 +484,23 @@ export function installBuddyObserve(pi, options = {}) {
       const cwd = c?.sessionManager?.getCwd?.() || c?.cwd || options.cwd || process.cwd();
       const sessionDir = c?.sessionManager?.getSessionDir?.() || options.sessionDir || "";
       const controlDir = options.controlDir || (options.channel ? dirname(options.channel) : "");
+      const selfPid = options.selfPid ?? process.pid;
+      const excludeSessionId = c?.sessionManager?.getSessionId?.() || options.excludeSessionId || "";
       let peers = options.peers;
       if (!Array.isArray(peers)) {
         try {
-          const raw = await (options.listPeers?.(c, signal) ?? readNativePeers(pi, c, signal));
-          peers = filterProjectPeers(raw, cwd, { selfPid: options.selfPid });
+          const injected = typeof options.listPeers === "function" ? await options.listPeers(c, signal) : undefined;
+          const raw = injected !== undefined ? injected : await readNativePeers(pi, c, signal);
+          peers = filterProjectPeers(raw, cwd, { selfPid, excludeSessionId });
         } catch {
           peers = [];
         }
       } else if (options.filterPeers !== false) {
-        peers = filterProjectPeers(peers, cwd, { selfPid: options.selfPid });
+        peers = filterProjectPeers(peers, cwd, { selfPid, excludeSessionId });
       }
       const text = projectOverviewText({
         cwd, sessionDir, controlDir, peers, filterPeers: false,
-        excludeSessionId: c?.sessionManager?.getSessionId?.() || options.excludeSessionId,
-        git: options.git,
+        excludeSessionId, selfPid, git: options.git,
       });
       return { content: [{ type: "text", text }] };
     },

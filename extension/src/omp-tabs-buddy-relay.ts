@@ -303,6 +303,72 @@ export async function sendNativeWrite(pi, ctx, path, content, signal) {
   return text || "Delivered.";
 }
 
+function resolveWindowRosterTarget(rawTarget, roster, options = {}) {
+  const raw = String(rawTarget ?? "").trim();
+  const tabs = Array.isArray(roster?.tabs) ? roster.tabs.filter((t) => t && typeof t === "object") : [];
+  if (!raw || !tabs.length) return { status: "none" };
+  const selfPid = options.selfPid ?? process.pid;
+  const excludeSessionId = String(options.excludeSessionId || "").trim();
+  const labelOf = (t) => String(
+    t.name || t.title || String(t.id || "").trim().slice(0, 8) || (Number(t.number) > 0 ? `#${t.number}` : "tab"),
+  ).trim();
+  const classify = (t) => {
+    const id = String(t.id || "").trim();
+    const pid = Number(t.pid) || 0;
+    if ((excludeSessionId && id && id === excludeSessionId) || (pid > 0 && pid === Number(selfPid))) {
+      return { status: "self", tab: t };
+    }
+    if (!t.dormant) return { status: "live", tab: t };
+    if (pid > 0) {
+      try {
+        process.kill(pid, 0);
+        return { status: "live", tab: t };
+      } catch (err) {
+        if (err?.code === "EPERM") return { status: "live", tab: t };
+      }
+    }
+    return { status: "dormant", tab: t };
+  };
+  let hits = [];
+  const numberMatch = /^#(\d+)$/.exec(raw);
+  if (numberMatch) {
+    const n = Number(numberMatch[1]);
+    hits = tabs.filter((t) => !t.buddy && Number(t.number) === n);
+  } else {
+    const cleaned = raw.replace(/^agent:\/\//i, "").split(/[?#]/, 1)[0].trim();
+    const low = cleaned.toLowerCase();
+    if (/^\d+$/.test(cleaned)) {
+      hits = tabs.filter((t) => Number(t.pid) === Number(cleaned));
+    }
+    if (!hits.length && low) {
+      hits = tabs.filter((t) => String(t.id || "").trim().toLowerCase() === low);
+    }
+    if (!hits.length && /^[0-9a-f]{4,36}$/i.test(low)) {
+      const norm = low.replace(/-/g, "");
+      hits = tabs.filter((t) => {
+        const id = String(t.id || "").trim().toLowerCase();
+        return id.startsWith(low) || id.replace(/-/g, "").startsWith(norm);
+      });
+    }
+    if (!hits.length && low) {
+      hits = tabs.filter((t) => {
+        const names = [t.name, t.title].map((v) => String(v || "").trim().toLowerCase()).filter(Boolean);
+        return names.includes(low);
+      });
+    }
+    if (!hits.length && low) {
+      hits = tabs.filter((t) =>
+        [t.name, t.title].some((v) => {
+          const s = String(v || "").trim().toLowerCase();
+          return s.length > 0 && s.includes(low);
+        }));
+    }
+  }
+  if (!hits.length) return { status: "none" };
+  if (hits.length > 1) return { status: "ambiguous", tabs: hits, labels: hits.map(labelOf) };
+  return classify(hits[0]);
+}
+
 export async function sendSessionMessage(options = {}) {
   const mode = normalizeMode(options.mode);
   if (!mode) return { ok: false, reason: "invalid-mode", message: 'mode must be "aside" (default) or "steer".' };
@@ -367,6 +433,46 @@ export async function sendSessionMessage(options = {}) {
       }
     }
   }
+  if (!resolved.ok && resolved.reason === "not_found") {
+    const windowMatch = resolveWindowRosterTarget(rawTarget, roster, {
+      selfPid: options.selfPid ?? process.pid,
+      excludeSessionId: options.excludeSessionId,
+    });
+    const zh = (options.env ?? process.env).OMP_TABS_LANG === "zh";
+    if (windowMatch.status === "live") {
+      const tab = windowMatch.tab;
+      const label = String(
+        tab.name || tab.title || String(tab.id || "").trim().slice(0, 8) ||
+        (Number(tab.number) > 0 ? `#${tab.number}` : "tab"),
+      ).trim();
+      return {
+        ok: false,
+        reason: "mesh-unreachable",
+        sessionId: String(tab.id || "").trim(),
+        ...(Number(tab.number) > 0 ? { tabNumber: Number(tab.number) } : {}),
+        message: zh
+          ? `标签「${label}」当前正在窗口中运行，但消息网络（AgentMesh）暂时不可达，未发送消息，也没有触发后台唤醒。请稍候重试，或直接到该标签输入。`
+          : `Tab "${label}" is running in this window, but its AgentMesh peer is temporarily unreachable. Nothing was sent and no background wake was requested. Retry shortly or type directly in that tab.`,
+      };
+    }
+    if (windowMatch.status === "self") {
+      return {
+        ok: false,
+        reason: "self",
+        message: zh ? "目标就是当前会话自身，未发送。" : "That target is the current session itself. Nothing was sent.",
+      };
+    }
+    if (windowMatch.status === "ambiguous") {
+      const list = (windowMatch.labels ?? []).slice(0, 8).map((label) => `- ${label}`).join("\n");
+      return {
+        ok: false,
+        reason: "ambiguous",
+        message: zh
+          ? `目标「${rawTarget}」匹配到多个当前窗口标签。未发送消息：\n${list}`
+          : `Ambiguous target "${rawTarget}" among current-window tabs. Nothing was sent:\n${list}`,
+      };
+    }
+  }
   let woke = false;
   if (!resolved.ok && resolved.reason === "not_found") {
     const wakeSession = typeof options.wakeSession === "function"
@@ -399,7 +505,14 @@ export async function sendSessionMessage(options = {}) {
         const timeoutMs = Math.max(pollMs, Number(options.wakeTimeoutMs) || DEFAULT_WAKE_TIMEOUT_MS);
         const deadline = Date.now() + timeoutMs;
         const selfPid = options.selfPid ?? process.pid;
-        const pollPeers = options.pollPeers ?? (async () => await (options.listPeers?.(options.ctx, options.signal, { allProjects: options.scope === "all" }) ?? readNativePeers(options.pi, options.ctx, options.signal, { allProjects: options.scope === "all" })));
+        const pollPeers = options.pollPeers ?? (async () => {
+          const injected = typeof options.listPeers === "function"
+            ? await options.listPeers(options.ctx, options.signal, { allProjects: options.scope === "all" })
+            : undefined;
+          return injected !== undefined
+            ? injected
+            : await readNativePeers(options.pi, options.ctx, options.signal, { allProjects: options.scope === "all" });
+        });
         let found;
         while (!options.signal?.aborted) {
           let fresh = [];
@@ -536,7 +649,12 @@ export function installSessionRelay(pi, options = {}) {
       const scope = params?.scope === "all" ? "all" : "project";
       const fetchPeers = async () => {
         try {
-          const list = await (options.listPeers?.(c, signal, { allProjects: scope === "all" }) ?? readNativePeers(pi, c, signal, { allProjects: scope === "all" }));
+          const injected = typeof options.listPeers === "function"
+            ? await options.listPeers(c, signal, { allProjects: scope === "all" })
+            : undefined;
+          const list = injected !== undefined
+            ? injected
+            : await readNativePeers(pi, c, signal, { allProjects: scope === "all" });
           try { options.onPeers?.(list); } catch {}
           return list;
         } catch { return []; }
@@ -567,7 +685,7 @@ export function installSessionRelay(pi, options = {}) {
         wakePollMs: options.wakePollMs, wakeTimeoutMs: options.wakeTimeoutMs,
         pollPeers: options.pollPeers ?? fetchPeers, listPeers: options.listPeers,
         excludeSessionId: c?.sessionManager?.getSessionId?.() || options.excludeSessionId,
-        selfPid: options.selfPid, guard, routes,
+        selfPid: options.selfPid, guard, routes, env,
         pi, ctx: c, signal, send,
         userPrompt: isBuddy ? (prompt || undefined) : undefined,
         explicitUserRequest: isBuddy && blockedWake ? false : undefined,
@@ -604,6 +722,8 @@ export function installCreateSession(pi, options = {}) {
   const T = pi.typebox?.Type;
   if (!pi.registerTool || !T) return false;
   const guard = options.guard ?? createRelayGuard(options.guardOptions);
+  const en = env.OMP_TABS_LANG !== "zh";
+  const tr = (enText, zhText) => (en ? enText : zhText);
   let ctx = options.ctx ?? null;
   pi.on?.("session_start", (_ev, c) => { ctx = c; });
   pi.on?.("session_switch", (_ev, c) => { ctx = c; });
@@ -626,14 +746,21 @@ export function installCreateSession(pi, options = {}) {
       });
       const channel = String(options.channel ?? env.OMP_TABS_CHANNEL ?? "");
       if (!channel) {
-        return fail("channel-missing", "Cannot create a session: the omp-tabs launcher channel is unavailable. No tab was requested.");
+        return fail("channel-missing", tr(
+          "Cannot create a session: the omp-tabs launcher channel is unavailable. No tab was requested.",
+          "无法创建会话：omp-tabs 启动器通道不可用，未请求新标签。",
+        ));
       }
       const rawName = typeof params?.name === "string" ? params.name : "";
       const name = rawName.trim() ? rawName : "";
+      const displayHint = name.trim();
       const prompt = typeof params?.prompt === "string" ? params.prompt.trim() : "";
       const sessionId = randomUUID();
       if (!publishCreateSession(channel, sessionId, name)) {
-        return fail("publish-failed", "Could not reach the omp-tabs window to request a new session. No tab was created.", { sessionId });
+        return fail("publish-failed", tr(
+          "Could not reach the omp-tabs window to request a new session. No tab was created.",
+          "无法联系 omp-tabs 窗口来请求新会话，未创建标签。",
+        ), { sessionId });
       }
 
       const sessionDir = c?.sessionManager?.getSessionDir?.() || options.sessionDir || "";
@@ -641,35 +768,96 @@ export function installCreateSession(pi, options = {}) {
       const selfPid = options.selfPid ?? process.pid;
       const pollPeers = async () => {
         try {
-          const list = await (options.listPeers?.(c, signal, { allProjects: false }) ?? readNativePeers(pi, c, signal, { allProjects: false }));
+          const injected = typeof options.listPeers === "function"
+            ? await options.listPeers(c, signal, { allProjects: false })
+            : undefined;
+          const list = injected !== undefined
+            ? injected
+            : await readNativePeers(pi, c, signal, { allProjects: false });
           return Array.isArray(list) ? list : [];
         } catch {
           return [];
         }
       };
+      const readCreatedTab = () => {
+        const roster = readWindowRoster(controlDir);
+        const tab = roster?.tabs?.find((t) => String(t?.id || "").trim() === sessionId && !t.buddy);
+        return tab && !tab.dormant ? tab : undefined;
+      };
       const pollMs = Math.max(10, Number(options.createPollMs) || DEFAULT_CREATE_POLL_MS);
       const timeoutMs = Math.max(pollMs, Number(options.createTimeoutMs) || DEFAULT_CREATE_TIMEOUT_MS);
       const deadline = Date.now() + timeoutMs;
-      let peer;
+      let peer, createdTab;
       while (!signal?.aborted) {
         const fresh = await pollPeers();
         peer = fresh.find((p) =>
           p && String(p.sessionId || "").trim() === sessionId &&
           Number(p.pid) > 0 && Number(p.pid) !== Number(selfPid));
-        if (peer) break;
+        if (peer) {
+          createdTab = readCreatedTab();
+          break;
+        }
+        createdTab = readCreatedTab();
+        if (createdTab && !prompt) break;
         if (Date.now() >= deadline) break;
         await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), signal);
       }
       if (!peer) {
-        const label = name.trim() ? ` named "${name.trim()}"` : "";
+        if (createdTab) {
+          const pid = Number(createdTab.pid) || 0;
+          const tabName = String(createdTab.name || displayHint || createdTab.title || `session ${sessionId.slice(0, 8)}`).trim();
+          const tabNumber = Number(createdTab.number) || 0;
+          const tabLabel = en
+            ? (tabNumber > 0 ? `a background tab #${tabNumber} "${tabName}"` : `a background tab "${tabName}"`)
+            : (tabNumber > 0 ? `后台标签 #${tabNumber}「${tabName}」` : `后台标签「${tabName}」`);
+          const createdDetails = {
+            created: true,
+            sessionId,
+            pid,
+            name: tabName,
+            ...(tabNumber ? { tabNumber } : {}),
+          };
+          if (!prompt) {
+            const message = tr(
+              `Created ${tabLabel} in the background (sessionId ${sessionId}, pid ${pid}). Its AgentMesh peer is not visible yet; use message_session (target ${sessionId}) once it is online to send a task.`,
+              `已创建${tabLabel}（sessionId ${sessionId}，pid ${pid}）。其 AgentMesh peer 暂未上线；稍后可用 message_session（目标 ${sessionId}）发送任务。`,
+            );
+            return {
+              content: [{ type: "text", text: message }],
+              details: { ok: true, ...createdDetails, message },
+            };
+          }
+          const message = tr(
+            `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${pid}), but delivering the initial prompt failed (mesh-unreachable): the new tab is running, yet its AgentMesh peer did not become reachable before the timeout. Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
+            `标签已创建（sessionId ${sessionId}，pid ${pid}${tabNumber ? `，标签 #${tabNumber}「${tabName}」` : `，名称「${tabName}」`}），但初始任务投递失败（AgentMesh 不可达）：新标签已在窗口中运行，但在超时前未能连接到其 AgentMesh peer。请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
+          );
+          return {
+            content: [{ type: "text", text: message }],
+            details: {
+              ok: false,
+              ...createdDetails,
+              reason: "delivery-failed",
+              deliveryReason: "mesh-unreachable",
+              message,
+            },
+          };
+        }
+        const label = displayHint
+          ? (en ? ` named "${displayHint}"` : `「${displayHint}」`)
+          : "";
         const why = signal?.aborted
-          ? "the request was cancelled before it joined AgentMesh"
-          : `it did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s`;
-        const message = `Requested a new background tab${label} (sessionId ${sessionId}), but ${why}. Do not retry blindly with create_session; check the tab list or use message_session with sessionId ${sessionId} once it is live.`;
+          ? (en ? "the request was cancelled before it joined AgentMesh" : "请求在接入 AgentMesh 前已取消")
+          : (en
+            ? `it did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s`
+            : `在 ${Math.round(timeoutMs / 1000)}s 内未接入 AgentMesh`);
+        const message = tr(
+          `Requested a new background tab${label} (sessionId ${sessionId}), but ${why}. Do not retry blindly with create_session; check the tab list or use message_session with sessionId ${sessionId} once it is live.`,
+          `已请求在后台新建标签${label}（sessionId ${sessionId}），但${why}。不要盲目重试 create_session；请检查标签栏，或在它上线后使用 message_session（目标 ${sessionId}）。`,
+        );
         return fail(signal?.aborted ? "aborted" : "create-timeout", message, {
           sessionId,
           created: false,
-          ...(name.trim() ? { name: name.trim() } : {}),
+          ...(displayHint ? { name: displayHint } : {}),
         });
       }
 
@@ -677,13 +865,15 @@ export function installCreateSession(pi, options = {}) {
       const built = buildTargets([peer], sessionDir, [], roster);
       const target = built.find((t) => t.kind === "peer" && t.sessionId === sessionId && Number(t.pid) === Number(peer.pid)) ?? {
         pid: Number(peer.pid), path: `agent://${Number(peer.pid)}`, kind: "peer",
-        name: name.trim() || String(peer.title || `session ${sessionId.slice(0, 8)}`),
+        name: displayHint || String(peer.title || `session ${sessionId.slice(0, 8)}`),
         title: String(peer.title || ""), sessionId, subId: "", status: String(peer.status || "unknown"),
         cwd: peer.cwd || peer.project || "", folder: "", folderKey: "",
       };
-      const displayName = target.customName || name.trim() || target.name || `session ${sessionId.slice(0, 8)}`;
+      const displayName = target.customName || displayHint || target.name || `session ${sessionId.slice(0, 8)}`;
       const tabNumber = Number(target.tabNumber) || 0;
-      const tabLabel = tabNumber > 0 ? `a background tab #${tabNumber} "${displayName}"` : `a background tab "${displayName}"`;
+      const tabLabel = en
+        ? (tabNumber > 0 ? `background tab #${tabNumber} "${displayName}"` : `background tab "${displayName}"`)
+        : (tabNumber > 0 ? `后台标签 #${tabNumber}「${displayName}」` : `后台标签「${displayName}」`);
       const createdDetails = {
         created: true,
         sessionId,
@@ -693,7 +883,10 @@ export function installCreateSession(pi, options = {}) {
       };
 
       if (!prompt) {
-        const message = `Created ${tabLabel} (sessionId ${sessionId}, pid ${target.pid}). It has no history from this conversation; send it a task with message_session (target ${sessionId} or "${displayName}").`;
+        const message = tr(
+          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}). It has no history from this conversation; send it a task with message_session (target ${sessionId} or "${displayName}").`,
+          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}）。新会话没有当前对话历史；可用 message_session（目标 ${sessionId} 或「${displayName}」）给它发任务。`,
+        );
         return {
           content: [{ type: "text", text: message }],
           details: { ok: true, ...createdDetails, message },
@@ -707,16 +900,18 @@ export function installCreateSession(pi, options = {}) {
       if (signal?.aborted) controller?.abort();
       else signal?.addEventListener?.("abort", onAbort, { once: true });
       let timer;
-      const timeoutResult = new Promise((resolve) => {
-        timer = setTimeout(() => {
-          controller?.abort();
-          resolve({
-            ok: false,
-            reason: "delivery-timeout",
-            message: `The initial prompt delivery timed out after ${Math.round(deliveryTimeoutMs / 1000)}s.`,
-          });
-        }, deliveryTimeoutMs);
-      });
+      const { promise: timeoutResult, resolve: resolveTimeout } = Promise.withResolvers();
+      timer = setTimeout(() => {
+        controller?.abort();
+        resolveTimeout({
+          ok: false,
+          reason: "delivery-timeout",
+          message: tr(
+            `The initial prompt delivery timed out after ${Math.round(deliveryTimeoutMs / 1000)}s.`,
+            `初始任务投递在 ${Math.round(deliveryTimeoutMs / 1000)}s 后超时。`,
+          ),
+        });
+      }, deliveryTimeoutMs);
       let delivery;
       try {
         delivery = await Promise.race([
@@ -731,6 +926,7 @@ export function installCreateSession(pi, options = {}) {
             sessionDir,
             roster,
             send,
+            env,
             pi, ctx: c, signal: controller?.signal ?? signal,
             excludeSessionId: c?.sessionManager?.getSessionId?.() || options.excludeSessionId,
           }).catch((error) => ({
@@ -746,7 +942,10 @@ export function installCreateSession(pi, options = {}) {
       }
       if (delivery?.ok) {
         const path = delivery.path || `agent://${target.pid}?progress`;
-        const message = `Created ${tabLabel} (sessionId ${sessionId}, pid ${target.pid}) and delivered the initial prompt via aside (${path}).`;
+        const message = tr(
+          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}) and delivered the initial prompt via aside (${path}).`,
+          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}），并通过 aside（${path}）投递了初始任务。`,
+        );
         return {
           content: [{ type: "text", text: message }],
           details: {
@@ -765,7 +964,10 @@ export function installCreateSession(pi, options = {}) {
         ? "wake-budget"
         : "delivery-failed";
       const detailText = delivery?.message || delivery?.reason || "unknown error";
-      const message = `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${target.pid}), but delivering the initial prompt failed (${reason}): ${detailText} Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`;
+      const message = tr(
+        `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${target.pid}), but delivering the initial prompt failed (${reason}): ${detailText} Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
+        `标签已创建（sessionId ${sessionId}，pid ${target.pid}），但初始任务投递失败（${reason}）：${detailText} 请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
+      );
       return {
         content: [{ type: "text", text: message }],
         details: {

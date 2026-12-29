@@ -338,7 +338,7 @@ test("Buddy context injects snapshot, memory summary and onboarding, then stops 
   expect(dynamic).toBeTruthy();
   expect(out.systemPrompt.indexOf(memoryBlock)).toBeLessThan(out.systemPrompt.indexOf(dynamic));
   expect(dynamic).toContain("Branch: feat/buddy · dirty 1 (a.go)");
-  expect(dynamic).toContain("[active]");
+  expect(dynamic).toContain("[working]");
   expect(dynamic).toContain("abc1234 2026-12-28 add snapshot");
   expect(memoryBlock).toContain("Storage boundary");
   expect(memoryBlock).toContain("用户明确确认");

@@ -329,7 +329,7 @@ test("project_overview snapshot includes #N and customName from roster.json", ()
       git: { isRepo: false },
       tabs,
     });
-    expect(snap).toContain("- [#3 active] 登录鉴权 (33333333)");
+    expect(snap).toContain("- [#3 working] 登录鉴权 (33333333)");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -283,7 +283,7 @@ test("pre-send recheck cancels stale signals with zero wake and records cancelle
   const entry = fx.monitor.state.decisionLog.at(-1);
   expect(entry.outcome).toBe("cancelled-stale");
   expect(entry.reason).toContain("tab Worker recovered before notification");
-  expect(entry.reason).toContain("now active");
+  expect(entry.reason).toContain("now working");
 
   // A failure that recovers to completed is also stale; waiting handled by user is stale too.
   const fx2 = project({ proactivity: "balanced" });
@@ -301,7 +301,7 @@ test("pre-send recheck cancels stale signals with zero wake and records cancelle
   const staleEntries = fx2.monitor.state.decisionLog.filter((d) => d.outcome === "cancelled-stale");
   expect(staleEntries).toHaveLength(2);
   expect(staleEntries.some((d) => d.reason.includes("now completed"))).toBe(true);
-  expect(staleEntries.some((d) => d.reason.includes("Approver") && d.reason.includes("now active"))).toBe(true);
+  expect(staleEntries.some((d) => d.reason.includes("Approver") && d.reason.includes("now working"))).toBe(true);
   expect(isSignalStale({ kind: "failed", target: TAB_A }, [{ id: TAB_A, status: "completed", subs: [] }])).toBe(true);
   expect(isSignalStale({ kind: "failed", target: TAB_A }, [{ id: TAB_A, status: "failed", subs: [] }])).toBe(false);
 });

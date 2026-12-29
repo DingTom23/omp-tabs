@@ -315,7 +315,7 @@ test("create_session writes an atomic .buddy request with UUID and returns creat
   const res = await fake.tools.get("create_session").execute(
     "id", { name: "Review helper" }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
   );
-  expect(polls).toBeGreaterThanOrEqual(2);
+  expect(polls).toBeGreaterThanOrEqual(1);
   expect(existsSync(channel + ".buddy")).toBe(true);
   expect(existsSync(channel + ".buddy.tmp")).toBe(false);
   expect(seenRequest).toEqual({ action: "create-session", id: seenRequest.id, name: "Review helper" });
@@ -448,6 +448,144 @@ test("create_session handles missing channel, peer timeout, and delivery failure
   expect(deliveryTimeout.content[0].text).toContain("7101");
   expect(deliveryTimeout.content[0].text).toContain("message_session");
   expect(deliveryTimeout.content[0].text.toLowerCase()).toContain("do not call create_session again");
+});
+
+test("message_session refuses to wake a live window tab when AgentMesh peers are missing", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const buddyId = "00000000-0000-4000-8000-000000000001";
+  const liveId = "8570e92d-3466-472e-b740-c73d811e3e27";
+  const roster = {
+    folder: "omp-tabs",
+    tabs: [
+      { number: 0, id: buddyId, pid: 9100, name: "Buddy", buddy: true, serial: 1 },
+      { number: 2, id: liveId, pid: 9101, name: "实现", title: "Implementation", serial: 3 },
+    ],
+  };
+  let wakes = 0;
+  const sends = [];
+  const res = await sendSessionMessage({
+    target: liveId,
+    message: "aside ping",
+    roster,
+    channel,
+    sessions: [{ id: liveId, title: "Implementation" }],
+    selfPid: 9100,
+    excludeSessionId: buddyId,
+    wakeSession: async () => { wakes++; return true; },
+    wakePollMs: 10,
+    wakeTimeoutMs: 30,
+    env: { OMP_TABS_LANG: "zh" },
+    send: async (path, content) => { sends.push([path, content]); return "Delivered."; },
+  });
+  expect(res.ok).toBe(false);
+  expect(res.reason).toBe("mesh-unreachable");
+  expect(res.sessionId).toBe(liveId);
+  expect(res.message).toContain("窗口中运行");
+  expect(res.message).toContain("消息网络");
+  expect(res.message).toContain("不可达");
+  expect(wakes).toBe(0);
+  expect(sends).toHaveLength(0);
+  expect(existsSync(channel + ".open")).toBe(false);
+
+  const byNumber = await sendSessionMessage({
+    target: "#2",
+    message: "ping #2",
+    roster,
+    channel,
+    selfPid: 9100,
+    excludeSessionId: buddyId,
+    wakeSession: async () => { wakes++; return true; },
+    env: { OMP_TABS_LANG: "zh" },
+    send: async (path, content) => { sends.push([path, content]); return "Delivered."; },
+  });
+  expect(byNumber.ok).toBe(false);
+  expect(byNumber.reason).toBe("mesh-unreachable");
+  expect(wakes).toBe(0);
+  expect(sends).toHaveLength(0);
+  expect(existsSync(channel + ".open")).toBe(false);
+});
+
+test("create_session trusts a live launcher roster entry when peers stay empty", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const fake = fakePi();
+  let requestId = "";
+  installCreateSession(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel,
+    sessionDir: work,
+    selfPid: 1,
+    createPollMs: 10,
+    createTimeoutMs: 80,
+    listPeers: async () => {
+      if (!existsSync(channel + ".buddy")) return [];
+      const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      requestId = req.id;
+      writeFileSync(join(work, "roster.json"), JSON.stringify({
+        v: 1,
+        folder: "omp-tabs",
+        tabs: [{ number: 4, id: req.id, pid: 4242, name: "新任务", title: "", serial: 5 }],
+      }));
+      return [];
+    },
+  });
+  const noPrompt = await fake.tools.get("create_session").execute(
+    "id", { name: "新任务" }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
+  );
+  expect(noPrompt.details.ok).toBe(true);
+  expect(noPrompt.details.created).toBe(true);
+  expect(noPrompt.details.sessionId).toBe(requestId);
+  expect(noPrompt.details.pid).toBe(4242);
+  expect(noPrompt.details.name).toBe("新任务");
+  expect(noPrompt.details.tabNumber).toBe(4);
+  expect(noPrompt.content[0].text).toContain("已创建");
+  expect(noPrompt.content[0].text).toContain("后台标签");
+  expect(noPrompt.content[0].text).toContain(requestId);
+  expect(noPrompt.content[0].text).toContain("4242");
+  expect(noPrompt.content[0].text).toContain("message_session");
+
+  // Prompt delivery cannot reach AgentMesh: still report created:true and
+  // direct the model to retry via message_session, never create a duplicate.
+  const work2 = dir();
+  const channel2 = join(work2, "1.close");
+  const fake2 = fakePi();
+  let requestId2 = "";
+  installCreateSession(fake2.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel: channel2,
+    sessionDir: work2,
+    selfPid: 1,
+    createPollMs: 10,
+    createTimeoutMs: 40,
+    listPeers: async () => {
+      if (!existsSync(channel2 + ".buddy")) return [];
+      const req = JSON.parse(readFileSync(channel2 + ".buddy", "utf8"));
+      requestId2 = req.id;
+      writeFileSync(join(work2, "roster.json"), JSON.stringify({
+        v: 1,
+        folder: "omp-tabs",
+        tabs: [{ number: 6, id: req.id, pid: 5252, name: "构建修复", title: "", serial: 7 }],
+      }));
+      return [];
+    },
+  });
+  const failed = await fake2.tools.get("create_session").execute(
+    "id", { prompt: "修复构建" }, undefined, undefined, { sessionManager: { getSessionDir: () => work2 } },
+  );
+  expect(failed.details.ok).toBe(false);
+  expect(failed.details.created).toBe(true);
+  expect(failed.details.reason).toBe("delivery-failed");
+  expect(failed.details.deliveryReason).toBe("mesh-unreachable");
+  expect(failed.details.sessionId).toBe(requestId2);
+  expect(failed.details.pid).toBe(5252);
+  expect(failed.details.tabNumber).toBe(6);
+  const text = failed.content[0].text;
+  expect(text).toContain("标签已创建");
+  expect(text).toContain(requestId2);
+  expect(text).toContain("5252");
+  expect(text).toContain("message_session");
+  expect(text).toContain("请勿再次调用 create_session");
 });
 
 test("steer prompt capture survives missing before_agent_start.prompt, message events and branch fallback", async () => {
