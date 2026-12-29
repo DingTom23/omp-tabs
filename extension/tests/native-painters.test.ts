@@ -92,6 +92,9 @@ test("wrapPainter takes over IRC, compaction, branch and handoff cards and chain
       return { rows: ["NATIVE " + node.props().role] };
     });
   }
+  fakePaint.defineRolePainter("col", "omp.toast.status", (node) => ({
+    rows: ["", "NATIVE TOAST " + node.props().term.message],
+  }));
 
   const theme = {
     dark: true,
@@ -249,6 +252,40 @@ test("wrapPainter takes over IRC, compaction, branch and handoff cards and chain
   expect(out[0]).toMatch(new RegExp(`#${compRef} ▾$`));
   expect(out.join("\n")).toContain("Summary earlier work");
   expect(out.at(-1)).toMatch(new RegExp(`^╰ .*#${compRef}$`));
+
+  // OMP follows the compaction card with a terminal status toast. When it
+  // only repeats the card label (even if painted before the section), the
+  // toast painter yields no rows; unrelated status messages stay visible.
+  const statusNode = (message) => ({
+    kind: "col",
+    props: () => ({ role: "omp.toast.status", term: { message, color: "dim", delivery: "terminal" } }),
+  });
+  expect(painted(statusNode("🪶 Soft compacted"))).toEqual([]);
+  expect(painted(statusNode("Compacted"))).toEqual([]);
+  expect(painted(statusNode("Copied to clipboard"))).toEqual(["", "NATIVE TOAST Copied to clipboard"]);
+  expect(painted(statusNode("🪶 Shaken"))).toEqual(["", "NATIVE TOAST 🪶 Shaken"]);
+  // The card still exposes the compaction details when opened.
+  const softNode = {
+    kind: "section",
+    props: () => ({
+      role: "omp.compaction",
+      collapsible: true,
+      collapsed: () => true,
+      term: () => ({
+        label: "🪶 Soft compacted · 612K→104K",
+        warning: false,
+        detail: "**Soft compacted from 612,000 to 104,000 tokens**\n\nEarlier work summary",
+        marks: [],
+      }),
+    }),
+  };
+  out = painted(softNode);
+  expect(out[0]).toContain("Compaction");
+  expect(out[0]).toContain("🪶 Soft compacted");
+  const softRef = out[0].match(/#(N\d+) ▸$/)[1];
+  toggle(softRef);
+  expect(painted(softNode).join("\n")).toContain("Soft compacted from 612,000 to 104,000 tokens");
+  expect(painted(statusNode("🪶 Soft compacted"))).toEqual([]);
 
   const branchNode = {
     kind: "section",
