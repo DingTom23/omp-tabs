@@ -25,7 +25,7 @@ One column of dots marks what the model says, with its commands indented below. 
 
 Only a group at the bottom of the screen moves. In a very short window, with a long detail open or with another card below it, the group holds still and updates when a command ends. Turning down Motion in OMP stops the animation too. Without truecolor there is no moving light or tint.
 
-Click a group to list its commands, then click an individual row to show its input, output, duration when available and final status. Each row toggles independently. A single command opens directly. Long commands show a few steps above the output. Click **Full command** to see the original. Failed commands open near the error with a red line beside the output. Use the wheel or click the line counts with arrows to page through output. Scrolling past either end scrolls the conversation. **Ctrl+O** toggles the selected card, or all native tool cards when nothing is selected. **Ctrl+Shift+O** always toggles native details across the conversation.
+Click a group to list its commands, then click an individual row to show its input, output, duration when available and final status. Each row toggles independently. A single command opens directly. Long commands show a few steps above the output. Click **Full command** to see the original. Failed commands open near the error with a red line beside the output. Use the wheel or click the line counts with arrows to page through output. Scrolling past either end scrolls the conversation. **Ctrl+O** toggles the selected card, or all native tool cards when nothing is selected. **Ctrl+Shift+O** always toggles native details across the conversation. **Alt+F7** / **Alt+F8** select the previous / next foldable card and scroll it into view.
 
 At the bottom, expanding any group or command lifts the transcript above it like new output, stopping when the clicked row reaches the top. Collapsing there lowers the transcript again. While reading earlier output, the clicked row keeps its place and opens downward. If what opens would run past the bottom, the pane scrolls just enough to show it.
 
@@ -110,6 +110,7 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | **Copy** in a detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
 | **Alt+F** (or **Ctrl+Shift+F**) | Search this tab's scrollback and screen. **Enter** / **Shift+Enter** or **F3** / **Shift+F3** move between hits, **Alt+C** toggles case, **Alt+R** toggles regex, **Esc** closes and keeps the scroll position |
 | **Alt+J** | Open the first running or waiting subsession; press again inside a subsession to move to the next one |
+| **Alt+F7** / **Alt+F8** | Select the previous / next foldable card and scroll it into view; with the search bar open, step to the previous / next match. **Alt+↑** is left to OMP for restoring the last queued message |
 | **Esc** with a selection | Clear the selection and resume the live display |
 | Click **New activity · ↓ Back to bottom**, press **Esc** or **Ctrl+End** | Return from scrollback to the latest output. When idle, pressing Esc twice also opens OMP rewind; at the bottom, Esc goes straight to OMP |
 | **PgUp / PgDn** | Page the focused detail, sidebar or transcript |

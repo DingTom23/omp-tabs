@@ -38,8 +38,8 @@ keys:
   moveTabRight: Alt+Shift+Right
   prevTab: [Alt+Left, "Alt+,"]
   nextTab: [Alt+Right, Alt+.]
-  prevCard: Alt+Up
-  nextCard: Alt+Down
+  prevCard: Alt+F7
+  nextCard: Alt+F8
   globalDetails: Ctrl+Shift+O
   sidebar: [Alt+B, Alt+Shift+B]
   jump: Alt
@@ -153,7 +153,7 @@ keys:
 | `renameTab` | Rename the current tab in place | |
 | `moveTabLeft`, `moveTabRight` | Move the current tab left or right within its zone | |
 | `prevTab`, `nextTab` | Switch to the tab on the left or right | Move by word. Ctrl+Left / Right also does this in OMP |
-| `prevCard`, `nextCard` | Select the previous or next foldable card and scroll it into view. With nothing selected, they start from the viewport edges | |
+| `prevCard`, `nextCard` | Select the previous or next foldable card and scroll it into view (default **Alt+F7** / **Alt+F8**). With nothing selected, they start from the viewport edges. While searching, they step between matches | |
 | `globalDetails` | Toggle native tool details across the whole transcript even when a card is selected | |
 | `sidebar` | Toggle the sidebar | Move back one word |
 | `settings` | Toggle OMP Tabs settings | |
@@ -162,13 +162,13 @@ keys:
 | `bottom` | Return from history to the latest output | Taken only while viewing history |
 | `find` | Search the current tab's scrollback and screen | Replaces forward-word in the composer when bound to `Alt+F` (rebind via `keys.find`; `Ctrl+Shift+F` remains a fallback where the terminal passes it through). While the bar is open it owns every key |
 
-On full-screen pages such as `/model` and `/tree`, **Alt+Left / Right, Alt+Up / Down and Alt+B** go to OMP automatically.
+On full-screen pages such as `/model` and `/tree`, **Alt+Left / Right and Alt+B** go to OMP automatically. **Alt+Up** and **Alt+Down** are not bound by default, so they always reach OMP directly — in normal chat **Alt+↑** restores the last queued message (`Alt+↑ to edit`).
 
 Keys are written as in `keybindings.yml`, in any letter case. Modifiers are `Ctrl`, `Alt`, `Shift` and `Super`. Other key names are `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete` and `F1` to `F12`. A key that types text needs Ctrl, Alt or Super. Ctrl+C can't be reassigned.
 
 ### Card focus and local Ctrl+O
 
-Every foldable card in the conversation — a command group, a command detail, a sub-session tool card or an IRC notice — can be selected on its own. **Alt+Up** / **Alt+Down** (`keys.prevCard` / `keys.nextCard`) move the selection between cards in scrollback and on screen and scroll just enough to keep the selected heading visible; with nothing selected they pick the nearest card from the viewport edge (nextCard from the top down, prevCard from the bottom up). The selected card gets a soft background band over its heading and, once open, its detail rail and footer.
+Every foldable card in the conversation — a command group, a command detail, a sub-session tool card or an IRC notice — can be selected on its own. **Alt+F7** / **Alt+F8** (`keys.prevCard` / `keys.nextCard`) move the selection between cards in scrollback and on screen and scroll just enough to keep the selected heading visible; with nothing selected they pick the nearest card from the viewport edge (nextCard from the top down, prevCard from the bottom up). The selected card gets a soft background band over its heading and, once open, its detail rail and footer. **Alt+↑ / Alt+↓** stay with OMP by default (Alt+↑ restores the last queued message).
 
 - **Ctrl+O** with a card selected expands or collapses only that card through the folding host instead of asking OMP to expand the whole transcript. With no card selected, Ctrl+O keeps its original OMP behaviour.
 - **Ctrl+Shift+O** (`keys.globalDetails`) toggles native details across the transcript, including from the search bar. If your terminal cannot distinguish the two shortcuts, press **Esc** to clear the selection in the conversation, then **Ctrl+O**.
@@ -218,7 +218,7 @@ While open, the switcher owns every key and paste: nothing reaches OMP, and the 
 - **Enter** / **F3** jumps to the next match and **Shift+Enter** / **Shift+F3** to the previous one, wrapping at the ends and scrolling the match into a clear part of the pane.
 - **Alt+C** toggles case-sensitive matching and **Alt+R** toggles regular expressions. An invalid pattern shows a short notice and `0/0` instead of failing.
 - **Backspace** deletes the last character, **Ctrl+U** clears the query and **Esc** closes the bar while keeping the current scroll position and the selected card.
-- When the focused match lies in a card — its heading, an open detail's rail or footer, or an indented preview under a heading — that card becomes the selected card. **Ctrl+O** then toggles it right from the search bar and rescans the matches without moving the view. **Alt+Up** / **Alt+Down** step to the previous or next match, like Shift+Enter / Enter. Closing the bar keeps the card selected so Ctrl+O or the highlight still applies; the next **Esc** or typing clears it. The bar shows a short `Ctrl+O toggle` hint when a card is selected and there is room.
+- When the focused match lies in a card — its heading, an open detail's rail or footer, or an indented preview under a heading — that card becomes the selected card. **Ctrl+O** then toggles it right from the search bar and rescans the matches without moving the view. The `prevCard` / `nextCard` keys (**Alt+F7** / **Alt+F8** by default) also step to the previous or next match, like Shift+Enter / Enter. Closing the bar keeps the card selected so Ctrl+O or the highlight still applies; the next **Esc** or typing clears it. The bar shows a short `Ctrl+O toggle` hint when a card is selected and there is room.
 - While the bar is open it owns every key, so nothing typed while searching reaches OMP. The mouse wheel still scrolls the content without changing the focused match; other pointer actions stay with the bar. Switching or closing the searched tab closes the bar; resizing or new output rescans without out-of-range rows or stale highlights, and if a full 4,096-line ring drops rows, the same occurrence stays focused (or the nearest one after it if that row was dropped) without scrolling.
 
 ## Project Buddy & Project Memory

@@ -22,7 +22,7 @@ func TestFoldIndexRemapsSelectionAndInvalidatesOldSession(t *testing.T) {
 	}
 	epoch := newID()
 	write(epoch, "{\"2.1\":17,\"2.2\":18}")
-	sendKeys(t, a, "\x1b[1;3A")
+	sendKeys(t, a, "\x1b[18;3~")
 	tab.detailFocus = "2.2"
 	a.foldDown, a.foldID = tab, "2.2"
 	feed(t, tab, replay+"● Running 3 commands  #2 ▾\r\n  ├ ● c  #2.1 ▸\r\n  ├ ● Write  #2.2 ▸\r\n  └ ● d  #2.3 ▸\r\nprompt")
@@ -50,7 +50,7 @@ func foldTestPane(t *testing.T, h int, body string) *app {
 
 func TestFoldInputBoundaries(t *testing.T) {
 	a := foldTestPane(t, 6, "● echo hi  #1.1 ▸\r\nprompt")
-	sendKeys(t, a, "\x1b[1;3B", "\x0f\x0fx")
+	sendKeys(t, a, "\x1b[19;3~", "\x0f\x0fx")
 	if got := foldFile(t, a.active); got != "1.1\n1.1" || len(a.active.out) != 1 || string(<-a.active.out) != "x" {
 		t.Fatalf("batch %q", got)
 	}
@@ -62,7 +62,7 @@ func TestFoldInputBoundaries(t *testing.T) {
 
 func TestFoldFocusAfterAutoCloseAndRemoval(t *testing.T) {
 	a := foldTestPane(t, 6, "● Ran 2 commands  #1 ▾\r\n  ├ ● a  #1.1 ▸\r\n  └ ● b  #1.2 ▸\r\nprompt")
-	sendKeys(t, a, "\x1b[1;3A")
+	sendKeys(t, a, "\x1b[18;3~")
 	feed(t, a.active, replay+"  Ran 2 commands  #1 ▸\r\n● reply\r\nprompt")
 	a.repaint(t)
 	if a.active.cardFocus != "1" || !strings.Contains(a.frames[0], cardFocusBG) {
@@ -158,7 +158,7 @@ func TestFoldPartialRailAndPreview(t *testing.T) {
 func TestFoldGlobalShortcut(t *testing.T) {
 	for _, seq := range []string{"\x1b[111;6u", "\x1b[79;24;15;1;24;1_"} {
 		a := foldTestPane(t, 6, "● echo hi  #1.1 ▸\r\nprompt")
-		sendKeys(t, a, "\x1b[1;3B")
+		sendKeys(t, a, "\x1b[19;3~")
 		p := parser{keys: a.keys, records: true}
 		p.feed(a, []byte(seq))
 		if len(a.active.out) != 1 || string(<-a.active.out) != "\x0f" || a.active.cardFocus != "" || a.active.ctrlOReplay.IsZero() || foldFile(t, a.active) != "" {

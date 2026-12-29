@@ -594,7 +594,7 @@ func TestLiveLook(t *testing.T) {
 	w.has("step-5")
 	w.has("● 运行 2 条命令  #1 ▾")
 	// Select the last child while the live group is still open.
-	w.send("\x1b[1;3A")
+	w.send("\x1b[18;3~")
 	time.Sleep(150 * time.Millisecond)
 	finish()
 	w.has("● All done here.")
@@ -604,7 +604,7 @@ func TestLiveLook(t *testing.T) {
 	w.send("\x0f")
 	w.has("Slow step")
 	w.has("#1 ▾")
-	w.send("\x1b[1;3B\x0f")
+	w.send("\x1b[19;3~\x0f")
 	w.has("复制   #1.1")
 	w.send("\x1b[111;6u")
 	w.wait("forced native tools", func(v string) bool { return !strings.Contains(v, "#1.1") && strings.Contains(v, "QUICK-OUT") })
