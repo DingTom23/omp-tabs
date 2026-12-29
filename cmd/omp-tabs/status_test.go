@@ -105,6 +105,69 @@ func TestIncompleteQueueDoesNotSwallowTranscript(t *testing.T) {
 	}
 }
 
+func TestExtensionWorkRowUnderThinking(t *testing.T) {
+	for _, tc := range []struct{ name, head, work, want string }{
+		{"bare pulse takes the extension meter", " ✻ Thinking", " ✢ ≈96 tokens · 14s · Reviewing fixture files   ⎋", " ✻ Thinking · ≈96 tokens · 14s · Reviewing fixture files"},
+		{"decorated pulse keeps one meter", " ✻ Thinking · ≈96 tokens · 14s", " ✢ ≈96 tokens · 14s · Reviewing fixture files   ⎋", " ✻ Thinking · ≈96 tokens · 14s · Reviewing fixture files"},
+		{"waiting meter moves onto the pulse", " ✶ Thinking", " ✢ 等待响应 0s · Reviewing fixture files   ⎋", " ✶ Thinking · 等待响应 0s · Reviewing fixture files"},
+		{"native rate yields to the progress text only", " ✻ Thinking · 1.2k · 23.6 toks/s", " ✢ ≈96 tokens · 14s · Reviewing fixture files   ⎋", " ✻ Thinking · 1.2k · 23.6 toks/s · Reviewing fixture files"},
+		{"progress already dropped leaves the pulse intact", " ✻ Thinking · ≈96 tokens · 14s", " ✢ ≈96 tokens · 14s   ⎋", " ✻ Thinking · ≈96 tokens · 14s"},
+		{"styled progress and stop key", " ✻ Thinking · ≈96 tokens · 14s", " ✢ ≈96 tokens · 14s · Reviewing \x1b[93mfiles\x1b[0m   \x1b[2m⎋\x1b[0m", " ✻ Thinking · ≈96 tokens · 14s · Reviewing files"},
+	} {
+		lines := []string{tc.head, "", tc.work, "prompt", "input"}
+		s := packStatus(lines, 100)
+		if s.removed != 2 || ansi.Strip(lines[0]) != tc.want || !slices.Equal(lines[1:], []string{"prompt", "input", "", ""}) {
+			t.Fatalf("%s: status %q layout %+v", tc.name, lines, s)
+		}
+	}
+	// The stop key belongs to the dock row, not to the joined status.
+	lines := []string{" ✻ Thinking", "✢ ≈96 tokens · 14s · Reviewing fixture files   ⎋", "prompt"}
+	packStatus(lines, 100)
+	if strings.Contains(lines[0], "⎋") || strings.Contains(ansi.Strip(lines[0]), "…") {
+		t.Fatalf("dock stop key or ellipsis joined the pulse: %q", lines[0])
+	}
+	// Narrow terminals clip the joined row without dropping the meter.
+	lines = []string{" ✻ Thinking", "✢ ≈96 tokens · 14s · " + strings.Repeat("长进度", 20) + "   ⎋", "prompt"}
+	packStatus(lines, 44)
+	if w := ansi.StringWidth(ansi.Strip(lines[0])); w > 44 || !strings.Contains(ansi.Strip(lines[0]), "≈96 tokens") {
+		t.Fatalf("narrow width %d: %q", w, ansi.Strip(lines[0]))
+	}
+}
+
+func TestThinkingJoinsAcrossExpansionNotice(t *testing.T) {
+	for _, notice := range []string{
+		" Tool output expansion: enabled",
+		" Tool output expansion: disabled",
+		" Tool activity: detailed",
+		" Thinking blocks: visible",
+	} {
+		lines := []string{
+			"● Here is the answer.",
+			"",
+			" ✶ Thinking · ≈60 tokens · 6s",
+			"",
+			notice,
+			"",
+			"  ⎋ Reviewing fixture files",
+			"╭── composer",
+			"",
+		}
+		s := packStatus(lines, 112)
+		if s.removed != 3 || ansi.Strip(lines[2]) != " ✶ Thinking · ≈60 tokens · 6s · Reviewing fixture files" {
+			t.Fatalf("notice %q: status %q layout %+v", notice, lines, s)
+		}
+		if lines[3] != notice || lines[4] != "╭── composer" || s.sourceY(3) != 4 || s.visibleY(4) != 3 {
+			t.Fatalf("notice %q: rows or mapping %q %+v", notice, lines, s)
+		}
+	}
+	// A transcript line that merely sits between them still blocks the join.
+	lines := []string{" ✶ Thinking", "", " Tool output expansion: pending", "", "  ⎋ Reviewing fixture files", "prompt"}
+	before := slices.Clone(lines)
+	if s := packStatus(lines, 112); s.removed != 0 || !slices.Equal(lines, before) {
+		t.Fatalf("merged across unknown content: %q %+v", lines, s)
+	}
+}
+
 func TestNarrowAndIdleStatus(t *testing.T) {
 	const head = " ✶ Thinking · 1.2k · 23.6 toks/s"
 	for _, width := range []int{10, 18, 29, 91} {

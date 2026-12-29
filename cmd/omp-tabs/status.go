@@ -24,7 +24,13 @@ var pulseLine = regexp.MustCompile(`^([ \t]*[✻✼❉❊✺✹✸✶✳] Thinki
 // OMP's row starts with the key that stops the run. The extension's starts
 // with a turning star and ends with the key.
 var workLine = regexp.MustCompile(`^[ \t]*(?:⎋|esc|Esc|ESC|[✢✶✻✽])[ \t]+`)
+var workStop = regexp.MustCompile(`[ \t]{2,}(?:⎋|esc|Esc|ESC)$`)
+var workMeter = regexp.MustCompile(`^(?:` + pulseCount + `|` + pulseWait + `|` + pulseRate + `)(?: · |$)`)
 var queueHeading = regexp.MustCompile(`^(?:Steering|After yield)\s*[·•⋅.]\s*([1-9][0-9]*)$`)
+
+// OMP shows these short confirmations in the dock between the transcript and
+// the working row. Ctrl+O for example leaves one there until the next output.
+var dockNotice = regexp.MustCompile(`^(?:Tool output expansion: (?:enabled|disabled)|Tool activity: (?:detailed|concise|hidden)|Thinking blocks: (?:hidden|visible))$`)
 
 // Pending messages and other dock panels stay below the joined status.
 // Only the surrounding blank rows and the original work line disappear.
@@ -101,6 +107,13 @@ func packStatus(lines []string, width int) statusLayout {
 			if strings.TrimSpace(work) == "" {
 				continue
 			}
+			if dockNotice.MatchString(strings.TrimSpace(work)) {
+				if layout.pendingRows == 0 {
+					layout.pendingAt = j
+				}
+				layout.pendingRows = j - layout.pendingAt + 1
+				continue
+			}
 			prefix := workLine.FindString(work)
 			if prefix == "" || len(work) == len(prefix) {
 				end := panelEnd(lines, j)
@@ -115,6 +128,23 @@ func packStatus(lines []string, width int) statusLayout {
 				continue
 			}
 			message := work[len(prefix):]
+			skip := 0
+			if strings.ContainsAny(prefix, "✢✶✻✽") {
+				// The extension paints its own meter and stop key on the work
+				// row. When it joins a Thinking pulse that is still bare (the
+				// first frame of a new request), the pulse takes over that
+				// meter; once the pulse is decorated, its copy wins and only
+				// the progress text remains. The dock's stop key never joins.
+				if loc := workStop.FindStringIndex(message); loc != nil {
+					message = message[:loc[0]]
+				}
+				if len(head) > len(m[1]) {
+					if loc := workMeter.FindStringIndex(message); loc != nil {
+						skip = ansi.StringWidth(message[:loc[1]])
+						message = message[loc[1]:]
+					}
+				}
+			}
 			full := ansi.Cut(lines[i], 0, ansi.StringWidth(head)) + reset
 			if message != "Working…" && message != "Working..." && message != "Working" {
 				// Keep the count visible on narrow terminals. The older native
@@ -122,15 +152,18 @@ func packStatus(lines []string, width int) statusLayout {
 				if strings.HasSuffix(head, "toks/s") && ansi.StringWidth(head)+3+ansi.StringWidth(message) > width {
 					full = ansi.Cut(lines[i], 0, ansi.StringWidth(m[1])) + reset
 				}
-				separator := " · "
-				room := width - ansi.StringWidth(full)
-				if room < 9 {
-					separator = " "
-				}
-				available := room - ansi.StringWidth(separator)
-				if available > 1 {
-					body := ansi.Cut(lines[j], ansi.StringWidth(prefix), ansi.StringWidth(work))
-					full += muted + separator + reset + cut(body, available) + reset
+				if message != "" {
+					separator := " · "
+					room := width - ansi.StringWidth(full)
+					if room < 9 {
+						separator = " "
+					}
+					available := room - ansi.StringWidth(separator)
+					if available > 1 {
+						start := ansi.StringWidth(prefix) + skip
+						body := ansi.Cut(lines[j], start, start+ansi.StringWidth(message))
+						full += muted + separator + reset + cut(body, available) + reset
+					}
 				}
 			}
 			lines[i] = cut(full, width) + reset

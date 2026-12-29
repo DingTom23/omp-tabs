@@ -126,7 +126,10 @@ func packDock(lines []string, width int) dockLayout {
 }
 
 func (t *tab) layoutDock(lines []string, width int) dockLayout {
-	if !t.busy || t.waiting || t.vt.IsAltScreen() {
+	// The window title can drop busy between a finished tool and the next
+	// request while the extension still reports the turn. Keep packing then
+	// so the pulse and progress never sit on separate rows for a frame.
+	if (!t.busy && !t.working) || t.waiting || t.vt.IsAltScreen() {
 		return dockLayout{}
 	}
 	return packDock(lines, width)

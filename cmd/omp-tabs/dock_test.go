@@ -128,6 +128,21 @@ func TestDockFollowsTranscriptAcrossToolAndThinking(t *testing.T) {
 	}
 }
 
+func TestDockMergesWhileBeaconReportsWorking(t *testing.T) {
+	a := livePane(t, 80, 8, " ✻ Thinking\r\n\r\n  ⎋ Reviewing fixture files\r\nprompt\r\ndraft")
+	tab := a.active
+	lines := strings.Split(tab.vt.Render(), "\n")
+	tab.busy, tab.working = false, false
+	if d := tab.layoutDock(lines, 80); d.removed != 0 {
+		t.Fatalf("idle tab merged status: %+v", d)
+	}
+	tab.working = true
+	d := tab.layoutDock(lines, 80)
+	if d.removed == 0 || ansi.Strip(lines[0]) != " ✻ Thinking · Reviewing fixture files" {
+		t.Fatalf("working beacon did not merge status: %q %+v", lines, d)
+	}
+}
+
 func TestDockPreservesLists(t *testing.T) {
 	for _, group := range [][]string{
 		{" Steering · 1", "   1. queued", "   └ Alt+↑ to edit"},
