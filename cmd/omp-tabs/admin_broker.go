@@ -259,7 +259,9 @@ func (b *broker) approve(ctx context.Context, r adminRequest, instruction, detai
 	if b.granted.Load() {
 		return "conversation", nil
 	}
-	if utf8.RuneCountInString(detail) > 30000 || strings.ContainsRune(detail+instruction+r.Cwd+r.Client, 0) {
+	if utf8.RuneCountInString(detail) > 30000 || utf8.RuneCountInString(instruction) > 4000 ||
+		utf8.RuneCountInString(r.Cwd) > 4096 || utf8.RuneCountInString(r.Client) > 1024 ||
+		strings.ContainsRune(detail+instruction+r.Cwd+r.Client, 0) {
 		return "unreviewable", errors.New("request cannot be displayed in full, refused")
 	}
 	who := r.Client

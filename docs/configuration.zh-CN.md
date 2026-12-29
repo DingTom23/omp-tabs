@@ -229,11 +229,19 @@ Project Buddy 的配置、主动监控状态和五本记忆账本都保存在 `<
 - `state.json` — 主动监控游标、决策日志（保留最近 60 条）与恢复检查哈希。
 - `memory/{identity,project,decisions,open,later}.md` — 面向用户的连续性账本（`decisions.md` 只追加、不覆盖人类决定）。
 
-Buddy 会将五本账本尽量完整注入（默认上限 24,000 字符，存在时只读附带 `<sessionDir>/memory/MEMORY.md`），并与易变的实时项目快照拆分为“稳定记忆块 + 动态尾块”，最大化复用 Prompt Cache。在 `/compact`、自动压缩与后台预压缩时，Buddy 通过 `session.compacting` 使用专属压缩提示词，保留“接着想”、已确认决定/已否决方向、未决问题与已落盘条目索引。
+Buddy 采用紧凑上下文：系统提示、约 2,400 字符的记忆摘要（最近的项目条目、决定/未决线索以及截断的只读 `MEMORY.md` 视图）和一个小型实时快照，总计不超过 6,000 字符。Buddy 会话名为 `buddy`，只启用精简的只读工具集；主动检查会静默唤醒，没有值得汇报的内容时调用 `buddy_stay_silent`，不产生可见消息、通知或注意力标记。在 `/compact`、自动压缩与后台预压缩时，Buddy 通过 `session.compacting` 使用专属压缩提示词，保留“接着想”、已确认决定/已否决方向、未决问题与已落盘条目索引。
 
 子命令：`/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。
 
 普通编程标签使用独立的 **项目记忆** `<sessionDir>/memory/MEMORY.md`（同目录放主题 `.md` 文件）。会话启动时去除开头 YAML frontmatter 与 HTML 注释后，加载前 **200 行或 25 KB**（UTF-8，先到为准），并在整个会话内冻结该块，避免跨标签修改破坏 Prompt Cache；当 `write`/`edit` 使 `MEMORY.md` 超限时会通过 `tool_result` 轻量提醒拆分到主题文件。
+
+## Workflows（动态工作流）
+
+`/workflow [list | help | <名称> [参数]]` 列出并运行 Claude 风格的 workflow JS 脚本，保存位置为项目 `.omp/workflows/`、`.claude/workflows/`，或用户 `~/.omp/workflows/`、`~/.claude/workflows/`（设置 `$CLAUDE_CONFIG_DIR` 时还会查找 `$CLAUDE_CONFIG_DIR/workflows`）。同名脚本项目优先于用户目录。脚本名匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`。
+
+`workflow` 工具属于 `exec` 审批等级的扩展工具（受 OMP 审批控制），参数支持 `name`、`path`、`script`、JSON 编码的 `args` 和 `timeout`（秒，默认 1800，最大 3600）。它把执行委托给 OMP 的 `eval` 工具，因此需要启用 eval 工具。脚本是拥有 Bun 与文件系统权限的本地可信 JavaScript；静态 import 会被提升到顶部，声明前的 `export` 会被移除，`export const meta` 提供用于列表与标签的 `name`、`description` 与 `phases`。返回结果格式化为文本/JSON，超过 64 KB 会截断。
+
+兼容全局量：`agent(prompt, opts)` 返回子代理文本或经 schema 校验的数据；`parallel(thunks)` 与 `pipeline(items, ...stages)` 将失败项/阶段映射为 `null`（pipeline 会跳过失败项的后续阶段）；另可使用 OMP eval 的 `phase`、`log`、`budget`、`wait` 等辅助函数。限制为 16 个并发 agent、1,000 次 `agent()` 调用和 4,096 个 pipeline 项。`opts.model` 接受精确的 `provider/model` 选择器或 `haiku`（映射到内置 `sonic` agent）；`sonnet`/`opus` 使用默认子代理模型，OMP eval 桥不接受角色别名。脚本可通过 `opts.phase` 标记进度；`opts.schema`/`opts.schemaMode`、`opts.label`、`opts.agent`/`opts.agentType`、`opts.isolated`、`opts.apply`、`opts.merge`、`opts.tools` 会在提供时转发。当前尚无断点续跑缓存。
 
 ## 终端转发
 

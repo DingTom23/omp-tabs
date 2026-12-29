@@ -196,23 +196,25 @@ function clockTime(ts) {
 
 export function queryLabel(item) {
   const args = item?.args ?? {};
-  const mode = typeof args.mode === "string" && args.mode ? args.mode : "tail";
+  const mode = plainLine(typeof args.mode === "string" && args.mode ? args.mode : "tail", 16) || "tail";
   const parts = [mode];
   if (args.pattern) parts.push(plainLine(args.pattern, 32));
   if (mode === "slice" && (args.from_line || args.to_line)) {
-    parts.push(`L${args.from_line || 1}..${args.to_line || "end"}`);
+    const from = plainLine(args.from_line || 1, 16) || "1";
+    const to = plainLine(args.to_line || "end", 16) || "end";
+    parts.push(`L${from}..${to}`);
   }
   return parts.join(" · ");
 }
 
 export function watchLabel(item) {
   const args = item?.args ?? {};
-  const action =
-    typeof args.action === "string" && args.action
-      ? args.action
-      : args.pattern || args.on_exit
-        ? "add"
-        : "list";
+  const rawAction = typeof args.action === "string" && args.action ? args.action : "";
+  const action = rawAction
+    ? plainLine(rawAction, 16) || "?"
+    : args.pattern || args.on_exit
+      ? "add"
+      : "list";
   const parts = [action];
   if (args.watch_id) parts.push(plainLine(args.watch_id, 16));
   if (action === "add") {

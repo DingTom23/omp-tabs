@@ -42,16 +42,23 @@ type tab struct {
 	detailFocus             string
 	cardFocus               string // selected fold card ref, for the local Ctrl+O
 	cards                   *cardIndex
+	frameCards              *cardIndex // card index that produced the rows in frames
 	foldView                *foldAnchor
+	foldProgress            time.Time // last full-ring write that advanced history during a replay
+	foldReplay              time.Time // last ED3 clear seen while a fold anchor is pinned
+	foldTail                string    // tail bytes of writes so a split ED3 is still seen
 	dock                    dockLayout
 	subs                    subsState
 	voice                   voiceTabState
 	mcpLoaded               []string
 	stateRaw                string
 	stateSeq                uint64
-	attentionSeq            uint64 // trigger order for Ctrl+Q pending priority
-	fill                    int    // scrollback rows shown above the live screen at the bottom
-	evicted                 int    // scrollback rows dropped from a full ring so far
+	attentionSeq            uint64    // trigger order for Ctrl+Q pending priority
+	fill                    int       // scrollback rows shown above the live screen at the bottom
+	evicted                 int       // scrollback rows dropped from a full ring so far
+	histEpoch               uint64    // incremented when a write clears scrollback
+	histSeq                 int       // progress matching ESC[3J across writes
+	hits                    scanCache // cached plain rows for card navigation
 	scroll                  int
 	rebuild                 []markRow // end of the history OMP cleared to replay while the user reads
 	rebuildUntil            time.Time
@@ -346,7 +353,8 @@ func (a *app) startTab(t *tab) error {
 	t.started = time.Now()
 	t.dormant, t.failed = false, false
 	t.channel = channel
-	t.cards, t.cardFocus, t.detailFocus, t.foldView = nil, "", "", nil
+	t.cards, t.frameCards, t.cardFocus, t.detailFocus, t.foldView = nil, nil, "", "", nil
+	t.foldProgress, t.foldReplay, t.foldTail = time.Time{}, time.Time{}, ""
 	t.cancelReadingReplay()
 	t.voice = voiceTabState{}
 	t.stateRaw, t.stateSeq = "", 0
@@ -457,10 +465,10 @@ func (a *app) selectTab(i int) {
 	a.active.visited = a.visits
 	a.cycleUntil = time.Time{}
 	a.side.focus = false
-	a.side.cursor = i
-	if a.side.open && (i < a.side.top || i >= a.side.top+a.panelHeight()) {
-		a.side.top = max(0, i-a.panelHeight()+1)
+	if a.side.open && a.side.width == a.total {
+		a.togglePanel()
 	}
+	a.syncPanelCursor()
 	a.frames = nil
 	a.dirty = true
 	a.barDirty = true
@@ -626,6 +634,9 @@ func (a *app) owns(c chord) bool {
 		return true
 	}
 	if a.page != nil {
+		return true
+	}
+	if c == (chord{'c', ctrlMod}) && a.sel != nil && a.sel.visible() {
 		return true
 	}
 	if a.active == nil || a.active.vt == nil || !a.active.vt.IsAltScreen() || a.side.focus || a.side.open && a.side.width == a.total {
@@ -1138,7 +1149,7 @@ func (a *app) exited(t *tab, err error) {
 	if t == a.active {
 		next = cmp.Or(a.selectAfterExit(idx+1), a.tabs[(idx+1)%len(a.tabs)])
 	}
-	a.side.cursor = a.current
+	a.syncPanelCursor()
 	// With nothing left to run, the next launch starts with another session,
 	// so one session that always fails can't keep the window from opening.
 	a.saveLayout(next)
@@ -1209,7 +1220,7 @@ func (a *app) remove(t *tab, err error) {
 	if wasBuddy && a.buddyPurgePending {
 		a.finishBuddyPurge()
 	}
-	a.side.cursor = a.current
+	a.syncPanelCursor()
 	a.checkpoint()
 	if a.side.open {
 		a.requestHistory()
@@ -1257,6 +1268,8 @@ func (a *app) fit(w, h int) {
 	}
 	for _, t := range a.tabs {
 		t.foldView = nil
+		t.frameCards = nil
+		t.foldProgress, t.foldReplay, t.foldTail = time.Time{}, time.Time{}, ""
 		t.dock = dockLayout{}
 		if !t.dormant && t.vt != nil {
 			t.vt.Resize(a.w, h)
@@ -1470,6 +1483,7 @@ func (a *app) paint() {
 				a.frames[y] = line
 			}
 		}
+		t.frameCards = t.cards
 		a.dirty = false
 	}
 	if subview {
@@ -1490,7 +1504,7 @@ func (a *app) paint() {
 	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
 }
 
-const version = "1.12.1"
+const version = "1.13.0"
 
 // Prefer a pinned OMP installation. Never pick up omp from the project
 // being worked on through a relative PATH component.
@@ -1522,7 +1536,7 @@ var launcherAssets = []string{
 	"omp-tabs-voice.ts", "omp-tabs-irc.ts", "omp-tabs-tree.ts", "omp-tabs-mesh.ts",
 	"omp-tabs-buddy.ts", "omp-tabs-buddy-observe.ts", "omp-tabs-buddy-search.ts",
 	"omp-tabs-buddy-memory.ts", "omp-tabs-buddy-relay.ts", "omp-tabs-buddy-proactive.ts",
-	"omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts", "omp-tabs-mcp.ts",
+	"omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts", "omp-tabs-mcp.ts", "omp-tabs-workflow.ts",
 }
 
 func run() error {

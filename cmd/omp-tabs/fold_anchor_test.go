@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"charm.land/cvt"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func foldViewport(t *testing.T, capacity int) *app {
@@ -169,5 +170,90 @@ func TestWorkingRowOfTheExtension(t *testing.T) {
 		if got := workingStart([]string{line}); got != -1 {
 			t.Errorf("%q taken for the working row", line)
 		}
+	}
+}
+
+func TestFoldAnchorFullRingChunkedReplayKeepsAnchor(t *testing.T) {
+	a := foldViewport(t, 12)
+	tab := a.active
+	const head = "  ▸ #34.1  ✓ read  report.md"
+	base := time.Now()
+	if err := tab.output([]byte(strings.Repeat("older\r\n", 8)+head+strings.Repeat("\r\nlater", 9)), base); err != nil {
+		t.Fatal(err)
+	}
+	a.frames[2] = head
+	a.scrollBy(6)
+	a.pinFold(tab, "34.1")
+	if tab.foldView == nil {
+		t.Fatal("anchor not pinned")
+	}
+	chunk := func(at time.Duration, s string) {
+		if err := tab.output([]byte(s), base.Add(at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// OMP clears with ED3 and replays in chunks. The ring stays full, so its
+	// length cannot signal progress and the clicked row arrives only last.
+	chunk(10*time.Millisecond, "\x1b[H\x1b[2J\x1b[3J"+strings.Repeat("replay\r\n", 12))
+	if tab.alignFold(nil, base.Add(20*time.Millisecond)) {
+		t.Fatal("painted an intermediate replay frame")
+	}
+	if tab.foldView == nil {
+		t.Fatal("anchor dropped during first replay chunk")
+	}
+	chunk(60*time.Millisecond, strings.Repeat("replay2\r\n", 12))
+	if tab.alignFold(nil, base.Add(70*time.Millisecond)) {
+		t.Fatal("painted before replay reached the clicked row")
+	}
+	if tab.foldView == nil {
+		t.Fatal("anchor dropped while full ring stopped growing")
+	}
+	chunk(110*time.Millisecond, strings.Repeat("replay3\r\n", 5)+head+"\r\nlater\r\nlater")
+	live := strings.Split(tab.vt.Render(), "\n")
+	if !tab.alignFold(live, base.Add(250*time.Millisecond)) {
+		// Once the replay is quiet the row must be found and the view aligned.
+		t.Fatal("anchored row not found after replay finished")
+	}
+	if tab.foldView == nil {
+		t.Fatal("anchor lost after replay finished")
+	}
+	index, rows := tab.foldView.index, tab.vt.ScrollbackLen()
+	var got string
+	if index < rows {
+		got = tab.vt.Scrollback().Line(index).String()
+	} else if index-rows < len(live) {
+		got = ansi.Strip(live[index-rows])
+	}
+	if strings.TrimSpace(got) != strings.TrimSpace(head) {
+		t.Fatalf("anchor points at %q", got)
+	}
+}
+
+func TestReadingQuietReleaseIgnoresSpinnerOnFullRing(t *testing.T) {
+	vt := cvt.NewEmulator(80, 4)
+	t.Cleanup(func() { vt.Close() })
+	vt.SetScrollbackSize(12)
+	if _, err := vt.Write([]byte(strings.Repeat("history\r\n", 20) + "prompt")); err != nil {
+		t.Fatal(err)
+	}
+	tab := &tab{vt: vt, modes: map[int]bool{}}
+	tab.scroll = 3
+	tab.beginReadingReplay()
+	base := time.Now()
+	// Start a replay so the quiet-release branch is active.
+	if err := tab.output([]byte("\x1b[H\x1b[2J\x1b[3Jpartial\r\n"), base); err != nil {
+		t.Fatal(err)
+	}
+	if tab.rebuild == nil {
+		t.Fatal("replay was not detected")
+	}
+	if err := tab.output([]byte("\r\x1b[2K\x1b[32m✶ working 1s\x1b[0m"), base.Add(60*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tab.output([]byte("\r\x1b[2K\x1b[32m✶ working 2s\x1b[0m"), base.Add(90*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if tab.rebuilding(base.Add(150 * time.Millisecond)) {
+		t.Fatal("spinner tick restarted the quiet period")
 	}
 }

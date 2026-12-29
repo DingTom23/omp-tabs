@@ -3,7 +3,7 @@
 // first 200 lines or 25 KB UTF-8 after stripping frontmatter / HTML comments)
 // and freezes the injected block for the lifetime of the session so mid-session
 // edits never bust Prompt Cache. Physically isolated from Buddy's memory dir.
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join, normalize, resolve } from "node:path";
 
 export const PROJECT_MEMORY_DIR = "memory";
@@ -43,17 +43,17 @@ function sliceUtf8(str, maxBytes) {
   return out;
 }
 
-function measureAndTruncate(text, maxLines, maxBytes) {
-  const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
+function measureAndTruncate(text, maxLines, maxBytes, knownSize) {
+  const normalized = String(text ?? "").replace(/\r\n?/g, "\n").replace(/\n$/, "");
   if (!normalized.trim()) {
     return { content: "", truncated: false, lines: 0, bytes: 0, totalLines: 0, totalBytes: 0 };
   }
   const allLines = normalized.split("\n");
-  const totalLines = allLines.length;
-  const totalBytes = utf8Bytes(normalized);
+  const totalLines = knownSize?.incomplete ? null : allLines.length;
+  const totalBytes = knownSize?.bytes ?? utf8Bytes(normalized);
 
   let capped = allLines.length > maxLines ? allLines.slice(0, maxLines).join("\n") : normalized;
-  let truncated = allLines.length > maxLines;
+  let truncated = Boolean(knownSize?.incomplete) || allLines.length > maxLines;
   if (utf8Bytes(capped) > maxBytes) {
     capped = sliceUtf8(capped, maxBytes);
     truncated = true;
@@ -69,6 +69,37 @@ function measureAndTruncate(text, maxLines, maxBytes) {
   };
 }
 
+// MEMORY.md can grow by accident; reading only a bounded prefix keeps a huge
+// file from blocking the extension process on every session start or edit.
+const READ_OVERHEAD_BYTES = 4096;
+function readMemoryPrefix(path, maxBytes) {
+  let fd;
+  try {
+    fd = openSync(path, "r");
+    const stat = fstatSync(fd);
+    const limit = Math.min(stat.size, maxBytes * 2 + READ_OVERHEAD_BYTES);
+    const buffer = Buffer.allocUnsafe(limit);
+    let filled = 0;
+    while (filled < limit) {
+      const read = readSync(fd, buffer, filled, limit - filled, filled);
+      if (read <= 0) break;
+      filled += read;
+    }
+    const raw = new TextDecoder("utf-8").decode(buffer.subarray(0, filled), { stream: true });
+    return { raw, bytes: stat.size, incomplete: stat.size > filled };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
 export function readProjectAgentMemory(sessionDir, options = {}) {
   const dir = projectMemoryDir(sessionDir);
   const path = projectMemoryFile(sessionDir);
@@ -76,14 +107,10 @@ export function readProjectAgentMemory(sessionDir, options = {}) {
   const maxBytes = Math.max(128, Number(options.maxBytes) || PROJECT_MEMORY_MAX_BYTES);
   const empty = { exists: false, path, dir, content: "", truncated: false, lines: 0, bytes: 0, totalLines: 0, totalBytes: 0 };
   if (!path || !existsSync(path)) return empty;
-  let raw;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch {
-    return empty;
-  }
-  const stripped = stripMetadata(raw);
-  const result = measureAndTruncate(stripped, maxLines, maxBytes);
+  const prefix = readMemoryPrefix(path, maxBytes);
+  if (!prefix) return empty;
+  const stripped = stripMetadata(prefix.raw);
+  const result = measureAndTruncate(stripped, maxLines, maxBytes, { bytes: prefix.bytes, incomplete: prefix.incomplete });
   return { exists: true, path, dir, ...result };
 }
 
@@ -102,7 +129,8 @@ export function buildProjectMemoryBlock(sessionDir, options = {}) {
   if (info.content) {
     lines.push(info.content);
     if (info.truncated) {
-      lines.push("", `_(Truncated: loaded ${info.lines}/${info.totalLines} lines, ${info.bytes}/${info.totalBytes} bytes. Read the file or split details into topic files.)_`);
+      const count = info.totalLines == null ? `${info.lines}` : `${info.lines}/${info.totalLines}`;
+      lines.push("", `_(Truncated: loaded ${count} lines, ${info.bytes}/${info.totalBytes} bytes. Read the file or split details into topic files.)_`);
     }
   } else {
     lines.push("(empty — not created yet)");
@@ -191,8 +219,9 @@ export function installProjectMemory(pi, env = process.env, options = {}) {
     if (!samePath(hit, memFile)) return;
     const info = readProjectAgentMemory(sessionDir, options);
     if (!info.exists || !info.truncated) return;
+    const size = info.totalLines == null ? `${info.totalBytes} bytes` : `${info.totalLines} lines / ${info.totalBytes} bytes`;
     return {
-      additionalContext: `MEMORY.md is now ${info.totalLines} lines / ${info.totalBytes} bytes, exceeding the ${PROJECT_MEMORY_MAX_LINES}-line / ${Math.round(PROJECT_MEMORY_MAX_BYTES / 1024)} KB auto-load limit. Move detailed notes into topic .md files under ${projectMemoryDir(sessionDir)}/ and keep MEMORY.md as a concise index.`,
+      additionalContext: `MEMORY.md is now ${size}, exceeding the ${PROJECT_MEMORY_MAX_LINES}-line / ${Math.round(PROJECT_MEMORY_MAX_BYTES / 1024)} KB auto-load limit. Move detailed notes into topic .md files under ${projectMemoryDir(sessionDir)}/ and keep MEMORY.md as a concise index.`,
     };
   });
 

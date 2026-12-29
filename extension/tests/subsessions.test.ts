@@ -112,6 +112,11 @@ class FakeChild {
   waitPrompt(id) {
     return new Promise((resolve) => this.waiters.set(id, resolve));
   }
+  resolveWait(id, frame) {
+    const resolve = this.waiters.get(id);
+    this.waiters.delete(id);
+    if (resolve) resolve(frame ?? { type: "prompt_result", id, status: "aborted" });
+  }
   cancelWait(id) {
     this.waiters.delete(id);
   }
@@ -1234,4 +1239,119 @@ test("crossInstance detection honors OMP settings and explicit env override", ()
     pid: 2,
   });
   expect(routeName({ parent: { pid: 1, name: "main" }, siblings: [{ name: "Tester", subId: "s2", pid: 2 }] }, "2", "main")).toBe("Tester");
+});
+
+test("actionStop settles locally when the child refuses abort and the next send relaunches", async () => {
+  class NoAbortChild extends FakeChild {
+    async request(frame) {
+      if (frame.type === "abort") throw new Error("abort unsupported");
+      return super.request(frame);
+    }
+  }
+  const h = harness({ createChild: (config) => new NoAbortChild(config) });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Stuck", prompt: "work" });
+  const child = children.at(-1);
+  await h.call({ action: "stop", id: "s1" });
+  expect(await h.jobs.at(-1).done).toContain("stopped");
+  h.supervisor.poll();
+  const snap = h.snap();
+  expect(snap.subs[0].state).toBe("cancelled");
+  expect(snap.subs[0].report).toContain("context is kept");
+  expect(child.disposed).toBe(true);
+
+  await h.call({ action: "send", id: "s1", message: "carry on" });
+  expect(children).toHaveLength(2);
+  expect(children[1].sessionId).toBe(child.sessionId);
+  expect(await until(() => children[1].current)).toBe(true);
+  children[1].finish("recovered");
+  expect(await h.jobs.at(-1).done).toBe("recovered");
+  h.supervisor.poll();
+  expect(h.snap().subs[0].state).toBe("completed");
+});
+
+test("corrupt persisted blocks and escapes are normalized instead of crashing session load", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-subs-corrupt-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const sessionId = "22222222-2222-4222-8222-222222222222";
+  mkdirSync(join(dir, STATE_DIR), { recursive: true });
+  writeFileSync(
+    join(dir, STATE_DIR, sessionId + ".json"),
+    JSON.stringify({
+      v: 1,
+      parent: sessionId,
+      nextRef: 2,
+      subs: [
+        {
+          id: "s1",
+          ref: 1,
+          name: "Corrupt\x1b[31m",
+          state: "completed",
+          modelKey: "p/m",
+          model: "M",
+          startedAt: 1,
+          endedAt: 2,
+          createdAt: 1,
+          report: "done\x1b]52;c;eA==\x07\nsecond",
+          error: "",
+          blocks: [null, "junk", { k: "group", rows: null }, { k: "say", text: "kept\x1b[2J\nline" }],
+          prompt: { title: "t\x1b[31m\nline", options: [null, { label: "ok\x1b[0m", detail: "d\x07" }] },
+        },
+      ],
+    }),
+  );
+  const h = harness({ dir, sessionId });
+  h.piBranch.push({
+    type: "custom",
+    customType: ANCHOR_TYPE,
+    data: { id: "s1", ref: 1, name: "Corrupt", sessionId: "child-uuid", modelKey: "p/m", model: "M", createdAt: 1 },
+  });
+  expect(() => h.fire("session_start")).not.toThrow();
+  const snap = h.snap();
+  expect(snap.subs).toHaveLength(1);
+  expect(snap.subs[0].state).toBe("completed");
+  expect(snap.subs[0].report).toBe("done\nsecond");
+  const raw = JSON.stringify(snap);
+  expect(raw.includes("\\u001b")).toBe(false);
+  expect(raw.includes("]52;")).toBe(false);
+  expect(snap.subs[0].blocks).toEqual([{ k: "group", rows: [] }, { k: "say", text: "kept\nline" }]);
+  expect(snap.subs[0].prompt).toMatchObject({ title: "t\nline", options: [null, { label: "ok", detail: "d" }] });
+});
+
+test("subsession frames strip terminal escapes before snapshots and persisted state", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Evil", prompt: "work" });
+  const child = children.at(-1);
+  child.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi\x1b[31m\x1b]52;c;cHdlbGxv\x07" } });
+  expect(JSON.stringify(h.snap()).includes("\\u001b")).toBe(false);
+  child.emit({ type: "tool_execution_start", toolName: "read", toolCallId: "t1", args: { path: "a\x1b]0;t\x07" } });
+  child.emit({
+    type: "tool_execution_end",
+    toolName: "read",
+    toolCallId: "t1",
+    result: { content: [{ type: "text", text: "out\x1b[2J\u009b31m" }] },
+  });
+  child.emit({ type: "extension_ui_request", id: "ui1", method: "confirm", title: "Run\x1b]52;c;eA==\x07", message: "line1\nline2\u009b2J" });
+  h.supervisor.poll();
+  let snap = h.snap();
+  let raw = JSON.stringify(snap);
+  expect(raw.includes("\\u001b")).toBe(false);
+  expect(raw.includes("]52;")).toBe(false);
+  expect(raw.includes("\\u009b")).toBe(false);
+  expect(snap.subs[0].prompt).toMatchObject({ title: "Run", detail: "line1\nline2" });
+  expect(snap.subs[0].blocks.find((b) => b.k === "group").rows[0].lines).toEqual(["out"]);
+
+  child.emit({ type: "extension_ui_request", method: "cancel", targetId: "ui1" });
+  child.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done\x1b[31m\nreport line\x1b]0;x\x07" }] } });
+  child.finish(null, "completed");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+  snap = h.snap();
+  raw = JSON.stringify(snap);
+  expect(raw.includes("\\u001b")).toBe(false);
+  expect(raw.includes("]52;")).toBe(false);
+  expect(raw.includes("\\u009b")).toBe(false);
+  expect(snap.subs[0].report).toBe("done\nreport line");
+  expect(snap.subs[0].blocks.some((b) => b.k === "say" && b.text === "done\nreport line")).toBe(true);
 });

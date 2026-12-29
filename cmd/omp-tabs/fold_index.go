@@ -82,15 +82,51 @@ func (a *app) syncCardIndex(t *tab) {
 }
 
 func (t *tab) foldPacket(ref, op string) string {
-	if t.cards == nil { // Legacy extension without an index.
+	current := t.cards
+	if current == nil { // Legacy extension without an index.
 		return op
 	}
-	if t.cards.Native {
+	if current.Native {
 		return ""
 	}
-	id := t.cards.Refs[ref]
-	if strings.Contains(ref, ".") && id <= 0 {
+	if !strings.Contains(ref, ".") {
+		id := current.Refs[ref]
+		return "@" + current.Epoch + "/" + strconv.Itoa(id) + "/" + op
+	}
+	// Resolve the clicked label through the index that produced the rows the
+	// user actually sees, then translate that item's stable slot to its label
+	// in the current index. While an old frame is kept during replay/waiting,
+	// a click on "#2.2" must never toggle a different item now labelled #2.2.
+	shown := t.frameCards
+	if shown == nil {
+		shown = current
+	}
+	id := shown.Refs[ref]
+	if id <= 0 {
+		if shown != current {
+			return ""
+		}
 		return ""
 	}
-	return "@" + t.cards.Epoch + "/" + strconv.Itoa(id) + "/" + op
+	if shown.Epoch != current.Epoch {
+		return ""
+	}
+	label := ref
+	if current.Refs[label] != id {
+		label = ""
+		for l, slot := range current.Refs {
+			if slot == id && strings.Contains(l, ".") {
+				label = l
+				break
+			}
+		}
+		if label == "" {
+			return ""
+		}
+	}
+	suffix := ""
+	if strings.HasPrefix(op, ref) {
+		suffix = op[len(ref):]
+	}
+	return "@" + current.Epoch + "/" + strconv.Itoa(id) + "/" + label + suffix
 }

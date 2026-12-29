@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"regexp"
 	"sort"
 	"strings"
@@ -24,11 +25,9 @@ type findState struct {
 	matches       []findMatch
 	current       int // index into matches, or -1 when there is none
 	err           string
-	stale         bool     // tab content changed; rescan before painting or moving
-	delta         int      // 0 drops the bottom viewport row for the bar, 1 the top
-	rows          []string // plain rows from the last scan, to rebase row shifts
-	base          int      // scrollback length at the last scan
-	evicted       int      // tab.evicted at the last scan
+	stale         bool // tab content changed; rescan before painting or moving
+	delta         int  // 0 drops the bottom viewport row for the bar, 1 the top
+	cache         scanCache
 }
 
 // findMatch is one hit in plain row text. row is an absolute index: a
@@ -51,7 +50,12 @@ type findMatcher struct {
 	query string
 	fold  bool
 	re    *regexp.Regexp
-	lit   []rune // folded literal needle
+	lit   []rune // query runes, compared with SimpleFold
+	ascii []byte // folded literal needle when query is pure ASCII
+	// Scratch buffers reused across rows of one scan.
+	rs  []rune
+	ats []int
+	low []byte
 }
 
 func newFindMatcher(query string, caseSensitive, isRegex bool) (*findMatcher, error) {
@@ -72,11 +76,39 @@ func newFindMatcher(query string, caseSensitive, isRegex bool) (*findMatcher, er
 		}
 		m.re = re
 	} else if !caseSensitive {
+		ascii := true
 		for _, r := range query {
-			m.lit = append(m.lit, unicode.ToLower(r))
+			m.lit = append(m.lit, r)
+			if r >= utf8.RuneSelf {
+				ascii = false
+			}
+		}
+		if ascii {
+			m.ascii = make([]byte, len(m.lit))
+			for i, r := range m.lit {
+				b := byte(r)
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				m.ascii[i] = b
+			}
 		}
 	}
 	return m, nil
+}
+
+// foldEqual reports whether two runes share a SimpleFold orbit, matching
+// Go's regexp (?i) and strings.EqualFold.
+func foldEqual(a, b rune) bool {
+	if a == b {
+		return true
+	}
+	for r := unicode.SimpleFold(a); r != a; r = unicode.SimpleFold(r) {
+		if r == b {
+			return true
+		}
+	}
+	return false
 }
 
 type findBound struct{ at, col int }
@@ -136,22 +168,50 @@ func (m *findMatcher) literal(text string) [][2]int {
 }
 
 func (m *findMatcher) folded(text string) [][2]int {
-	type runeAt struct {
-		r  rune
-		at int
-	}
 	var found [][2]int
 	if len(m.lit) == 0 {
 		return found
 	}
-	rs := make([]runeAt, 0, len(text))
-	for i, r := range text {
-		rs = append(rs, runeAt{r, i})
+	if m.ascii != nil {
+		low := true
+		for i := 0; i < len(text); i++ {
+			if text[i] >= utf8.RuneSelf {
+				low = false
+				break
+			}
+		}
+		if low {
+			// Pure ASCII row and needle: fold into a reusable byte buffer
+			// and search by bytes. Offsets are unchanged by ASCII case folding.
+			m.low = append(m.low[:0], text...)
+			for i, b := range m.low {
+				if b >= 'A' && b <= 'Z' {
+					m.low[i] = b + ('a' - 'A')
+				}
+			}
+			for from := 0; from+len(m.ascii) <= len(m.low); {
+				i := bytes.Index(m.low[from:], m.ascii)
+				if i < 0 {
+					break
+				}
+				start := from + i
+				end := start + len(m.ascii)
+				found = append(found, [2]int{start, end})
+				from = end
+			}
+			return found
+		}
 	}
+	m.rs, m.ats = m.rs[:0], m.ats[:0]
+	for i, r := range text {
+		m.rs = append(m.rs, r)
+		m.ats = append(m.ats, i)
+	}
+	rs, ats := m.rs, m.ats
 	for i := 0; i+len(m.lit) <= len(rs); {
 		match := true
 		for j, want := range m.lit {
-			if unicode.ToLower(rs[i+j].r) != want {
+			if !foldEqual(rs[i+j], want) {
 				match = false
 				break
 			}
@@ -162,9 +222,9 @@ func (m *findMatcher) folded(text string) [][2]int {
 		}
 		end := len(text)
 		if i+len(m.lit) < len(rs) {
-			end = rs[i+len(m.lit)].at
+			end = ats[i+len(m.lit)]
 		}
-		found = append(found, [2]int{rs[i].at, end})
+		found = append(found, [2]int{ats[i], end})
 		i += len(m.lit)
 	}
 	return found
@@ -332,22 +392,138 @@ func overlapRows(oldRows, newRows []string) int {
 	return j
 }
 
-// findRowShift returns how many rows the top of the old scan was dropped by
+// scanCache remembers the plain rows of a scan so the next one only reads
+// the rows that were appended or rewritten.
+type scanCache struct {
+	rows    []string
+	base    int    // scrollback length at the last scan
+	evicted int    // tab.evicted at the last scan
+	epoch   uint64 // tab history-clear counter at the last scan
+	w, h    int    // terminal size at the last scan
+}
+
+// rowShift returns how many rows the top of the old scan was dropped by
 // a full scrollback ring, so old absolute rows map to row-shift now.
-func (f *findState) findRowShift(rows []string, base int, t *tab) int {
-	if len(f.rows) == 0 || t == nil || t.vt == nil || t.vt.IsAltScreen() {
+func (c *scanCache) rowShift(rows []string, base int, t *tab) int {
+	if len(c.rows) == 0 || t == nil || t.vt == nil || t.vt.IsAltScreen() {
 		return 0
 	}
-	oldBase := f.base
+	oldBase := c.base
 	if oldBase == 0 {
 		return 0
 	}
-	if delta := t.evicted - f.evicted; delta > 0 && base >= oldBase {
+	if delta := t.evicted - c.evicted; delta > 0 && base >= oldBase {
 		return delta
 	}
-	oldHist := f.rows[:min(oldBase, len(f.rows))]
+	oldHist := c.rows[:min(oldBase, len(c.rows))]
 	newHist := rows[:min(base, len(rows))]
 	return max(0, len(oldHist)-overlapRows(oldHist, newHist))
+}
+
+// findScanScreen returns the current screen rows as searchable plain text.
+func findScanScreen(t *tab) []string {
+	var rows []string
+	for _, line := range strings.Split(t.vt.Render(), "\n") {
+		rows = append(rows, strings.TrimRight(ansi.Strip(strings.TrimSuffix(line, "\r")), " "))
+	}
+	return rows
+}
+
+const findTailMark = 4
+
+// refresh returns the rows findScanLines would produce, reusing the history
+// rows of the previous scan that still sit in the scrollback. It updates the
+// cache and reports how many old history rows were dropped when that is known.
+func (c *scanCache) refresh(t *tab) (rows []string, shift int, known bool) {
+	screen := findScanScreen(t)
+	base := findBase(t)
+	oldBase := c.base
+	oldRows := c.rows
+	oldEvicted, oldEpoch, oldW, oldH := c.evicted, c.epoch, c.w, c.h
+	store := func() {
+		c.rows, c.base, c.evicted = rows, base, t.evicted
+		c.epoch, c.w, c.h = t.histEpoch, t.vt.Width(), t.vt.Height()
+	}
+	if t.vt.IsAltScreen() {
+		rows = screen
+		store()
+		return rows, 0, false
+	}
+	n := t.vt.ScrollbackLen()
+	sb := t.vt.Scrollback()
+	plain := func(i int) string {
+		if sb == nil {
+			return ""
+		}
+		if line := sb.Line(i); line != nil {
+			return strings.TrimRight(line.String(), " ")
+		}
+		return ""
+	}
+	resized := oldW != 0 && (oldW != t.vt.Width() || oldH != t.vt.Height())
+	if oldBase > 0 && len(oldRows) >= oldBase && !resized && oldEpoch == t.histEpoch {
+		oldHist := oldRows[:oldBase]
+		verify := func(k int) bool {
+			plen := oldBase - k
+			if k < 0 || plen < 0 || plen > n || plen > len(oldHist) {
+				return false
+			}
+			if plen == 0 {
+				return true
+			}
+			for _, j := range [3]int{0, plen / 2, plen - 1} {
+				if plain(j) != oldHist[k+j] {
+					return false
+				}
+			}
+			for j := max(0, plen-findTailMark); j < plen; j++ {
+				if plain(j) != oldHist[k+j] {
+					return false
+				}
+			}
+			return true
+		}
+		k, ok := -1, false
+		if d := t.evicted - oldEvicted; d >= 0 && d <= oldBase && oldBase-d <= n && verify(d) {
+			k, ok = d, true
+		}
+		if !ok && n >= oldBase && verify(0) {
+			k, ok = 0, true
+		}
+		if !ok {
+			// Writes straight to the emulator do not update tab.evicted.
+			// Find where the old tail landed, looking only near the end so
+			// a cleared or rewritten history falls back to a full scan.
+			last := oldHist[oldBase-1]
+			for i := n - 1; i >= 0 && n-1-i <= 256; i-- {
+				if plain(i) != last {
+					continue
+				}
+				if k = oldBase - 1 - i; k >= 0 && verify(k) {
+					ok = true
+					break
+				}
+			}
+		}
+		if ok {
+			plen := oldBase - k
+			rows = make([]string, 0, n+len(screen))
+			rows = append(rows, oldHist[k:]...)
+			for i := plen; i < n; i++ {
+				rows = append(rows, plain(i))
+			}
+			rows = append(rows, screen...)
+			store()
+			return rows, k, true
+		}
+	}
+	rows = make([]string, 0, n+len(screen))
+	for i := 0; i < n; i++ {
+		rows = append(rows, plain(i))
+	}
+	rows = append(rows, screen...)
+	store()
+	return rows, 0, false
 }
 
 // findUpdate rebuilds the matcher and matches from the tab's current rows.
@@ -361,9 +537,12 @@ func (a *app) findUpdate(f *findState, pick bool) {
 		return
 	}
 	f.stale = false
-	rows := findScanLines(f.tab)
-	base := findBase(f.tab)
-	shift := f.findRowShift(rows, base, f.tab)
+	old := f.cache
+	rows, shift, shiftKnown := f.cache.refresh(f.tab)
+	base := f.cache.base
+	if !shiftKnown {
+		shift = old.rowShift(rows, base, f.tab)
+	}
 	previous := f.current
 	prev := findMatch{}
 	hasPrev := previous >= 0 && previous < len(f.matches)
@@ -386,7 +565,6 @@ func (a *app) findUpdate(f *findState, pick bool) {
 	m, err := newFindMatcher(f.query, f.caseSensitive, f.regex)
 	f.matcher = m
 	f.err = ""
-	f.rows, f.base, f.evicted = rows, base, f.tab.evicted
 	// Keep card focus on the card owning the focused match (or clear it when
 	// the match sits in ordinary conversation text).
 	defer a.syncFindCard(f)
@@ -429,9 +607,10 @@ func (a *app) findUpdate(f *findState, pick bool) {
 		// Replacing a block in the middle of history defeats suffix/prefix
 		// overlap. A still-present card is a stronger anchor than row shift.
 		if ref := f.tab.cardFocus; ref != "" {
-			best, distance := -1, len(rows)+len(f.rows)+prev.row
+			anchor := prev.row - shift
+			best, distance := -1, len(rows)+len(f.cache.rows)+max(prev.row, shift)
 			for i, m := range matches {
-				d := max(m.row-prev.row, prev.row-m.row)
+				d := max(m.row-anchor, anchor-m.row)
 				if d > distance || (d == distance && m.start != prev.start) {
 					continue
 				}
@@ -491,10 +670,20 @@ func (a *app) findStep(dir int) {
 	if f == nil {
 		return
 	}
-	if f.stale {
+	stale := f.stale
+	wasNone := f.current < 0 || f.current >= len(f.matches)
+	if stale {
 		a.findUpdate(f, false)
 	}
 	if f.err != "" || len(f.matches) == 0 {
+		return
+	}
+	if stale && wasNone && f.current >= 0 && f.current < len(f.matches) {
+		// A stale 0/0 scan just found its first match: show it instead of
+		// stepping past it.
+		a.syncFindCard(f)
+		a.findReveal()
+		a.dirty = true
 		return
 	}
 	if f.current < 0 || f.current >= len(f.matches) {
@@ -564,7 +753,7 @@ func (a *app) syncFindCard(f *findState) {
 	}
 	ref := ""
 	if f.current >= 0 && f.current < len(f.matches) {
-		ref = findCardRef(f.rows, f.matches[f.current].row)
+		ref = findCardRef(f.cache.rows, f.matches[f.current].row)
 	}
 	a.setCardFocus(f.tab, ref)
 }

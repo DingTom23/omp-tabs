@@ -1508,3 +1508,56 @@ test("the remaining OMP 19.8 builtin tools fold as record cards or command items
   expect(show("task", "task-run", { args: { prompt: "work" }, isPartial: true })).toBeUndefined();
   fire("session_shutdown");
 });
+
+
+test("A long single command is not repeated below and offers Full command", () => {
+  const { fire, show, toggle } = setup("en");
+  const command =
+    "curl -sS -X POST 'https://example.com/api/v1/very/long/endpoint' " +
+    "-H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz' " +
+    "-H 'Content-Type: application/json' --data '{\"alpha\":1}' --retry 3 --max-time 30 --verbose";
+  fire("tool_execution_start", { toolCallId: "long", toolName: "bash", args: { command } });
+  fire("tool_execution_end", { toolCallId: "long", result: { text: "line1\nline2" } });
+  toggle("1.1");
+  const body = () => bodyText(show("bash", "long"));
+  expect(body()).not.toContain("$ curl");
+  expect(body()).toContain("Full command");
+  expect(body()).toContain("line1");
+  toggle("1.1:cmd");
+  const expanded = body();
+  expect(expanded).toContain("Short command");
+  expect(expanded).toContain("$ curl -sS -X POST");
+  expect(expanded).toContain("--verbose");
+  toggle("1.1:cmd");
+  expect(body()).toContain("Full command");
+  fire("session_shutdown");
+});
+
+test("Whitespace differences do not make the detail repeat a short command", () => {
+  for (const command of ["echo    hi", "echo\thi", "  echo hi  "]) {
+    const { fire, show, toggle } = setup("en");
+    fire("tool_execution_start", { toolCallId: "ws", toolName: "bash", args: { command } });
+    fire("tool_execution_end", { toolCallId: "ws", result: { text: "hi" } });
+    toggle("1.1");
+    const text = bodyText(show("bash", "ws"));
+    expect(text).not.toContain("$ echo");
+    expect(text).toContain("hi");
+    fire("session_shutdown");
+  }
+});
+
+test("A wrapped command head never exceeds its cap", () => {
+  const { fire, show, toggle } = setup("en");
+  const command = Array.from({ length: 3 }, (_, i) => "run" + i + " " + "x".repeat(90)).join("; ");
+  fire("tool_execution_start", { toolCallId: "cap", toolName: "bash", args: { command } });
+  fire("tool_execution_end", { toolCallId: "cap", result: { text: "done" } });
+  toggle("1.1");
+  const rows = show("bash", "cap").compact.rows.map((r) => r.map((p) => p.t).join(""));
+  const head = rows
+    .slice(0, rows.findIndex((r) => r.includes("│ done")))
+    .filter((r) => r.trim() !== "│");
+  const cap = (process.stdout.rows || 26) < 30 ? 3 : 4;
+  expect(head.length).toBeLessThanOrEqual(cap);
+  expect(head.at(-1)).toContain("Full command");
+  fire("session_shutdown");
+});

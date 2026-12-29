@@ -19,12 +19,16 @@ import (
 const (
 	streamRingCap        = 4096
 	streamPartialCap     = 64 << 10
+	streamPartialHardCap = 4 * streamPartialCap
 	streamPartialFlush   = 250 * time.Millisecond
 	streamIndexStep      = 64
 	streamMaxSpoolBytes  = 128 << 20
 	streamMaxWatches     = 16
+	streamMaxDoneWatches = 16
 	streamAfterWait      = 250 * time.Millisecond
 	streamMaxQueryOutput = 32 << 10
+	streamMaxClippedLine = 4 << 10
+	streamTailScanChunk  = 8192
 	streamMaxEventRunes  = 500
 	streamDefaultTail    = 50
 	streamDefaultSearch  = 30
@@ -125,6 +129,7 @@ type streamWatch struct {
 	cooldownMs    int
 	active        bool
 	hits          int
+	doneGen       int64
 
 	cooling       bool
 	cooldownTimer *time.Timer
@@ -152,12 +157,14 @@ type Log struct {
 	bytes          int64
 	spoolPath      string
 	spool          *os.File
+	spoolBuf       *bufio.Writer
 	spoolOffset    int64
 	spoolTruncated bool
 	spoolIndex     []indexEntry
 
 	watches  map[string]*streamWatch
 	watchSeq int
+	doneSeq  int64
 	pending  []*pendingMatch
 
 	exited   bool
@@ -195,6 +202,7 @@ func NewLog(sessionID, spoolPath string, keepSpool, exposeSpool bool, onEvent fu
 		ring:        make([]Line, streamRingCap),
 		spoolPath:   actualPath,
 		spool:       f,
+		spoolBuf:    bufio.NewWriterSize(f, 64<<10),
 		spoolIndex:  []indexEntry{{seq: 1, offset: 0}},
 		watches:     make(map[string]*streamWatch),
 	}, nil
@@ -233,16 +241,26 @@ func (s *Log) Write(p []byte) (int, error) {
 	s.bytes += int64(len(p))
 	for _, b := range p {
 		if b == '\n' {
-			raw := s.partial
+			raw := append([]byte(nil), s.partial...)
 			s.partial = s.partial[:0]
 			emit = append(emit, s.commitLocked(raw)...)
 			continue
 		}
 		s.partial = append(s.partial, b)
-		if len(s.partial) >= streamPartialCap {
-			raw := append([]byte(nil), s.partial...)
-			s.partial = s.partial[:0]
-			emit = append(emit, s.commitLocked(raw)...)
+		n := len(s.partial)
+		if n < streamPartialCap || (n != streamPartialCap && n%1024 != 0) {
+			continue
+		}
+		if cut := safeSplitPoint(s.partial); cut > 0 {
+			emit = append(emit, s.commitLocked(s.takePartialPrefixLocked(cut))...)
+		} else if n >= streamPartialHardCap {
+			// One unterminated escape sequence or malformed rune fills the
+			// buffer; force a UTF-8-safe split once it grows too large.
+			cut := utf8PrefixLen(s.partial, streamPartialCap)
+			if cut <= 0 {
+				cut = min(len(s.partial), streamPartialCap)
+			}
+			emit = append(emit, s.commitLocked(s.takePartialPrefixLocked(cut))...)
 		}
 	}
 	if len(s.partial) > 0 {
@@ -255,12 +273,147 @@ func (s *Log) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (s *Log) takePartialPrefixLocked(cut int) []byte {
+	if cut > len(s.partial) {
+		cut = len(s.partial)
+	}
+	if cut <= 0 {
+		return nil
+	}
+	raw := append([]byte(nil), s.partial[:cut]...)
+	rest := len(s.partial) - cut
+	if rest > 0 {
+		copy(s.partial, s.partial[cut:])
+		s.partial = s.partial[:rest]
+	} else if cap(s.partial) > 4*streamPartialCap {
+		s.partial = nil
+	} else {
+		s.partial = s.partial[:0]
+	}
+	return raw
+}
+
+// utf8PrefixLen returns the largest prefix length <= maxBytes that does not
+// split a UTF-8 rune.
+func utf8PrefixLen(b []byte, maxBytes int) int {
+	if maxBytes >= len(b) {
+		return len(b)
+	}
+	if maxBytes <= 0 {
+		return 0
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(b[n]) {
+		n--
+	}
+	return n
+}
+
+// safeSplitPoint returns the largest prefix length of buf that ends on a
+// UTF-8 rune boundary and outside any ANSI escape sequence, or 0 when the
+// whole buffer is one unterminated sequence/rune.
+func safeSplitPoint(buf []byte) int {
+	const (
+		stNormal = iota
+		stEsc
+		stCSI
+		stString
+		stStringEsc
+	)
+	state := stNormal
+	lastSafe := 0
+	for i := 0; i < len(buf); {
+		b := buf[i]
+		switch state {
+		case stNormal:
+			if b == 0x1b {
+				state = stEsc
+				i++
+				continue
+			}
+			if b < 0x80 {
+				i++
+				lastSafe = i
+				continue
+			}
+			if !utf8.FullRune(buf[i:]) {
+				return lastSafe
+			}
+			r, size := utf8.DecodeRune(buf[i:])
+			if r == utf8.RuneError && size == 1 {
+				i++
+			} else {
+				i += size
+			}
+			lastSafe = i
+		case stEsc:
+			switch {
+			case b >= 0x20 && b <= 0x2f:
+				i++
+			case b == '[':
+				state = stCSI
+				i++
+			case b == ']', b == 'P', b == 'X', b == '^', b == '_':
+				state = stString
+				i++
+			default:
+				state = stNormal
+				i++
+				lastSafe = i
+			}
+		case stCSI:
+			if b >= 0x40 && b <= 0x7e {
+				state = stNormal
+				i++
+				lastSafe = i
+			} else if b >= 0x20 && b <= 0x3f {
+				i++
+			} else {
+				state = stNormal
+			}
+		case stString:
+			if b == 0x07 {
+				state = stNormal
+				i++
+				lastSafe = i
+			} else if b == 0x1b {
+				state = stStringEsc
+				i++
+			} else {
+				i++
+			}
+		case stStringEsc:
+			if b == '\\' {
+				state = stNormal
+				i++
+				lastSafe = i
+			} else {
+				state = stString
+			}
+		}
+	}
+	if state == stNormal {
+		return len(buf)
+	}
+	return lastSafe
+}
+
 func (s *Log) Flush() {
 	var emit []Event
 	s.mu.Lock()
 	emit = s.flushLocked()
+	s.flushSpoolLocked()
 	s.mu.Unlock()
 	s.emitAll(emit)
+}
+
+func (s *Log) flushSpoolLocked() {
+	if s.spoolBuf == nil {
+		return
+	}
+	if err := s.spoolBuf.Flush(); err != nil {
+		s.spoolTruncated = true
+	}
 }
 
 func (s *Log) flushLocked() []Event {
@@ -284,6 +437,7 @@ func (s *Log) scheduleFlushLocked() {
 		s.mu.Lock()
 		if !s.closed && s.flushGen == gen && len(s.partial) > 0 {
 			emit = s.flushLocked()
+			s.flushSpoolLocked()
 		}
 		s.mu.Unlock()
 		s.emitAll(emit)
@@ -314,11 +468,11 @@ func cleanStreamLine(raw []byte) string {
 		}
 		text = chosen
 	}
-	// Strip non-tab control characters.
+	// Strip non-tab control characters (C0, DEL and C1).
 	var b strings.Builder
 	b.Grow(len(text))
 	for _, r := range text {
-		if r == '\t' || (r >= 0x20 && r != 0x7f) {
+		if r == '\t' || (r >= 0x20 && r != 0x7f && !(r >= 0x80 && r <= 0x9f)) {
 			b.WriteRune(r)
 		}
 	}
@@ -340,8 +494,8 @@ func (s *Log) commitLocked(raw []byte) []Event {
 		s.ringStart = (s.ringStart + 1) % streamRingCap
 	}
 
-	// Write into disk spool with 1:1 line numbering.
-	if s.spool != nil && !s.spoolTruncated {
+	// Write into disk spool with 1:1 line numbering (buffered).
+	if s.spool != nil && s.spoolBuf != nil && !s.spoolTruncated {
 		lineBytes := text + "\n"
 		if s.spoolOffset+int64(len(lineBytes)) > streamMaxSpoolBytes {
 			s.spoolTruncated = true
@@ -349,7 +503,7 @@ func (s *Log) commitLocked(raw []byte) []Event {
 			if (sl.Seq-1)%streamIndexStep == 0 && sl.Seq > 1 {
 				s.spoolIndex = append(s.spoolIndex, indexEntry{seq: sl.Seq, offset: s.spoolOffset})
 			}
-			if n, err := s.spool.WriteString(lineBytes); err == nil {
+			if n, err := s.spoolBuf.WriteString(lineBytes); err == nil {
 				s.spoolOffset += int64(n)
 			} else {
 				s.spoolTruncated = true
@@ -442,6 +596,9 @@ func (s *Log) evalWatchesLocked(sl Line) []Event {
 		before := s.ringBeforeLocked(sl.Seq, w.contextBefore)
 		if w.mode == "once" {
 			w.active = false
+			w.doneGen = s.doneSeq
+			s.doneSeq++
+			s.pruneDoneWatchesLocked()
 			ev := s.makeMatchEventLocked(w, sl, before, 0)
 			emit = append(emit, s.scheduleAfterLocked(ev, w.contextAfter)...)
 			continue
@@ -573,6 +730,24 @@ func (s *Log) activeCountLocked() int {
 		}
 	}
 	return n
+}
+
+// pruneDoneWatchesLocked bounds the number of finished once watches kept for
+// list/stats display, so long-running sessions cannot grow the map forever.
+func (s *Log) pruneDoneWatchesLocked() {
+	var done []*streamWatch
+	for _, w := range s.watches {
+		if !w.active {
+			done = append(done, w)
+		}
+	}
+	if len(done) <= streamMaxDoneWatches {
+		return
+	}
+	sort.Slice(done, func(i, j int) bool { return done[i].doneGen < done[j].doneGen })
+	for _, w := range done[:len(done)-streamMaxDoneWatches] {
+		delete(s.watches, w.id)
+	}
 }
 
 func (s *Log) ActiveWatchCount() int {
@@ -755,6 +930,7 @@ func (s *Log) NotifyExit(code int) {
 		return
 	}
 	emit = append(emit, s.flushLocked()...)
+	s.flushSpoolLocked()
 	s.exited = true
 	s.exitCode = code
 
@@ -843,7 +1019,9 @@ func (s *Log) Close() {
 		w.cooldownGen++
 	}
 	spool := s.spool
+	s.flushSpoolLocked()
 	s.spool = nil
+	s.spoolBuf = nil
 	path := s.spoolPath
 	keep := s.keepSpool
 	s.mu.Unlock()
@@ -919,6 +1097,9 @@ func (s *Log) Query(req QueryReq) (string, error) {
 	}
 
 	s.mu.Lock()
+	if mode != "stats" {
+		s.flushSpoolLocked()
+	}
 	total := s.nextSeq
 	bytes := s.bytes
 	exited := s.exited
@@ -931,16 +1112,48 @@ func (s *Log) Query(req QueryReq) (string, error) {
 	spoolPath := s.spoolPath
 	exposeSpool := s.exposeSpool
 	spoolTruncated := s.spoolTruncated
-	indexCopy := append([]indexEntry(nil), s.spoolIndex...)
 	watches := make([]WatchSummary, 0, len(s.watches))
 	for _, w := range s.watches {
 		watches = append(watches, summaryOf(w))
 	}
+	toReq := req.ToLine
+	if toReq <= 0 || toReq > total {
+		toReq = total
+	}
+	// Copy only the ring window this query can touch, and only copy the spool
+	// index when the requested range may actually reach evicted lines.
+	ringCopyFirst := ringFirst
 	var ringCopy []Line
-	if ringLen > 0 {
-		ringCopy = make([]Line, ringLen)
-		for i := 0; i < ringLen; i++ {
-			ringCopy[i] = s.ring[(s.ringStart+i)%streamRingCap]
+	if mode != "stats" && ringLen > 0 && total > 0 {
+		start := ringFirst
+		if mode == "tail" && re == nil && excludeRe == nil {
+			start = max(ringFirst, max(int64(1), req.FromLine, toReq-int64(limit)+1))
+		}
+		if start <= total {
+			n := int(total - start + 1)
+			ringCopy = make([]Line, n)
+			ringCopyFirst = start
+			base := int(start - ringFirst)
+			for i := 0; i < n; i++ {
+				ringCopy[i] = s.ring[(s.ringStart+base+i)%streamRingCap]
+			}
+		}
+	}
+	var indexCopy []indexEntry
+	if spoolPath != "" && mode != "stats" {
+		needSpool := false
+		switch mode {
+		case "slice", "search":
+			needSpool = max(int64(1), req.FromLine) < ringFirst
+		case "tail":
+			effFrom := max(int64(1), req.FromLine)
+			if re == nil && excludeRe == nil {
+				effFrom = max(effFrom, toReq-int64(limit)+1)
+			}
+			needSpool = effFrom < ringFirst
+		}
+		if needSpool {
+			indexCopy = append([]indexEntry(nil), s.spoolIndex...)
 		}
 	}
 	s.mu.Unlock()
@@ -968,8 +1181,9 @@ func (s *Log) Query(req QueryReq) (string, error) {
 				return err
 			}
 		}
-		for seq := max(from, ringFirst); seq <= to; seq++ {
-			if !fn(ringCopy[seq-ringFirst]) {
+		end := ringCopyFirst + int64(len(ringCopy)) - 1
+		for seq := max(from, ringCopyFirst); seq <= to && seq <= end; seq++ {
+			if !fn(ringCopy[seq-ringCopyFirst]) {
 				break
 			}
 		}
@@ -1038,24 +1252,37 @@ func (s *Log) Query(req QueryReq) (string, error) {
 				return "", err
 			}
 		} else {
-			var all []Line
-			err = readRange(from, to, func(sl Line) bool {
-				if excludeRe != nil && excludeRe.MatchString(sl.Text) {
+			// Scan backwards in bounded chunks so tail-with-pattern does not
+			// walk the whole stream when the newest matches sit near the end.
+			const chunk = int64(streamTailScanChunk)
+			var collected []Line
+			for chunkTo := to; chunkTo >= from && len(collected) < limit; {
+				chunkFrom := max(from, chunkTo-chunk+1)
+				var chunkHits []Line
+				if err := readRange(chunkFrom, chunkTo, func(sl Line) bool {
+					if excludeRe != nil && excludeRe.MatchString(sl.Text) {
+						return true
+					}
+					if re != nil && !re.MatchString(sl.Text) {
+						return true
+					}
+					chunkHits = append(chunkHits, sl)
+					if len(chunkHits) > limit {
+						chunkHits = chunkHits[len(chunkHits)-limit:]
+					}
 					return true
+				}); err != nil {
+					return "", err
 				}
-				if re != nil && !re.MatchString(sl.Text) {
-					return true
+				if len(chunkHits) > 0 {
+					collected = append(chunkHits, collected...)
+					if len(collected) > limit {
+						collected = collected[len(collected)-limit:]
+					}
 				}
-				all = append(all, sl)
-				if len(all) > limit {
-					all = all[len(all)-limit:]
-				}
-				return true
-			})
-			if err != nil {
-				return "", err
+				chunkTo = chunkFrom - 1
 			}
-			matched = all
+			matched = collected
 		}
 		if len(matched) == 0 {
 			return fmt.Sprintf("(no matching lines; total_lines=%d)", total), nil
@@ -1109,35 +1336,44 @@ func (s *Log) Query(req QueryReq) (string, error) {
 			lines []Line
 			match int64
 		}
+		type activeSearchHit struct {
+			hit    searchHit
+			remain int
+		}
 		var hits []searchHit
 		totalMatches := 0
 		var beforeBuf []Line
-		var activeHit *searchHit
-		afterRemain := 0
+		var active []activeSearchHit
 
 		err = readRange(from, to, func(sl Line) bool {
-			if activeHit != nil && afterRemain > 0 {
-				activeHit.lines = append(activeHit.lines, sl)
-				afterRemain--
-				if afterRemain == 0 {
-					hits = append(hits, *activeHit)
-					activeHit = nil
+			// Extend every still-open hit with this line as after-context;
+			// hits can overlap or sit on adjacent lines.
+			if len(active) > 0 {
+				kept := active[:0]
+				for i := range active {
+					active[i].hit.lines = append(active[i].hit.lines, sl)
+					active[i].remain--
+					if active[i].remain <= 0 {
+						hits = append(hits, active[i].hit)
+					} else {
+						kept = append(kept, active[i])
+					}
 				}
+				// Clear the tail so finalized hits can be garbage-collected.
+				for i := len(kept); i < len(active); i++ {
+					active[i] = activeSearchHit{}
+				}
+				active = kept
 			}
 			isMatch := re.MatchString(sl.Text) && (excludeRe == nil || !excludeRe.MatchString(sl.Text))
 			if isMatch {
 				totalMatches++
 				if totalMatches <= limit {
-					if activeHit != nil {
-						hits = append(hits, *activeHit)
-						activeHit = nil
-					}
 					h := searchHit{match: sl.Seq}
 					h.lines = append(h.lines, beforeBuf...)
 					h.lines = append(h.lines, sl)
 					if ctxLines > 0 {
-						activeHit = &h
-						afterRemain = ctxLines
+						active = append(active, activeSearchHit{hit: h, remain: ctxLines})
 					} else {
 						hits = append(hits, h)
 					}
@@ -1154,8 +1390,8 @@ func (s *Log) Query(req QueryReq) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if activeHit != nil {
-			hits = append(hits, *activeHit)
+		for _, ah := range active {
+			hits = append(hits, ah.hit)
 		}
 		if totalMatches == 0 {
 			return fmt.Sprintf("(0 matches for %q in L%d..L%d; total_lines=%d)", req.Pattern, from, to, total), nil
@@ -1163,9 +1399,15 @@ func (s *Log) Query(req QueryReq) (string, error) {
 		var b strings.Builder
 		fmt.Fprintf(&b, "%d match(es) for %q (showing %d, total_lines=%d)\n", totalMatches, req.Pattern, len(hits), total)
 		truncated := false
+		clippedAny := false
 		var lastSeq int64
+	writeHits:
 		for i, h := range hits {
 			if i > 0 {
+				if b.Len()+4 > streamMaxQueryOutput {
+					truncated = true
+					break
+				}
 				b.WriteString("---\n")
 			}
 			for _, sl := range h.lines {
@@ -1173,22 +1415,50 @@ func (s *Log) Query(req QueryReq) (string, error) {
 				if sl.Seq == h.match {
 					mark = ">"
 				}
-				entry := fmt.Sprintf("%s L%d: %s\n", mark, sl.Seq, sl.Text)
-				if b.Len()+len(entry) > streamMaxQueryOutput {
-					truncated = true
-					break
+				prefix := fmt.Sprintf("%s L%d: ", mark, sl.Seq)
+				budget := streamMaxQueryOutput - b.Len()
+				if len(prefix)+len(sl.Text)+1 <= budget {
+					b.WriteString(prefix)
+					b.WriteString(sl.Text)
+					b.WriteByte('\n')
+					lastSeq = sl.Seq
+					continue
 				}
-				b.WriteString(entry)
+				note := fmt.Sprintf("… (line truncated, %d bytes)", len(sl.Text))
+				avail := budget - len(prefix) - len(note) - 2
+				if avail > streamMaxClippedLine {
+					avail = streamMaxClippedLine
+				}
+				text := truncateUTF8(sl.Text, avail)
+				if text == "" {
+					truncated = true
+					break writeHits
+				}
+				b.WriteString(prefix)
+				b.WriteString(text)
+				b.WriteByte(' ')
+				b.WriteString(note)
+				b.WriteByte('\n')
 				lastSeq = sl.Seq
-			}
-			if truncated {
-				break
+				clippedAny = true
 			}
 		}
 		if truncated {
-			fmt.Fprintf(&b, "… output truncated at ~32 KiB; call shell_query(mode=\"slice\", from_line=%d)", lastSeq+1)
-		} else if spoolTruncated {
-			b.WriteString("… note: disk spool reached 128 MiB cap")
+			fromHint := lastSeq + 1
+			if fromHint < from {
+				fromHint = from
+			}
+			fmt.Fprintf(&b, "… output truncated at ~32 KiB; call shell_query(mode=\"slice\", from_line=%d)", fromHint)
+		} else {
+			if clippedAny {
+				if note := "… note: long lines were clipped to fit the output limit"; b.Len()+len(note) <= streamMaxQueryOutput {
+					b.WriteString(note)
+					b.WriteByte('\n')
+				}
+			}
+			if spoolTruncated && b.Len()+len("… note: disk spool reached 128 MiB cap") <= streamMaxQueryOutput {
+				b.WriteString("… note: disk spool reached 128 MiB cap\n")
+			}
 		}
 		return strings.TrimRight(b.String(), "\n"), nil
 
@@ -1203,22 +1473,66 @@ func formatLinesBounded(lines []Line, total int64, spoolTruncated bool, label st
 	last := lines[len(lines)-1].Seq
 	fmt.Fprintf(&b, "[%s L%d..L%d of %d]\n", label, first, last, total)
 	truncated := false
+	clippedAny := false
 	shownLast := first - 1
 	for _, sl := range lines {
-		row := fmt.Sprintf("L%d: %s\n", sl.Seq, sl.Text)
-		if b.Len()+len(row) > streamMaxQueryOutput {
+		prefix := fmt.Sprintf("L%d: ", sl.Seq)
+		budget := streamMaxQueryOutput - b.Len()
+		if len(prefix)+len(sl.Text)+1 <= budget {
+			b.WriteString(prefix)
+			b.WriteString(sl.Text)
+			b.WriteByte('\n')
+			shownLast = sl.Seq
+			continue
+		}
+		// A single very long line must not stall the output: emit a bounded
+		// UTF-8-safe prefix plus a truncation marker, then advance.
+		note := fmt.Sprintf("… (line truncated, %d bytes)", len(sl.Text))
+		avail := budget - len(prefix) - len(note) - 2
+		if avail > streamMaxClippedLine {
+			avail = streamMaxClippedLine
+		}
+		text := truncateUTF8(sl.Text, avail)
+		if text == "" {
 			truncated = true
 			break
 		}
-		b.WriteString(row)
+		b.WriteString(prefix)
+		b.WriteString(text)
+		b.WriteByte(' ')
+		b.WriteString(note)
+		b.WriteByte('\n')
 		shownLast = sl.Seq
+		clippedAny = true
 	}
 	if truncated {
 		fmt.Fprintf(&b, "… output truncated at ~32 KiB; call shell_query(mode=\"slice\", from_line=%d)", shownLast+1)
-	} else if spoolTruncated {
-		b.WriteString("… note: disk spool reached 128 MiB cap")
+	} else {
+		if clippedAny {
+			if note := "… note: long lines were clipped to fit the output limit"; b.Len()+len(note) <= streamMaxQueryOutput {
+				b.WriteString(note)
+				b.WriteByte('\n')
+			}
+		}
+		if spoolTruncated && b.Len()+len("… note: disk spool reached 128 MiB cap") <= streamMaxQueryOutput {
+			b.WriteString("… note: disk spool reached 128 MiB cap\n")
+		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// truncateUTF8 returns at most maxBytes of s without splitting a UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
 }
 
 func scanSpoolFile(path string, index []indexEntry, from, to int64, fn func(Line) bool) error {

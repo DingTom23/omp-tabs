@@ -130,6 +130,14 @@ func (a *app) reopenClosedAt(ci int) {
 		return
 	}
 	a.closed = slices.Delete(a.closed, ci, ci+1)
+	lead := 0
+	for _, x := range a.tabs {
+		if x.buddy {
+			lead++
+		} else {
+			break
+		}
+	}
 	pinnedCount := 0
 	for _, x := range a.tabs {
 		if x.buddy || x.pinned {
@@ -138,7 +146,7 @@ func (a *app) reopenClosedAt(ci int) {
 	}
 	pos := entry.Index
 	if entry.Pinned {
-		pos = max(0, min(pos, pinnedCount))
+		pos = max(lead, min(pos, pinnedCount))
 	} else {
 		pos = max(pinnedCount, min(pos, len(a.tabs)))
 	}
@@ -171,9 +179,9 @@ func (a *app) tabsChanged() {
 	if a.active != nil {
 		if idx := slices.Index(a.tabs, a.active); idx >= 0 {
 			a.current = idx
-			a.side.cursor = idx
 		}
 	}
+	a.syncPanelCursor()
 	a.cycle = nil
 	a.hits = nil
 	a.checkpoint()
@@ -249,18 +257,25 @@ func (a *app) ensureBarHits() {
 	for i, t := range a.tabs {
 		labels[i] = a.tabLabel(t)
 	}
-	bw := a.total
-	if bw <= 0 {
-		bw = a.w
+	total := a.total
+	if total <= 0 {
+		total = a.w
 	}
-	if bw <= 0 {
+	if total <= 0 {
 		return
 	}
-	if button := a.panelButton(); bw >= 52 {
+	bw := total
+	if button := a.panelButton(); button != "" && total >= 52 {
 		bw -= ansi.StringWidth(button)
+		if bw < 1 {
+			bw = 1
+		}
 	}
 	_, a.hits, _ = bar(labels, a.current, bw, a.first, a.settings.appearance.TabWidth)
 	a.hits = visibleBarHits(a.hits, bw, a.flash)
+	if a.panelButton() != "" && total >= 52 {
+		a.hits = append(a.hits, hit{bw, total, toggleSidebar})
+	}
 }
 
 func (a *app) startRename(t *tab) bool {

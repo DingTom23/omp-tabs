@@ -1,6 +1,7 @@
 package yamledit
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -116,5 +117,82 @@ func TestSetTopLevelList(t *testing.T) {
 		if _, err := SetTopLevelList([]byte(input), "disabledExtensions", []string{"mcp:a"}, nil); err == nil {
 			t.Fatalf("accepted invalid YAML %q", input)
 		}
+	}
+}
+
+func TestSetHandlesExoticLineBreaksWithoutPanicking(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"cr-only", "scroll:\r  detail: off\r  wheel: 2\r"},
+		{"nel", "scroll:\n  detail: \"a\u0085b\"\n  wheel: 2\n"},
+		{"ls-in-quoted", "scroll:\n  detail: \"a\u2028b\"\n  wheel: 2\n"},
+		{"ps", "scroll:\n  detail: \"a\u2029b\"\n  wheel: 2\n"},
+		{"quoted-newline", "scroll:\n  detail: \"line1\nline2\"\n  wheel: 2\n"},
+		{"cr-in-quoted", "scroll:\n  detail: \"a\rb\"\n  wheel: 2\n"},
+	}
+	for _, tc := range cases {
+		out, err := Set([]byte(tc.input), "scroll", "wheel", "8", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got, err := values(out, nil)
+		if err != nil {
+			t.Fatalf("%s: output invalid: %v\n%q", tc.name, err, out)
+		}
+		group, _ := got["scroll"].(map[string]any)
+		if fmt.Sprint(group["wheel"]) != "8" {
+			t.Fatalf("%s: wheel=%v (%q)", tc.name, group["wheel"], out)
+		}
+		if group["detail"] == nil {
+			t.Fatalf("%s: detail lost: %q", tc.name, out)
+		}
+	}
+	// Deleting the key after an exotic scalar must not panic either.
+	if _, err := Set([]byte("scroll:\n  detail: \"a\u2028b\"\n  wheel: 2\n"), "scroll", "wheel", "", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSetTopLevelListExoticLineBreaksAndComments(t *testing.T) {
+	// CR-only input falls back to the tree editor instead of panicking.
+	out, err := SetTopLevelList([]byte("disabledExtensions:\r  - mcp:old\rmodel: fast\r"), "disabledExtensions", []string{"mcp:new"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := values(out, nil)
+	if err != nil {
+		t.Fatalf("invalid output: %v\n%q", err, out)
+	}
+	if fmt.Sprint(got["disabledExtensions"]) != "[mcp:new]" || got["model"] != "fast" {
+		t.Fatalf("got=%v (%q)", got, out)
+	}
+
+	// Standalone comments inside the block and inline comments on surviving
+	// items are preserved.
+	block := "foo: bar\ndisabledExtensions:  # note\n  # keep inner\n  - ext:one  # keep inline\n  - mcp:old\nbaz: qux\n"
+	out, err = SetTopLevelList([]byte(block), "disabledExtensions", []string{"ext:one", "mcp:new"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "foo: bar\ndisabledExtensions:  # note\n  # keep inner\n  - ext:one  # keep inline\n  - mcp:new\nbaz: qux\n"
+	if string(out) != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", out, want)
+	}
+
+	// Indentless (zero-indent) sequences are edited in place.
+	indentless := "disabledExtensions:\n- ext:one  # keep\n- mcp:old\n"
+	out, err = SetTopLevelList([]byte(indentless), "disabledExtensions", []string{"ext:one", "mcp:new"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIndentless := "disabledExtensions:\n- ext:one  # keep\n- mcp:new\n"
+	if string(out) != wantIndentless {
+		t.Fatalf("got:\n%q\nwant:\n%q", out, wantIndentless)
+	}
+	out, err = SetTopLevelList([]byte(indentless), "disabledExtensions", nil, nil)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("delete indentless: %q %v", out, err)
 	}
 }

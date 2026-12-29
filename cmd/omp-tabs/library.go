@@ -176,6 +176,7 @@ func (a *app) openRole(it *libraryItem) error {
 		return err
 	}
 	a.tabs = append(a.tabs, t)
+	a.renumberTabs()
 	a.selectTab(len(a.tabs) - 1)
 	return nil
 }

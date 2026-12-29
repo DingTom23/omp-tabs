@@ -71,10 +71,64 @@ func clean(s string) string {
 }
 
 func cut(s string, n int) string {
-	if n <= 0 {
+	return cutWidth(s, n, "…")
+}
+
+// cutWidth keeps at most width cells of s using grapheme-aware widths. ANSI
+// escape sequences pass through; when text is truncated the tail (if any) is
+// appended after any trailing escape codes.
+func cutWidth(s string, width int, tail string) string {
+	if width <= 0 {
 		return ""
 	}
-	return ansi.Truncate(s, n, "…")
+	if ansi.StringWidth(s) <= width {
+		return s
+	}
+	tailW := ansi.StringWidth(tail)
+	if tailW > width {
+		tail, tailW = "", 0
+	}
+	budget := width - tailW
+	var b strings.Builder
+	cur := 0
+	truncated := false
+	state := byte(0)
+	for rest := s; len(rest) > 0; {
+		var seq string
+		var w int
+		if rest[0] == 0x1b {
+			var n int
+			seq, w, n, state = ansi.GraphemeWidth.DecodeSequenceInString(rest, state, nil)
+			if n <= 0 {
+				break
+			}
+			rest = rest[n:]
+		} else {
+			cluster, cw := ansi.FirstGraphemeCluster(rest, ansi.GraphemeWidth)
+			if len(cluster) == 0 {
+				break
+			}
+			seq, w = cluster, cw
+			rest = rest[len(cluster):]
+		}
+		if w == 0 {
+			if !truncated || seq[0] == 0x1b {
+				b.WriteString(seq)
+			}
+			continue
+		}
+		if truncated || cur+w > budget {
+			truncated = true
+			continue
+		}
+		b.WriteString(seq)
+		cur += w
+	}
+	if !truncated {
+		return s
+	}
+	b.WriteString(tail)
+	return b.String()
 }
 
 func title(s, folder string) (name string, busy, wait bool) {
@@ -338,7 +392,7 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 			return
 		}
 		if ansi.StringWidth(s) > cols-used {
-			s = ansi.Truncate(s, cols-used, "")
+			s = cutWidth(s, cols-used, "")
 		}
 		w := ansi.StringWidth(s)
 		if w == 0 {
@@ -627,7 +681,7 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 		if v.copied != "" && len(hits) > 0 {
 			cw := ansi.StringWidth(v.copied)
 			if bw-hits[len(hits)-1].to >= cw {
-				line = ansi.Cut(line, 0, bw-cw) + reset + bg + stateGreen + v.copied + reset
+				line = cutWidth(line, bw-cw, "") + reset + bg + stateGreen + v.copied + reset
 			}
 		}
 		if v.flash != "" {

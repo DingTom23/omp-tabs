@@ -140,6 +140,57 @@ func TestSelectionSpansScreensAndSurvivesOutput(t *testing.T) {
 	}
 }
 
+func TestSelectionCtrlCSplitFromCoalescedInput(t *testing.T) {
+	vt := cvt.NewEmulator(40, 3)
+	defer vt.Close()
+	front := &tab{vt: vt, modes: map[int]bool{}, out: make(chan []byte, 8), channel: filepath.Join(t.TempDir(), "1.close")}
+	var copies []string
+	a := &app{active: front, w: 40, h: 3, frames: []string{"▸ 2 条命令  #5  终端", "hello world", "second line"}, clipboard: func(s string) error { copies = append(copies, s); return nil }}
+	a.pointer(pointer{0, 1, 3, false})
+	a.pointer(pointer{32, 5, 3, false})
+	a.pointer(pointer{0, 5, 3, true})
+	var p parser
+	p.feed(a, []byte("\x03x"))
+	if len(copies) != 1 || copies[0] != "hello" || a.sel != nil {
+		t.Fatalf("copies=%q", copies)
+	}
+	if got := string(<-front.out); got != "x" {
+		t.Fatalf("out=%q", got)
+	}
+}
+
+func TestSelectionPinKeepsPressOriginAcrossOutput(t *testing.T) {
+	a, _ := selectionViewport(t, 0)
+	plain := func(i int) string { return strings.TrimRight(ansi.Strip(a.sel.lines[i]), " ") }
+	// Press at the live bottom, before any drag motion froze the frame.
+	a.pointer(pointer{0, 1, 2, false})
+	// Output scrolls the top pane row into a full scrollback ring.
+	if err := a.active.output([]byte("\r\nnewline"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// First motion pins the frame; the press-time row 11 must appear once.
+	a.pointer(pointer{32, 4, 4, false})
+	s := a.sel
+	if s == nil || !s.pinned {
+		t.Fatal("selection did not pin", s)
+	}
+	if s.top != 9 || plain(s.top) != "row 11" || plain(s.top-1) != "row 10" {
+		t.Fatalf("frame origin moved: top=%d rows=%q", s.top, s.lines)
+	}
+	if plain(s.start.y) != "row 11" {
+		t.Fatalf("start row %d = %q", s.start.y, plain(s.start.y))
+	}
+	seen := map[string]int{}
+	for i := 0; i < s.top+5; i++ {
+		seen[plain(i)]++
+	}
+	for _, name := range []string{"row 11", "row 12", "row 13", "row 14", "row 15"} {
+		if seen[name] != 1 {
+			t.Fatalf("%s appears %d times in %q", name, seen[name], s.lines)
+		}
+	}
+}
+
 func TestSelectionFromHistoryToBottomAndBack(t *testing.T) {
 	a, copied := selectionViewport(t, 10)
 	a.pointer(pointer{0, 1, 2, false})

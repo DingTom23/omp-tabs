@@ -164,12 +164,18 @@ export function workRow(label, doing, key, quiet, cx, motion = appearance.motion
   );
 }
 
-export function replyTime(at, now = new Date()) {
+const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+export function replyTime(at, now = new Date(), en = false) {
   const d = new Date(at);
   if (!Number.isFinite(d.getTime())) return "";
   const clock = [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
   const sameYear = d.getFullYear() === now.getFullYear();
   if (sameYear && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return clock;
+  if (en) {
+    const day = EN_MONTHS[d.getMonth()] + " " + d.getDate();
+    return (sameYear ? day : day + ", " + d.getFullYear()) + " " + clock;
+  }
   return (sameYear ? "" : d.getFullYear() + "年") + (d.getMonth() + 1) + "月" + d.getDate() + "日 " + clock;
 }
 
@@ -197,7 +203,7 @@ async function decorate(en, replies) {
     revision(); // the final paint can precede agent_end
     const end = replies.get(at);
     if (!end || block.rows.length >= cx.height) return block;
-    const label = replyTime(end);
+    const label = replyTime(end, new Date(), en);
     if (!label || visibleWidth(label) + 2 > cx.width) return block;
     return { ...block, rows: [...block.rows, "  " + cx.theme.fg("dim", label)] };
   });

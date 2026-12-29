@@ -987,3 +987,132 @@ func TestFindRescanKeepsPositionAndClamps(t *testing.T) {
 		t.Fatalf("empty rescan %q %+v %d", f.query, f.matches, f.current)
 	}
 }
+
+func TestFindCacheReusesHistoryAndResetsOnSplitReplay(t *testing.T) {
+	a := findRingApp(t, 12, 4)
+	tab := a.active
+	var sb strings.Builder
+	for i := 0; i < 16; i++ {
+		fmt.Fprintf(&sb, "L%02d needle\r\n", i)
+	}
+	sb.WriteString("prompt")
+	if _, err := tab.vt.Write([]byte(sb.String())); err != nil {
+		t.Fatal(err)
+	}
+	a.openFind()
+	a.find.query = "needle"
+	a.findUpdate(a.find, true)
+	f := a.find
+	if len(f.matches) != 15 || f.cache.base != 12 {
+		t.Fatalf("initial matches=%d base=%d", len(f.matches), f.cache.base)
+	}
+	same := func() {
+		t.Helper()
+		want := findScanLines(tab)
+		if len(f.cache.rows) != len(want) {
+			t.Fatalf("rows len %d want %d", len(f.cache.rows), len(want))
+		}
+		for i := range want {
+			if f.cache.rows[i] != want[i] {
+				t.Fatalf("row %d = %q want %q", i, f.cache.rows[i], want[i])
+			}
+		}
+	}
+	// Append through the tab's output path: the full ring evicts one row.
+	if err := tab.output([]byte("\r\nplain tail"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.stale = true
+	a.findUpdate(f, false)
+	same()
+	// Append straight to the emulator: tab.evicted does not move, but the
+	// tail search still maps the cached rows.
+	if _, err := tab.vt.Write([]byte("\r\nL16 needle")); err != nil {
+		t.Fatal(err)
+	}
+	f.stale = true
+	a.findUpdate(f, false)
+	same()
+	oldRows := append([]string(nil), f.cache.rows...)
+	oldHist := oldRows[:f.cache.base]
+	if len(f.matches) < 12 {
+		t.Fatalf("matches before replay %d", len(f.matches))
+	}
+	// Build a replay that keeps every sentinel row identical (first, middle,
+	// tail) but removes the word from interior history rows. Only the clear
+	// epoch tells the cache not to reuse the old snapshot.
+	lines := make([]string, 16)
+	lines[0] = "free line"
+	for j := 0; j < 12; j++ {
+		lines[j+1] = oldHist[j]
+	}
+	lines[13], lines[14], lines[15] = "screen a", "screen b", "screen c"
+	for _, j := range []int{1, 2, 3, 4, 5, 7} {
+		lines[j+1] = strings.ReplaceAll(lines[j+1], "needle", "xxxxxx")
+	}
+	replay := strings.Join(lines, "\r\n") + "\r\nprompt"
+	if err := tab.output([]byte("\x1b[3"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tab.output([]byte("J"+replay), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.stale = true
+	a.findUpdate(f, false)
+	same()
+	wantHist := findScanLines(tab)[:12]
+	for _, j := range []int{0, 6, 8, 9, 10, 11} {
+		if wantHist[j] != oldHist[j] {
+			t.Fatalf("sentinel %d changed: %q -> %q", j, oldHist[j], wantHist[j])
+		}
+	}
+	if len(f.matches) != 6 {
+		t.Fatalf("replay kept %d matches, want 6", len(f.matches))
+	}
+	for _, m := range f.matches {
+		if m.row >= 12 || !strings.Contains(wantHist[m.row], "needle") {
+			t.Fatalf("stale match %+v", m)
+		}
+	}
+}
+
+func TestFindLiteralFoldMatchesRegexSimpleFold(t *testing.T) {
+	for _, tc := range []struct{ query, text string }{
+		{"σ", "ς Σ σ"},
+		{"k", "K k \u212A"},
+		{"s", "S s \u017F"},
+		{"i", "i I \u0130"},
+		{"straße", "STRASSE straße"},
+	} {
+		lit := findSpans(t, tc.query, tc.text, false, false)
+		re := findSpans(t, tc.query, tc.text, false, true)
+		if len(lit) != len(re) {
+			t.Fatalf("%q in %q: literal %+v regex %+v", tc.query, tc.text, lit, re)
+		}
+		for i := range lit {
+			if lit[i].start != re[i].start || lit[i].end != re[i].end {
+				t.Fatalf("%q in %q: literal %+v regex %+v", tc.query, tc.text, lit, re)
+			}
+		}
+	}
+}
+
+func TestFindStepFromStaleEmptyScanShowsFirstMatch(t *testing.T) {
+	a := livePane(t, 44, 6, "one\r\ntwo")
+	findSetup(t, a)
+	tab := a.active
+	a.openFind()
+	a.typeIn([]byte("needle"))
+	f := a.find
+	if len(f.matches) != 0 || f.current != -1 {
+		t.Fatalf("initial matches=%d current=%d", len(f.matches), f.current)
+	}
+	if err := tab.output([]byte("\r\nneedle here"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.stale = true
+	a.findStep(1)
+	if len(f.matches) == 0 || f.current != 0 {
+		t.Fatalf("stale step matches=%d current=%d", len(f.matches), f.current)
+	}
+}

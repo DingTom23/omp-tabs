@@ -153,6 +153,76 @@ function hasText(s) {
   return typeof s === "string" && s.length > 0;
 }
 
+// Same normalization `what` uses for a heading, without the 140-character cut,
+// so the detail head can tell whether the heading already shows the command.
+function normalizeCommand(value) {
+  return String(value ?? "")
+    .slice(0, 1024)
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
+    .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+// Wrap styled spans to a column width, preferring spaces over splitting a
+// word when a line break fits. Spaces at a break stay at the end of the row
+// they follow, so continuation rows never gain extra indentation and joining
+// the rows reproduces the original text.
+function wrapSpans(spans, width) {
+  width = Math.max(1, width);
+  const units = [];
+  for (const sp of spans) {
+    for (const { segment } of segmenter.segment(sp.t)) {
+      units.push({ sp, t: segment, w: Bun.stringWidth(segment), space: /^\s+$/.test(segment) });
+    }
+  }
+  const rows = [];
+  let cur = [], used = 0;
+  const flush = () => {
+    rows.push(cur);
+    cur = [];
+    used = 0;
+  };
+  for (const u of units) {
+    if (cur.length && used + u.w > width) {
+      if (u.space) {
+        cur.push(u);
+        used += u.w;
+        continue;
+      }
+      let at = -1;
+      for (let i = cur.length - 1; i >= 0; i--) {
+        if (cur[i].space) {
+          at = i;
+          break;
+        }
+      }
+      if (at > 0 && at < cur.length - 1 && !cur[cur.length - 1].space) {
+        const carry = cur.slice(at + 1);
+        cur = cur.slice(0, at + 1);
+        flush();
+        cur = carry;
+        used = carry.reduce((n, x) => n + x.w, 0);
+      } else {
+        flush();
+      }
+    }
+    cur.push(u);
+    used += u.w;
+  }
+  if (cur.length || !rows.length) flush();
+  return rows.map((list) => {
+    const out = [];
+    for (const u of list) {
+      if (!u.t) continue;
+      const last = out.at(-1);
+      if (last && last.s === u.sp.s && last.fg === u.sp.fg) last.t += u.t;
+      else out.push({ ...u.sp, t: u.t });
+    }
+    return out;
+  });
+}
+
 // OMP draws a divider above the first block of a reply whose request was
 // retried, waited a minute for its first token or went silent for a minute
 // (requestNote in OMP's request-line.tsx). The reply's commands start a new
@@ -1179,20 +1249,50 @@ function commandHead(entry, command, width, en) {
   const rules = new Set((steps ?? []).map((step) => divider.exec(step)?.[2]).filter(Boolean));
   const shown = steps ? steps.filter((step) => !divider.test(step)) : command.split("\n");
   if (!shown.length) shown.push(command);
-  // The heading already shows a short command that came without a label.
-  if (entry.name !== "admin_run" && shown.length === 1 && command === entry.what && !intentOf(entry.args) && Bun.stringWidth(command) <= width - 24) return { rules, rows: [] };
+  // The heading already shows a single command without a model label. Do not
+  // repeat it below; when the heading cut it short, keep only the Full command
+  // control so the reader can unfold the rest.
+  const norm = normalizeCommand(command);
+  const matchesHeading = !!entry.what && (norm === entry.what ||
+    (entry.what.endsWith("…") && norm.startsWith(entry.what.slice(0, -1))));
+  if (entry.name !== "admin_run" && shown.length === 1 && !intentOf(entry.args) && matchesHeading) {
+    if (norm === entry.what) return { rules, rows: [] };
+    return { rules, rows: [[span("  ", "dim"), span(en ? "Full command" : "展开命令", blue)]] };
+  }
   const cap = ((process.stdout.rows || 26) < 30 ? 3 : 4) * (shell ? 1 : 2);
   const room = width - 2;
-  const paint = (step, parts) => {
-    const inks = shell ? shellRows(parts) : parts.map((part) => [span(part, muted)]);
-    return inks.map((row, i) => [span(shell && !i && (steps || step === shown[0]) ? "$ " : "  ", "dim"), ...row]);
+  const paintOne = (step, index) => {
+    const text = cut(step.replace(/\s*\n\s*/g, " "), room);
+    const mark = shell && (steps || index === 0) ? "$ " : "  ";
+    const spans = shell ? shellRows([text])[0] ?? [] : [span(text, muted)];
+    return [[span(mark, "dim"), ...spans]];
+  };
+  const paint = (step, index) => {
+    const out = [];
+    for (const line of step.split("\n")) {
+      const rows = shell
+        ? wrapSpans(shellRows([line])[0] ?? [], room)
+        : wrapLine(line, room).map((part) => [span(part, muted)]);
+      for (const row of rows) {
+        const mark = shell && out.length === 0 && (steps || index === 0) ? "$ " : "  ";
+        out.push([span(mark, "dim"), ...row]);
+      }
+    }
+    return out;
   };
   if (shown.length <= cap && command.length <= 8192) {
-    const wrapped = shown.flatMap((step) => paint(step, step.split("\n").flatMap((line) => wrapLine(line, room))));
+    const wrapped = shown.flatMap((step, i) => paint(step, i));
     if (wrapped.length <= cap) return { rules, rows: wrapped };
   }
-  const rows = shown.slice(0, shown.length > cap ? cap - 1 : cap).flatMap((step) => paint(step, [cut(step.replace(/\s*\n\s*/g, " "), room)]));
-  const rest = shown.length - rows.length;
+  // Reserve the last row for Full command so the head never exceeds cap.
+  const limit = shown.length > cap ? cap - 1 : cap - 1;
+  const rows = [];
+  let taken = 0;
+  for (const [index, step] of shown.slice(0, Math.max(0, limit)).entries()) {
+    rows.push(...paintOne(step, index));
+    taken++;
+  }
+  const rest = shown.length - taken;
   const count = !rest ? "" : steps ? (en ? rest + " more steps · " : "还有 " + rest + " 段 · ") : en ? rest + " more lines · " : "还有 " + rest + " 行 · ";
   const more = en ? "Full command" : "展开命令";
   rows.push([span("  " + (Bun.stringWidth(count + more) <= room ? count : ""), "dim"), span(more, blue)]);
@@ -1248,7 +1348,12 @@ function detailLines(entry, width, en) {
       if (shown.length) plain.push(shown.join(""));
       if (ink === "rule") lines.push(span("─".repeat(Math.min(width, 16)), "dim"));
       else if (ink === "shell" && line.length && line.length <= 8192) {
-        for (const row of shellRows(shown)) lines.push(row);
+        const body = line.startsWith("$ ") ? line.slice(2) : line;
+        const first = line.startsWith("$ ") ? "$ " : "";
+        const bodyWidth = Math.max(1, width - Bun.stringWidth(first));
+        wrapSpans(shellRows([body])[0] ?? [], bodyWidth).forEach((row, i) => {
+          lines.push(i === 0 && first ? [span(first, "dim"), ...row] : row);
+        });
       } else {
         for (const part of shown) {
           if (label && part.startsWith(label)) {
@@ -1340,12 +1445,15 @@ function detailLines(entry, width, en) {
 // An open command grows out of its own row: a rail under its dot, the command
 // in short, then the output. The last row ends with the reference, which the
 // launcher reads to tell whose detail the rail belongs to.
-function paintDetails(rows, entry, ref, en, lead = "") {
-  const width = Math.max(8, (process.stdout.columns || 80) - 14);
+function paintDetails(rows, entry, ref, en, lead = "", outer = 2, reserve = 0) {
+  // Width available to detail content: the current viewport minus the actual
+  // branch/rail prefix and any rows the group/block already shows above it.
+  const prefix = Bun.stringWidth(lead) + 2 + outer;
+  const width = Math.max(8, (process.stdout.columns || 80) - prefix);
   const lines = detailLines(entry, width, en);
   const { head, outputStart } = entry.cache;
   const height = process.stdout.rows || 26;
-  const room = Math.max(3, height - head.length - 5);
+  const room = Math.max(3, height - head.length - 5 - reserve);
   let limit = Math.min(room, appearance.detailRows || Math.max(3, Math.min(16, Math.floor(height / 3))));
   // Automatic sizing can spare the reader a page for a row or two.
   if (!appearance.detailRows && lines.length <= Math.min(room, limit + 2)) limit = lines.length;
@@ -1628,7 +1736,7 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
   const details = (entry, ref, lead) => {
     if (!entry.open) return;
     const native = [];
-    paintDetails(native, entry, ref, en, lead);
+    paintDetails(native, entry, ref, en, lead, 2, rows.length);
     for (const spans of native) rows.push({ native: true, spans });
   };
   const state = (entry, busy = "run") => (active(entry) ? busy : entry.error ? "fail" : entry.done ? "done" : "quiet");
@@ -1910,17 +2018,14 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const item = paintedItem(entry);
     const ref = item.group.seq;
     const rows = [];
-    if (item.open) paintDetails(rows, item, ref, en, "");
+    if (item.open) paintDetails(rows, item, ref, en, "", 0, 1);
     const lookRows = noticeLook(item, ref, rows);
-    // Track OMP's clock (its spinner interval) so the card repaints when the
-    // frame ticks; toggles and copy status wake a fast tick through `wake`.
-    let wall = Date.now();
+    // Static notice cards never read OMP's clock; toggles and copy status wake
+    // a fast tick through `wake`, and paintRows reads the clock only while moving.
+    const wall = Date.now();
     const now = typeof cx.now === "function" ? (fast) => cx.now(fast) : undefined;
     try {
-      if (now) {
-        item.wake = () => now(true);
-        wall = Number(now(false)) || wall;
-      }
+      if (now) item.wake = () => now(true);
     } catch {}
     const out = paintRows(
       lookRows,
@@ -2468,7 +2573,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         span("  " + clean(card.summary), "#d7e1ed"),
       ];
       const rows = [];
-      if (item.open) paintDetails(rows, item, ref, en, look?.labels ? "" : "  ");
+      if (item.open) paintDetails(rows, item, ref, en, look?.labels ? "" : "  ", look?.labels ? 0 : 2, 1);
       if (look?.labels) label[0].look = noticeLook(item, ref, rows);
       return { compact: item.open ? { label, rows } : { label } };
     }
@@ -2498,7 +2603,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (g.items.length === 1) {
       const ref = g.seq + ".1",
         rows = [];
-      if (item.open) paintDetails(rows, item, ref, en, "  ");
+      if (item.open) paintDetails(rows, item, ref, en, "  ", 2, 1);
       const label = itemRow(item, ref);
       if (look?.labels) label[0].look = groupLook(g, en);
       return { compact: item.open ? { label, rows } : { label } };
@@ -2536,7 +2641,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     for (const [index, entry] of g.items.entries()) {
       const ref = g.seq + "." + (index + 1);
       rows.push([span("  ", muted), ...itemRow(entry, ref)]);
-      if (entry.open) paintDetails(rows, entry, ref, en, "    ");
+      if (entry.open) paintDetails(rows, entry, ref, en, "    ", 2, rows.length + 1);
     }
     return { compact: { label, rows } };
   });
@@ -2612,6 +2717,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
           if (!entry.full) entry.outputOffset = entry.offset;
           entry.full = !entry.full;
           entry.offset = entry.full ? 0 : entry.outputOffset;
+          entry.seek = false;
           entry.cache = undefined;
         } else {
           const delta = action === "prev" || action === "next" ? entry.limit || 6 : Number(match[4]) || 3;

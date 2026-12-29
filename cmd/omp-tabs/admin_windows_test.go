@@ -623,3 +623,45 @@ func TestLocalTerminalWaitForSkipsEcho(t *testing.T) {
 		t.Fatalf("after %s: %+v", elapsed, out)
 	}
 }
+
+func TestElevatedPathDropsUserWritableEntries(t *testing.T) {
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Skip("no system directory")
+	}
+	user := t.TempDir()
+	dirs := elevatedPathDirs(user + ";" + sys + ";" + filepath.Dir(sys) + ";" + `C:\Windows\System32\..\..\Temp`)
+	if len(dirs) == 0 {
+		t.Fatal("no protected directories kept")
+	}
+	roots := []string{filepath.Dir(sys)}
+	if p, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0); err == nil {
+		roots = append(roots, p)
+	}
+	if p, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFilesX86, 0); err == nil {
+		roots = append(roots, p)
+	}
+	for _, d := range dirs {
+		if strings.EqualFold(filepath.Clean(d), filepath.Clean(user)) {
+			t.Fatalf("user-writable directory survived: %q", d)
+		}
+		ok := false
+		for _, root := range roots {
+			if pathInside(d, root) {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Fatalf("unexpected directory outside protected roots: %q", d)
+		}
+	}
+	found := false
+	for _, d := range dirs {
+		if strings.EqualFold(filepath.Clean(d), filepath.Clean(sys)) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("system32 missing from %q", dirs)
+	}
+}

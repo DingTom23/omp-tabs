@@ -72,12 +72,46 @@ export function errorText(value) {
 }
 
 const plain = (value, max) => {
-  const s = String(value ?? "")
+  const s = sanitizeSubText(value)
     .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
     .replace(/\s+/gu, " ")
     .trim();
   return [...s].slice(0, max).join("");
 };
+
+// C0/C1 controls (except newline/tab) and the common Unicode format characters
+// that can spoof or reorder rendered terminal text.
+const UNSAFE_TEXT_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/;
+
+/**
+ * Terminal-safe text for snapshots, persisted state and Go-side rendering:
+ * removes complete OSC/CSI/DCS sequences, then drops remaining C0/C1/Cf
+ * characters while preserving newlines (and folding tabs to spaces).
+ */
+export function sanitizeSubText(value, max = 0) {
+  let s = String(value ?? "");
+  if (max && s.length > max * 2 + 128) s = s.slice(0, max * 2 + 128);
+  if (UNSAFE_TEXT_RE.test(s)) {
+    s = s.replace(/\r\n?/g, "\n");
+    if (/[\x1b\x90\x98\x9b\x9d\x9e\x9f]/.test(s)) {
+      s = s
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, "")
+        .replace(/\x1b[P^_X][^\x1b]*(?:\x1b\\)?/g, "")
+        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+        .replace(/\x1b[ -/]*[0-~]/g, "")
+        .replace(/\x9b[0-?]*[ -/]*[@-~]/g, "")
+        .replace(/\x9d[^\x07\x9c]*(?:\x07|\x9c)?/g, "")
+        .replace(/\x90[^\x9c]*(?:\x9c)?/g, "")
+        .replace(/\x9e[^\x9c]*(?:\x9c)?/g, "")
+        .replace(/\x9f[^\x9c]*(?:\x9c)?/g, "")
+        .replace(/\x98[^\x9c]*(?:\x9c)?/g, "");
+    }
+    s = s.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => (ch === "\n" ? "\n" : ch === "\t" ? " " : ""));
+  } else if (s.includes("\r")) {
+    s = s.replace(/\r\n?/g, "\n");
+  }
+  return max && s.length > max ? s.slice(0, max) : s;
+}
 
 export function cleanSubName(value) {
   return plain(value, 40);
@@ -301,6 +335,11 @@ export class RpcChild {
   waitPrompt(id) {
     return new Promise((resolve) => this.promptWaiters.set(id, resolve));
   }
+  resolveWait(id, frame) {
+    const resolve = this.promptWaiters.get(id);
+    this.promptWaiters.delete(id);
+    if (resolve && frame) resolve(frame);
+  }
   cancelWait(id) {
     this.promptWaiters.delete(id);
   }
@@ -480,39 +519,110 @@ function pruneBlocks(sub) {
   sub.groupIndex = -1;
   sub.lastSayIndex = -1;
 }
+function sanitizeBlock(block) {
+  if (!block || typeof block !== "object") return null;
+  const { raw, id, doneAt, ...rest } = block;
+  const out = { ...rest };
+  if (typeof out.text === "string") out.text = sanitizeSubText(out.text);
+  if (typeof out.from === "string") out.from = sanitizeSubText(out.from, 120);
+  if (typeof out.tone === "string") out.tone = sanitizeSubText(out.tone, 40);
+  if (out.k === "group") {
+    const rows = Array.isArray(out.rows) ? out.rows : [];
+    out.rows = rows
+      .filter((row) => row && typeof row === "object")
+      .slice(-MAX_TOOL_ROWS)
+      .map((row) => {
+        const { id: rid, ...restRow } = row;
+        const clean = { ...restRow };
+        if (typeof clean.name === "string") clean.name = sanitizeSubText(clean.name, 80);
+        if (typeof clean.label === "string") clean.label = sanitizeSubText(clean.label, 160);
+        if (typeof clean.target === "string") clean.target = sanitizeSubText(clean.target, 400);
+        if (Array.isArray(clean.lines)) clean.lines = clean.lines.map((line) => sanitizeSubText(line, 400));
+        return clean;
+      });
+  }
+  return out;
+}
 function serializeBlocks(blocks) {
-  return blocks.slice(-MAX_BLOCKS).map((block) => {
-    const { raw, id, doneAt, ...rest } = block;
-    if (rest.k === "group") {
-      return { ...rest, rows: rest.rows.slice(-MAX_TOOL_ROWS).map(({ id: rid, ...row }) => row) };
-    }
-    return rest;
-  });
+  return (Array.isArray(blocks) ? blocks : [])
+    .slice(-MAX_BLOCKS)
+    .map(sanitizeBlock)
+    .filter(Boolean);
+}
+function normalizeHydratedBlock(block) {
+  if (!block || typeof block !== "object" || Array.isArray(block)) return null;
+  const k = String(block.k ?? "");
+  if (!["say", "msg", "out", "note", "task", "group"].includes(k)) return null;
+  const out = { ...block, k };
+  if (k === "group") {
+    delete out.text;
+    delete out.from;
+    delete out.tone;
+    const rows = Array.isArray(block.rows) ? block.rows : [];
+    out.rows = rows.flatMap((row) => {
+      if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+      const r = { ...row };
+      if (typeof r.name !== "string") r.name = "";
+      if (typeof r.label !== "string") r.label = "";
+      if (typeof r.target !== "string") r.target = "";
+      if (!["running", "waiting", "done", "fail", "quiet"].includes(r.state)) r.state = "done";
+      r.name = sanitizeSubText(r.name, 80);
+      r.label = sanitizeSubText(r.label, 160);
+      r.target = sanitizeSubText(r.target, 400);
+      r.lines = Array.isArray(r.lines) ? r.lines.filter((l) => typeof l === "string").map((l) => sanitizeSubText(l, 400)) : [];
+      r.since = Number.isFinite(r.since) ? r.since : 0;
+      delete r.id;
+      return [r];
+    }).slice(-MAX_TOOL_ROWS);
+    return out;
+  }
+  if (typeof out.text !== "string") out.text = "";
+  out.text = sanitizeSubText(out.text);
+  if (typeof out.from === "string") out.from = sanitizeSubText(out.from, 120);
+  if (typeof out.tone === "string") out.tone = sanitizeSubText(out.tone, 40);
+  return out;
+}
+function sanitizePrompt(prompt) {
+  if (!prompt || typeof prompt !== "object" || Array.isArray(prompt)) return null;
+  const out = { ...prompt };
+  if (typeof out.title === "string") out.title = sanitizeSubText(out.title, 1000);
+  if (typeof out.detail === "string") out.detail = sanitizeSubText(out.detail, 4000);
+  if (typeof out.placeholder === "string") out.placeholder = sanitizeSubText(out.placeholder, 500);
+  if (Array.isArray(out.options)) {
+    out.options = out.options.map((option) => {
+      if (!option || typeof option !== "object") return option;
+      const clean = { ...option };
+      if (typeof clean.label === "string") clean.label = sanitizeSubText(clean.label, 400);
+      if (typeof clean.detail === "string") clean.detail = sanitizeSubText(clean.detail, 400);
+      return clean;
+    });
+  }
+  return out;
 }
 export function publicSub(sub) {
   return {
     ref: sub.ref,
     id: sub.id,
-    name: sub.name,
+    name: sanitizeSubText(sub.name, 120),
     state: sub.state,
-    model: sub.model,
-    modelKey: sub.modelKey,
-    effort: sub.effort,
-    effective: sub.effective,
-    activity: sub.activity,
+    model: sanitizeSubText(sub.model, 120),
+    modelKey: sanitizeSubText(sub.modelKey, 160),
+    effort: sanitizeSubText(sub.effort, 40),
+    effective: sanitizeSubText(sub.effective, 40),
+    activity: sanitizeSubText(sub.activity, 500),
     createdAt: sub.createdAt,
     startedAt: sub.startedAt,
     endedAt: sub.endedAt,
     activeSince: sub.activeSince,
     contextCount: sub.contextCount,
-    report: errorText(sub.report),
-    error: errorText(sub.error),
+    report: sanitizeSubText(errorText(sub.report)),
+    error: sanitizeSubText(errorText(sub.error)),
     sessionId: sub.sessionId,
     sessionFile: sub.sessionFile || "",
     wrapperJob: sub.wrapperJob || "",
-    prompt: sub.prompt ? JSON.parse(JSON.stringify(sub.prompt)) : null,
+    prompt: sanitizePrompt(sub.prompt),
     blocks: serializeBlocks(sub.blocks),
-    stream: sub.stream || "",
+    stream: sanitizeSubText(sub.stream || "", 60000),
     ...(sub.promoted ? { promoted: true } : {}),
   };
 }
@@ -521,12 +631,12 @@ function hydrate(saved) {
     ...saved,
     effort: saved.effort || "",
     effective: saved.effective || "",
-    activity: saved.activity || "",
+    activity: sanitizeSubText(saved.activity || "", 500),
     contextCount: Number(saved.contextCount) || 0,
-    report: saved.report || "",
-    error: saved.error || "",
-    prompt: saved.prompt || null,
-    blocks: Array.isArray(saved.blocks) ? saved.blocks : [],
+    report: sanitizeSubText(errorText(saved.report)),
+    error: sanitizeSubText(errorText(saved.error)),
+    prompt: sanitizePrompt(saved.prompt),
+    blocks: Array.isArray(saved.blocks) ? saved.blocks.map(normalizeHydratedBlock).filter(Boolean) : [],
     stream: "",
     promoted: saved.promoted === true,
     pid: 0,
@@ -1211,6 +1321,7 @@ export function installSubsessions(pi, channel, options = {}) {
   }
 
   async function disposeChild(sub) {
+    if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     const { child, bridgeDir } = sub;
     sub.child = null;
     sub.bridgeDir = "";
@@ -1309,45 +1420,50 @@ export function installSubsessions(pi, channel, options = {}) {
     const active = [];
     let legacyOwners;
     for (const anchor of anchors(ctx)) {
-      // A fork may copy the custom entries of its source. It must never
-      // acquire the source session's RPC children or reuse their handles.
-      if (anchor.parentSessionId && anchor.parentSessionId !== id) continue;
-      if (!anchor.parentSessionId && anchor.sessionId && !S.saved.has(anchor.id)) {
-        legacyOwners ??= readSubsessionStates(dir);
-        const original = legacyOwners.get(anchor.sessionId)?.parentId;
-        if (original && original !== id) continue;
-      }
-      if (promotedID(anchor.sessionId)) continue;
-      const prior = S.saved.get(anchor.id);
-      if (prior?.promoted) continue;
-      const merged = {
-        ...anchor,
-        ...(prior || {}),
-        state: prior?.state || "failed",
-        blocks: prior?.blocks || [],
-        report: prior?.report || "",
-        createdAt: prior?.createdAt || anchor.createdAt || Date.now(),
-        startedAt: prior?.startedAt || anchor.createdAt || Date.now(),
-        endedAt: prior?.endedAt || 0,
-        prompt: prior?.prompt || null,
-      };
-      const sub = hydrate(merged);
-      sub.model = prior?.model || anchor.model || sub.modelKey || "";
-      sub.modelKey = prior?.modelKey || anchor.modelKey || "";
-      sub.effort = prior?.effort ?? anchor.effort ?? "";
-      sub.effective = prior?.effective ?? anchor.effective ?? "";
-      sub.sessionId = prior?.sessionId || anchor.sessionId || "";
-      sub.ref = Number(anchor.ref) || sub.ref;
-      sub.name = anchor.name || sub.name;
-      if (Number(sub.ref) >= S.nextRef) S.nextRef = Number(sub.ref) + 1;
-      if (sub.state === "running" || sub.state === "waiting") {
-        markInterrupted(sub, en ? "The parent session ended or was replaced before this run finished; send a message to continue." : "父会话已结束或被替换，本轮子会话已中断；发消息可继续保留的上下文。");
-        sub.state = "failed";
+      try {
+        // A fork may copy the custom entries of its source. It must never
+        // acquire the source session's RPC children or reuse their handles.
+        if (anchor.parentSessionId && anchor.parentSessionId !== id) continue;
+        if (!anchor.parentSessionId && anchor.sessionId && !S.saved.has(anchor.id)) {
+          legacyOwners ??= readSubsessionStates(dir);
+          const original = legacyOwners.get(anchor.sessionId)?.parentId;
+          if (original && original !== id) continue;
+        }
+        if (promotedID(anchor.sessionId)) continue;
+        const prior = S.saved.get(anchor.id);
+        if (prior?.promoted) continue;
+        const merged = {
+          ...anchor,
+          ...(prior || {}),
+          state: prior?.state || "failed",
+          blocks: prior?.blocks || [],
+          report: prior?.report || "",
+          createdAt: prior?.createdAt || anchor.createdAt || Date.now(),
+          startedAt: prior?.startedAt || anchor.createdAt || Date.now(),
+          endedAt: prior?.endedAt || 0,
+          prompt: prior?.prompt || null,
+        };
+        const sub = hydrate(merged);
+        sub.model = prior?.model || anchor.model || sub.modelKey || "";
+        sub.modelKey = prior?.modelKey || anchor.modelKey || "";
+        sub.effort = prior?.effort ?? anchor.effort ?? "";
+        sub.effective = prior?.effective ?? anchor.effective ?? "";
+        sub.sessionId = prior?.sessionId || anchor.sessionId || "";
+        sub.ref = Number(anchor.ref) || sub.ref;
+        sub.name = anchor.name || sub.name;
+        if (Number(sub.ref) >= S.nextRef) S.nextRef = Number(sub.ref) + 1;
+        if (sub.state === "running" || sub.state === "waiting") {
+          markInterrupted(sub, en ? "The parent session ended or was replaced before this run finished; send a message to continue." : "父会话已结束或被替换，本轮子会话已中断；发消息可继续保留的上下文。");
+          sub.state = "failed";
+          S.stateDirty = true;
+        }
+        S.saved.set(sub.id, publicSub(sub));
+        if (sub.wrapperJob) wrapperJobs.set(String(sub.wrapperJob), sub);
+        active.push(sub);
+      } catch {
+        // One corrupt persisted entry must not hide every other subsession.
         S.stateDirty = true;
       }
-      S.saved.set(sub.id, publicSub(sub));
-      if (sub.wrapperJob) wrapperJobs.set(String(sub.wrapperJob), sub);
-      active.push(sub);
     }
     S.subs = active;
     S.notice = null;
@@ -1527,7 +1643,7 @@ export function installSubsessions(pi, channel, options = {}) {
       prompt = {
         id,
         kind: "select",
-        title: clipText(String(frame.title ?? ""), 400),
+        title: clipText(sanitizeSubText(frame.title ?? "", 400), 400),
         detail: "",
         options,
         initial: Number.isFinite(frame.initialIndex) ? Number(frame.initialIndex) : 0,
@@ -1536,8 +1652,8 @@ export function installSubsessions(pi, channel, options = {}) {
       prompt = {
         id,
         kind: "confirm",
-        title: clipText(String(frame.title ?? (en ? "Confirm" : "确认")), 400),
-        detail: clipText(String(frame.message ?? ""), 800),
+        title: clipText(sanitizeSubText(frame.title ?? (en ? "Confirm" : "确认"), 400), 400),
+        detail: clipText(sanitizeSubText(frame.message ?? "", 800), 800),
         options: [{ label: en ? "Confirm" : "确认" }, { label: en ? "Cancel" : "取消" }],
         initial: 0,
       };
@@ -1545,8 +1661,8 @@ export function installSubsessions(pi, channel, options = {}) {
       prompt = {
         id,
         kind: "input",
-        title: clipText(String(frame.title ?? (en ? "Input" : "输入")), 400),
-        detail: clipText(String(frame.message ?? ""), 600),
+        title: clipText(sanitizeSubText(frame.title ?? (en ? "Input" : "输入"), 400), 400),
+        detail: clipText(sanitizeSubText(frame.message ?? "", 600), 600),
         placeholder: plain(frame.placeholder ?? "", 120),
         secret: frame.secret === true,
         options: [],
@@ -1576,7 +1692,7 @@ export function installSubsessions(pi, channel, options = {}) {
     if (type === "irc_message") {
       const msg = parseMaybe(frame.message);
       const details = msg?.details && typeof msg.details === "object" ? msg.details : {};
-      const body = String(details.message ?? details.body ?? contentText(msg?.content) ?? "").trim();
+      const body = sanitizeSubText(details.message ?? details.body ?? contentText(msg?.content) ?? "").trim();
       if (!body) return;
       const sender = plain(details.fromLabel || details.from || "IRC", 40) || "IRC";
       if (S.crossInstance && ircSink?.record) {
@@ -1597,7 +1713,7 @@ export function installSubsessions(pi, channel, options = {}) {
     if (type === "message_update") {
       const event = parseMaybe(frame.assistantMessageEvent) ?? frame;
       if (event?.type === "text_delta" && typeof event.delta === "string") {
-        sub.stream = (sub.stream || "") + event.delta;
+        sub.stream = (sub.stream || "") + sanitizeSubText(event.delta);
         if (sub.stream.length > 60000) sub.stream = sub.stream.slice(-60000);
         sub.activity = firstLine(sub.stream) || (en ? "Writing…" : "正在回复…");
         sync(sub);
@@ -1619,11 +1735,12 @@ export function installSubsessions(pi, channel, options = {}) {
       }
       if (message.role === "assistant") {
         const parts = Array.isArray(message.content) ? message.content : [];
-        const text = parts
-          .filter((part) => part?.type === "text" && typeof part.text === "string")
-          .map((part) => part.text)
-          .join("\n")
-          .trim();
+        const text = sanitizeSubText(
+          parts
+            .filter((part) => part?.type === "text" && typeof part.text === "string")
+            .map((part) => part.text)
+            .join("\n"),
+        ).trim();
         sub.stream = "";
         sub.groupIndex = -1;
         if (text) {
@@ -1743,7 +1860,7 @@ export function installSubsessions(pi, channel, options = {}) {
 
   // --- turns and reports -----------------------------------------------------
   function markReport(sub, text) {
-    const trimmed = String(text || "").trim();
+    const trimmed = sanitizeSubText(text || "").trim();
     if (trimmed && sub.lastSayIndex >= 0) {
       const block = sub.blocks[sub.lastSayIndex];
       if (block?.k === "say" && block.text.trim() === trimmed) {
@@ -1787,8 +1904,9 @@ export function installSubsessions(pi, channel, options = {}) {
       : `子会话「${sub.name}」已停止。上下文已保留，可以继续发消息恢复。`;
   }
   function failTurnFrame(sub, error, expectedGen) {
-    if (expectedGen !== S.gen || !S.subs.includes(sub)) return { status: "failed", error: errorText(error) };
-    const text = errorText(error).trim() || (en ? "Subsession failed." : "子会话执行失败。");
+    if (expectedGen !== S.gen || !S.subs.includes(sub)) return { status: "failed", error: sanitizeSubText(errorText(error)) };
+    if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
+    const text = sanitizeSubText(errorText(error), 4000).trim() || (en ? "Subsession failed." : "子会话执行失败。");
     finishReport(sub, (en ? "Subsession failed: " : "子会话失败：") + text);
     sub.turn = null;
     sub.starting = false;
@@ -1806,6 +1924,7 @@ export function installSubsessions(pi, channel, options = {}) {
     return { status: "failed", error: text };
   }
   async function settleTurn(sub, frame, expectedGen) {
+    if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     if (expectedGen !== S.gen || !S.subs.includes(sub)) {
       return { status: "cancelled", text: "" };
     }
@@ -1818,7 +1937,7 @@ export function installSubsessions(pi, channel, options = {}) {
     sub.stream = "";
     const status = String(frame?.status || "").toLowerCase();
     if (status === "completed" && !sub.stopRequested && !sub.externAborted) {
-      const text = (sub.lastAssistantText || "").trim() || (en ? "Completed this turn." : "本轮已完成。");
+      const text = sanitizeSubText(sub.lastAssistantText || "", 8000).trim() || (en ? "Completed this turn." : "本轮已完成。");
       finish(text);
       markReport(sub, text);
       sub.state = "completed";
@@ -1876,6 +1995,7 @@ export function installSubsessions(pi, channel, options = {}) {
       return settleTurn(sub, { status: "aborted" }, expectedGen);
     }
     const done = child.waitPrompt(turnId);
+    if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     sub.turn = { id: turnId };
     sub.starting = false;
     sub.lastSayIndex = -1;
@@ -1916,6 +2036,7 @@ export function installSubsessions(pi, channel, options = {}) {
       wrapperJobs.set(String(sub.wrapperJob), { name, ref, state, startedAt, endedAt, report });
     }
     sub.starting = true;
+    if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     const expectedGen = S.gen;
     const now = Date.now();
     sub.state = "running";
@@ -2252,14 +2373,59 @@ export function installSubsessions(pi, channel, options = {}) {
     sub.outgoing = [];
     for (const block of sub.blocks) if (block.k === "msg" && block.state === "queued") block.state = "cancelled";
     if (sub.prompt) sub.prompt = null;
+    let abortOk = true;
     if (sub.child && !sub.child.exited && !sub.child.disposed) {
       try {
-        await sub.child.request({ type: "abort" }, 5000);
-      } catch {}
+        const resp = await sub.child.request({ type: "abort" }, 5000);
+        if (resp && resp.success === false) abortOk = false;
+      } catch {
+        abortOk = false;
+      }
     }
     if (!sub.stopRequested || !S.subs.includes(sub)) return sub;
+    const turnId = sub.turn?.id || "";
+    const finishAbortedNow = async () => {
+      const child = sub.child;
+      if (turnId) {
+        if (typeof child?.resolveWait === "function") {
+          // Deliver a synthetic prompt_result so runTurn settles the turn
+          // exactly once through its normal path.
+          child.resolveWait(turnId, { type: "prompt_result", id: turnId, status: "aborted" });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        } else {
+          child?.cancelWait?.(turnId);
+          await settleTurn(sub, { status: "aborted" }, S.gen);
+        }
+        if (sub.child && !sub.child.exited && !sub.child.disposed) void disposeChild(sub);
+        return;
+      }
+      if (sub.starting) {
+        // launchTurn observes stopRequested once the child finishes starting.
+        sub.activity = en ? "Stopping…" : "正在停止…";
+        sync(sub, { immediate: true });
+        return;
+      }
+      await settleTurn(sub, { status: "aborted" }, S.gen);
+      if (sub.child && !sub.child.exited && !sub.child.disposed) void disposeChild(sub);
+    };
+    if (!abortOk || !sub.child || sub.child.exited || sub.child.disposed) {
+      // The child is gone or refused/timed out on abort. Finish locally so the
+      // session never stays stuck in "Stopping…", and drop an unresponsive
+      // process (its context lives on disk and relaunches on the next send).
+      await finishAbortedNow();
+      return sub;
+    }
     sub.activity = en ? "Stopping…" : "正在停止…";
     sync(sub, { immediate: true });
+    if (turnId && sub.turn?.id === turnId) {
+      if (sub.stopWatchdog) clearTimeout(sub.stopWatchdog);
+      sub.stopWatchdog = setTimeout(() => {
+        sub.stopWatchdog = 0;
+        if (!S.subs.includes(sub) || sub.turn?.id !== turnId || !sub.stopRequested) return;
+        void finishAbortedNow();
+      }, 5000);
+      sub.stopWatchdog.unref?.();
+    }
     return sub;
   }
   async function answerPrompt(sub, requestId, payload = {}) {
@@ -2541,7 +2707,9 @@ export function installSubsessions(pi, channel, options = {}) {
   pi.on("tool_execution_start", () => publishParentStatus(true));
   pi.on("session_start", (_event, ctx) => {
     if (ctx?.agent?.kind !== "main") return;
-    loadSession(ctx);
+    try {
+      loadSession(ctx);
+    } catch {}
   });
   pi.on("session_switch", (_event, ctx) => {
     if (ctx?.agent?.kind !== "main") return;

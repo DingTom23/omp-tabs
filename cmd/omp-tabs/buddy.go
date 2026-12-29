@@ -385,11 +385,11 @@ func (a *app) maybeRestoreBuddy() {
 		if a.active != nil {
 			if idx := slices.Index(a.tabs, a.active); idx >= 0 {
 				a.current = idx
-				a.side.cursor = idx
 			}
 		}
 		a.renumberTabs()
 		a.hits = nil
+		a.syncPanelCursor()
 		a.barDirty, a.dirty = true, true
 		a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
 		return
@@ -418,11 +418,11 @@ func (a *app) openBuddyTab(selectIt bool) *tab {
 		if a.active != nil {
 			if idx := slices.Index(a.tabs, a.active); idx >= 0 {
 				a.current = idx
-				a.side.cursor = idx
 			}
 		}
 		a.renumberTabs()
 		a.hits = nil
+		a.syncPanelCursor()
 		a.barDirty, a.dirty = true, true
 		a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
 		return t
@@ -441,11 +441,11 @@ func (a *app) openBuddyTab(selectIt bool) *tab {
 	if a.active != nil {
 		if idx := slices.Index(a.tabs, a.active); idx >= 0 {
 			a.current = idx
-			a.side.cursor = idx
 		}
 	}
 	a.renumberTabs()
 	a.hits = nil
+	a.syncPanelCursor()
 	a.barDirty, a.dirty = true, true
 	a.checkpoint()
 	return t

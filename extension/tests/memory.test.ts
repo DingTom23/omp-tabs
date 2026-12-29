@@ -60,6 +60,13 @@ test("readProjectAgentMemory strips frontmatter and HTML comments and enforces 2
   expect(byLines.content).toContain("line-200");
   expect(byLines.content).not.toContain("line-201");
 
+  // A trailing newline terminates the last line; exactly 200 lines must not warn.
+  writeFileSync(file, bodyLines.slice(0, PROJECT_MEMORY_MAX_LINES).join("\n") + "\n");
+  const exact = readProjectAgentMemory(sessionDir);
+  expect(exact.truncated).toBe(false);
+  expect(exact.lines).toBe(PROJECT_MEMORY_MAX_LINES);
+  expect(exact.totalLines).toBe(PROJECT_MEMORY_MAX_LINES);
+
   // Byte cap triggers before line cap when lines are huge (including multibyte CJK).
   const big = Array.from({ length: 10 }, () => "你好世界".repeat(1000)).join("\n");
   writeFileSync(file, big);
@@ -67,6 +74,14 @@ test("readProjectAgentMemory strips frontmatter and HTML comments and enforces 2
   expect(byBytes.truncated).toBe(true);
   expect(byBytes.bytes).toBeLessThanOrEqual(PROJECT_MEMORY_MAX_BYTES);
   expect(byBytes.totalBytes).toBeGreaterThan(PROJECT_MEMORY_MAX_BYTES);
+
+  // Huge files are read only up to a bounded prefix, never loaded whole.
+  writeFileSync(file, "x".repeat(2 * 1024 * 1024));
+  const huge = readProjectAgentMemory(sessionDir);
+  expect(huge.truncated).toBe(true);
+  expect(huge.totalLines).toBeNull();
+  expect(huge.totalBytes).toBe(2 * 1024 * 1024);
+  expect(huge.bytes).toBeLessThanOrEqual(PROJECT_MEMORY_MAX_BYTES);
 });
 
 test("installProjectMemory freezes per session for prompt cache and refreshes on session_switch / session_clear", () => {
@@ -113,7 +128,7 @@ test("installProjectMemory warns on oversize MEMORY.md writes and excludes Buddy
   const h = fakeHost({ sessionDir });
   expect(h.fire("before_agent_start", { systemPrompt: ["base"] }, { ...h.ctx, agent: { kind: "sub" } })).toBeUndefined();
 
-  writeFileSync(file, Array.from({ length: 210 }, (_, i) => `item ${i}`).join("\n"));
+  writeFileSync(file, Array.from({ length: 220 }, (_, i) => `item ${i}`).join("\n"));
   const warn = h.fire("tool_result", { toolName: "write", input: { path: file } });
   expect(warn?.additionalContext).toContain("exceeding the 200-line / 25 KB");
 

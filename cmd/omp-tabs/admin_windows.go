@@ -382,7 +382,109 @@ func (b *broker) childEnv() []string {
 	if b.local {
 		return nil
 	}
-	return withEnv(os.Environ(), "NoDefaultCurrentDirectoryInExePath", "1")
+	env := withEnv(os.Environ(), "NoDefaultCurrentDirectoryInExePath", "1")
+	return withEnv(env, "PATH", strings.Join(elevatedPathDirs(envValue(env, "PATH")), string(os.PathListSeparator)))
+}
+
+func envValue(env []string, name string) string {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+// pathInside reports whether dir is root or lies below it. Both paths are
+// already cleaned absolute paths.
+func pathInside(dir, root string) bool {
+	d, r := strings.ToLower(filepath.Clean(dir)), strings.ToLower(filepath.Clean(root))
+	if d == r {
+		return true
+	}
+	if !strings.HasSuffix(r, `\`) {
+		r += `\`
+	}
+	return strings.HasPrefix(d, r)
+}
+
+// elevatedPathDirs rebuilds PATH for programs started elevated. Only standard
+// Windows/Program Files directories, plus entries already in PATH that resolve
+// (lexically and after symlinks/junctions) inside those protected roots, are
+// kept. A non-admin agent can write to the user profile and often to the
+// working folder, and both are commonly on PATH; a fake git.exe or python.exe
+// there must not run in place of the command the dialog showed.
+func elevatedPathDirs(current string) []string {
+	var roots []string
+	addRoot := func(p string) {
+		if p == "" || !filepath.IsAbs(p) {
+			return
+		}
+		p = filepath.Clean(p)
+		for _, r := range roots {
+			if strings.EqualFold(r, p) {
+				return
+			}
+		}
+		roots = append(roots, p)
+	}
+	if sys, err := windows.GetSystemDirectory(); err == nil && sys != "" {
+		addRoot(sys)
+		addRoot(filepath.Dir(sys))
+		addRoot(filepath.Join(sys, "Wbem"))
+		addRoot(filepath.Join(sys, "WindowsPowerShell", "v1.0"))
+		addRoot(filepath.Join(sys, "OpenSSH"))
+	} else if root := envValue(os.Environ(), "SystemRoot"); root != "" {
+		addRoot(root)
+		addRoot(filepath.Join(root, "System32"))
+		addRoot(filepath.Join(root, "System32", "Wbem"))
+		addRoot(filepath.Join(root, "System32", "WindowsPowerShell", "v1.0"))
+		addRoot(filepath.Join(root, "System32", "OpenSSH"))
+	}
+	for _, id := range []*windows.KNOWNFOLDERID{windows.FOLDERID_ProgramFiles, windows.FOLDERID_ProgramFilesX86} {
+		if p, err := windows.KnownFolderPath(id, 0); err == nil && p != "" {
+			addRoot(p)
+		}
+	}
+	seen := map[string]bool{}
+	var out []string
+	addDir := func(dir string) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return
+		}
+		dir = filepath.Clean(dir)
+		key := strings.ToLower(dir)
+		if seen[key] {
+			return
+		}
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			return
+		}
+		real := dir
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			real = r
+		}
+		protected := false
+		for _, root := range roots {
+			if pathInside(dir, root) && pathInside(real, root) {
+				protected = true
+				break
+			}
+		}
+		if !protected {
+			return
+		}
+		seen[key] = true
+		out = append(out, dir)
+	}
+	for _, root := range roots {
+		addDir(root)
+	}
+	for _, p := range filepath.SplitList(current) {
+		addDir(p)
+	}
+	return out
 }
 
 func adminBroker(args []string) error {
@@ -959,6 +1061,11 @@ func taskDialogAsk(instruction, detail, footer string, conversation bool) int {
 		pin.Pin(&u[0])
 		return uintptr(unsafe.Pointer(&u[0]))
 	}
+	// Control characters and bidi overrides would let a request rewrite what
+	// the dialog appears to say.
+	instruction = strings.Join(strings.Fields(visible(instruction)), " ")
+	detail = visible(detail)
+	footer = visible(footer)
 	content, expanded := detail, ""
 	if utf8.RuneCountInString(detail) > 1200 {
 		content = shorten(detail, 1200)

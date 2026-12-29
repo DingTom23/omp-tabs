@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_MEMORY_MARKER, BUDDY_ONBOARDING_MARKER,
+  BUDDY_ACTIVE_TOOLS, BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_MEMORY_MARKER, BUDDY_ONBOARDING_MARKER,
   BUDDY_ONBOARDING_TEXT, BUDDY_PROMPT, BUDDY_PROMPT_MARKER, applyBuddySystemPrompt,
   buddyConfigPath, buddyStatusSummary, buildBuddyContext, installBuddy, markBuddyOnboarded,
   parseBuddyAction, parseBuddyCommand, readBuddyConfig, readBuddyOnboarded,
@@ -30,12 +30,14 @@ const T = {
   Literal: (v) => ({ kind: "literal", v }),
 };
 
-function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-555555555555", env = {}, kind = "main", mode = "tui", options = {} } = {}) {
+function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-555555555555", env = {}, kind = "main", mode = "tui", options = {}, sessionName: initialName = "" } = {}) {
   const handlers = new Map();
   const commands = new Map();
   const tools = new Map();
   const notices = [];
   const customViews = [];
+  let sessionName = initialName;
+  let activeTools = [...BUDDY_ACTIVE_TOOLS, "bash", "edit", "write", "task", "mcp__rea_scan"];
   const pi = {
     typebox: { Type: T },
     on: (name, fn) => {
@@ -44,6 +46,11 @@ function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-5555555
     },
     registerCommand: (name, command) => commands.set(name, command),
     registerTool: (tool) => tools.set(tool.name, tool),
+    getSessionName: () => sessionName,
+    setSessionName: (name) => { sessionName = String(name ?? ""); },
+    getAllTools: () => activeTools.map((name) => ({ name })),
+    getActiveTools: () => [...activeTools],
+    setActiveTools: async (next) => { activeTools = [...next]; },
   };
   const channel = join(dir(), "tab.close");
   installBuddy(pi, channel, env, options);
@@ -77,7 +84,11 @@ function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-5555555
     }
     return last;
   };
-  return { channel, commands, tools, notices, customViews, ctx, run, fire };
+  return {
+    channel, commands, tools, notices, customViews, ctx, run, fire,
+    sessionName: () => sessionName,
+    activeTools: () => [...activeTools],
+  };
 }
 
 test("buddy command writes atomic control packets for every lifecycle action", async () => {
@@ -326,7 +337,8 @@ test("Buddy context injects snapshot, memory summary and onboarding, then stops 
   expect(dynamic).toContain("[active]");
   expect(dynamic).toContain("abc1234 2026-12-28 add snapshot");
   expect(memoryBlock).toContain("Storage boundary");
-  expect(memoryBlock).toContain("user=用户明确确认");
+  expect(memoryBlock).toContain("用户明确确认");
+  expect(memoryBlock).toContain("compact");
   expect(memoryBlock).toContain("Cache idea");
   expect(memoryBlock).toContain("Phase 2 modules");
   expect(memoryBlock).toContain("Project Agent MEMORY.md (read-only)");
@@ -365,7 +377,7 @@ test("Buddy context injects snapshot, memory summary and onboarding, then stops 
   const afterDynamic = after.systemPrompt.find((block) => block.includes(BUDDY_CONTEXT_MARKER));
   expect(afterDynamic).not.toContain(BUDDY_ONBOARDING_MARKER);
   expect(afterDynamic).toContain("Branch: feat/buddy");
-  expect(BUDDY_CONTEXT_MAX_CHARS).toBeGreaterThanOrEqual(24000);
+  expect(BUDDY_CONTEXT_MAX_CHARS).toBeLessThanOrEqual(6000);
 });
 
 test("/buddy settings, rename and jump commands publish launcher packets cleanly", async () => {
@@ -446,4 +458,38 @@ test("normal sessions register no Buddy tools and receive no Buddy context", () 
   expect([...buddy.tools.keys()].sort()).toEqual([
     "buddy_decisions", "buddy_stay_silent", "message_session", "project_memory", "project_overview", "read_session", "search_sessions",
   ]);
+});
+
+test("Buddy sessions are named buddy and narrow active tools to Buddy and read-only tools", () => {
+  const h = host({ env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" } });
+  h.fire("session_start", {}, h.ctx);
+  expect(h.sessionName()).toBe("buddy");
+  expect(h.activeTools()).toEqual([...BUDDY_ACTIVE_TOOLS]);
+  expect(h.activeTools()).not.toContain("bash");
+  expect(h.activeTools()).not.toContain("edit");
+  expect(h.activeTools()).not.toContain("task");
+
+  // A user-chosen session name is preserved.
+  const named = host({ sessionName: "OPS review", env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" } });
+  named.fire("session_switch", {}, named.ctx);
+  expect(named.sessionName()).toBe("OPS review");
+  expect(named.activeTools()).not.toContain("write");
+
+  // Ordinary sessions keep their name and full tool set.
+  const normal = host({ env: { OMP_TABS_LANG: "en" } });
+  normal.fire("session_start", {}, normal.ctx);
+  expect(normal.sessionName()).toBe("");
+  expect(normal.activeTools()).toContain("bash");
+  expect(normal.activeTools()).toContain("mcp__rea_scan");
+});
+
+test("proactive internal wakes never inject first-run onboarding", () => {
+  const sessionDir = dir();
+  const h = host({ sessionDir, env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" } });
+  const wake = h.fire("before_agent_start", { systemPrompt: ["base"], prompt: "<!-- omp-tabs-buddy-proactive -->\nInternal failed check" });
+  const wakeDynamic = wake.systemPrompt.find((block) => String(block).includes(BUDDY_CONTEXT_MARKER));
+  expect(wakeDynamic).not.toContain(BUDDY_ONBOARDING_MARKER);
+  const real = h.fire("before_agent_start", { systemPrompt: ["base"], prompt: "帮我看看这个项目" });
+  const realDynamic = real.systemPrompt.find((block) => String(block).includes(BUDDY_CONTEXT_MARKER));
+  expect(realDynamic).toContain(BUDDY_ONBOARDING_MARKER);
 });

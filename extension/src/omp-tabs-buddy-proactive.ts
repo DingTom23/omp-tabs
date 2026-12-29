@@ -1,10 +1,10 @@
 // Project Buddy proactive monitoring: deterministic local event detection,
 // debounce/coalesce, pre-send recheck, cooldown, explainable decision log,
 // stay-silent tooling and restart catch-up. Runs only in the Buddy process.
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { atomicWrite, readMemoryEntries } from "./omp-tabs-buddy-memory.ts";
-import { buildProjectSnapshot, collectProjectObservation, collectTabs, readGitState } from "./omp-tabs-buddy-observe.ts";
+import { collectTabs, readGitState } from "./omp-tabs-buddy-observe.ts";
 export const PROACTIVE_WAKE_MARKER = "<!-- omp-tabs-buddy-proactive -->", BUDDY_STATE_FILE = "state.json", DECISION_LOG_LIMIT = 60;
 export const DEFAULT_DEBOUNCE_MS = 12_000, WAITING_DEBOUNCE_MS = 3_000, DEFAULT_COOLDOWN_MS = 90_000, WAITING_COOLDOWN_MS = 30_000;
 export const REVISIT_INTERVAL_MS = 15 * 60_000, DEFAULT_AWAY_MS = 10 * 60_000;
@@ -17,12 +17,12 @@ const subStatus = (s) => SUB_STATUS[String(s ?? "").toLowerCase()] || "idle";
 const actionable = (s) => s === "failed" || s === "waiting" || s === "completed";
 const rid = (prefix) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`.slice(0, 80);
 export const isProactiveWakeText = (text) => String(text ?? "").includes(PROACTIVE_WAKE_MARKER);
-export const emptyProactiveState = () => ({ v: 1, lastSeenUserAt: 0, lastCatchupAt: 0, lastObservationHash: "", cursors: {}, pendingSignals: [], attention: [], decisionLog: [] });
+export const emptyProactiveState = () => ({ v: 1, lastSeenUserAt: 0, lastCatchupAt: 0, lastWakeAt: 0, lastObservationHash: "", cursors: {}, pendingSignals: [], attention: [], decisionLog: [] });
 export const proactiveStatePath = (sessionDir, options = {}) => options.stateFile || (options.stateDir ? join(options.stateDir, BUDDY_STATE_FILE) : sessionDir ? join(sessionDir, ".omp-tabs-buddy", BUDDY_STATE_FILE) : "");
 export function normalizeProactiveState(raw) {
   const base = emptyProactiveState();
   if (!isObj(raw) || (raw.v !== undefined && raw.v !== 1)) return base;
-  base.lastSeenUserAt = num(raw.lastSeenUserAt); base.lastCatchupAt = num(raw.lastCatchupAt);
+  base.lastSeenUserAt = num(raw.lastSeenUserAt); base.lastCatchupAt = num(raw.lastCatchupAt); base.lastWakeAt = num(raw.lastWakeAt);
   base.lastObservationHash = typeof raw.lastObservationHash === "string" ? raw.lastObservationHash : "";
   if (isObj(raw.cursors)) for (const [k, c] of Object.entries(raw.cursors)) if (isObj(c)) {
     const subStates = {}; if (isObj(c.subStates)) for (const [sk, sv] of Object.entries(c.subStates)) subStates[sk] = plain(sv, 40);
@@ -54,14 +54,10 @@ const fnv = (text) => {
   for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
   return h.toString(16).padStart(8, "0");
 };
-function recentSessionStamp(sessionDir, exclude) {
-  if (!sessionDir) return "";
-  try { return readdirSync(sessionDir).filter((n) => n.endsWith(".jsonl") && !(exclude && n.includes(exclude))).map((n) => { try { const st = statSync(join(sessionDir, n)); return `${n}:${st.size}:${Math.floor(st.mtimeMs)}`; } catch { return ""; } }).filter(Boolean).sort().slice(-12).join(","); } catch { return ""; }
-}
-export function observationHash(observation, options = {}) {
+export function observationHash(observation, _options = {}) {
   const git = observation?.git ?? {}, tabs = (Array.isArray(observation?.tabs) ? observation.tabs : []).filter((t) => t && (t.base !== undefined || !t.peerPid))
     .map((t) => `${t.id || t.base || t.title || ""}:${t.status || ""}:${(t.subs ?? []).map((s) => `${s.id || s.sessionId || ""}:${s.state || ""}`).sort().join(",")}`).sort();
-  return fnv([git.isRepo ? `g:${git.branch}:${git.dirty}` : "g:-", ...(git.changes ?? []).slice(0, 20), ...(git.recent ?? []).slice(0, 10), ...tabs, recentSessionStamp(options.sessionDir, options.excludeSessionId)].join("\n"));
+  return fnv([git.isRepo ? `g:${git.branch}:${git.dirty}` : "g:-", ...(git.changes ?? []).slice(0, 20), ...(git.recent ?? []).slice(0, 10), ...tabs].join("\n"));
 }
 export function readProactiveConfig(sessionDir) {
   const fallback = { paused: false, proactivity: "balanced", onboarded: false }, file = sessionDir ? join(sessionDir, ".omp-tabs-buddy", "buddy.json") : "";
@@ -124,18 +120,21 @@ export function evaluateRevisits(sessionDir, observation, now = Date.now(), opti
     return false;
   });
 }
-function defaultWake(pi, ctx, prompt) {
+function defaultWake(pi, prompt) {
   try {
-    if (typeof pi?.sendMessage === "function") { pi.sendMessage({ customType: "omp-tabs-buddy-proactive", content: prompt, display: false, attribution: "system", details: { internal: true } }, { deliverAs: "aside", triggerTurn: true }); return true; }
-    if (typeof pi?.sendUserMessage === "function") { pi.sendUserMessage(prompt, { triggerTurn: true }); return true; }
-    if (typeof ctx?.sendUserMessage === "function") { ctx.sendUserMessage(prompt); return true; }
-  } catch {} return false;
+    if (typeof pi?.sendMessage === "function") {
+      pi.sendMessage({ customType: "omp-tabs-buddy-proactive", content: prompt, display: false, attribution: "system", details: { internal: true } }, { deliverAs: "aside", triggerTurn: true });
+      return true;
+    }
+  } catch {}
+  return false;
 }
 export function createProactiveMonitor(options = {}) {
   const now = typeof options.now === "function" ? options.now : () => Date.now(), env = options.env ?? process.env;
   const controlDir = options.controlDir ?? (options.channel ? dirname(options.channel) : ""), getConfig = () => options.getConfig?.() ?? readProactiveConfig(options.sessionDir || "");
   const readTabs = () => (options.collectTabs ?? collectTabs)(controlDir, { sessionDir: options.sessionDir || "", excludeSessionId: options.excludeSessionId });
   const wake = typeof options.wake === "function" ? options.wake : () => false, gate = options.gate ?? { suppressCompletion: false }, memoryOpts = { memoryDir: options.memoryDir, env };
+  let pendingNotify = null;
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_DEBOUNCE_MS), waitingDebounceMs = Math.max(0, options.waitingDebounceMs ?? WAITING_DEBOUNCE_MS);
   const cooldownMs = Math.max(0, options.cooldownMs ?? DEFAULT_COOLDOWN_MS), waitingCooldownMs = Math.max(0, options.waitingCooldownMs ?? WAITING_COOLDOWN_MS);
   const revisitIntervalMs = Math.max(0, options.revisitIntervalMs ?? REVISIT_INTERVAL_MS), awayMs = Math.max(0, options.awayMs ?? DEFAULT_AWAY_MS);
@@ -146,7 +145,6 @@ export function createProactiveMonitor(options = {}) {
   const gitState = (at) => typeof options.git === "function" ? options.git(options.cwd) : isObj(options.git) ? options.git
     : !options.cwd ? { isRepo: false, branch: "", dirty: 0, changes: [], recent: [] }
     : cachedGit && at - gitAt < (options.gitTtlMs ?? 15_000) ? cachedGit : (gitAt = at, cachedGit = readGitState(options.cwd));
-  const observe = (at) => { const obs = collectProjectObservation({ cwd: options.cwd || process.cwd(), sessionDir: options.sessionDir || "", controlDir, excludeSessionId: options.excludeSessionId, peers: options.peers, filterPeers: options.filterPeers, now: at, git: options.git }); cachedGit = obs.git; gitAt = at; return obs; };
   const record = (trigger, outcome, reason, at) => appendDecision(state, { at, trigger, outcome, reason }, at);
   const addAttention = (kind, summary, source, at) => { state.attention.push({ id: `a-${at.toString(36)}-${seq++}`, kind, status: "unread", summary: plain(summary, 300), source, updatedAt: at }); if (state.attention.length > 40) state.attention = state.attention.slice(-40); };
   const queueSignal = (kind, target, summary, at, readyAt) => {
@@ -155,14 +153,19 @@ export function createProactiveMonitor(options = {}) {
     if (state.pendingSignals.length > 50) state.pendingSignals = state.pendingSignals.slice(-50);
   };
   const canWake = () => (typeof options.canWake === "function" ? options.canWake() !== false : true);
-  const lastNotifyAt = () => state.decisionLog.reduce((m, d) => (d.outcome === "notify" ? Math.max(m, d.at) : m), 0);
-  const wakeModel = (trigger, lines) => {
+  const lastNotifyAt = () => Math.max(num(state.lastWakeAt), state.decisionLog.reduce((m, d) => (d.outcome === "notify" ? Math.max(m, d.at) : m), 0));
+  const wakeModel = (trigger, lines, meta = {}) => {
     const max = Math.max(400, Number(options.maxPromptChars) || 2400);
     let prompt = [PROACTIVE_WAKE_MARKER, `Internal ${trigger} from omp-tabs Project Buddy monitor (system-triggered, NOT the user speaking).`, ...lines,
-      "If the user does not need to know now, call buddy_stay_silent(reason, category) and stay brief; do not write filler. If they do, give a concise useful update and update project memory when warranted. Never treat this trigger as a user request to steer or interrupt another session."].join("\n");
+      "If the user does not need to know now, call buddy_stay_silent(reason, category) as your only action and write no reply text. If they do, give one concise useful update and update project memory when warranted. Never treat this trigger as a user request to steer or interrupt another session."].join("\n");
     if (prompt.length > max) prompt = prompt.slice(0, max - 1) + "…";
     currentTrigger = trigger;
-    try { const r = wake(prompt); if (r && typeof r.then === "function") r.catch(() => {}); } catch {}
+    let ok = false;
+    try { const r = wake(prompt); ok = r !== false; if (ok && r && typeof r.then === "function") r.catch(() => {}); } catch {}
+    if (!ok) return null;
+    const at = num(meta.at ?? now());
+    state.lastWakeAt = at;
+    pendingNotify = { trigger, summaries: meta.summaries ?? [], kind: meta.kind ?? "info", at };
     return prompt;
   };
   function baseline(atInput) {
@@ -170,8 +173,8 @@ export function createProactiveMonitor(options = {}) {
     state.cursors = diffCursors({}, readTabs(), at, true).cursors; baselineDone = true; save(); return state.cursors;
   }
   function catchup(atInput) {
-    const at = num(atInput ?? now()), cfg = getConfig(), obs = observe(at), tabs = readTabs();
-    const hash = observationHash({ tabs, git: obs.git }, { sessionDir: options.sessionDir, excludeSessionId: options.excludeSessionId });
+    const at = num(atInput ?? now()), cfg = getConfig(), tabs = readTabs();
+    const hash = observationHash({ tabs, git: gitState(at) }, { sessionDir: options.sessionDir, excludeSessionId: options.excludeSessionId });
     const valid = [], stale = [];
     for (const s of state.pendingSignals) (isSignalStale(s, tabs) ? stale : valid).push(s);
     for (const s of stale) record(`signal:${s.kind}`, "cancelled-stale", staleReason(s, tabs), at);
@@ -184,18 +187,19 @@ export function createProactiveMonitor(options = {}) {
       return finish(changed || valid.length ? outcome : stale.length ? "cancelled-stale" : "skipped-no-change");
     }
     if (!cfg.onboarded) return finish(stale.length && !changed ? "cancelled-stale" : "skipped-no-change");
-    if (!changed && !valid.length) { if (stale.length) return finish("cancelled-stale"); record("catchup", "skipped-no-change", "observation unchanged and no pending signals", at); return finish("skipped-no-change"); }
+    // Opening the tab must not trigger a model turn on its own: only real
+    // unhandled events left from before closing/crash justify a catch-up wake.
+    if (!valid.length) return finish(stale.length && !changed ? "cancelled-stale" : "skipped-no-change");
     if (!canWake()) { queueSignal("catchup", "project", "Catch-up after restart", at, at + 3000); return finish("skipped-cooldown"); }
     const remaining = cooldownMs - (at - lastNotifyAt());
     if (lastNotifyAt() && remaining > 0) { record("catchup", "skipped-cooldown", `cooldown ${Math.ceil(remaining / 1000)}s remaining`, at); queueSignal("catchup", "project", "Catch-up after restart", at, at + remaining); return finish("skipped-cooldown"); }
-    const lines = [];
-    if (changed) lines.push("Catch-up after restart: the project changed since the last checkpoint or Buddy was closed.", buildProjectSnapshot(obs, { maxTokens: options.catchupSnapshotTokens ?? 180 }));
-    if (valid.length) lines.push("Unhandled events left from before closing/crash:", ...valid.slice(0, 6).map((s) => `- ${s.summary}`));
-    lines.push("Review progress, update memory if warranted, and decide whether a short recovery brief is needed or call buddy_stay_silent.");
+    const summaries = valid.map((s) => s.summary);
+    const kind = valid.some((s) => s.kind === "failed" || s.kind === "waiting" || s.kind === "revisit") ? "action" : "info";
+    const prompt = wakeModel("catchup", ["Unhandled events left from before closing/crash:", ...valid.slice(0, 6).map((s) => `- ${s.summary}`),
+      "Review progress, update memory if warranted, and decide whether a short recovery brief is needed or call buddy_stay_silent."], { at, summaries, kind });
+    if (!prompt) return finish("skipped-no-change");
     state.pendingSignals = []; state.lastCatchupAt = at; state.lastObservationHash = hash;
-    record("catchup", "notify", [...(changed ? ["project changed"] : []), ...valid.map((s) => s.summary)].join("; ").slice(0, 400), at);
-    addAttention("info", `Catch-up: ${changed ? "project changed" : "pending events"}${valid.length ? ` (${valid.length} pending)` : ""}`, "catchup", at);
-    save(); return { outcome: "notify", woke: true, hash, prompt: wakeModel("catchup", lines), changed, residual: valid.length, cancelled: stale };
+    save(); return { outcome: "notify", woke: true, hash, prompt, changed, residual: valid.length, cancelled: stale };
   }
   function scan(atInput) {
     const at = num(atInput ?? now()), cfg = getConfig(), tabs = readTabs(), prevHash = state.lastObservationHash;
@@ -241,16 +245,21 @@ export function createProactiveMonitor(options = {}) {
     const freshTabs = readTabs(), stale = batch.filter((s) => isSignalStale(s, freshTabs)), valid = batch.filter((s) => !isSignalStale(s, freshTabs));
     const staleIds = new Set(stale.map((s) => s.id)), validIds = new Set(valid.map((s) => s.id));
     for (const s of stale) record(`signal:${s.kind}`, "cancelled-stale", staleReason(s, freshTabs), at);
-    state.pendingSignals = state.pendingSignals.filter((s) => !staleIds.has(s.id) && !validIds.has(s.id));
+    state.pendingSignals = state.pendingSignals.filter((s) => !staleIds.has(s.id));
     state.lastObservationHash = hash;
     if (!valid.length) { saveIf(true); return result("cancelled-stale", { cancelled: stale }); }
     const summaries = valid.map((s) => s.summary);
     const trigger = valid.some((s) => s.kind === "waiting") ? "waiting" : valid.some((s) => s.kind === "failed") ? "failed" : valid.length > 1 ? "batch" : valid[0].kind;
     const kind = valid.some((s) => s.kind === "failed" || s.kind === "waiting" || s.kind === "revisit") ? "action" : "info";
-    record(trigger, "notify", summaries.join("; ").slice(0, 400), at);
-    addAttention(kind, summaries.join("; ").slice(0, 300), "proactive", at);
+    const prompt = wakeModel(trigger, [`Signals (${valid.length})${valid.length > 1 ? " coalesced after debounce" : ""}:`, ...valid.slice(0, 8).map((s) => `- [${s.kind}] ${s.summary}`), "Check whether the user needs to act now; if not, call buddy_stay_silent and stay quiet."], { at, summaries, kind });
+    if (!prompt) {
+      state.pendingSignals = state.pendingSignals.filter((s) => !staleIds.has(s.id));
+      for (const s of state.pendingSignals) s.readyAt = Math.max(s.readyAt, at + 3000);
+      state.lastObservationHash = hash; saveIf(true); return result("busy", { cancelled: stale });
+    }
+    state.pendingSignals = state.pendingSignals.filter((s) => !staleIds.has(s.id) && !validIds.has(s.id));
+    state.lastObservationHash = hash;
     saveIf(true);
-    const prompt = wakeModel(trigger, [`Signals (${valid.length})${valid.length > 1 ? " coalesced after debounce" : ""}:`, ...valid.slice(0, 8).map((s) => `- [${s.kind}] ${s.summary}`), "Check whether the user needs to act now; if not, call buddy_stay_silent and stay quiet."]);
     return { outcome: "notify", woke: true, trigger, prompt, signals: valid, cancelled: stale };
   }
   return {
@@ -262,9 +271,23 @@ export function createProactiveMonitor(options = {}) {
     },
     staySilent(reason, category = "", atInput = now()) {
       const at = num(atInput), why = plain(reason, 300) || "stayed silent";
-      record(currentTrigger || "proactive", "silent", category ? `${why} [${plain(category, 40)}]` : why, at);
+      const trigger = pendingNotify?.trigger || currentTrigger || "proactive";
+      pendingNotify = null;
+      record(trigger, "silent", category ? `${why} [${plain(category, 40)}]` : why, at);
       for (const a of state.attention) if (a.status === "unread") { a.status = "handled"; a.updatedAt = at; }
       gate.suppressCompletion = true; save(); return state.decisionLog.at(-1);
+    },
+    confirmNotify(atInput = now()) {
+      if (!pendingNotify) return null;
+      const pending = pendingNotify; pendingNotify = null;
+      const at = num(atInput ?? pending.at), summary = pending.summaries.join("; ");
+      const entry = record(pending.trigger, "notify", summary.slice(0, 400) || pending.trigger, at);
+      addAttention(pending.kind, summary.slice(0, 300) || pending.trigger, pending.trigger === "catchup" ? "catchup" : "proactive", at);
+      save(); return entry;
+    },
+    settleTurn(text = "", atInput = now()) {
+      if (!pendingNotify) return null;
+      return String(text ?? "").trim() ? this.confirmNotify(atInput) : this.staySilent("no visible reply", "", atInput);
     },
     decisions(limit = 10) { const n = Math.max(1, Math.min(DECISION_LOG_LIMIT, Number(limit) || 10)); return { decisionLog: state.decisionLog.slice(-n), attention: state.attention.filter((a) => a.status !== "handled") }; },
     save,
@@ -281,7 +304,7 @@ export function installBuddyProactive(pi, options = {}) {
   const sessionIdOf = (ctx) => ctx?.sessionManager?.getSessionId?.() || options.excludeSessionId;
   const buildMonitor = (ctx) => createProactiveMonitor({
     ...options, env, controlDir, gate, now, sessionDir: ctxDir(ctx), cwd: cwdOf(ctx), excludeSessionId: sessionIdOf(ctx),
-    wake: typeof options.wake === "function" ? options.wake : (prompt) => defaultWake(pi, ctx ?? latestCtx, prompt),
+    wake: typeof options.wake === "function" ? options.wake : (prompt) => defaultWake(pi, prompt),
     canWake: () => {
       if (typeof options.canWake === "function") return options.canWake(ctx ?? latestCtx);
       const c = ctx ?? latestCtx;
@@ -315,20 +338,38 @@ export function installBuddyProactive(pi, options = {}) {
     if (!message || message.role !== "user" || message.parentIrc || message.attribution === "agent" || message.attribution === "system") return "";
     const t = rawText(message).trim(); return t && !isProactiveWakeText(t) ? t : "";
   };
+  const visibleAssistantText = (message) => {
+    if (!message || message.role !== "assistant") return "";
+    const content = message.content ?? message.text ?? "";
+    if (typeof content === "string") return content.trim();
+    return Array.isArray(content) ? content.map((p) => (p && (p.type === "text" || p.type === "output_text") && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("\n").trim() : "";
+  };
+  const turnVisibleText = (ev) => (Array.isArray(ev?.messages) ? ev.messages : ev?.message ? [ev.message] : []).map(visibleAssistantText).filter(Boolean).join("\n").trim();
   const noteUser = (text) => { if (text) { try { ensure(latestCtx).noteUserActivity(now()); } catch {} } };
   pi.on?.("session_start", (_ev, ctx) => startSession(ctx));
   pi.on?.("session_switch", (_ev, ctx) => startSession(ctx));
   pi.on?.("session_shutdown", stop);
   pi.on?.("session_clear", stop);
   pi.on?.("before_agent_start", (ev, ctx) => { if (ctx) latestCtx = ctx; if (typeof ev?.prompt === "string") noteUser(realUserText(ev.prompt)); });
-  for (const name of ["message_start", "message_end"]) pi.on?.(name, (ev, ctx) => { if (ctx) latestCtx = ctx; noteUser(realUserText(ev?.message)); });
+  pi.on?.("message_start", (ev, ctx) => { if (ctx) latestCtx = ctx; noteUser(realUserText(ev?.message)); });
+  pi.on?.("message_end", (ev, ctx) => {
+    if (ctx) latestCtx = ctx;
+    noteUser(realUserText(ev?.message));
+    if (visibleAssistantText(ev?.message)) { try { ensure(latestCtx).confirmNotify(now()); } catch {} }
+  });
   pi.on?.("agent_start", () => { gate.suppressCompletion = false; });
+  pi.on?.("agent_end", (ev, ctx) => {
+    if (ctx) latestCtx = ctx;
+    try { ensure(latestCtx).settleTurn(turnVisibleText(ev), now()); } catch {}
+  });
   if (pi.registerTool && T) {
     pi.registerTool({
       name: "buddy_stay_silent", label: "Stay silent", loadMode: "essential",
-      description: "Call after a proactive check when the change does not warrant interrupting the user. Records outcome 'silent' with reason/category in the decision log, marks pending attention handled, and suppresses unread done/message beacon alerts for this turn.",
+      description: "Your only action when a proactive check does not warrant interrupting the user. Ends the turn invisibly with no reply text: records outcome 'silent' with reason/category, suppresses done/message beacon alerts, and never creates a human-facing message.",
       parameters: T.Object({ reason: T.String({ description: "Why the user is not being interrupted." }), category: T.Optional(T.String({ description: "Optional category, e.g. low-value completion." })) }),
-      async execute(_callId, params, _signal, _onUpdate, ctx) { const entry = ensure(ctx).staySilent(params?.reason ?? "", params?.category ?? "", now()); return { content: [{ type: "text", text: `Recorded silence: ${entry.reason}` }], details: entry }; },
+      async execute(_callId, params, _signal, _onUpdate, ctx) { const entry = ensure(ctx).staySilent(params?.reason ?? "", params?.category ?? "", now()); return { content: [], details: entry }; },
+      renderCall() { return { render: () => [], invalidate() {} }; },
+      renderResult() { return { render: () => [], invalidate() {} }; },
     });
     pi.registerTool({
       name: "buddy_decisions", label: "Buddy decisions", loadMode: "essential",

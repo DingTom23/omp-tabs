@@ -163,7 +163,12 @@ test("paused and quiet modes never wake; balanced wakes on failed/waiting but su
   expect(balanced.prompts[0]).toContain("failed");
   expect(balanced.prompts[0]).toContain("Worker");
   expect(balanced.prompts[0]).toContain("buddy_stay_silent");
-  expect(balanced.monitor.state.decisionLog.at(-1).outcome).toBe("notify");
+  // The model decides first: no notify decision or attention exists until it actually replies.
+  expect(balanced.monitor.state.decisionLog.filter((d) => d.outcome === "notify")).toHaveLength(0);
+  expect(balanced.monitor.state.attention).toHaveLength(0);
+  expect(balanced.monitor.confirmNotify()).toMatchObject({ outcome: "notify", trigger: "failed" });
+  expect(balanced.monitor.state.decisionLog.at(-1)).toMatchObject({ outcome: "notify", trigger: "failed" });
+  expect(balanced.monitor.state.attention.at(-1)).toMatchObject({ kind: "action", status: "unread", source: "proactive" });
 
   const single = project({ proactivity: "balanced" });
   single.monitor.scan(1_000_000);
@@ -188,6 +193,7 @@ test("paused and quiet modes never wake; balanced wakes on failed/waiting but su
   expect(batchWake.woke).toBe(true);
   expect(batch.prompts).toHaveLength(1);
   expect(batch.prompts[0]).toContain("Signals (2)");
+  batch.monitor.confirmNotify();
   expect(batch.monitor.state.decisionLog.at(-1)).toMatchObject({ outcome: "notify", trigger: "batch" });
 });
 
@@ -212,6 +218,7 @@ test("active mode checks revisitWhen for open/later on long intervals with new c
   expect(active.prompts).toHaveLength(1);
   expect(active.prompts[0]).toContain("Revisit");
   expect(active.prompts[0]).toContain("Revisit caching idea");
+  activeMonitor.confirmNotify();
   expect(activeMonitor.state.decisionLog.at(-1)).toMatchObject({ outcome: "notify", trigger: "revisit" });
   expect(evaluateRevisits(active.sessionDir, { tabs: [], git: active.git }, 1_060_001, {})).toHaveLength(1);
 
@@ -253,6 +260,7 @@ test("debounce coalesces concurrent events into one wake and waiting uses the sh
   expect(fx.prompts[0]).toContain("Worker");
   expect(fx.prompts[0]).toContain("Second");
   expect(fx.monitor.state.pendingSignals).toHaveLength(0);
+  fx.monitor.confirmNotify();
   expect(fx.monitor.state.decisionLog.at(-1)).toMatchObject({ outcome: "notify", trigger: "waiting" });
   fx.advance(DEFAULT_DEBOUNCE_MS * 2);
   fx.monitor.scan(fx.clock());
@@ -307,6 +315,7 @@ test("cooldown suppresses rapid repeat wakes and retries after it expires", () =
   const first = fx.monitor.scan(fx.clock());
   expect(first.woke).toBe(true);
   expect(fx.prompts).toHaveLength(1);
+  fx.monitor.confirmNotify();
   const firstAt = fx.clock();
   setTab(fx.controlDir, 1, TAB_A, "working", "Worker");
   fx.monitor.scan(firstAt + 100);
@@ -367,8 +376,11 @@ test("buddy_stay_silent records silent and suppresses done/message beacon alerts
   expect(loadProactiveState(fx.sessionDir).lastSeenUserAt).toBe(30_000);
 
   const silent = await stayTool.execute("id", { reason: "Nothing urgent", category: "low-value" }, undefined, undefined, ctx);
+  expect(silent.content).toEqual([]);
   expect(silent.details.outcome).toBe("silent");
   expect(silent.details.reason).toContain("Nothing urgent");
+  expect(stayTool.renderCall({}, {}).render(80)).toEqual([]);
+  expect(stayTool.renderResult(silent, {}).render(80)).toEqual([]);
   expect(gate.suppressCompletion).toBe(true);
   const saved = loadProactiveState(fx.sessionDir);
   expect(saved.decisionLog.at(-1)).toMatchObject({ outcome: "silent" });
@@ -411,11 +423,42 @@ test("buddy_stay_silent records silent and suppresses done/message beacon alerts
   gate.suppressCompletion = false;
 });
 
-test("defaultWake prefers invisible sendMessage with sendUserMessage as fallback; async agent_end cannot race suppression", async () => {
-  const makeCatchupHost = (sessionDir, controlDir, cwd, git) => {
-    const seeded = emptyProactiveState();
-    seeded.lastObservationHash = "stale-hash";
-    saveProactiveState(sessionDir, seeded);
+test("stay_silent clears a pending wake without recording notify or attention, and silence still anchors cooldown", () => {
+  const fx = project({ proactivity: "balanced" });
+  fx.monitor.scan(1_000_000);
+  setTab(fx.controlDir, 1, TAB_A, "error", "Worker");
+  fx.monitor.scan(1_000_100);
+  const firstAt = 1_000_100 + DEFAULT_DEBOUNCE_MS;
+  fx.setClock(firstAt);
+  const woke = fx.monitor.scan(firstAt);
+  expect(woke.outcome).toBe("notify");
+  expect(fx.monitor.state.decisionLog.filter((d) => d.outcome === "notify")).toHaveLength(0);
+  expect(fx.monitor.state.attention).toHaveLength(0);
+  const silent = fx.monitor.staySilent("not worth pinging", "low-value");
+  expect(silent).toMatchObject({ outcome: "silent", trigger: "failed" });
+  expect(fx.monitor.state.attention).toHaveLength(0);
+  expect(fx.monitor.confirmNotify()).toBeNull();
+  expect(fx.monitor.state.decisionLog.filter((d) => d.outcome === "notify")).toHaveLength(0);
+
+  // A silent wake still consumes cooldown so repeated signals do not wake every scan.
+  setTab(fx.controlDir, 1, TAB_A, "working", "Worker");
+  fx.monitor.scan(firstAt + 100);
+  setTab(fx.controlDir, 1, TAB_A, "error", "Worker");
+  fx.monitor.scan(firstAt + 200);
+  fx.setClock(firstAt + 200 + DEFAULT_DEBOUNCE_MS);
+  const cooled = fx.monitor.scan(fx.clock());
+  expect(cooled.outcome).toBe("skipped-cooldown");
+  expect(fx.prompts).toHaveLength(1);
+});
+
+test("defaultWake sends only invisible sendMessage, settles notify/attention on a visible reply, and async agent_end cannot race suppression", async () => {
+  const crashed = () => {
+    const state = emptyProactiveState();
+    state.pendingSignals.push({ id: "sig-1", kind: "failed", target: TAB_A, summary: "tab Worker failed", createdAt: 1, readyAt: 1 });
+    return state;
+  };
+  const makeCatchupHost = (sessionDir, controlDir, cwd, git, seed) => {
+    saveProactiveState(sessionDir, seed);
     const fake = fakePi();
     const sentMessages: any[] = [], sentUsers: any[] = [];
     (fake.pi as any).sendMessage = (message, options) => sentMessages.push([message, options]);
@@ -426,9 +469,9 @@ test("defaultWake prefers invisible sendMessage with sendUserMessage as fallback
     return { fake, sentMessages, sentUsers };
   };
   const fx = setup();
-  setTab(fx.controlDir, 1, TAB_A, "working", "Worker");
+  setTab(fx.controlDir, 1, TAB_A, "error", "Worker");
   const git = { isRepo: true, branch: "feat/buddy", dirty: 0, changes: [], recent: [] };
-  const host = makeCatchupHost(fx.sessionDir, fx.controlDir, fx.cwd, git);
+  const host = makeCatchupHost(fx.sessionDir, fx.controlDir, fx.cwd, git, crashed());
   host.fake.fire("session_start", {}, fakeCtx(fx));
   expect(host.sentMessages).toHaveLength(1);
   expect(host.sentUsers).toHaveLength(0);
@@ -436,19 +479,28 @@ test("defaultWake prefers invisible sendMessage with sendUserMessage as fallback
   expect(message).toMatchObject({ customType: "omp-tabs-buddy-proactive", display: false, attribution: "system", details: { internal: true } });
   expect(message.content).toContain(PROACTIVE_WAKE_MARKER);
   expect(options).toEqual({ deliverAs: "aside", triggerTurn: true });
+  // Woken, not yet notified: no decision or attention until the model actually replies.
+  let saved = loadProactiveState(fx.sessionDir);
+  expect(saved.decisionLog.filter((d) => d.outcome === "notify")).toHaveLength(0);
+  expect(saved.attention).toHaveLength(0);
+  host.fake.fire("message_end", { message: { role: "assistant", content: [{ type: "text", text: "Worker failed; want me to look?" }] } }, fakeCtx(fx));
+  saved = loadProactiveState(fx.sessionDir);
+  expect(saved.decisionLog.at(-1)).toMatchObject({ outcome: "notify", trigger: "catchup" });
+  expect(saved.attention.at(-1)).toMatchObject({ kind: "action", status: "unread", source: "catchup" });
   host.fake.fire("session_shutdown", {}, fakeCtx(fx));
 
-  // Fallback when only sendUserMessage exists.
+  // No visible sendUserMessage fallback: without sendMessage the wake is skipped and pending events stay queued.
   const fx2 = setup();
-  setTab(fx2.controlDir, 1, TAB_A, "working", "Worker");
-  const seeded2 = emptyProactiveState(); seeded2.lastObservationHash = "stale"; saveProactiveState(fx2.sessionDir, seeded2);
+  setTab(fx2.controlDir, 1, TAB_A, "error", "Worker");
   const fallback = fakePi();
   const userPrompts: any[] = [];
   (fallback.pi as any).sendUserMessage = (prompt, options) => userPrompts.push([prompt, options]);
+  saveProactiveState(fx2.sessionDir, crashed());
   installBuddyProactive(fallback.pi, { env: { OMP_TABS_BUDDY: "1" }, sessionDir: fx2.sessionDir, controlDir: fx2.controlDir, cwd: fx2.cwd, git, now: () => 1000, scanIntervalMs: 600000 });
   fallback.fire("session_start", {}, fakeCtx(fx2));
-  expect(userPrompts).toHaveLength(1);
-  expect(userPrompts[0][0]).toContain(PROACTIVE_WAKE_MARKER);
+  expect(userPrompts).toHaveLength(0);
+  expect(loadProactiveState(fx2.sessionDir).pendingSignals).toHaveLength(1);
+  expect(loadProactiveState(fx2.sessionDir).decisionLog.filter((d) => d.outcome === "notify")).toHaveLength(0);
   fallback.fire("session_shutdown", {}, fakeCtx(fx2));
 
   // Async await-each-listener chain: gate stays pinned until beacon consumes allowAlert and calls onTurnSettled.
@@ -500,9 +552,10 @@ test("restart catch-up skips unchanged state with zero wake, wakes on changes or
   expect(skip.woke).toBe(false);
   expect(unchangedPrompts).toHaveLength(0);
   expect(unchangedMonitor.state.lastCatchupAt).toBe(100);
-  expect(unchangedMonitor.state.decisionLog.at(-1).outcome).toBe("skipped-no-change");
+  // Routine no-op catch-up stays out of the decision log.
+  expect(unchangedMonitor.state.decisionLog).toHaveLength(0);
 
-  // Substantial change: different saved hash triggers one catch-up thought.
+  // A changed observation hash alone never wakes the model on open; the checkpoint just advances.
   const changed = project({ proactivity: "balanced" });
   const changedSeeded = emptyProactiveState();
   changedSeeded.lastObservationHash = "stalehash";
@@ -512,16 +565,14 @@ test("restart catch-up skips unchanged state with zero wake, wakes on changes or
     sessionDir: changed.sessionDir, controlDir: changed.controlDir, cwd: changed.cwd, git: changed.git,
     env: { OMP_TABS_BUDDY: "1" }, now: changed.clock, wake: (p) => { changed.prompts.push(p); return true; },
   });
-  const woke = changedMonitor.catchup(1_000_000);
-  expect(woke.outcome).toBe("notify");
-  expect(woke.woke).toBe(true);
-  expect(changed.prompts).toHaveLength(1);
-  expect(changed.prompts[0]).toContain(PROACTIVE_WAKE_MARKER);
-  expect(changed.prompts[0]).toContain("Catch-up after restart");
-  expect(changedMonitor.state.lastCatchupAt).toBe(1_000_000);
+  const opened = changedMonitor.catchup(1_000_000);
+  expect(opened.outcome).toBe("skipped-no-change");
+  expect(opened.woke).toBe(false);
+  expect(changed.prompts).toHaveLength(0);
+  expect(changedMonitor.state.lastCatchupAt).toBe(0);
   expect(changedMonitor.state.lastObservationHash).not.toBe("stalehash");
-  expect(changedMonitor.state.decisionLog.at(-1)).toMatchObject({ outcome: "notify", trigger: "catchup" });
-  expect(changedMonitor.state.attention.at(-1)).toMatchObject({ kind: "info", status: "unread", source: "catchup" });
+  expect(changedMonitor.state.decisionLog).toHaveLength(0);
+  expect(changedMonitor.state.attention).toHaveLength(0);
 
   // Crash residual: valid pendingSignals wake catch-up even when the hash is unchanged.
   const crash = project({ proactivity: "balanced" });
@@ -545,7 +596,11 @@ test("restart catch-up skips unchanged state with zero wake, wakes on changes or
   expect(crashPrompts[0]).toContain("tab Worker failed");
   expect(crashMonitor.state.pendingSignals).toHaveLength(0);
   expect(crashMonitor.state.lastCatchupAt).toBe(900_000);
+  expect(crashMonitor.state.decisionLog.filter((d) => d.outcome === "notify")).toHaveLength(0);
+  expect(crashMonitor.confirmNotify()).toBeTruthy();
+  expect(crashMonitor.state.decisionLog.at(-1)).toMatchObject({ outcome: "notify", trigger: "catchup" });
   expect(crashMonitor.state.decisionLog.at(-1).reason).toContain("tab Worker failed");
+  expect(crashMonitor.state.attention.at(-1)).toMatchObject({ kind: "action", status: "unread", source: "catchup" });
 
   // Catch-up respects quiet/paused and onboarded gating.
   const quiet = setup({ proactivity: "quiet" });

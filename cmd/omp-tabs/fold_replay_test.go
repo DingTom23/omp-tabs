@@ -1,10 +1,13 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 func TestFoldIndexRemapsSelectionAndInvalidatesOldSession(t *testing.T) {
@@ -222,4 +225,137 @@ func TestFoldManualScrollCancelsNativeReplay(t *testing.T) {
 	if a.active.reading != nil || a.active.rebuilding(time.Now()) {
 		t.Fatal("manual scroll left an active replay")
 	}
+}
+
+func TestFoldClickWhileOldFrameShownUsesPaintedCardIdentity(t *testing.T) {
+	a := foldTestPane(t, 8, "● Running 2 commands  #2 ▾\r\n  ├ ● c  #2.1 ▸\r\n  └ ● d  #2.2 ▸\r\nprompt")
+	tab := a.active
+	epoch := newID()
+	write := func(refs string) {
+		data := "{\"v\":1,\"epoch\":\"" + epoch + "\",\"refs\":" + refs + "}"
+		if err := os.WriteFile(tab.channel+".cards", []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("{\"2.1\":17,\"2.2\":18}")
+	a.repaint(t)
+	if tab.frameCards == nil || tab.frameCards.Refs["2.2"] != 18 {
+		t.Fatal("frame did not record its card index")
+	}
+	// The extension reorders items and publishes a new index while the old
+	// frame is still on screen (e.g. during a replay or a waiting paint).
+	write("{\"2.1\":17,\"2.2\":19,\"2.3\":18}")
+	a.syncCardIndex(tab)
+	os.Remove(tab.channel + ".fold")
+	a.sendFold(tab, "2.2")
+	if got := foldFile(t, tab); got != "@"+epoch+"/18/2.3" {
+		t.Fatalf("old-frame click packet %q, want the old item under its new label", got)
+	}
+	// An item removed from the group in the current index is not toggled.
+	write("{\"2.1\":17,\"2.2\":19}")
+	a.syncCardIndex(tab)
+	os.Remove(tab.channel + ".fold")
+	a.sendFold(tab, "2.2")
+	if got := foldFile(t, tab); got != "" {
+		t.Fatalf("removed item still sent %q", got)
+	}
+}
+
+func TestDetailWheelAndPagingWhenFooterOffscreen(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 20; i++ {
+		b.WriteString(fmt.Sprintf("line %d\r\n", i))
+	}
+	b.WriteString("  └ ● long output  seq 60  #3.1 ▾\r\n")
+	for i := 0; i < 16; i++ {
+		b.WriteString(fmt.Sprintf("    │ row %d\r\n", i))
+	}
+	b.WriteString("    ╰ 16 more ↓   Copy   #3.1\r\nprompt")
+	a := foldTestPane(t, 8, b.String())
+	tab := a.active
+	tab.detailFocus = "3.1"
+	// Scroll up until the rail is visible but its footer is below the pane.
+	rail := -1
+	for step := 1; step <= 40 && rail < 0; step++ {
+		a.scrollBy(1)
+		a.repaint(t)
+		hasRail, hasFooter := false, false
+		for i, f := range a.frames {
+			line := ansi.Strip(f)
+			if detailFooter.MatchString(line) {
+				hasFooter = true
+			}
+			if onRail(line) {
+				hasRail = true
+				if rail < 0 {
+					rail = i
+				}
+			}
+		}
+		if hasFooter || !hasRail {
+			rail = -1
+		}
+	}
+	if rail < 0 {
+		t.Fatal("could not scroll to a rail-only viewport")
+	}
+	y := rail + a.barRows() + 1
+	os.Remove(tab.channel + ".fold")
+	if !a.scrollDetail(pointer{code: 65, x: 8, y: y}) {
+		t.Fatal("wheel down ignored while the footer is below the viewport")
+	}
+	if got := foldFile(t, tab); !strings.Contains(got, "3.1:down") {
+		t.Fatalf("wheel down sent %q", got)
+	}
+	os.Remove(tab.channel + ".fold")
+	if !a.scrollDetail(pointer{code: 64, x: 8, y: y}) {
+		t.Fatal("wheel up ignored while the footer is below the viewport")
+	}
+	if got := foldFile(t, tab); !strings.Contains(got, "3.1:up") {
+		t.Fatalf("wheel up sent %q", got)
+	}
+	os.Remove(tab.channel + ".fold")
+	if !a.pageDetail(":next") {
+		t.Fatal("PgDn ignored while the footer is below the viewport")
+	}
+	if got := foldFile(t, tab); !strings.Contains(got, "3.1:next") {
+		t.Fatalf("PgDn sent %q", got)
+	}
+}
+
+func TestFoldButtonHitboxesExcludeAdjacentCells(t *testing.T) {
+	a := foldViewport(t, 30)
+	tab := a.active
+	line := "    ╰ 16 more ↓   Copy   #3.1"
+	a.frames = make([]string, 6)
+	a.frames[2] = line
+	y := a.barRows() + 1 + 2
+	for _, label := range []string{"16 more ↓", "Copy"} {
+		at := strings.Index(line, label)
+		if at < 0 {
+			t.Fatalf("%q missing", label)
+		}
+		start := ansi.StringWidth(line[:at]) + 1
+		width := ansi.StringWidth(label)
+		inside := a.foldedAt(pointer{x: start, y: y})
+		if inside != "3.1:next" && inside != "3.1:copy" {
+			t.Fatalf("inside %q returned %q", label, inside)
+		}
+		for _, x := range []int{start - 1, start + width} {
+			if got := a.foldedAt(pointer{x: x, y: y}); got == "3.1:copy" || got == "3.1:next" {
+				t.Fatalf("%q hitbox leaked to x=%d (start=%d width=%d): %q", label, x, start, width, got)
+			}
+		}
+	}
+	// A heading row's one-past-width column is outside the row.
+	head := "  ▸ #7.1  read"
+	a.frames[3] = head
+	y3 := a.barRows() + 1 + 3
+	if got := a.foldedAt(pointer{x: ansi.StringWidth(head) + 1, y: y3}); got != "" {
+		t.Fatalf("x past the row width returned %q", got)
+	}
+	if got := a.foldedAt(pointer{x: ansi.StringWidth(head), y: y3}); got != "7.1" {
+		t.Fatalf("last column of heading returned %q", got)
+	}
+	_ = tab
 }

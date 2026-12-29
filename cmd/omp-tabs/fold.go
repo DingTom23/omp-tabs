@@ -69,6 +69,9 @@ type foldAnchor struct {
 }
 
 func foldHeading(line string) string {
+	if !strings.ContainsRune(line, '#') || !strings.ContainsAny(line, "▸▾") {
+		return ""
+	}
 	if onRail(line) || strings.HasPrefix(strings.TrimSpace(line), "⎿") {
 		return "" // output of a command, whatever it looks like
 	}
@@ -142,6 +145,7 @@ func (a *app) pinFold(t *tab, ref string) {
 			return
 		}
 		t.foldView = p
+		t.foldReplay, t.foldProgress, t.foldTail = time.Time{}, time.Time{}, ""
 		return
 	}
 }
@@ -186,8 +190,12 @@ func (t *tab) alignFold(live []string, now time.Time) bool {
 			p.lastHeight, p.lastChange = n, now
 		}
 		// A replay can take several frames. Wait for progress to stop, but
-		// don't stall on a vanished item or a continuously streaming tab.
-		filling := n < t.vt.Scrollback().MaxLines() && now.Sub(p.lastChange) < 120*time.Millisecond
+		// don't stall on a vanished item or a continuously streaming tab. On a
+		// full ring the length cannot grow, so progress comes from writes that
+		// changed the tail after an ED3 clear.
+		replayRecent := !t.foldReplay.IsZero() && now.Sub(t.foldReplay) < 2*time.Second
+		filling := n < t.vt.Scrollback().MaxLines() && now.Sub(p.lastChange) < 120*time.Millisecond ||
+			replayRecent && !t.foldProgress.IsZero() && now.Sub(t.foldProgress) < 120*time.Millisecond
 		if filling && now.Sub(p.missingSince) < 2*time.Second {
 			return false
 		}
@@ -206,9 +214,15 @@ func (t *tab) alignFold(live []string, now time.Time) bool {
 		}
 		if found >= 0 {
 			p.index = found
+			t.foldReplay = time.Time{}
+		} else if replayRecent && now.Sub(p.missingSince) < 2*time.Second {
+			// A chunked replay has not reached the clicked row yet; keep the
+			// previous frame and the anchor instead of dropping it for good.
+			return false
 		} else {
 			// The folded row was removed or aged out of scrollback.
 			t.foldView = nil
+			t.foldReplay, t.foldProgress, t.foldTail = time.Time{}, time.Time{}, ""
 		}
 	}
 	p.missingSince = time.Time{}
@@ -252,6 +266,38 @@ func (a *app) pageDetail(action string) bool {
 			a.sendFold(t, t.detailFocus+action)
 			return true
 		}
+	}
+	// A collapsed heading with the same reference means the detail is closed;
+	// leftover rail rows from a stale frame must not swallow paging keys.
+	for _, frame := range a.frames {
+		line := ansi.Strip(frame)
+		if foldHeading(line) == t.detailFocus && foldClosed(line) {
+			t.detailFocus = ""
+			return false
+		}
+	}
+	// The footer can sit above or below the viewport while the rail rows are
+	// visible. Keep paging the focused detail; the extension clamps at its ends.
+	above, below := false, false
+	for _, frame := range a.frames {
+		line := ansi.Strip(frame)
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		above = onRail(line)
+		break
+	}
+	for i := len(a.frames) - 1; i >= 0; i-- {
+		line := ansi.Strip(a.frames[i])
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		below = onRail(line)
+		break
+	}
+	if action == ":next" && below || action == ":prev" && above {
+		a.sendFold(t, t.detailFocus+action)
+		return true
 	}
 	t.detailFocus = ""
 	return false
@@ -320,9 +366,14 @@ func (a *app) scrollDetail(p pointer) bool {
 	if p.code == 64 {
 		op, button = ":up", ":prev"
 	}
-	if ref == "" || !detailCan(footer, button) {
+	if ref == "" {
 		return false
 	}
+	if footer != "" && !detailCan(footer, button) {
+		return false
+	}
+	// Without the footer in view the wheel pages the detail in that direction;
+	// the extension clamps the offset at either end.
 	a.sendFold(a.active, fmt.Sprint(ref, op, step))
 	return true
 }
@@ -333,7 +384,7 @@ func (a *app) foldedAt(p pointer) string {
 		return ""
 	}
 	line := ansi.Strip(a.frames[y])
-	if p.x < 1 || p.x > ansi.StringWidth(line)+1 {
+	if p.x < 1 || p.x > ansi.StringWidth(line) {
 		return ""
 	}
 	if m := detailFooter.FindStringSubmatch(line); m != nil {
@@ -343,7 +394,7 @@ func (a *app) foldedAt(p pointer) string {
 				continue
 			}
 			start := ansi.StringWidth(line[:at[0]]) + 1
-			if p.x >= start-1 && p.x <= start+ansi.StringWidth(line[at[0]:at[1]]) {
+			if p.x >= start && p.x < start+ansi.StringWidth(line[at[0]:at[1]]) {
 				return m[1] + b.op
 			}
 		}

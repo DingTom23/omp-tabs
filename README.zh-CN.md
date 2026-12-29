@@ -67,7 +67,7 @@
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.12.1-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.13.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -89,6 +89,7 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 | 点击 + 或 Alt+T | 在启动时的项目目录创建新标签 |
 | **Alt+Shift+S**、侧边栏底部的 **设置** 或 **/tabs settings** | 调整滚轮速度、详情行数、侧边栏宽度、动效、声音、快捷键、本地语音输入和项目 MCP。自动保存 |
 | **/pmcp** | 打开 **设置 → 项目 MCP**，勾选/取消勾选当前项目的 MCP 服务器（仅将禁用项写入 `.omp/config.yml` 的 `disabledExtensions: [mcp:<name>]`）。也支持 `list`、`off <name...>`、`on <name...>`、`only <name...>` 和 `reset` |
+| **/workflow** | 列出或运行保存在 `.omp/workflows/`、`.claude/workflows/`、`~/.omp/workflows/` 或 `~/.claude/workflows/` 的 Claude 风格 workflow 脚本。支持 `list`、`<名称> [参数]` 和 `help` |
 | **Alt+X**（语音快捷键） | 在“设置 → 语音输入”开启后使用本地语音：短按切换、长按说话，**Esc** 取消。默认关闭 |
 | **Ctrl+Q** | 优先跳到需要处理的后台标签——等待审批、执行失败、收到新消息、已完成，同级按最新事件优先——全部处理完后回到出发标签。没有待处理事件时按最近使用顺序轮换。只有一个标签时切换项目侧边栏 |
 | **Alt+Shift+R** | 恢复当前窗口最近关闭的标签（最多记录 20 个），还原原位置、固定状态和自定义名称。会话若仍在本窗口打开则直接切过去；被其他窗口占用或启动失败时给出提示并保留记录 |
@@ -122,11 +123,42 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 
 ## Project Buddy 与项目记忆
 
-在任意标签输入 **`/buddy`** 即可打开项目级常驻搭档标签（固定在顶栏最左侧 `◇ Buddy`）。Buddy 使用 `<sessionDir>/.omp-tabs-buddy/memory/` 下的五本可读账本（`identity.md`、`project.md`、`decisions.md`、`open.md`、`later.md`）维护跨会话思考连续性；提供跨历史检索（`search_sessions` / `read_session`）、实时项目快照（`project_overview`）、跨会话传话与后台唤醒休眠/历史会话（`message_session`，传 `scope: "all"` 可达其他项目的活跃会话），以及保留“接着想”、已确认决定、已否决方向与未决问题的专属 `session.compacting` 压缩提示词。稳定的记忆块与易变的实时快照分离以保护 Prompt Cache；涉及代码、配置或历史决定是否真实存在时，Buddy 会先做轻量只读核实再作答。
+在任意标签输入 **`/buddy`** 即可打开项目级常驻搭档标签（固定在顶栏最左侧 `◇ Buddy`）。Buddy 使用 `<sessionDir>/.omp-tabs-buddy/memory/` 下的五本可读账本（`identity.md`、`project.md`、`decisions.md`、`open.md`、`later.md`）维护跨会话思考连续性；提供跨历史检索（`search_sessions` / `read_session`）、实时项目快照（`project_overview`）、跨会话传话与后台唤醒休眠/历史会话（`message_session`，传 `scope: "all"` 可达其他项目的活跃会话），以及保留“接着想”、已确认决定、已否决方向与未决问题的专属 `session.compacting` 压缩提示词。稳定的记忆块与易变的实时快照分离以保护 Prompt Cache；涉及代码、配置或历史决定是否真实存在时，Buddy 会先做轻量只读核实再作答。Buddy 会话名为 `buddy`，只保留精简的只读工具集并使用紧凑上下文（记忆摘要加小型实时快照）；没有值得汇报的内容时，主动检查会保持完全静默。
 
 常用命令：`/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。
 
 普通编程标签配有独立轻量的 **项目记忆（`MEMORY.md`）**，位于 `<sessionDir>/memory/MEMORY.md`（主题文件同目录）。会话启动时按 Claude Code 口径（去除 YAML frontmatter 和 HTML 注释后）只读取前 **200 行或 25 KB**（先到为准），并在本会话内冻结该块以保护 Prompt Cache；若 `write`/`edit` 使 `MEMORY.md` 超出限制，会收到拆分为主题文件的轻量提示。Buddy 可只读查阅 `MEMORY.md`，但与自身的五本账本物理隔离。
+
+## Workflows（动态工作流）
+
+`/workflow` 在 OMP 的 `eval` 内核上运行 Claude Code 风格的动态 workflow 脚本。脚本可保存在项目的 `.omp/workflows/<名称>.js`、`.claude/workflows/<名称>.js`，或用户的 `~/.omp/workflows/`、`~/.claude/workflows/`；模型也可通过 `workflow` 工具按已保存的 `name`、`path` 或内联 `script` 运行，`args` 为 JSON 编码参数。
+
+```js
+export const meta = {
+  name: "triage",
+  description: "扫描文件并核实发现",
+  phases: [{ title: "Scan" }, { title: "Verify" }],
+};
+
+const files = args?.files ?? ["src/app.ts"];
+const findings = await parallel(files.map((file) => () =>
+  agent(`Review ${file}. Report concrete risks.`, {
+    label: `scan ${file}`,
+    phase: "Scan",
+    schema: { type: "object", properties: { summary: { type: "string" } } },
+  })
+));
+return await pipeline(
+  findings,
+  (finding) => agent(`Verify against the repo: ${JSON.stringify(finding)}`, { phase: "Verify" }),
+  (result, i) => ({ file: files[i], result })
+);
+```
+
+- `/workflow` 或 `/workflow list` 列出已保存脚本；`/workflow <名称> [参数]` 运行脚本（参数可以是 JSON 或普通文本）；`/workflow help` 显示帮助。
+- 在 OMP eval 预置环境之上，脚本可用 `agent(prompt, { label, phase, schema, model, agent, agentType, isolated, apply, merge })`、`parallel(thunks)`（失败项变为 `null`）、`pipeline(items, ...stages)`（逐项流式执行，阶段失败返回 `null` 并跳过该项后续阶段）、`phase`、`log`、`budget`、`args` 与 `meta`；脚本末尾返回最终报告。上限：16 个并发 agent、1,000 次 agent 调用、4,096 个 pipeline 项。
+- `model` 支持精确的 OMP `provider/model` 选择器或 Claude 的 `haiku` 档（映射到内置 `sonic` agent）；`sonnet`/`opus` 使用 OMP 默认子代理配置。OMP eval 此处不接受 `@smol` 这类角色别名。
+- Workflow 脚本是拥有 Bun 与文件系统权限的本地可信 JavaScript。`workflow` 工具属于 `exec` 审批等级（受 OMP 审批控制），`/workflow` 则由用户显式输入触发。静态 import 会被提升到脚本顶部；当前尚无断点续跑缓存。
 
 顶栏、溢出计数和侧边栏共用七态语义状态，多个状态同时存在时最紧急的优先：**◉** 工作中（蓝）· **!** 等待审批或输入（琥珀）· **◆** 后台执行失败（红）· **✉** 后台收到未读消息（紫）· **●** 后台已完成（绿）· **○** 已恢复但尚未启动（暗）· **·** 空闲（暗）。正在采集语音的标签显示 **♪**。拖选时会暂时冻结当前标签的终端内容和滚动历史，后台仍然运行。弹窗接管鼠标时，按住 Shift 拖选可使用 Windows Terminal 的原生选择。复制多页详情时，参数、命令和结果可能包含敏感信息。
 
@@ -336,7 +368,7 @@ Linux 和 macOS 使用以下命令打包并测试刚生成的压缩包。
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.12.1-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.13.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 Windows 使用 PowerShell 7。可选加 `-Race` 开启竞态检测。

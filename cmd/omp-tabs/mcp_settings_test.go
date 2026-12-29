@@ -127,6 +127,201 @@ func TestSaveProjectMcpDisabledPreservesCommentsAndOtherEntries(t *testing.T) {
 	}
 }
 
+func TestDiscoverProjectMcpProjectJSONEnabledFalse(t *testing.T) {
+	root := t.TempDir()
+	agent := filepath.Join(root, "agent")
+	cwd := filepath.Join(root, "proj")
+	if err := os.MkdirAll(agent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cwd, ".omp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agent, "mcp.json"), []byte(`{"mcpServers":{"offu":{"command":"u","enabled":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, ".omp", "mcp.json"), []byte(`{"mcpServers":{"offp":{"command":"p","enabled":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := discoverProjectMcp(cwd, agent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]mcpServerItem{}
+	for _, it := range items {
+		byName[it.Name] = it
+	}
+	offp := byName["offp"]
+	if !offp.ProjectJSONDisabled || offp.GlobalDisabled || offp.ProjectDisabled || offp.Source != "project" {
+		t.Fatalf("project enabled:false misclassified: %+v", offp)
+	}
+	offu := byName["offu"]
+	if !offu.GlobalDisabled || offu.ProjectJSONDisabled {
+		t.Fatalf("user enabled:false misclassified: %+v", offu)
+	}
+}
+
+func TestSaveProjectMcpDisabledRefusesSymlink(t *testing.T) {
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "outside.yml")
+	if err := os.WriteFile(outsideFile, []byte("keep: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, ".omp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(cwd, ".omp", "config.yml")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := saveProjectMcpDisabled(cwd, []string{"rea"}); err == nil {
+		t.Fatal("expected symlinked config.yml write to be refused")
+	}
+	if err := saveProjectMcpDisabled(cwd, nil); err == nil {
+		t.Fatal("expected symlinked config.yml clear to be refused")
+	}
+	if got, _ := os.ReadFile(outsideFile); string(got) != "keep: 1\n" {
+		t.Fatalf("outside file modified: %q", got)
+	}
+
+	cwd2 := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(cwd2, ".omp")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := saveProjectMcpDisabled(cwd2, []string{"rea"}); err == nil {
+		t.Fatal("expected symlinked .omp write to be refused")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "config.yml")); !os.IsNotExist(err) {
+		t.Fatalf("wrote into symlink target: %v", err)
+	}
+}
+
+func TestToggleProjectMcpKeepsConcurrentChanges(t *testing.T) {
+	root := t.TempDir()
+	agent := filepath.Join(root, "agent")
+	cwd := filepath.Join(root, "proj")
+	if err := os.MkdirAll(agent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", agent)
+	if err := os.WriteFile(filepath.Join(agent, "mcp.json"), []byte(`{
+		"mcpServers": {
+			"alpha": {"command": "a"},
+			"beta": {"command": "b"}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := foldViewport(t, 80)
+	a.total, a.h = 80, 20
+	a.cwd = cwd
+	a.settingsFile = filepath.Join(agent, "omp-tabs.yml")
+	a.settings, _ = parseSettings(nil)
+	a.controlDir = filepath.Join(root, "ctrl")
+	if err := os.MkdirAll(a.controlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.active.channel = filepath.Join(a.controlDir, "1.close")
+	a.page = &settingsPage{group: settingsMcpGroup}
+	a.refreshProjectMcp()
+	if len(a.page.mcpItems) != 2 {
+		t.Fatalf("expected 2 MCP items, got %+v", a.page.mcpItems)
+	}
+	// Another window or /pmcp disables beta after this window's snapshot.
+	if err := saveProjectMcpDisabled(cwd, []string{"beta"}); err != nil {
+		t.Fatal(err)
+	}
+	a.toggleProjectMcp("alpha")
+	disabled, err := readProjectMcpDisabled(cwd)
+	if err != nil || !slices.Equal(disabled, []string{"alpha", "beta"}) {
+		t.Fatalf("concurrent change lost: disabled=%v err=%v msg=%q", disabled, err, a.page.message)
+	}
+}
+
+func TestProjectMcpNamesSanitizedInSettings(t *testing.T) {
+	root := t.TempDir()
+	agent := filepath.Join(root, "agent")
+	cwd := filepath.Join(root, "proj")
+	if err := os.MkdirAll(agent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", agent)
+	if err := os.WriteFile(filepath.Join(agent, "mcp.json"), []byte(`{
+		"mcpServers": {
+			"evil\u001b]0;pwn\u0007\nline": {"command": "x"}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := foldViewport(t, 80)
+	a.total, a.h = 80, 20
+	a.cwd = cwd
+	a.settingsFile = filepath.Join(agent, "omp-tabs.yml")
+	a.settings, _ = parseSettings(nil)
+	a.controlDir = filepath.Join(root, "ctrl")
+	if err := os.MkdirAll(a.controlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.active.channel = filepath.Join(a.controlDir, "1.close")
+	a.page = &settingsPage{group: settingsMcpGroup}
+	a.refreshProjectMcp()
+	rows := a.settingsRows()
+	joined := strings.Join(rows, "\n")
+	if strings.Contains(joined, "\x1b]0;") || strings.Contains(joined, "\x07") {
+		t.Fatalf("unsanitized escape sequence in settings rows: %q", joined)
+	}
+	if !strings.Contains(ansi.Strip(joined), "evil]0;pwnline") {
+		t.Fatalf("cleaned name missing: %q", joined)
+	}
+}
+
+func TestBindPreferenceAllowsVoiceKeyWhenVoiceDisabled(t *testing.T) {
+	root := t.TempDir()
+	a := foldViewport(t, 80)
+	a.total, a.h = 80, 20
+	a.settingsFile = filepath.Join(root, "omp-tabs.yml")
+	a.settings, _ = parseSettings(nil)
+	if a.settings.voice.Enabled {
+		t.Fatal("voice should be disabled by default")
+	}
+	a.page = &settingsPage{group: settingsShortcutGroup}
+	var row preference
+	found := false
+	for _, r := range a.preferences() {
+		if r.kind == "keys" && r.action == addTab {
+			row, found = r, true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("addTab shortcut row not found")
+	}
+	c, err := parseChord("Alt+X")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c != a.settings.voice.chord() {
+		t.Fatalf("test expects Alt+X to be the default voice chord, got %v", a.settings.voice.chord())
+	}
+	a.bindPreference(row, c)
+	if strings.Contains(a.page.message, "语音") || strings.Contains(a.page.message, "voice") {
+		t.Fatalf("binding rejected while voice is disabled: %q", a.page.message)
+	}
+	data, err := os.ReadFile(a.settingsFile)
+	if err != nil {
+		t.Fatalf("shortcut not saved: %v", err)
+	}
+	if !strings.Contains(string(data), "Alt+X") {
+		t.Fatalf("Alt+X not saved: %s", data)
+	}
+}
+
 func TestSettingsProjectMcpUIAndIPC(t *testing.T) {
 	root := t.TempDir()
 	agent := filepath.Join(root, "agent")

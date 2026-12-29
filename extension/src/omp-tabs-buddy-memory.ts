@@ -300,7 +300,20 @@ export function memorySummary(sessionDir, options = {}) {
   if (!memoryDirFor(sessionDir, options)) return "";
   const decisions = readMemoryEntries(sessionDir, "decisions", options);
   const threads = readMemoryEntries(sessionDir, "open", options);
-  const lines = ["Memory (source-cited; user-confirmed=用户明确确认, agent-suggestion=Agent 建议, advisor-inference=顾问推断; never treat agent/advisor as user decisions):", `Decisions (${decisions.length}):`];
+  const project = readMemoryEntries(sessionDir, "project", options);
+  let agentInfo = null;
+  try { agentInfo = readProjectAgentMemory(sessionDir, options.agentMemoryOptions); } catch {}
+  const agentContent = agentInfo?.content?.trim() ?? "";
+  if (!decisions.length && !threads.length && !project.length && !agentContent) return "";
+  const lines = ["Memory (source-cited; user-confirmed=用户明确确认, agent-suggestion=Agent 建议, advisor-inference=顾问推断; never treat agent/advisor as user decisions):"];
+  if (project.length) {
+    lines.push(`Project (${project.length}):`);
+    for (const e of project.slice(-4)) {
+      const body = oneLine(e.body || e.conclusion, 140);
+      lines.push(`- [${e.confirmation}] ${e.date || "?"} ${clipChars(e.title, 70)}${body ? `: ${body}` : ""} (${clipChars(e.source || "no-source", 50)})`);
+    }
+  }
+  lines.push(`Decisions (${decisions.length}):`);
   for (const e of decisions.slice(-5)) {
     const body = oneLine(e.body || e.conclusion, 160);
     lines.push(`- [${e.confirmation}] ${e.date || "?"} ${clipChars(e.title, 70)}${body ? `: ${body}` : ""} (${clipChars(e.source || "no-source", 60)})`);
@@ -317,6 +330,10 @@ export function memorySummary(sessionDir, options = {}) {
     lines.push(`- [${e.id || "?"} ${e.status || "open"}] ${clipChars(e.title, 70)}${parts.length ? ` · ${parts.join(" · ")}` : ""} (${e.confirmation}; ${clipChars(e.source || "no-source", 50)})`);
   }
   if (!threads.length) lines.push("- (none recorded)");
+  if (agentContent) {
+    lines.push(`Project Agent MEMORY.md (read-only${agentInfo.truncated ? ", truncated" : ""}):`);
+    lines.push(clipChars(agentContent, 800));
+  }
   return clipChars(lines.join("\n"), maxChars);
 }
 export function hasOnboardingNotes(sessionDir, options = {}) {

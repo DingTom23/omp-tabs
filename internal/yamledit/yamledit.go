@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -67,7 +68,7 @@ func Set(data []byte, section, name, value string, tr Translate) ([]byte, error)
 	}
 	want[section] = group
 	for _, edit := range []func([]byte, string, string, string) []byte{editLine, editTree} {
-		out := edit(data, section, name, value)
+		out := safeEdit(func() []byte { return edit(data, section, name, value) })
 		if out == nil {
 			continue
 		}
@@ -120,6 +121,38 @@ func lastLine(n *yaml.Node) int {
 	return last
 }
 
+// hasNonLFBreak reports whether text uses line breaks other than LF/CRLF
+// (bare CR, NEL, LS, PS). yaml.v3 counts those as line breaks when assigning
+// Node.Line, which breaks the 1:1 mapping with LF-split lines used by the
+// line-based editors; those files fall back to the tree editor instead.
+func hasNonLFBreak(text string) bool {
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		switch r {
+		case '\r':
+			if i+1 >= len(text) || text[i+1] != '\n' {
+				return true
+			}
+		case '\u0085', '\u2028', '\u2029':
+			return true
+		}
+		i += size
+	}
+	return false
+}
+
+// safeEdit runs a line-based editor and turns any out-of-range index into a
+// nil result so Set/SetTopLevelList fall back to the tree editor instead of
+// panicking on unexpected YAML layouts.
+func safeEdit(edit func() []byte) (out []byte) {
+	defer func() {
+		if recover() != nil {
+			out = nil
+		}
+	}()
+	return edit()
+}
+
 func editLine(data []byte, section, name, value string) []byte {
 	var doc yaml.Node
 	_ = yaml.Unmarshal(data, &doc)
@@ -128,6 +161,9 @@ func editLine(data []byte, section, name, value string) []byte {
 		root = doc.Content[0]
 	}
 	text := string(data)
+	if hasNonLFBreak(text) {
+		return nil
+	}
 	end := "\n"
 	if strings.Contains(text, "\r\n") {
 		end = "\r\n"
@@ -167,15 +203,25 @@ func editLine(data []byte, section, name, value string) []byte {
 		if len(group.Content) > 0 {
 			at, indent = group.Content[0].Line-1, strings.Repeat(" ", max(0, group.Content[0].Column-1))
 		}
-		if !strings.HasSuffix(lines[at-1], "\n") {
+		if at < 0 || at > len(lines) {
+			return nil
+		}
+		if at > 0 && !strings.HasSuffix(lines[at-1], "\n") {
 			lines[at-1] += end
 		}
 		lines = slices.Insert(lines, at, entry(indent))
 		return join()
 	}
 	if value == "" {
-		lines = slices.Delete(lines, key.Line-1, max(key.Line, lastLine(old)))
+		start, stop := key.Line-1, max(key.Line, lastLine(old))
+		if start < 0 || start >= len(lines) || stop > len(lines) {
+			return nil
+		}
+		lines = slices.Delete(lines, start, stop)
 		return join()
+	}
+	if key.Line-1 < 0 || key.Line-1 >= len(lines) {
+		return nil
 	}
 	line := lines[key.Line-1]
 	colon := strings.Index(line, name)
@@ -189,6 +235,9 @@ func editLine(data []byte, section, name, value string) []byte {
 	}
 	lines[key.Line-1] = head + " " + value + comment + end
 	if last := lastLine(old); last > key.Line {
+		if last > len(lines) {
+			return nil
+		}
 		lines = slices.Delete(lines, key.Line, last)
 	}
 	return join()
@@ -280,7 +329,7 @@ func SetTopLevelList(data []byte, name string, items []string, tr Translate) ([]
 		want[key] = list
 	}
 	for _, edit := range []func([]byte, string, []string) []byte{editTopLevelListLine, editTopLevelListTree} {
-		out := edit(data, key, items)
+		out := safeEdit(func() []byte { return edit(data, key, items) })
 		if out == nil {
 			continue
 		}
@@ -325,6 +374,9 @@ func editTopLevelListLine(data []byte, name string, items []string) []byte {
 		return nil
 	}
 	text := string(data)
+	if hasNonLFBreak(text) {
+		return nil
+	}
 	end := "\n"
 	if strings.Contains(text, "\r\n") {
 		end = "\r\n"
@@ -372,7 +424,7 @@ func editTopLevelListLine(data []byte, name string, items []string) []byte {
 	if len(items) == 0 {
 		start := keyNode.Line - 1
 		stop := max(keyNode.Line, lastLine(valNode))
-		if start < 0 || stop > len(lines) {
+		if start < 0 || start >= len(lines) || stop > len(lines) {
 			return nil
 		}
 		lines = slices.Delete(lines, start, stop)
@@ -386,7 +438,7 @@ func editTopLevelListLine(data []byte, name string, items []string) []byte {
 	}
 	start := keyNode.Line - 1
 	stop := max(keyNode.Line, lastLine(valNode))
-	if start < 0 || stop > len(lines) {
+	if start < 0 || start >= len(lines) || stop > len(lines) {
 		return nil
 	}
 	comment := ""
@@ -397,7 +449,52 @@ func editTopLevelListLine(data []byte, name string, items []string) []byte {
 			comment = "  " + strings.TrimSpace(rest[at:])
 		}
 	}
-	lines = slices.Replace(lines, start, stop, formatBlock(comment)...)
+	// Keep standalone comments that lived inside the list block and reuse the
+	// original lines of items that survive, so inline comments survive too.
+	var inner []string
+	for _, l := range lines[start+1 : stop] {
+		body := strings.TrimRight(l, "\r\n")
+		if strings.HasPrefix(strings.TrimSpace(body), "#") {
+			inner = append(inner, body+end)
+		}
+	}
+	indent := "  "
+	keepLine := map[string]string{}
+	if valNode.Kind == yaml.SequenceNode && valNode.Style&yaml.FlowStyle == 0 {
+		if len(valNode.Content) > 0 {
+			if at := valNode.Content[0].Line - 1; at >= start+1 && at < stop {
+				raw := strings.TrimRight(lines[at], "\r\n")
+				indent = raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
+			}
+		}
+		for _, n := range valNode.Content {
+			if n.Kind != yaml.ScalarNode || n.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+				continue
+			}
+			at := n.Line - 1
+			if at <= start || at >= stop || lastLine(n) != n.Line {
+				continue
+			}
+			body := strings.TrimSpace(strings.TrimRight(lines[at], "\r\n"))
+			if !strings.HasPrefix(body, "-") {
+				continue
+			}
+			if _, dup := keepLine[n.Value]; !dup {
+				keepLine[n.Value] = indent + strings.TrimLeft(body, " \t") + end
+			}
+		}
+	}
+	block := make([]string, 0, 1+len(inner)+len(items))
+	block = append(block, name+":"+comment+end)
+	block = append(block, inner...)
+	for _, item := range items {
+		if reuse, ok := keepLine[item]; ok {
+			block = append(block, reuse)
+			continue
+		}
+		block = append(block, indent+"- "+formatYAMLItem(item)+end)
+	}
+	lines = slices.Replace(lines, start, stop, block...)
 	return join(lines)
 }
 

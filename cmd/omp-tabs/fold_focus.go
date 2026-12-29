@@ -106,7 +106,10 @@ type foldHit struct {
 // cardHits lists every foldable card heading in the tab's scrollback and live
 // screen, top to bottom, using the same heading rules as clicks.
 func cardHits(t *tab) []foldHit {
-	rows := findScanLines(t)
+	if t == nil || t.vt == nil {
+		return nil
+	}
+	rows, _, _ := t.hits.refresh(t)
 	hits := make([]foldHit, 0, 8)
 	for row, line := range rows {
 		if ref := foldHeading(line); ref != "" {

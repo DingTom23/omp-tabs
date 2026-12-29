@@ -34,7 +34,9 @@ type prompt struct {
 	read            bool // the last line of detail has been on screen
 	armed           time.Time
 	rows            []string
-	first           int // row of the first choice within rows
+	first           int    // row of the first choice within rows
+	choiceAt        []int  // choice index shown at each row, or -1
+	pending         []byte // password keys typed before the prompt was ready
 }
 
 const (
@@ -107,6 +109,7 @@ func (a *app) dropPrompts(match func(*prompt) bool) {
 		if !match(p) {
 			return false
 		}
+		p.pending = nil
 		if p.term != nil {
 			_ = p.term.Close()
 		}
@@ -148,6 +151,11 @@ func (a *app) frontPrompt() *prompt {
 func (a *app) trackPrompt(now time.Time) {
 	p := a.frontPrompt()
 	if p == a.shown {
+		if p != nil && p.term != nil && p.ready(now) && len(p.pending) > 0 {
+			pending := p.pending
+			p.pending = nil
+			p.keys(pending)
+		}
 		return
 	}
 	a.shown = p
@@ -192,6 +200,21 @@ func (a *app) promptKey(k press) bool {
 		return a.pasting && !(a.page != nil && a.page.cacheEditor != nil && a.activePrompt() == nil)
 	}
 	now := time.Now()
+	if p == a.shown && p.term != nil && !p.ready(now) {
+		// The prompt is visible but still inside its initial gate. Hold a
+		// password typed immediately instead of discarding it or shifting
+		// the gate forward on every key.
+		c, one := readChord(k.seq)
+		if one && c == (chord{keyEsc, 0}) {
+			p.pending = nil
+			a.settle(p, choiceDeny)
+			return true
+		}
+		if len(p.pending)+len(k.seq) <= 4096 {
+			p.pending = append(p.pending, k.seq...)
+		}
+		return true
+	}
 	if p != a.shown || !p.ready(now) {
 		// Still typing to the conversation. Keep a password meant for sudo,
 		// or the start of one, from landing there.
@@ -200,10 +223,16 @@ func (a *app) promptKey(k press) bool {
 	}
 	c, one := readChord(k.seq)
 	if one && c == (chord{keyEsc, 0}) {
+		p.pending = nil
 		a.settle(p, choiceDeny)
 		return true
 	}
 	if p.term != nil {
+		if len(p.pending) > 0 {
+			pending := p.pending
+			p.pending = nil
+			p.keys(pending)
+		}
 		if one && extended(k.seq) {
 			k.seq = c.legacy()
 		}
@@ -254,7 +283,12 @@ func (a *app) promptMouse(m pointer) bool {
 		p.pressed = -1
 		return false
 	}
-	i := row - p.first
+	i := -1
+	if row >= 0 && row < len(p.choiceAt) {
+		i = p.choiceAt[row]
+	} else if len(p.choiceAt) == 0 && row >= 0 {
+		i = row - p.first
+	}
 	if p.term != nil || i < 0 || i >= len(p.choices()) {
 		i = -1
 	}
@@ -285,11 +319,22 @@ func (a *app) promptOverlay() []string {
 	w := a.w
 	line := func(style, text string) string { return reset + panelBG + style + fillLine("  "+text, w) + reset }
 	rows := []string{reset + selectedBG + "\x1b[38;2;255;193;108m\x1b[1m" + fillLine(" ! "+local("管理员权限 · OMP Tabs", "Administrator access · OMP Tabs"), w) + reset}
-	for _, l := range wrapped(p.title, w-4) {
+	choiceAt := []int{-1}
+	// A title is one line of context, never raw terminal text. Keep at most
+	// two wrapped rows so it can't push the choices or hint out of the window.
+	title := strings.Join(strings.Fields(visible(p.title)), " ")
+	titleRows := wrapped(title, w-4)
+	if len(titleRows) > 2 {
+		titleRows = titleRows[:2]
+		titleRows[1] = ansi.Truncate(titleRows[1], max(1, w-5), "") + "…"
+	}
+	for _, l := range titleRows {
 		rows = append(rows, line(pale+"\x1b[1m", l))
+		choiceAt = append(choiceAt, -1)
 	}
 	text := wrapped(p.detail, w-4)
 	var tail []string
+	var tailChoices []int
 	hint := ""
 	if p.term != nil {
 		screen := strings.Split(p.term.Render(), "\n")
@@ -298,6 +343,7 @@ func (a *app) promptOverlay() []string {
 		}
 		for _, l := range screen {
 			tail = append(tail, line(pale, strings.TrimRight(ansi.Strip(l), " \r")))
+			tailChoices = append(tailChoices, -1)
 		}
 		// The request is only context here. It is shown in full for approval.
 		if room := max(1, a.h-len(rows)-len(tail)-1); len(text) > min(room, 6) {
@@ -311,6 +357,7 @@ func (a *app) promptOverlay() []string {
 				mark, style = "› ", selectedBG+pale+"\x1b[1m"
 			}
 			tail = append(tail, line(style, mark+c.name+"  "+c.about))
+			tailChoices = append(tailChoices, i)
 		}
 		hint = local("↑↓ 选择 · Enter 确认 · Esc 拒绝", "↑↓ choose · Enter confirms · Esc denies")
 	}
@@ -325,11 +372,24 @@ func (a *app) promptOverlay() []string {
 	}
 	for _, l := range text[p.top : p.top+p.page] {
 		rows = append(rows, line(accent, l))
+		choiceAt = append(choiceAt, -1)
 	}
-	p.first = len(rows)
-	rows = append(append(rows, tail...), line(muted, hint))
+	rows = append(rows, tail...)
+	choiceAt = append(choiceAt, tailChoices...)
+	rows = append(rows, line(muted, hint))
+	choiceAt = append(choiceAt, -1)
 	if len(rows) > a.h {
-		rows = rows[len(rows)-a.h:]
+		drop := len(rows) - a.h
+		rows = rows[drop:]
+		choiceAt = choiceAt[drop:]
+	}
+	p.choiceAt = choiceAt
+	p.first = len(rows)
+	for i, c := range choiceAt {
+		if c >= 0 {
+			p.first = i
+			break
+		}
 	}
 	p.rows = rows
 	return rows

@@ -19,6 +19,10 @@ type selection struct {
 	kept       bool // rows taken over from the selection this press replaced
 	edge       int
 	next       time.Time
+	// Geometry captured at press time so output arriving before the first
+	// drag motion cannot shift the frozen frame.
+	pressed                          bool
+	pressTop, pressBelow, pressEvict int
 }
 
 func (s *selection) showing() bool { return s != nil && s.start != s.end }
@@ -35,13 +39,28 @@ func (a *app) pinSelection() {
 	n := t.vt.ScrollbackLen()
 	below := min(t.scroll, n)
 	top := max(0, n-below-t.fill)
-	if top == 0 && below == 0 {
+	frame := s.lines
+	drop := 0
+	if s.pressed {
+		// Anchor the press-time frame against the current scrollback. A full
+		// ring keeps its length while its oldest rows disappear, so the
+		// eviction count moves the origin too.
+		evicted := max(0, t.evicted-s.pressEvict)
+		top = s.pressTop - evicted
+		if top < 0 {
+			drop = min(-top, len(frame))
+			top = 0
+		}
+		frame = frame[drop:]
+		below = s.pressBelow
+	}
+	if top == 0 && below == 0 && drop == 0 {
 		return
 	}
 	// Keep the on-screen part exactly as painted, including the live dock.
-	firstBelow := top + len(s.lines)
+	firstBelow := top + len(frame)
 	rows := make([]string, firstBelow+below)
-	copy(rows[top:], s.lines)
+	copy(rows[top:], frame)
 	for i := 0; i < n && i < len(rows); i++ {
 		if i >= top && i < firstBelow {
 			continue
@@ -57,8 +76,8 @@ func (a *app) pinSelection() {
 	}
 	s.lines = rows
 	s.top = top
-	s.start.y += top
-	s.end.y += top
+	s.start.y = max(0, s.start.y-drop) + top
+	s.end.y = max(0, s.end.y-drop) + top
 }
 
 func (a *app) panSelection(delta int) {
@@ -247,7 +266,11 @@ func (a *app) selectionMouse(p pointer) bool {
 		a.sel = &selection{lines: panned.lines, top: panned.top, pinned: true, kept: true, start: at, end: at, dragging: true}
 		return false
 	}
-	a.sel = &selection{lines: slices.Clone(a.frames), start: at, end: at, dragging: true}
+	n := t.vt.ScrollbackLen()
+	below := min(t.scroll, n)
+	top := max(0, n-below-t.fill)
+	a.sel = &selection{lines: slices.Clone(a.frames), start: at, end: at, dragging: true,
+		pressed: true, pressTop: top, pressBelow: below, pressEvict: t.evicted}
 	if a.activity.tab == t {
 		a.sel.lines[a.h-1] = a.activity.underneath
 	}

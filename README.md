@@ -67,7 +67,7 @@ Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and 
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.12.1-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.13.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -89,6 +89,7 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | **+** or **Alt+T** | Open a session in the directory where the launcher started |
 | **Alt+Shift+S**, **Settings** in the sidebar or **/tabs settings** | Adjust wheel speed, detail size, sidebar width, motion, chimes, shortcuts, local voice input and project MCP servers. Changes save automatically |
 | **/pmcp** | Open **Settings → Project MCP** to check/uncheck MCP servers for this project (persisted as `disabledExtensions: [mcp:<name>]` in `.omp/config.yml`). Also supports `list`, `off <name...>`, `on <name...>`, `only <name...>` and `reset` |
+| **/workflow** | List or run Claude-style workflow scripts saved under `.omp/workflows/`, `.claude/workflows/`, `~/.omp/workflows/` or `~/.claude/workflows/`. Supports `list`, `<name> [args]` and `help` |
 | **Alt+X** (voice shortcut) | Local voice input when enabled under Settings → Voice: short press toggles, hold to talk, **Esc** cancels. Off by default |
 | **Ctrl+Q** | Jump to background tabs that need attention first — waiting approval, failed, new message, then done, newest first — and return to the original tab at the end. With nothing pending, cycle recent tabs. With a single tab, show the project sidebar |
 | **Alt+Shift+R** | Reopen the most recently closed tab in this window (up to 20), restoring its position, pin and custom name. If the session is still open here it switches to it; a session owned by another window or one that fails to start stays on the stack |
@@ -122,11 +123,42 @@ The tab bar adapts to the window. With `appearance.tabWidth` (default `normal`) 
 
 ## Project Buddy & Project Memory
 
-Run **`/buddy`** inside any tab to open a project-scoped companion tab (`◇ Buddy`) pinned to the leftmost slot of the top bar. Buddy keeps continuity across sessions using five Markdown ledgers under `<sessionDir>/.omp-tabs-buddy/memory/` (`identity.md`, `project.md`, `decisions.md`, `open.md`, `later.md`), searches history (`search_sessions` / `read_session`), observes live tabs and git state (`project_overview`), wakes dormant or closed saved sessions in the background to deliver messages (`message_session`, with optional `scope: "all"` for cross-project live peers), and uses a dedicated `session.compacting` summary prompt that preserves your decisions, rejected directions, open threads, and resume hook. Its memory block is split from the small live snapshot to stay prompt-cache friendly, and its system prompt requires lightweight read-only verification before claiming whether code, configs, or past decisions exist.
+Run **`/buddy`** inside any tab to open a project-scoped companion tab (`◇ Buddy`) pinned to the leftmost slot of the top bar. Buddy keeps continuity across sessions using five Markdown ledgers under `<sessionDir>/.omp-tabs-buddy/memory/` (`identity.md`, `project.md`, `decisions.md`, `open.md`, `later.md`), searches history (`search_sessions` / `read_session`), observes live tabs and git state (`project_overview`), wakes dormant or closed saved sessions in the background to deliver messages (`message_session`, with optional `scope: "all"` for cross-project live peers), and uses a dedicated `session.compacting` summary prompt that preserves your decisions, rejected directions, open threads, and resume hook. Its memory block is split from the small live snapshot to stay prompt-cache friendly, and its system prompt requires lightweight read-only verification before claiming whether code, configs, or past decisions exist. Buddy runs with session name `buddy`, a slim read-only tool set and a compact context (memory summary plus a small live snapshot); proactive checks that have nothing worth showing stay completely silent.
 
 Commands: `/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`.
 
 Ordinary coding tabs get a separate, lightweight **Project Memory** at `<sessionDir>/memory/MEMORY.md` (plus topic `.md` files in `<sessionDir>/memory/`). It auto-loads the first 200 lines or 25 KB (after stripping YAML frontmatter and HTML comments) once at session start and freezes that block for the session to protect prompt cache. Oversized writes/edits to `MEMORY.md` receive a gentle reminder to split details into topic files. Buddy reads `MEMORY.md` read-only and keeps its own five ledgers isolated.
+
+## Workflows
+
+`/workflow` runs Claude Code–style dynamic workflow scripts on OMP's `eval` kernel. Save a JS script in `.omp/workflows/<name>.js` or `.claude/workflows/<name>.js` inside the project, or in `~/.omp/workflows/` / `~/.claude/workflows/` for your user; the `workflow` tool can run a saved `name`, a `path`, or inline `script` with optional JSON-encoded `args`.
+
+```js
+export const meta = {
+  name: "triage",
+  description: "Scan files and verify findings",
+  phases: [{ title: "Scan" }, { title: "Verify" }],
+};
+
+const files = args?.files ?? ["src/app.ts"];
+const findings = await parallel(files.map((file) => () =>
+  agent(`Review ${file}. Report concrete risks.`, {
+    label: `scan ${file}`,
+    phase: "Scan",
+    schema: { type: "object", properties: { summary: { type: "string" } } },
+  })
+));
+return await pipeline(
+  findings,
+  (finding) => agent(`Verify against the repo: ${JSON.stringify(finding)}`, { phase: "Verify" }),
+  (result, i) => ({ file: files[i], result })
+);
+```
+
+- `/workflow` or `/workflow list` lists saved scripts; `/workflow <name> [args]` runs one (`args` may be JSON or plain text); `/workflow help` shows usage.
+- Against OMP's eval prelude, scripts get `agent(prompt, { label, phase, schema, model, agent, agentType, isolated, apply, merge })`, `parallel(thunks)` (failed items become `null`), `pipeline(items, ...stages)` (streams items, a failed stage yields `null` and skips later stages for that item), `phase`, `log`, `budget`, `args` and `meta`. Limits: 16 concurrent agents, 1,000 agent calls, 4,096 pipeline items; the script returns its final report.
+- `model` accepts an exact OMP `provider/model` selector or Claude's `haiku` tier (mapped to the bundled `sonic` agent); `sonnet`/`opus` use OMP's default subagent configuration. OMP eval does not accept role aliases such as `@smol` here.
+- Workflow scripts are local trusted JavaScript with Bun and filesystem access. The `workflow` tool is an `exec`-tier tool (subject to OMP approval), and `/workflow` is explicit user invocation. Static imports are hoisted; there is no checkpoint/resume cache yet.
 
 Tabs share seven semantic states across the bar, overflow counters and sidebar, with the most urgent one winning: **◉** working (blue) · **!** waiting for approval or input (amber) · **◆** failed in the background (red) · **✉** unread background message (purple) · **●** finished in the background (green) · **○** restored but not started yet (dim) · **·** idle (dim). **♪** marks the tab capturing voice input. Dragging a selection holds the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
 
@@ -334,7 +366,7 @@ On Linux or macOS, build and test the packaged launcher.
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.12.1-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.13.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 On Windows, use PowerShell 7. Add `-Race` to the integration command for race detection.

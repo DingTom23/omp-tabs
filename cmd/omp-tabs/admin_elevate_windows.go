@@ -295,7 +295,7 @@ func readElevateHeader(in io.Reader) (elevateHeader, error) {
 // askElevate shows the one dialog of an elevated program. After it, nothing
 // the program does is asked about again, so the dialog says so.
 func askElevate(h elevateHeader, line string) (string, error) {
-	if utf8.RuneCountInString(line) > 30000 || strings.ContainsRune(line+h.Cwd, 0) {
+	if utf8.RuneCountInString(line) > 30000 || utf8.RuneCountInString(h.Cwd) > 4096 || strings.ContainsRune(line+h.Cwd, 0) {
 		return "unreviewable", errors.New("the command cannot be displayed in full, refused")
 	}
 	detail := line + "\n\n" + local(

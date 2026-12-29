@@ -31,9 +31,9 @@ func copyUnicode(text string) error {
 	if text == "" {
 		return errors.New("empty selection")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
 	copyWith := func(name string, args ...string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
 		cmd := exec.CommandContext(ctx, name, args...)
 		cmd.Stdin = strings.NewReader(strings.ReplaceAll(text, "\r\n", "\n"))
 		cmd.WaitDelay = 100 * time.Millisecond

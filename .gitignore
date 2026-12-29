@@ -14,3 +14,6 @@ coverage.*
 __pycache__/
 node_modules/
 OMP-chimes.wav
+.claude/
+docs/design/
+OMP-NATIVE-SLIMMING-ROUND2.md

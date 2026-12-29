@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -28,6 +29,7 @@ type outerTerminal struct {
 	dropKeys                string
 	background              color.Color
 	title, progress, cursor string
+	titleSaved              bool
 }
 
 func (o *outerTerminal) write(s string) {
@@ -41,7 +43,7 @@ func (o *outerTerminal) write(s string) {
 // restore undoes everything the launcher still has set.
 func (o *outerTerminal) restore() string {
 	var s string
-	if o.title != "" {
+	if o.titleSaved {
 		s += "\x1b[23;2t"
 	}
 	if o.progress != "" {
@@ -218,8 +220,22 @@ func (a *app) listenKeys(t *tab) {
 // osc spells a received command again. One with a stray control character is
 // dropped, since the terminal would read the rest as something else.
 func osc(data []byte) string {
-	if bytes.ContainsFunc(data, func(r rune) bool { return r < 32 || r >= 127 && r < 160 }) {
-		return ""
+	for i := 0; i < len(data); {
+		b := data[i]
+		if b < 0x20 || b == 0x7f {
+			return ""
+		}
+		if b < 0x80 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		// Reject malformed UTF-8 (raw C1 bytes such as 0x9B) as well as
+		// UTF-8-encoded C1 controls (U+0080..U+009F).
+		if r == utf8.RuneError && size == 1 || r < 0xa0 {
+			return ""
+		}
+		i += size
 	}
 	return "\x1b]" + string(data) + "\x1b\\"
 }
@@ -239,12 +255,22 @@ func (a *app) relay() {
 	}
 	var out string
 	// Until OMP sets a title, the console reports the path of its program.
-	if raw := t.windowTitle; a.forward.title && raw != "" && raw != o.title && !strings.Contains(strings.ToLower(raw), "omp.exe") {
-		if o.title == "" {
-			out += "\x1b[22;2t"
+	// A tab without a title clears the previous tab's title instead of leaving
+	// it stale, while titleSaved keeps the push/pop stack balanced on exit.
+	if raw := t.windowTitle; a.forward.title && !strings.Contains(strings.ToLower(raw), "omp.exe") {
+		if raw == "" {
+			if o.title != "" {
+				o.title = ""
+				out += "\x1b]2;\x1b\\"
+			}
+		} else if raw != o.title {
+			if !o.titleSaved {
+				out += "\x1b[22;2t"
+				o.titleSaved = true
+			}
+			o.title = raw
+			out += "\x1b]2;" + raw + "\x1b\\"
 		}
-		o.title = raw
-		out += "\x1b]2;" + raw + "\x1b\\"
 	}
 	if a.forward.progress && t.progress != o.progress {
 		o.progress = t.progress

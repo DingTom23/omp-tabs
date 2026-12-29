@@ -269,3 +269,25 @@ test("shell_query and shell_watch bind to terminal short names and show concise 
   expect(s.rows("a", "shell_open").join("\n")).toContain("search · Breakpoint");
   s.stop();
 });
+
+test("shell_query and shell_watch labels strip control characters from raw args", async () => {
+  const s = await setup();
+  s.start("a", "shell_open", { command: "gdb" });
+  s.end("a", "Terminal abcdef00 started: gdb");
+  s.start("b", "shell_query", {
+    id: "abcdef00",
+    mode: "\x1b[2J\x1b[31mRED\x07",
+    from_line: "5\x1b[1A",
+    to_line: "9\nFAKE",
+    pattern: "x",
+  });
+  s.end("b", "no matches");
+  s.start("c", "shell_watch", { id: "abcdef00", action: "add\nFAKE ROW", pattern: "x" });
+  s.end("c", "Watch w1 added");
+  const out = s.rows("a", "shell_open").join("\n");
+  expect(out).not.toMatch(/\x1b|\x07/);
+  expect(out).not.toContain("\nFAKE ROW");
+  expect(out).toContain("RED · x");
+  expect(out).toContain("add FAKE ROW");
+  s.stop();
+});

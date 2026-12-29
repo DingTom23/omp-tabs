@@ -564,6 +564,49 @@ func (a *app) movePanelRows() []panelItem {
 	return rows
 }
 
+// syncPanelCursor points the sidebar cursor at the active tab's real row,
+// keeping it inside the visible window. Raw tab indexes stop matching rows
+// once Buddy rows, History sections or expanded subsessions are present.
+func (a *app) syncPanelCursor() {
+	s := &a.side
+	rows := a.panelRows()
+	s.rows = rows
+	if len(rows) == 0 {
+		s.cursor, s.top = 0, 0
+		return
+	}
+	idx := -1
+	if s.view != viewLibrary && s.moving == nil && a.active != nil {
+		for i, row := range rows {
+			if row.tab == a.active || (row.buddy && a.active.buddy) {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		idx = max(0, min(a.current, len(rows)-1))
+	}
+	s.cursor = idx
+	if !selectablePanelRow(rows[s.cursor]) {
+		if j := a.nextSelectableRow(rows, s.cursor, 1); j >= 0 {
+			s.cursor = j
+		} else if j := a.nextSelectableRow(rows, s.cursor, -1); j >= 0 {
+			s.cursor = j
+		}
+	}
+	if s.open {
+		h := a.panelHeight()
+		if s.cursor < s.top {
+			s.top = s.cursor
+		}
+		if s.cursor >= s.top+h {
+			s.top = s.cursor - h + 1
+		}
+		s.top = max(0, min(s.top, max(0, len(rows)-h)))
+	}
+}
+
 func (a *app) panelHeight() int { return max(1, a.h-3) }
 
 // showView switches between all sessions, open tabs and the library.
@@ -1039,17 +1082,14 @@ func (a *app) pickPanelAt(i, x int) {
 		}
 	}
 	s.focus = false
-	s.top = min(s.top, a.current)
-	if a.current >= s.top+a.panelHeight() {
-		s.top = max(0, a.current-a.panelHeight()+1)
-	}
+	a.syncPanelCursor()
 	if s.width == a.total {
 		a.togglePanel()
 	}
 }
 func (a *app) panelKey(key string) bool {
 	s := &a.side
-	if !s.focus && s.width != a.total {
+	if !s.focus {
 		return false
 	}
 	switch scroll := a.scrollKey([]byte(key)); {

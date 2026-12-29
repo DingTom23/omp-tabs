@@ -18,17 +18,26 @@ export function pendingReportPath(bridgeDir) {
 
 export function writeJsonAtomic(file, value) {
   const tmp = file + ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2, 8);
-  writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+  const payload = JSON.stringify(value);
+  writeFileSync(tmp, payload, { mode: 0o600 });
   try {
     renameSync(tmp, file);
   } catch (error) {
+    // Windows can briefly refuse rename with EPERM/EBUSY while a reader or
+    // indexer holds the destination. Writing the destination directly is a
+    // non-atomic but real success: report it as success so callers never see
+    // a failed result while the file already holds the new value.
     try {
-      writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
-    } catch {}
+      writeFileSync(file, payload, { mode: 0o600 });
+    } catch {
+      try {
+        unlinkSync(tmp);
+      } catch {}
+      throw error;
+    }
     try {
       unlinkSync(tmp);
     } catch {}
-    throw error;
   }
 }
 
@@ -166,18 +175,27 @@ export function routeName(routes, query, main) {
 /** Resolve a target for send_message: logical name, pid string, or agent:// URL. */
 export function resolveRouteTarget(routes, target, main) {
   const raw = String(target ?? "").trim();
-  const cleaned = raw.replace(/^agent:\/\//i, "").split(/[?#]/, 1)[0];
+  // Only agent:// URLs carry a query/fragment suffix; stripping ?/# from bare
+  // targets turned "#3" and "?progress" into an empty head and delivered them
+  // to the parent session.
+  const isUrl = /^agent:\/\//i.test(raw);
+  const cleaned = isUrl ? raw.replace(/^agent:\/\//i, "").split(/[?#]/, 1)[0] : raw;
   const head = cleaned.split("/", 1)[0];
   const low = head.toLowerCase();
-  if (!head || low === "parent" || low === "main" || head === "主会话" || head === routes?.parent?.sessionId) {
+  if (!head) return undefined;
+  if (low === "parent" || low === "main" || head === "主会话" || head === routes?.parent?.sessionId) {
     const pid = Number(routes?.parent?.pid) || 0;
     return pid > 0 ? { name: routes?.parent?.name || main, pid } : undefined;
   }
   if (/^\d+$/.test(head)) {
     const pid = Number(head);
     if (!pid) return undefined;
-    const name = routeName(routes, head, main) ?? `#${pid}`;
-    return { name, pid };
+    if (Number(routes?.parent?.pid) === pid) return { name: routes?.parent?.name || main, pid };
+    for (const sibling of routes?.siblings ?? []) {
+      if (!sibling || typeof sibling !== "object") continue;
+      if (Number(sibling.pid) === pid) return { name: sibling.name || sibling.subId || `pid ${pid}`, pid };
+    }
+    return undefined;
   }
   for (const sibling of routes?.siblings ?? []) {
     if (!sibling || typeof sibling !== "object") continue;
@@ -307,6 +325,18 @@ export function folderOf(cwd, maxCols = 12) {
   return truncateWidth(stripPlain(name, 80), maxCols);
 }
 
+/**
+ * Stable, untruncated folder basename used as the addressing key in
+ * `<folder>:<pid>` anchors. Display code keeps using folderOf().
+ */
+export function folderKey(cwd) {
+  const raw = String(cwd ?? "").trim().replace(/[\\/]+$/, "");
+  if (!raw) return "";
+  const parts = raw.split(/[\\/]+/).filter(Boolean);
+  const name = parts.length ? parts[parts.length - 1] : basename(raw);
+  return stripPlain(name, 200);
+}
+
 /** Strip ANSI, control chars and leading emoji, then truncate by display width. */
 export function cleanShortTitle(value, maxCols = 10) {
   const cleaned = stripLeadingEmoji(stripPlain(value, 160));
@@ -323,10 +353,14 @@ export function parseScopedTarget(raw) {
   const text = String(raw ?? "").trim();
   const tabMatch = /^#([1-9]\d*)$/.exec(text);
   if (tabMatch) return { kind: "tabNumber", number: Number(tabMatch[1]) };
-  const scopedMatch = /^([^:\s/#]+):(\d+)$/.exec(text);
+  // Split at the last colon so folder names may contain spaces, '#', ':' or
+  // CJK characters; '/' and '\' are path separators and never part of a
+  // basename (also prevents "agent://123" from parsing as a scoped pid).
+  const scopedMatch = /^([^\\/]+):(\d+)$/.exec(text);
   if (scopedMatch) {
+    const folder = scopedMatch[1].trim();
     const pid = Number(scopedMatch[2]);
-    if (pid > 0) return { kind: "scopedPid", folder: scopedMatch[1], pid };
+    if (folder && pid > 0) return { kind: "scopedPid", folder, pid };
   }
   return undefined;
 }
@@ -464,7 +498,7 @@ export function createPartyFormatter(options = {}) {
       }
       if (peer) {
         const pPid = Number(peer.pid) || pid;
-        const folder = folderOf(peer.project || peer.cwd || spec.cwd);
+        const folder = folderKey(peer.project || peer.cwd || spec.cwd);
         const anchor = folder && pPid ? `${folder}:${pPid}` : (pPid ? `pid ${pPid}` : folder || "?");
         const full = stripPlain(peer.title || cleanLabelNoPid, 100);
         return {
@@ -477,7 +511,7 @@ export function createPartyFormatter(options = {}) {
 
     // 4. Fallback.
     if (spec.cwd && pid > 0) {
-      const folder = folderOf(spec.cwd);
+      const folder = folderKey(spec.cwd);
       if (folder) {
         const anchor = `${folder}:${pid}`;
         return { compact: anchor, detail: cleanLabelNoPid ? `${anchor} · ${cleanLabelNoPid}` : anchor, unknown: false };

@@ -113,6 +113,28 @@ func (t *tab) findMark(mark []markRow, last, first int) int {
 	return -1
 }
 
+// historyTail fingerprints the newest scrollback rows so a write that only
+// repaints the live screen (a spinner tick) is not mistaken for new history.
+func (t *tab) historyTail() string {
+	sb := t.vt.Scrollback()
+	if sb == nil {
+		return ""
+	}
+	n := sb.Len()
+	var b strings.Builder
+	for i := max(0, n-2); i < n; i++ {
+		line := sb.Line(i)
+		if line == nil {
+			continue
+		}
+		b.WriteString(line.String())
+		b.WriteByte(0)
+		b.WriteString(line.Render())
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 func (t *tab) rebuilding(now time.Time) bool {
 	if t.reading != nil {
 		expired := now.After(t.ctrlOReplay)
@@ -141,6 +163,26 @@ func (t *tab) rebuilding(now time.Time) bool {
 	return t.rebuild != nil
 }
 
+// noteHistoryClear advances tab.histEpoch whenever a write completes an
+// erase-scrollback sequence (ESC[3J), even when split across chunks. Search
+// uses it to drop cached rows after a replay clears the history.
+func (t *tab) noteHistoryClear(data []byte) {
+	const seq = "\x1b[3J"
+	for _, b := range data {
+		if b == seq[t.histSeq] {
+			t.histSeq++
+			if t.histSeq == len(seq) {
+				t.histEpoch++
+				t.histSeq = 0
+			}
+		} else if b == seq[0] {
+			t.histSeq = 1
+		} else {
+			t.histSeq = 0
+		}
+	}
+}
+
 // output feeds what the tab's program printed to its terminal and keeps the
 // rows being read in place. A view pinned to a fold follows its own anchor.
 func (t *tab) output(data []byte, now time.Time) error {
@@ -148,20 +190,24 @@ func (t *tab) output(data []byte, now time.Time) error {
 		t.cancelReadingReplay()
 		t.rebuild = nil
 		t.rebuildAt = time.Time{}
-		return t.writeTracked(data)
+		return t.writeTracked(data, now)
 	}
 	if t.reading != nil {
 		if t.rebuilding(now) {
-			// Do not restart the quiet period for every spinner tick.
+			// Do not restart the quiet period for every spinner tick: only
+			// a write that actually grows or rewrites history counts.
 			n := t.vt.ScrollbackLen()
+			before := t.historyTail()
+			t.noteHistoryClear(data)
 			_, err := t.vt.Write(data)
-			if t.vt.ScrollbackLen() != n || n == t.vt.Scrollback().MaxLines() {
+			if t.vt.ScrollbackLen() != n || t.historyTail() != before {
 				t.rebuildAt = now
 			}
 			return err
 		}
 	}
 	n, mark := t.vt.ScrollbackLen(), t.historyMark()
+	t.noteHistoryClear(data)
 	if _, err := t.vt.Write(data); err != nil {
 		return err
 	}
@@ -226,7 +272,18 @@ func (t *tab) output(data []byte, now time.Time) error {
 // writeTracked feeds a write that does not move the reading position and
 // records how many rows a full scrollback ring dropped. Search uses this
 // count to keep the same occurrence focused across rescans.
-func (t *tab) writeTracked(data []byte) error {
+func (t *tab) writeTracked(data []byte, now time.Time) error {
+	const clearHistory = "\x1b[3J"
+	if t.foldView != nil {
+		chunk := t.foldTail + string(data)
+		if strings.Contains(chunk, clearHistory) {
+			t.foldReplay, t.foldProgress = now, now
+		}
+		if keep := len(clearHistory) - 1; len(chunk) > keep {
+			chunk = chunk[len(chunk)-keep:]
+		}
+		t.foldTail = strings.Clone(chunk)
+	}
 	n := t.vt.ScrollbackLen()
 	sb := t.vt.Scrollback()
 	maxLines := 0
@@ -235,9 +292,12 @@ func (t *tab) writeTracked(data []byte) error {
 	}
 	full := maxLines > 0 && n >= maxLines
 	var mark []markRow
+	before := ""
 	if full {
 		mark = t.historyMark()
+		before = t.historyTail()
 	}
+	t.noteHistoryClear(data)
 	_, err := t.vt.Write(data)
 	if !full {
 		return err
@@ -249,6 +309,9 @@ func (t *tab) writeTracked(data []byte) error {
 				t.evicted += evicted
 			}
 		}
+	}
+	if t.historyTail() != before {
+		t.foldProgress = now
 	}
 	return err
 }

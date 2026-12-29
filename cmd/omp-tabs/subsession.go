@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
@@ -117,6 +119,10 @@ type subHit struct {
 
 type subsState struct {
 	raw            string
+	rawData        []byte
+	subsMod        time.Time
+	subsSize       int64
+	subsTracked    bool
 	noticeAt       int64
 	data           subSnapshot
 	view           string
@@ -177,6 +183,82 @@ func subByRef(snap subSnapshot, ref int) *subInfo {
 	return nil
 }
 
+// sanitizeSubText strips terminal control characters and invisible format
+// characters from untrusted snapshot text. Newlines are kept so multi-line
+// reports, prompts and blocks stay structured.
+func sanitizeSubText(s string) string {
+	if s == "" {
+		return s
+	}
+	if strings.IndexByte(s, 0x1b) >= 0 || strings.IndexByte(s, 0x9b) >= 0 {
+		s = ansi.Strip(s)
+	}
+	needs := false
+	for _, r := range s {
+		if r != '\n' && (unicode.IsControl(r) || unicode.In(r, unicode.Cf)) {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '\n' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// sanitizeSubSnapshot scrubs every display field of a snapshot before it can
+// reach terminal rows. The raw snapshot text is kept separately for change
+// detection.
+func sanitizeSubSnapshot(snap *subSnapshot) {
+	for i := range snap.Subs {
+		sub := &snap.Subs[i]
+		sub.Name = sanitizeSubText(sub.Name)
+		sub.Activity = sanitizeSubText(sub.Activity)
+		sub.Report = sanitizeSubText(sub.Report)
+		sub.Error = sanitizeSubText(sub.Error)
+		sub.Stream = sanitizeSubText(sub.Stream)
+		sub.Model = sanitizeSubText(sub.Model)
+		sub.Effort = sanitizeSubText(sub.Effort)
+		sub.Effective = sanitizeSubText(sub.Effective)
+		if p := sub.Prompt; p != nil {
+			p.Title = sanitizeSubText(p.Title)
+			p.Detail = sanitizeSubText(p.Detail)
+			p.Placeholder = sanitizeSubText(p.Placeholder)
+			for j := range p.Options {
+				p.Options[j].Label = sanitizeSubText(p.Options[j].Label)
+				p.Options[j].Detail = sanitizeSubText(p.Options[j].Detail)
+			}
+		}
+		for j := range sub.Blocks {
+			b := &sub.Blocks[j]
+			b.From = sanitizeSubText(b.From)
+			b.Text = sanitizeSubText(b.Text)
+			b.State = sanitizeSubText(b.State)
+			b.Tone = sanitizeSubText(b.Tone)
+			for k := range b.Rows {
+				row := &b.Rows[k]
+				row.Label = sanitizeSubText(row.Label)
+				row.Target = sanitizeSubText(row.Target)
+				row.State = sanitizeSubText(row.State)
+				for l := range row.Lines {
+					row.Lines[l] = sanitizeSubText(row.Lines[l])
+				}
+			}
+		}
+	}
+	if snap.Notice != nil {
+		snap.Notice.Text = sanitizeSubText(snap.Notice.Text)
+	}
+}
+
 // pollSubsessions reads the latest snapshot the extension published. Unlike
 // single-shot control files, .subs stays in place and is replaced atomically.
 func (a *app) pollSubsessions() {
@@ -184,18 +266,34 @@ func (a *app) pollSubsessions() {
 		if t == nil || t.channel == "" {
 			continue
 		}
-		b, err := os.ReadFile(t.channel + ".subs")
+		path := t.channel + ".subs"
+		st, err := os.Stat(path)
 		if err != nil {
 			continue
 		}
-		raw := string(b)
-		if raw == t.subs.raw && t.subs.data.Session == t.id {
+		// Unchanged snapshots are skipped by stat alone; the short freshness
+		// guard keeps back-to-back rewrites on coarse timestamps visible.
+		if t.subs.subsTracked && t.subs.data.Session == t.id &&
+			st.Size() == t.subs.subsSize && st.ModTime().Equal(t.subs.subsMod) &&
+			time.Since(t.subs.subsMod) > 50*time.Millisecond {
+			continue
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if t.subs.data.Session == t.id && bytes.Equal(b, t.subs.rawData) {
+			t.subs.subsTracked = true
+			t.subs.subsSize = st.Size()
+			t.subs.subsMod = st.ModTime()
 			continue
 		}
 		var snap subSnapshot
 		if json.Unmarshal(b, &snap) != nil || snap.V != 1 {
 			continue
 		}
+		sanitizeSubSnapshot(&snap)
+		raw := string(b)
 		// The short names (s1, s2, ...) are local to a single conversation.
 		// Do not carry drafts, focus or approvals across a switch or rewind.
 		if snap.Session != t.id || snap.Session != t.subs.data.Session || snap.Owner != t.subs.data.Owner {
@@ -215,6 +313,10 @@ func (a *app) pollSubsessions() {
 		}
 		wasWorking, wasWaiting := tabSubsState(t)
 		t.subs.raw = raw
+		t.subs.rawData = b
+		t.subs.subsMod = st.ModTime()
+		t.subs.subsSize = st.Size()
+		t.subs.subsTracked = true
 		t.subs.data = snap
 		if nowWorking, nowWaiting := tabSubsState(t); nowWorking != wasWorking || nowWaiting != wasWaiting {
 			a.barDirty = true
@@ -346,12 +448,13 @@ func subWrap(text string, width int) []string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	text = strings.ReplaceAll(text, "\t", "    ")
+	text = sanitizeSubText(text)
 	var out []string
 	for _, paragraph := range strings.Split(text, "\n") {
 		var row strings.Builder
 		used := 0
 		for _, r := range paragraph {
-			if r < 32 || r == 127 {
+			if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
 				continue
 			}
 			w := ansi.StringWidth(string(r))
@@ -476,6 +579,7 @@ func subTail(s string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
+	s = sanitizeSubText(s)
 	if ansi.StringWidth(s) <= maxWidth {
 		return s
 	}
@@ -550,7 +654,7 @@ func subInputText(s string) string {
 	for _, r := range s {
 		if r == '\n' || r == '\r' || r == '\t' {
 			b.WriteRune(' ')
-		} else if r >= 32 && r != 127 {
+		} else if !unicode.IsControl(r) && !unicode.In(r, unicode.Cf) {
 			b.WriteRune(r)
 		}
 	}
@@ -636,15 +740,30 @@ func subBetween(left, right []subSeg, flex, width int) subLine {
 	}
 	gap := width - lw - rw
 	if gap < 1 {
-		// Drop right segments from the end until they fit, keeping the first.
+		// Drop right segments from the end until they fit, keeping the first
+		// and never sacrificing the Stop button.
 		for len(right) > 1 && lw+measure(right)+1 > width {
-			right = right[:len(right)-1]
+			drop := len(right) - 1
+			for drop > 0 && right[drop].hit != nil && right[drop].hit.kind == subHitStop {
+				drop--
+			}
+			right = slices.Delete(right, drop, drop+1)
 		}
 		gap = max(0, width-lw-measure(right))
 		if gap == 0 && lw > 0 && lw+measure(right) > width {
-			// Last resort: clip the left line and omit the right side.
-			left = left[:0]
-			right = right[:0]
+			// Last resort: omit the flexible segment, otherwise keep the left
+			// line and drop the right side. subSegs clips whatever remains.
+			if flex >= 0 && flex < len(left) {
+				trial := append(append([]subSeg{}, left[:flex]...), left[flex+1:]...)
+				if measure(trial)+measure(right) <= width {
+					left = trial
+					lw = measure(left)
+				} else {
+					right = right[:0]
+				}
+			} else {
+				right = right[:0]
+			}
 		}
 	}
 	segs := append([]subSeg{}, left...)
@@ -1039,11 +1158,17 @@ func (a *app) subsessionRows(t *tab) []string {
 	}
 
 	// Header line 1: back, title, then status / stop / sibling navigation.
-	left := []subSeg{
-		subClickSeg(" ← 主会话", muted, subHitBack, sub.ID, 0),
-		subPlainSeg("  /  ", subDim),
-		subPlainSeg(" "+cut(name, 28), subBright+subBold),
+	backLabel, sep := " ← 主会话", "  /  "
+	if w < 32 {
+		backLabel, sep = " ←", ""
 	}
+	left := []subSeg{
+		subClickSeg(backLabel, muted, subHitBack, sub.ID, 0),
+	}
+	if sep != "" {
+		left = append(left, subPlainSeg(sep, subDim))
+	}
+	left = append(left, subPlainSeg(" "+cut(name, 28), subBright+subBold))
 	var right []subSeg
 	stateText := subStateText(sub, now, en)
 	right = append(right, subSeg{
@@ -1051,7 +1176,11 @@ func (a *app) subsessionRows(t *tab) []string {
 		plain: subDotGlyph(sub.State) + " " + stateText,
 	})
 	if sub.State == "running" || sub.State == "waiting" {
-		right = append(right, subClickSeg("  ■ 停止", "\x1b[38;2;205;183;182m", subHitStop, sub.ID, 0))
+		stopLabel := "  ■ 停止"
+		if w < 18 {
+			stopLabel = " ■"
+		}
+		right = append(right, subClickSeg(stopLabel, "\x1b[38;2;205;183;182m", subHitStop, sub.ID, 0))
 	}
 	siblings := t.subs.data.Subs
 	idx := 0
@@ -1066,7 +1195,7 @@ func (a *app) subsessionRows(t *tab) []string {
 		right = append(right, subPlainSeg(fmt.Sprintf(" %d/%d ", idx+1, len(siblings)), subDim))
 		right = append(right, subClickSeg("› ", muted, subHitNext, sub.ID, 0))
 	}
-	h1 := subBetween(left, right, 2, w)
+	h1 := subBetween(left, right, len(left)-1, w)
 
 	// Header line 2: actual model & effort, current activity, context size.
 	doing := sub.StateText(now, en)
@@ -1418,6 +1547,9 @@ func (s subSnapshot) SubsEnabled() bool { return len(s.Subs) > 0 }
 func (a *app) subKey(k press) bool {
 	t := a.active
 	if t == nil || t.channel == "" || t.subs.view == "" || a.page != nil || a.activePrompt() != nil {
+		return false
+	}
+	if a.side.focus {
 		return false
 	}
 	if a.side.open && a.side.width == a.total {

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,11 +21,12 @@ import (
 const settingsMcpGroup = 4
 
 type mcpServerItem struct {
-	Name            string
-	Source          string // "user", "project", or "runtime"
-	GlobalDisabled  bool
-	ProjectDisabled bool
-	Loaded          bool
+	Name                string
+	Source              string // "user", "project", or "runtime"
+	GlobalDisabled      bool   // disabled by global blacklist or user mcp.json
+	ProjectDisabled     bool   // listed in the project .omp/config.yml blacklist
+	ProjectJSONDisabled bool   // enabled: false in project mcp.json
+	Loaded              bool
 }
 
 type jsonMcpFile struct {
@@ -220,22 +223,22 @@ func discoverProjectMcp(cwd, agentDir string, loaded []string) ([]mcpServerItem,
 		case e.hasUser:
 			source = "user"
 		}
-		globalDisabled := false
-		if globalDisabledExt[e.name] || userDisabledServers[e.name] {
-			globalDisabled = true
-		} else if e.hasProject {
-			globalDisabled = e.projectDisabled
-		} else if e.hasUser {
-			globalDisabled = e.userDisabled
+		globalDisabled := globalDisabledExt[e.name] || userDisabledServers[e.name]
+		projectJSONDisabled := false
+		if !globalDisabled {
+			if e.hasProject {
+				projectJSONDisabled = e.projectDisabled
+			} else if e.hasUser {
+				globalDisabled = e.userDisabled
+			}
 		}
-		// A server defined in a project mcp.json with enabled != false can still
-		// be listed globally disabled only when disabledExtensions/disabledServers holds it.
 		items = append(items, mcpServerItem{
-			Name:            e.name,
-			Source:          source,
-			GlobalDisabled:  globalDisabled,
-			ProjectDisabled: projectDisabledSet[e.name],
-			Loaded:          loadedSet[e.name],
+			Name:                e.name,
+			Source:              source,
+			GlobalDisabled:      globalDisabled,
+			ProjectDisabled:     projectDisabledSet[e.name],
+			ProjectJSONDisabled: projectJSONDisabled,
+			Loaded:              loadedSet[e.name],
 		})
 	}
 	slices.SortFunc(items, func(a, b mcpServerItem) int {
@@ -248,14 +251,50 @@ func discoverProjectMcp(cwd, agentDir string, loaded []string) ([]mcpServerItem,
 }
 
 func saveProjectMcpDisabled(cwd string, disabled []string) error {
-	path := projectConfigPath(cwd)
-	if path == "" {
+	if cwd == "" {
 		return errors.New(local("未找到项目目录", "Project directory is unavailable"))
 	}
-	if target, err := filepath.EvalSymlinks(path); err == nil {
-		path = target
+	rootPath, err := filepath.Abs(cwd)
+	if err != nil {
+		return err
 	}
-	data, err := os.ReadFile(path)
+	if real, err := filepath.EvalSymlinks(rootPath); err == nil {
+		rootPath = real
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	const (
+		dirName  = ".omp"
+		relPath  = ".omp/config.yml"
+		linkErr  = "拒绝写入符号链接：%s"
+		linkErrE = "refusing to write through a symlink: %s"
+	)
+	checkNoLink := func(name string) error {
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf(local(linkErr, linkErrE), name)
+		}
+		return nil
+	}
+	if err := checkNoLink(dirName); err != nil {
+		return err
+	}
+	if err := checkNoLink(relPath); err != nil {
+		return err
+	}
+	if info, err := root.Lstat(dirName); err == nil && !info.IsDir() {
+		return fmt.Errorf(local("%s 不是目录", "%s is not a directory"), dirName)
+	}
+	data, err := root.ReadFile(relPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -298,7 +337,7 @@ func saveProjectMcpDisabled(cwd string, disabled []string) error {
 		return err
 	}
 	if len(bytes.TrimSpace(bytes.TrimPrefix(out, []byte("\xef\xbb\xbf")))) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := root.Remove(relPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
@@ -306,18 +345,39 @@ func saveProjectMcpDisabled(cwd string, disabled []string) error {
 	if bytes.Equal(out, data) {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := root.MkdirAll(dirName, 0o755); err != nil {
+		return err
+	}
+	// Re-check after creating .omp in case it appeared as a link meanwhile.
+	if err := checkNoLink(dirName); err != nil {
+		return err
+	}
+	if err := checkNoLink(relPath); err != nil {
 		return err
 	}
 	mode := os.FileMode(0o600)
-	if info, err := os.Stat(path); err == nil {
+	if info, err := root.Stat(relPath); err == nil {
 		mode = info.Mode().Perm()
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".config-*.yml")
-	if err != nil {
-		return err
+	var f *os.File
+	var tmpName string
+	for range 8 {
+		var noise [8]byte
+		if _, err := rand.Read(noise[:]); err != nil {
+			return err
+		}
+		tmpName = dirName + "/.config-" + hex.EncodeToString(noise[:]) + ".yml"
+		f, err = root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, mode)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
 	}
-	defer os.Remove(f.Name())
+	if f == nil {
+		return errors.New(local("无法创建临时配置文件", "cannot create temporary config file"))
+	}
 	_, err = f.Write(out)
 	if e := f.Chmod(mode); err == nil && mode != 0o600 {
 		err = e
@@ -326,9 +386,14 @@ func saveProjectMcpDisabled(cwd string, disabled []string) error {
 		err = e
 	}
 	if err != nil {
+		_ = root.Remove(tmpName)
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := root.Rename(tmpName, relPath); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func (a *app) openSettingsGroup(group int) {
@@ -418,7 +483,8 @@ func (a *app) mcpPreferences() []preference {
 	}
 	rows := make([]preference, 0, len(p.mcpItems))
 	for _, item := range p.mcpItems {
-		checked := !item.ProjectDisabled && !item.GlobalDisabled
+		checked := !item.ProjectDisabled && !item.GlobalDisabled && !item.ProjectJSONDisabled
+		label := clean(item.Name)
 		var status, sourceLabel, help string
 		switch item.Source {
 		case "project":
@@ -435,6 +501,9 @@ func (a *app) mcpPreferences() []preference {
 		case item.ProjectDisabled:
 			status = local("本项目已禁用", "Disabled here")
 			help = fmt.Sprintf(local("来源：%s · 已写入 .omp/config.yml 的 disabledExtensions。按 Space/Enter 重新启用。", "Source: %s · Listed in .omp/config.yml disabledExtensions. Press Space/Enter to enable."), sourceLabel)
+		case item.ProjectJSONDisabled:
+			status = local("项目配置已禁用", "Disabled in project config")
+			help = fmt.Sprintf(local("来源：%s · .omp/mcp.json 中为 enabled: false，请编辑该文件启用。", "Source: %s · enabled: false in .omp/mcp.json; edit that file to enable."), sourceLabel)
 		case !item.Loaded:
 			status = local("已启用 · 需重载", "Enabled · reload")
 			help = fmt.Sprintf(local("来源：%s · 当前会话未加载此 MCP，新开标签页或运行 /reload 后连接。", "Source: %s · Not loaded in this session yet; open a new tab or run /reload."), sourceLabel)
@@ -446,7 +515,7 @@ func (a *app) mcpPreferences() []preference {
 			section: "mcp",
 			kind:    "check",
 			name:    item.Name,
-			label:   item.Name,
+			label:   label,
 			value:   status,
 			help:    help,
 			checked: checked,
@@ -487,30 +556,51 @@ func (a *app) toggleProjectMcp(name string) {
 		return
 	}
 	item := p.mcpItems[idx]
+	label := clean(item.Name)
 	if item.GlobalDisabled && !item.ProjectDisabled {
-		p.message = fmt.Sprintf(local("%s 已在全局配置中禁用，请先在全局配置中启用", "%s is disabled globally; enable it in global config first"), item.Name)
+		p.message = fmt.Sprintf(local("%s 已在全局配置中禁用，请先在全局配置中启用", "%s is disabled globally; enable it in global config first"), label)
 		return
 	}
-	wantDisabled := !item.ProjectDisabled
-	var disabled []string
-	for _, it := range p.mcpItems {
-		d := it.ProjectDisabled
-		if it.Name == name {
-			d = wantDisabled
-		}
-		if d {
-			disabled = append(disabled, it.Name)
-		}
+	wantDisabled := !item.ProjectDisabled && !item.ProjectJSONDisabled && !item.GlobalDisabled
+	// Re-read the file instead of merging from the cached page snapshot so
+	// changes written by another window or /pmcp are not lost.
+	current, err := readProjectMcpDisabled(a.cwd)
+	if err != nil {
+		p.message = clean(err.Error())
+		return
 	}
+	set := map[string]bool{}
+	for _, n := range current {
+		set[n] = true
+	}
+	if wantDisabled {
+		set[name] = true
+	} else {
+		delete(set, name)
+	}
+	disabled := make([]string, 0, len(set))
+	for n := range set {
+		disabled = append(disabled, n)
+	}
+	slices.Sort(disabled)
 	if err := saveProjectMcpDisabled(a.cwd, disabled); err != nil {
 		p.message = clean(err.Error())
 		return
 	}
 	a.broadcastProjectMcp(disabled, nil)
 	a.refreshProjectMcp()
-	if !wantDisabled && !item.Loaded {
-		p.message = fmt.Sprintf(local("已启用 %q；新开标签页或运行 /reload 后连接", "Enabled %q; open a new tab or run /reload to connect"), item.Name)
-	} else {
+	switch {
+	case wantDisabled:
+		p.message = ""
+	case item.ProjectJSONDisabled && item.Source == "project":
+		p.message = fmt.Sprintf(local("已从项目黑名单移除 %s，但项目 .omp/mcp.json 中仍为 enabled: false，请编辑该文件", "Removed %s from the project blacklist, but .omp/mcp.json still has enabled: false; edit that file"), label)
+	case item.ProjectJSONDisabled:
+		p.message = fmt.Sprintf(local("%s 在 mcp.json 中为 enabled: false，请编辑对应配置文件", "%s is enabled: false in mcp.json; edit that config file"), label)
+	case item.GlobalDisabled:
+		p.message = fmt.Sprintf(local("已从项目黑名单移除 %s，但仍被全局配置禁用", "Removed %s from the project blacklist, but it is still disabled globally"), label)
+	case !item.Loaded:
+		p.message = fmt.Sprintf(local("已启用 %s；新开标签页或运行 /reload 后连接", "Enabled %s; open a new tab or run /reload to connect"), label)
+	default:
 		p.message = ""
 	}
 }

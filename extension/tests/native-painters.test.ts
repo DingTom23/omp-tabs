@@ -194,8 +194,8 @@ test("wrapPainter takes over IRC, compaction, branch and handoff cards and chain
   expect(notified).toHaveLength(1);
   expect(notified[0]).toMatchObject({ kind: "incoming", body: "hello from peer\nsecond line" });
   expect(nativeCalls).toBeGreaterThan(0);
-  // The wrapper tracks OMP's clock and asks for a fast tick when woken.
-  expect(nowCalls).toContain(false);
+  // Static cards don't read OMP's clock; toggles ask for a fast tick.
+  expect(nowCalls).toEqual([]);
 
   // Clicking / local Ctrl+O sends N1 through the existing fold channel.
   toggle("N1");

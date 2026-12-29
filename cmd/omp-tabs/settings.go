@@ -296,7 +296,7 @@ func (a *app) bindPreference(r preference, c chord) {
 		p.message = clean(err.Error())
 		return
 	}
-	if c == a.settings.voice.chord() {
+	if a.settings.voice.Enabled && c == a.settings.voice.chord() {
 		p.message = fmt.Sprintf(local("%s 是语音输入快捷键，先在语音页修改它", "%s is the voice input shortcut. Change it on the Voice tab first."), c)
 		return
 	}
@@ -500,14 +500,14 @@ func (a *app) settingsRows() []string {
 			}
 			value = cut(value, w/2+2)
 			labelW := max(0, w-ansi.StringWidth(value)-6)
-			put(top+i-p.top, style+fg+mark+box+labelStyle+fillLine(r.label, labelW)+valueStyle+value+"  ")
+			put(top+i-p.top, style+fg+mark+box+labelStyle+fillLine(clean(r.label), labelW)+valueStyle+value+"  ")
 			continue
 		case "info":
 		default:
 			value = "‹  " + value + "  ›"
 		}
 		value = cut(value, w/2+2)
-		put(top+i-p.top, style+fg+mark+pale+fillLine(r.label, w-ansi.StringWidth(value)-4)+valueStyle+value+"  ")
+		put(top+i-p.top, style+fg+mark+pale+fillLine(clean(r.label), w-ansi.StringWidth(value)-4)+valueStyle+value+"  ")
 	}
 	bottom := min(top+len(rows)+1, a.h-3)
 	help := rows[p.index].help
@@ -519,7 +519,7 @@ func (a *app) settingsRows() []string {
 		}
 	}
 	if p.message != "" {
-		put(bottom, "\x1b[33m "+p.message)
+		put(bottom, "\x1b[33m "+clean(p.message))
 	} else {
 		put(bottom, muted+" "+help)
 	}

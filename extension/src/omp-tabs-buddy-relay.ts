@@ -4,7 +4,7 @@
 // hard on rate limits or the recipient's WakeBudget refusal.
 import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { folderOf, parseScopedTarget, pidOf, readRoutes, readWindowRoster, resolveRouteTarget } from "./omp-tabs-mesh.ts";
+import { folderKey, folderOf, parseScopedTarget, pidOf, readRoutes, readWindowRoster, resolveRouteTarget } from "./omp-tabs-mesh.ts";
 import { readSubsessionStates } from "./omp-tabs-tree.ts";
 import { contentText, readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
@@ -43,11 +43,24 @@ export function explicitSteerRequested(prompt) {
   if (isProactiveWakeText(prompt)) return false;
   const text = String(prompt ?? "").normalize("NFKC").toLowerCase().trim();
   if (!text) return false;
-  const veto = /(?:不要|不用|不必|无需|先别|别|勿).{0,8}(?:立刻|立即|马上|赶紧|打断|催促|steer|interrupt)|(?:don't|do not|never)\s+(?:steer|interrupt|immediately|right now)/i;
-  if (!veto.test(text) && /(?:steer|interrupt|打断|立即|立刻|马上|赶紧|紧急|催促|直接提醒|直接告诉|immediately|right now|urgent)/i.test(text)) return true;
-  const relay = /(?:告诉|转告|通知|传话|提醒|(?:跟|和|对).{0,40}(?:说|讲)|tell\b.{0,40}\b(?:to|that)|let\b.{0,40}\bknow)/i;
-  const action = /(?:马上|立即|立刻|现在|赶紧|快点|抓紧|提醒|检查|核对|确认|停止|停下|停一下|暂停|继续|回来|处理|看一下|看下|查一下|查下|修复|改一下|改掉|注意|等我|先别|不要|别|停|改|查|now|check|stop|pause|continue|fix|remind|wait|come back)/i;
-  return relay.test(text) && action.test(text);
+  // Negation only counts when it governs the relay/steer verb ("不要马上告诉
+  // Worker 停", "don't tell Worker to stop"), not when it appears inside the
+  // message to relay ("传话给 Worker：先别改代码").
+  const vetoZh = /(?:不要|不用|不必|无需|不需要|没必要|先别|暂时别|千万别|(?<![特区告分类型个离识])别|勿)\s*(?:马上|立即|立刻|先|再|急着|着急|随便|直接|赶紧)?\s*.{0,12}?(?:告诉|转告|通知|传话|提醒|让|叫|steer|interrupt|打断|催促|催)/;
+  const vetoEn = /(?:don'?t|do not|never|no need to|avoid|stop)\s+(?:[a-z]+\s+){0,6}(?:tell|steer|interrupt|message|notify|remind|wake|disturb)\b/i;
+  if (vetoZh.test(text) || vetoEn.test(text)) return false;
+  // First-person relays ("告诉我…", "tell me…") are questions/statements about
+  // the user, not requests to steer another session.
+  const body = text
+    .replace(/(?:告诉|转告|通知|提醒|传话给)\s*我/g, " ")
+    .replace(/(?:跟|和|对)\s*我\s*(?:说|讲)/g, " ")
+    .replace(/\b(?:tell|remind|notify|message|ask)\s+me\b/gi, " ");
+  const explicit = /(?:steer|interrupt|打断|催促)/i.test(body);
+  const tone = /(?:请|麻烦|帮|please|could you|can you|立刻|立即|马上|赶紧|right now|urgent|紧急)/i.test(text);
+  if (explicit && tone) return true;
+  const relay = /(?:告诉|转告|通知|传话|提醒|(?:跟|和|对).{0,40}(?:说|讲)|tell\b.{0,40}\b(?:to|that)|remind\b.{0,40}\bto\b|let\b.{0,40}\bknow)/i;
+  const action = /(?:检查|核对|确认|停止|停下|停一下|暂停|继续|回来|处理|看一下|看下|查一下|查下|修复|改代码|改一下|改掉|注意|等我|动手|重启|关闭|打开|check|stop|pause|continue|fix|remind|wait|come back)/i;
+  return relay.test(body) && action.test(body);
 }
 function rawMessageText(message) {
   const content = message?.content ?? message?.text ?? "";
@@ -103,7 +116,7 @@ export function buildTargets(peers, sessionDir = "", sessions = [], roster = und
     add({
       pid, path: `agent://${pid}`, kind: "peer", name, title: title.slice(0, 160), sessionId,
       subId: state?.subId || "", status: String(peer.status || "unknown"), cwd,
-      folder: folderOf(cwd),
+      folder: folderOf(cwd), folderKey: folderKey(cwd),
       ...(rTab?.buddy ? { buddy: true } : {}),
       ...(rTab && !rTab.buddy && rTab.number > 0 ? { tabNumber: rTab.number } : {}),
       ...(customName ? { customName } : {}),
@@ -113,7 +126,7 @@ export function buildTargets(peers, sessionDir = "", sessions = [], roster = und
       add({
         pid, path: `agent://${pid}/${agent.id}`, kind: "subagent", name: String(agent.id), title: "",
         sessionId: "", subId: String(agent.id), status: String(agent.status || "unknown"), cwd,
-        folder: folderOf(cwd),
+        folder: folderOf(cwd), folderKey: folderKey(cwd),
       });
     }
   }
@@ -124,7 +137,8 @@ function candidateList(candidates, empty = "(none)") {
   if (!candidates?.length) return `- ${empty}`;
   return candidates.slice(0, 8).map((t) => {
     const prefix = t.buddy ? "◇ " : t.tabNumber ? `#${t.tabNumber} ` : "";
-    const externalAnchor = !t.buddy && !t.tabNumber && t.folder && t.pid ? `${t.folder}:${t.pid}` : "";
+    const anchorFolder = t.folderKey || t.folder;
+    const externalAnchor = !t.buddy && !t.tabNumber && anchorFolder && t.pid ? `${anchorFolder}:${t.pid}` : "";
     const meta = [externalAnchor, t.subId, t.sessionId ? t.sessionId.slice(0, 8) : "", !externalAnchor && t.pid ? `pid ${t.pid}` : ""].filter(Boolean).join(" · ");
     return `- ${prefix}${t.name || t.title || t.path}${meta ? ` (${meta})` : ""}`;
   }).join("\n");
@@ -170,7 +184,7 @@ export function resolveRelayTarget(target, targets, options = {}) {
     const hit = all.find((t) => t.kind === "peer" && Number(t.pid) === scoped.pid);
     if (hit) {
       if (hit.cwd) {
-        const actual = folderOf(hit.cwd, 64);
+        const actual = folderKey(hit.cwd);
         if (actual && actual.toLowerCase() !== scoped.folder.toLowerCase()) {
           return {
             ok: false, reason: "not_found", candidates: all.slice(0, 8),

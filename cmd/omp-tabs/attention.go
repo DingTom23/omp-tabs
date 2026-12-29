@@ -164,7 +164,7 @@ func flashBar(line string, width int, text, style string) string {
 	if w > width {
 		return line
 	}
-	return ansi.Cut(line, 0, width-w) + reset + highlight + style + "\x1b[1m" + label + reset
+	return cutWidth(line, width-w, "") + reset + highlight + style + "\x1b[1m" + label + reset
 }
 
 // selectAttention switches to t without cancelling the pending jump anchor.

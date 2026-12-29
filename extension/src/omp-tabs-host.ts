@@ -17,6 +17,7 @@ import { installSubsessions } from "./omp-tabs-subsessions.ts";
 import { installIrc } from "./omp-tabs-irc.ts";
 import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
 import { installVoice } from "./omp-tabs-voice.ts";
+import { installWorkflow } from "./omp-tabs-workflow.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
 // wrapping have been painted. Keep the transcript and editor untouched.
@@ -613,12 +614,16 @@ export default function tabHost(pi) {
     onUnknownParty: () => refreshPeers(active),
     onMessage: () => state.message(),
   });
-  subsessions = installSubsessions(pi, channel, {
+  // Buddy keeps its own lightweight tool set; subsession delegation and project
+  // MCP loading stay out of its context.
+  const buddy = process.env.OMP_TABS_BUDDY === "1";
+  subsessions = buddy ? undefined : installSubsessions(pi, channel, {
     irc,
     onMessage: () => state.message(),
   });
   const voice = installVoice(pi, channel);
-  const projectMcp = installProjectMcp(pi, channel);
+  const projectMcp = buddy ? undefined : installProjectMcp(pi, channel);
+  if (!buddy) installWorkflow(pi, { env: process.env });
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =
@@ -642,9 +647,9 @@ export default function tabHost(pi) {
       progress();
       workspace?.();
       library();
-      subsessions.poll();
+      subsessions?.poll();
       voice.poll();
-      projectMcp.poll();
+      projectMcp?.poll();
       state.sync();
       const look = channel + ".look";
       if (existsSync(look)) {

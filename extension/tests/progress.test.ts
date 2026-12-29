@@ -97,6 +97,9 @@ test("reply clocks use local calendar days, including midnight and New Year", ()
   expect(replyTime(new Date(2026, 11, 27, 0, 1), now)).toBe("00:01");
   expect(replyTime(new Date(2026, 11, 26, 23, 59), now)).toBe("12月26日 23:59");
   expect(replyTime(new Date(2025, 2, 7, 9, 4), now)).toBe("2025年3月7日 09:04");
+  expect(replyTime(new Date(2026, 11, 27, 0, 1), now, true)).toBe("00:01");
+  expect(replyTime(new Date(2026, 11, 26, 23, 59), now, true)).toBe("Dec 26 23:59");
+  expect(replyTime(new Date(2025, 2, 7, 9, 4), now, true)).toBe("Mar 7, 2025 09:04");
   expect(replyTime(NaN, now)).toBe("");
 });
 

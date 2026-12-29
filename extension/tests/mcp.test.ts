@@ -1,5 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +19,7 @@ import {
   installProjectMcp,
   parseProjectDisabledMcps,
   projectConfigPath,
+  saveProjectDisabledMcps,
   updateProjectConfigDisabledMcps,
 } from "../src/omp-tabs-mcp.ts";
 
@@ -53,6 +65,191 @@ test("parseProjectDisabledMcps and updateProjectConfigDisabledMcps preserve comm
   expect(updateProjectConfigDisabledMcps(bom, ["rea"])).toBe(
     "\uFEFF# header\nfoo: bar\n\ndisabledExtensions:\n  - mcp:rea\n",
   );
+});
+
+test("updateProjectConfigDisabledMcps handles indentless, quoted, tagged, indented and CR-only YAML", () => {
+  // Zero-indent sequence items + column-0 comment in the block.
+  const indentless = "disabledExtensions:\n# keep\n- mcp:old\nmodel: fast\n";
+  expect(parseProjectDisabledMcps(indentless)).toEqual(["old"]);
+  const updated = updateProjectConfigDisabledMcps(indentless, ["new"]);
+  expect(parseProjectDisabledMcps(updated)).toEqual(["new"]);
+  expect(updated).toContain("model: fast");
+  expect(updated).toContain("# keep");
+  const cleared = updateProjectConfigDisabledMcps(indentless, []);
+  expect(parseProjectDisabledMcps(cleared)).toEqual([]);
+  expect(cleared).toContain("model: fast");
+
+  // Quoted key + spaces before colon.
+  const quoted = '"disabledExtensions" : [mcp:alpha] # note\nfoo: 1\n';
+  expect(parseProjectDisabledMcps(quoted)).toEqual(["alpha"]);
+  const quotedOut = updateProjectConfigDisabledMcps(quoted, ["beta"]);
+  expect(parseProjectDisabledMcps(quotedOut)).toEqual(["beta"]);
+  expect(quotedOut).toContain("# note");
+  expect(quotedOut).toContain("foo: 1");
+  expect(updateProjectConfigDisabledMcps(quoted, [])).toBe("foo: 1\n");
+
+  // Tags/anchors on the value.
+  for (const tagged of [
+    "disabledExtensions: !!seq\n  - mcp:old\nfoo: 1\n",
+    "disabledExtensions: &list\n  - mcp:old\nfoo: 1\n",
+  ]) {
+    expect(parseProjectDisabledMcps(tagged)).toEqual(["old"]);
+    const taggedOut = updateProjectConfigDisabledMcps(tagged, ["new"]);
+    expect(parseProjectDisabledMcps(taggedOut)).toEqual(["new"]);
+    expect(taggedOut).toContain("foo: 1");
+  }
+
+  // CR-only line endings.
+  const cr = "disabledExtensions:\r  - mcp:old\rmodel: fast\r";
+  expect(parseProjectDisabledMcps(cr)).toEqual(["old"]);
+  const crOut = updateProjectConfigDisabledMcps(cr, ["new"]);
+  expect(parseProjectDisabledMcps(crOut)).toEqual(["new"]);
+  expect(crOut).toContain("model: fast");
+  expect(crOut).not.toContain("\n");
+  expect(updateProjectConfigDisabledMcps(cr, [])).toBe("model: fast\r");
+
+  // Indented root mapping.
+  const indented = "  disabledExtensions:\n    - mcp:old\n  other: 1\n";
+  const indOut = updateProjectConfigDisabledMcps(indented, ["new"]);
+  expect(Bun.YAML.parse(indOut)).toEqual({ disabledExtensions: ["mcp:new"], other: 1 });
+
+  // Multi-line flow sequence with trailing comment.
+  const flow = "disabledExtensions: [\n  mcp:old,\n  ext:keep\n]  # keep\nfoo: 1\n";
+  const flowOut = updateProjectConfigDisabledMcps(flow, ["new"]);
+  expect(Bun.YAML.parse(flowOut)).toEqual({ disabledExtensions: ["ext:keep", "mcp:new"], foo: 1 });
+  expect(flowOut).toContain("# keep");
+
+  // Unparseable config is not silently rewritten or reported as cleared.
+  expect(() => updateProjectConfigDisabledMcps("disabledExtensions: [\n", [])).toThrow();
+  expect(() => updateProjectConfigDisabledMcps("a: [1, 2\nb: 3\n", ["rea"])).toThrow();
+});
+
+test("updateProjectConfigDisabledMcps quotes unsafe MCP names and round-trips", () => {
+  const src = "foo: 1\n";
+  const names = ["foo #bar", "a b", "evil\u0001\u001b[31m", 'quote"back\\slash', "café", "line\nbreak"];
+  const out = updateProjectConfigDisabledMcps(src, names);
+  expect(Bun.YAML.parse(out).disabledExtensions).toEqual(names.map((n) => `mcp:${n}`).sort());
+  expect(out).toContain('"mcp:foo #bar"');
+  expect(out).toContain('"mcp:evil\\u0001\\u001b[31m"');
+  expect(updateProjectConfigDisabledMcps(out, [])).toBe("foo: 1\n");
+});
+
+test("saveProjectDisabledMcps refuses symlinks, preserves mode, and never deletes unreadable configs", () => {
+  // Symlinked config pointing outside the project is rejected.
+  const outside = dir();
+  const outsideFile = join(outside, "outside.yml");
+  writeFileSync(outsideFile, "keep: 1\n");
+  const proj = dir();
+  mkdirSync(join(proj, ".omp"));
+  let linked = false;
+  try {
+    symlinkSync(outsideFile, join(proj, ".omp", "config.yml"));
+    linked = true;
+  } catch {
+    // Symlink creation is unavailable without privileges; skip that part.
+  }
+  if (linked) {
+    expect(() => saveProjectDisabledMcps(proj, ["rea"])).toThrow();
+    expect(readFileSync(outsideFile, "utf8")).toBe("keep: 1\n");
+    // Clearing must not unlink through the link either.
+    expect(() => saveProjectDisabledMcps(proj, [])).toThrow();
+    expect(readFileSync(outsideFile, "utf8")).toBe("keep: 1\n");
+  }
+
+  // Symlinked .omp directory is rejected too.
+  const proj2 = dir();
+  let linkedDir = false;
+  try {
+    symlinkSync(outside, join(proj2, ".omp"));
+    linkedDir = true;
+  } catch {
+    // Skip when symlinks are unavailable.
+  }
+  if (linkedDir) {
+    expect(() => saveProjectDisabledMcps(proj2, ["rea"])).toThrow();
+    expect(existsSync(join(outside, "config.yml"))).toBe(false);
+  }
+
+  // Regular save preserves file mode and leaves no temp files behind.
+  const proj3 = dir();
+  mkdirSync(join(proj3, ".omp"));
+  const cfg = join(proj3, ".omp", "config.yml");
+  writeFileSync(cfg, "model: fast\n", { mode: 0o640 });
+  saveProjectDisabledMcps(proj3, ["rea"]);
+  expect(parseProjectDisabledMcps(readFileSync(cfg, "utf8"))).toEqual(["rea"]);
+  if (process.platform !== "win32") {
+    chmodSync(cfg, 0o640);
+    saveProjectDisabledMcps(proj3, ["rea", "cairn"]);
+    expect(statSync(cfg).mode & 0o777).toBe(0o640);
+  }
+  expect(readdirSync(join(proj3, ".omp")).filter((f) => f.includes(".tmp"))).toEqual([]);
+
+  // A config path that cannot be read (here: a directory) must error and stay intact.
+  const proj4 = dir();
+  mkdirSync(join(proj4, ".omp", "config.yml"), { recursive: true });
+  expect(() => saveProjectDisabledMcps(proj4, ["rea"])).toThrow();
+  expect(() => saveProjectDisabledMcps(proj4, [])).toThrow();
+  expect(statSync(join(proj4, ".omp", "config.yml")).isDirectory()).toBe(true);
+});
+
+test("discoverProjectMcpServers separates project mcp.json enabled:false from global disables", () => {
+  const agent = dir();
+  const cwd = dir();
+  mkdirSync(join(cwd, ".omp"), { recursive: true });
+  writeFileSync(
+    join(agent, "mcp.json"),
+    JSON.stringify({ mcpServers: { offu: { command: "u", enabled: false } } }),
+  );
+  writeFileSync(
+    join(cwd, ".omp", "mcp.json"),
+    JSON.stringify({ mcpServers: { offp: { command: "p", enabled: false } } }),
+  );
+  const map = new Map(discoverProjectMcpServers(cwd, agent, []).map((x) => [x.name, x]));
+  expect(map.get("offp")?.projectJsonDisabled).toBe(true);
+  expect(map.get("offp")?.globalDisabled).toBe(false);
+  expect(map.get("offp")?.projectDisabled).toBe(false);
+  expect(map.get("offu")?.globalDisabled).toBe(true);
+  expect(map.get("offu")?.projectJsonDisabled).toBe(false);
+});
+
+test("/pmcp list strips control characters from server names", async () => {
+  const agent = dir();
+  const cwd = dir();
+  const prevAgent = process.env.PI_CODING_AGENT_DIR;
+  const prevLang = process.env.OMP_TABS_LANG;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.env.OMP_TABS_LANG = "en";
+  try {
+    writeFileSync(
+      join(agent, "mcp.json"),
+      JSON.stringify({ mcpServers: { "evil\u001b]0;title\u0007\nname": { command: "x" } } }),
+    );
+    const commands = new Map<string, any>();
+    const notes: string[] = [];
+    const pi = {
+      getAllTools: () => [],
+      getActiveTools: () => [],
+      on: () => {},
+      registerCommand: (name: string, spec: any) => commands.set(name, spec),
+    };
+    const ctx = {
+      mode: "tui",
+      agent: { kind: "main" },
+      sessionManager: { getCwd: () => cwd },
+      ui: { notify: (msg: string) => notes.push(msg) },
+    };
+    installProjectMcp(pi, "");
+    await commands.get("pmcp").handler("list", ctx);
+    expect(notes.length).toBe(1);
+    expect(notes[0]).not.toContain("\u001b");
+    expect(notes[0]).not.toContain("\u0007");
+    expect(notes[0]).toContain("evil]0;titlename");
+  } finally {
+    if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgent;
+    if (prevLang === undefined) delete process.env.OMP_TABS_LANG;
+    else process.env.OMP_TABS_LANG = prevLang;
+  }
 });
 
 test("computeMcpToolSync hides disabled tools and restores previously hidden loaded tools", () => {

@@ -229,11 +229,19 @@ Project Buddy stores its config, proactive state and five memory ledgers inside 
 - `state.json` — proactive monitor cursors, bounded decision log (60 entries) and catch-up hash.
 - `memory/{identity,project,decisions,open,later}.md` — human-oriented continuity ledgers (`decisions.md` is append-only).
 
-Buddy injects its memory ledgers in full up to 24,000 characters as a stable block (plus a read-only view of `<sessionDir>/memory/MEMORY.md` when present), followed by a compact volatile project snapshot tail so prompt caching stays effective. During `/compact`, auto-compaction or speculative compaction, Buddy uses a custom `session.compacting` prompt tailored for human thought continuity and appends an index of persisted ledger IDs.
+Buddy keeps a compact context: its prompt, a ~2,400-character memory summary (latest project entries, decisions/open threads and a clipped read-only `MEMORY.md` view) and a small live snapshot, capped at 6,000 characters total. Sessions run under the name `buddy` with a slim read-only tool set; proactive checks wake invisibly and call `buddy_stay_silent` with no visible message, notification or attention badge when there is nothing worth surfacing. During `/compact`, auto-compaction or speculative compaction, Buddy uses a custom `session.compacting` prompt tailored for human thought continuity and appends an index of persisted ledger IDs.
 
 Subcommands: `/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`.
 
 Ordinary coding tabs use a separate **Project Memory** at `<sessionDir>/memory/MEMORY.md` (with topic `.md` files in the same directory). At session start it loads the first **200 lines or 25 KB** (UTF-8, after stripping leading YAML frontmatter and HTML comments) and freezes that block for the entire session so edits from any tab never invalidate prompt cache. Editing or writing `MEMORY.md` past the cap triggers a concise `tool_result` reminder to move details into topic files.
+
+## Workflows
+
+`/workflow [list | help | <name> [args]]` lists and runs Claude-style workflow JS scripts saved in project `.omp/workflows/` or `.claude/workflows/`, or user `~/.omp/workflows/` / `~/.claude/workflows/` (plus `$CLAUDE_CONFIG_DIR/workflows` when set). Project scripts shadow user scripts with the same name. Plain script names match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
+
+The `workflow` tool is an `exec`-tier extension tool (subject to OMP approval) that accepts `name`, `path`, `script`, JSON-encoded `args` and `timeout` (seconds, default 1800, max 3600). It delegates execution to OMP's `eval` tool, so the eval tool must be available. Scripts are trusted local JavaScript with Bun and filesystem access; static imports are hoisted, `export` keywords on declarations are stripped, and `export const meta` provides `name`, `description` and `phases` for listing/labels. Returned values are formatted as text/JSON and capped at 64 KB.
+
+Compatibility globals: `agent(prompt, opts)` returning the subagent's text or schema-validated data, `parallel(thunks)` and `pipeline(items, ...stages)` mapping failed items/stages to `null` (pipeline skips later stages for a failed item), plus OMP eval's `phase`, `log`, `budget`, `wait` and related helpers. Limits are 16 concurrent agents, 1,000 `agent()` calls and 4,096 pipeline items. `opts.model` accepts an exact `provider/model` selector or `haiku` (mapped to the bundled `sonic` agent); `sonnet`/`opus` use the default subagent model, and role aliases are not accepted by OMP's eval bridge. Scripts can use `opts.phase` for progress labels and `opts.schema`/`opts.schemaMode`, `opts.label`, `opts.agent`/`opts.agentType`, `opts.isolated`, `opts.apply`, `opts.merge` and `opts.tools` are forwarded when present. There is no resume cache yet.
 
 ## Terminal forwarding
 
