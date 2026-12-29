@@ -171,7 +171,7 @@ func (a *app) pollPanel() {
 	}
 	for _, entry := range entries {
 		suffix := filepath.Ext(entry.Name())
-		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" && suffix != ".tree" && suffix != ".open" && suffix != ".state" && suffix != ".buddy" {
+		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" && suffix != ".tree" && suffix != ".open" && suffix != ".state" && suffix != ".buddy" && suffix != ".mcp-state" && suffix != ".mcp-sync" {
 			continue
 		}
 		path := filepath.Join(a.controlDir, entry.Name())
@@ -279,6 +279,10 @@ func (a *app) pollPanel() {
 					a.dirty = true
 				}
 			}
+		case ".mcp-state":
+			a.applyMcpState(t, b)
+		case ".mcp-sync":
+			a.handleMcpSync(t)
 		case ".toggle":
 			if t != a.active {
 				break
@@ -288,6 +292,8 @@ func (a *app) pollPanel() {
 				a.togglePanel()
 			case "settings":
 				a.toggleSettings()
+			case "mcp":
+				a.openSettingsGroup(settingsMcpGroup)
 			}
 		case ".history":
 			var all []historyEntry

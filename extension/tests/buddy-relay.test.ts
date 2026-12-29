@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ADVISORY_GUIDANCE, buildTargets, createRelayGuard, explicitSteerRequested, installBuddyRelay,
-  publishOpenSession, resolveRelayTarget, sendSessionMessage, wrapAdvisory,
+  installSessionRelay, publishOpenSession, resolveRelayTarget, sendSessionMessage, wrapAdvisory,
 } from "../src/omp-tabs-buddy-relay.ts";
 
 const temp = new Set<string>();
@@ -398,4 +398,106 @@ test("wakes dormant/closed saved sessions in background, refuses ambiguous targe
   const resAll = await fake.tools.get("message_session").execute("id", { target: "Other proj", message: "hi", scope: "all" }, undefined, undefined, { sessionManager: { getSessionDir: () => fx.sessionDir } });
   expect(resAll.details.ok).toBe(true);
   expect(scopes[0]).toEqual({ allProjects: true });
+});
+
+test("installSessionRelay main role uses unified message_session with default aside, direct steer and auto-wake", async () => {
+  const fx = targetFixtures();
+  const D = "77777777-7777-4777-8777-777777777777";
+  const saved = [{ id: D, title: "Background note" }];
+  const channel = join(fx.sessionDir, "main.close");
+  const calls = [];
+  const scopes = [];
+  const fake = fakePi();
+  expect(installSessionRelay(fake.pi, {
+    role: "main", env: { OMP_TABS_LANG: "en" }, channel, selfPid: 1, sessionDir: fx.sessionDir,
+    sessions: saved, wakePollMs: 10, wakeTimeoutMs: 200,
+    listPeers: async (_c, _s, opts) => {
+      scopes.push(opts);
+      return [...fx.peers, { pid: 3100, project: "/p", title: "Background note", sessionId: D, status: "idle" }];
+    },
+    send: async (p, c) => { calls.push([p, c]); return "Delivered."; },
+  })).toBe(true);
+  const tool = fake.tools.get("message_session");
+  expect(tool).toBeTruthy();
+
+  // Default mode is aside (?progress).
+  const aside = await tool.execute("m1", { target: "Memory", message: "status note" }, undefined, undefined, { sessionManager: { getSessionDir: () => fx.sessionDir } });
+  expect(aside.details.ok).toBe(true);
+  expect(calls.at(-1)).toEqual(["agent://1001?progress", "status note"]);
+
+  // Main role steer skips Buddy's <advisory> wrapper and user-prompt gate.
+  const steer = await tool.execute("m2", { target: "Memory", message: "check now", mode: "steer" }, undefined, undefined, { sessionManager: { getSessionDir: () => fx.sessionDir } });
+  expect(steer.details.ok).toBe(true);
+  expect(calls.at(-1)).toEqual(["agent://1001", "check now"]);
+  expect(calls.at(-1)[1]).not.toContain("<advisory");
+
+  // scope="all" forwards allProjects=true.
+  const cross = await tool.execute("m3", { target: "Background note", message: "cross hi", scope: "all" }, undefined, undefined, { sessionManager: { getSessionDir: () => fx.sessionDir } });
+  expect(cross.details.ok).toBe(true);
+  expect(scopes.at(-1)).toEqual({ allProjects: true });
+
+  // Auto-wake kicks in when target is saved but not in live peers.
+  const wakeFake = fakePi();
+  let polls = 0;
+  const wakeCalls = [];
+  installSessionRelay(wakeFake.pi, {
+    role: "main", env: { OMP_TABS_LANG: "en" }, channel, selfPid: 1, sessionDir: fx.sessionDir,
+    peers: fx.peers, sessions: saved, wakePollMs: 10, wakeTimeoutMs: 200,
+    pollPeers: async () => (++polls >= 2 ? [...fx.peers, { pid: 3200, project: "/p", title: "Background note", sessionId: D, status: "idle" }] : fx.peers),
+    send: async (p, c) => { wakeCalls.push([p, c]); return "Delivered."; },
+  });
+  const woken = await wakeFake.tools.get("message_session").execute("m4", { target: "Background note", message: "wake up" }, undefined, undefined, { sessionManager: { getSessionDir: () => fx.sessionDir } });
+  expect(woken.details.ok).toBe(true);
+  expect(woken.details.woke).toBe(true);
+  expect(wakeCalls.at(-1)).toEqual(["agent://3200?progress", "wake up"]);
+});
+
+test("installSessionRelay child role defaults to parent, supports routes fallback and crossInstance=false", async () => {
+  const fx = targetFixtures();
+  const routes = {
+    crossInstance: true,
+    parent: { name: "main", pid: 9001, sessionId: A },
+    siblings: [{ name: "Tester", subId: "s2", pid: 9002, sessionId: B }],
+  };
+  const sent = [];
+  const parentHits = [];
+  const fake = fakePi();
+  let fallbackCalls = 0;
+  let failParent = false;
+  installSessionRelay(fake.pi, {
+    role: "child", env: { OMP_TABS_LANG: "en" }, getRoutes: () => routes, peers: [],
+    send: async (p, c) => {
+      if (failParent && p.startsWith("agent://9001")) throw Error("socket lost");
+      sent.push([p, c]);
+      return "Delivered.";
+    },
+    sendFallback: async (msg) => { fallbackCalls++; return { content: [{ type: "text", text: `fallback:${msg}` }] }; },
+    onParentIrcSent: (info) => parentHits.push(info.path),
+  });
+  const tool = fake.tools.get("message_session");
+
+  const toParent = await tool.execute("c1", { message: "hello parent" }, undefined, undefined, {});
+  expect(toParent.details.ok).toBe(true);
+  expect(sent.at(-1)).toEqual(["agent://9001?progress", "hello parent"]);
+  expect(parentHits).toEqual(["agent://9001?progress"]);
+
+  const steerSibling = await tool.execute("c2", { target: "Tester", message: "ping", mode: "steer" }, undefined, undefined, {});
+  expect(steerSibling.details.ok).toBe(true);
+  expect(sent.at(-1)).toEqual(["agent://9002", "ping"]);
+
+  failParent = true;
+  const recovered = await tool.execute("c3", { message: "via fallback" }, undefined, undefined, {});
+  expect(recovered.details.ok).toBe(true);
+  expect(recovered.details.fallback).toBe(true);
+  expect(fallbackCalls).toBe(1);
+
+  routes.crossInstance = false;
+  const offline = await tool.execute("c4", { message: "offline parent" }, undefined, undefined, {});
+  expect(offline.details.ok).toBe(true);
+  expect(offline.details.fallback).toBe(true);
+  expect(fallbackCalls).toBe(2);
+
+  const blockedSibling = await tool.execute("c5", { target: "Tester", message: "no" }, undefined, undefined, {});
+  expect(blockedSibling.details.ok).toBe(false);
+  expect(blockedSibling.details.reason).toBe("cross-instance-disabled");
 });

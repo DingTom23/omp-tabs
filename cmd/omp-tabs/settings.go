@@ -81,6 +81,7 @@ func (s settings) sameLook(other settings) bool {
 		a.OutputPreview == b.OutputPreview &&
 		a.HighlightFailures == b.HighlightFailures &&
 		a.DetailRows == b.DetailRows &&
+		s.nativeHint() == other.nativeHint() &&
 		s.sound.after == other.sound.after
 }
 
@@ -91,6 +92,8 @@ type settingsPage struct {
 	testID            string
 	dict              *voiceDictEditor
 	cacheEditor       *voiceCacheEditor
+	mcpItems          []mcpServerItem
+	mcpErr            string
 }
 
 func (a *app) closeSettings() {
@@ -140,7 +143,8 @@ type preference struct {
 	low, high                         int
 	unit, special                     string
 	action                            int
-	kind                              string // "", "keys", "keycap", "action" or "info"
+	kind                              string // "", "keys", "keycap", "action", "check" or "info"
+	checked                           bool
 }
 
 func (a *app) preferences() []preference {
@@ -189,6 +193,8 @@ func (a *app) preferences() []preference {
 		number("sound", "after", local("提示音等待时间", "Chime delay"), local("短于此时间的对话回合静音。0 秒表示不限时长。", "Mute turns shorter than this. Zero allows turns of any length."), s.sound.after, 0, 600, local(" 秒", " s"), "")
 	case settingsVoiceGroup:
 		rows = a.voicePreferences(onOff)
+	case settingsMcpGroup:
+		rows = a.mcpPreferences()
 	case settingsShortcutGroup:
 		labels := map[int]string{
 			addTab: local("新建标签", "New tab"), closeActive: local("关闭标签", "Close tab"), recentTab: local("最近标签", "Recent tab"),
@@ -197,7 +203,8 @@ func (a *app) preferences() []preference {
 			moveTabLeftAction: local("标签左移", "Move tab left"), moveTabRightAction: local("标签右移", "Move tab right"),
 			prevTab: local("上一个标签", "Previous tab"), nextTab: local("下一个标签", "Next tab"),
 			prevCard: local("上一张卡片", "Previous card"), nextCard: local("下一张卡片", "Next card"), toggleSidebar: local("侧边栏", "Sidebar"),
-			pageUp: local("向上翻页", "Page up"), pageDown: local("向下翻页", "Page down"), toBottom: local("回到底部", "Jump to bottom"), openSettings: local("设置页", "Settings"),
+			globalDetails: local("全局工具详情", "Global tool details"),
+			pageUp:        local("向上翻页", "Page up"), pageDown: local("向下翻页", "Page down"), toBottom: local("回到底部", "Jump to bottom"), openSettings: local("设置页", "Settings"),
 			findAction: local("搜索历史", "Find in history"),
 		}
 		for _, k := range keyActions {
@@ -360,6 +367,9 @@ func (a *app) settingsKey(k press) bool {
 		if group == settingsVoiceGroup {
 			a.voiceRequestStatus()
 		}
+		if group == settingsMcpGroup {
+			a.refreshProjectMcp()
+		}
 	case c.mods != 0:
 		return true
 	case c.key == keyUp:
@@ -371,7 +381,9 @@ func (a *app) settingsKey(k press) bool {
 	case c.key == keyEnd:
 		p.index = len(rows) - 1
 	case c.key == keyBackspace:
-		if r.kind == "" || r.kind == "keycap" || r.kind == "keys" {
+		if p.group == settingsMcpGroup {
+			a.resetProjectMcp()
+		} else if r.kind == "" || r.kind == "keycap" || r.kind == "keys" {
 			a.changePreference(r, "")
 		}
 	case r.kind == "keys":
@@ -389,6 +401,10 @@ func (a *app) settingsKey(k press) bool {
 		if c.key == keyEnter || c.key == keySpace {
 			a.voiceAction(r.name)
 		}
+	case r.kind == "check":
+		if c.key == keyEnter || c.key == keySpace || c.key == keyLeft || c.key == keyRight {
+			a.toggleProjectMcp(r.name)
+		}
 	case r.kind == "info":
 	case c.key == keyLeft, c.key == keyRight, c.key == keyEnter, c.key == keySpace:
 		a.adjustPreference(r, c.key == keyLeft)
@@ -396,7 +412,7 @@ func (a *app) settingsKey(k press) bool {
 	return true
 }
 
-var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("语音输入", "Voice"), local("快捷键", "Shortcuts")}
+var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("语音输入", "Voice"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP")}
 
 func (a *app) settingsLayout() (left, width, top, height int) {
 	width = min(78, a.w)
@@ -472,6 +488,20 @@ func (a *app) settingsRows() []string {
 			}
 		case "action":
 			valueStyle = accent
+		case "check":
+			box := muted + "☐ "
+			labelStyle := muted
+			if r.checked {
+				box = subGreen + "☑ "
+				labelStyle = pale
+				valueStyle = subGreen
+			} else {
+				valueStyle = muted
+			}
+			value = cut(value, w/2+2)
+			labelW := max(0, w-ansi.StringWidth(value)-6)
+			put(top+i-p.top, style+fg+mark+box+labelStyle+fillLine(r.label, labelW)+valueStyle+value+"  ")
+			continue
 		case "info":
 		default:
 			value = "‹  " + value + "  ›"
@@ -500,6 +530,9 @@ func (a *app) settingsRows() []string {
 	if p.group == settingsVoiceGroup {
 		keys = local(" Tab 分组   ↑↓ 选择   ←→ 调整   Enter 操作", " Tab Group   ↑↓ Select   ←→ Change   Enter Open")
 	}
+	if p.group == settingsMcpGroup {
+		keys = local(" Tab 分组   ↑↓ 选择   Space/Enter 开关   Backspace 全部启用", " Tab Group   ↑↓ Select   Space/Enter Toggle   Backspace Enable all")
+	}
 	if ansi.StringWidth(keys) > w {
 		keys = local(" Tab 分组  ↑↓ 选择  ←→ 调整", " Tab Group  ↑↓ Move  ←→ Edit")
 		if p.group == settingsShortcutGroup {
@@ -508,9 +541,16 @@ func (a *app) settingsRows() []string {
 		if p.group == settingsVoiceGroup {
 			keys = local(" Tab 分组  ↑↓ 选择  Enter 操作", " Tab Group  ↑↓ Select  Enter Open")
 		}
+		if p.group == settingsMcpGroup {
+			keys = local(" Tab 分组  Space 开关  Backspace 全开", " Tab Group  Space Toggle  Backspace All")
+		}
+	}
+	savePath := a.settingsFile
+	if p.group == settingsMcpGroup {
+		savePath = projectConfigPath(a.cwd)
 	}
 	put(bottom+1, accent+keys)
-	put(bottom+2, muted+local(" 自动保存 · ", " Auto-save · ")+clean(a.settingsFile))
+	put(bottom+2, muted+local(" 自动保存 · ", " Auto-save · ")+clean(savePath))
 	return lines
 }
 
@@ -556,6 +596,9 @@ func (a *app) settingsMouse(m pointer) bool {
 		if group == settingsVoiceGroup {
 			a.voiceRequestStatus()
 		}
+		if group == settingsMcpGroup {
+			a.refreshProjectMcp()
+		}
 	case y >= top && y < top+h && p.top+y-top < len(rows):
 		p.index = p.top + y - top
 		r := rows[p.index]
@@ -565,6 +608,10 @@ func (a *app) settingsMouse(m pointer) bool {
 		}
 		if r.kind == "action" {
 			a.voiceAction(r.name)
+			break
+		}
+		if r.kind == "check" {
+			a.toggleProjectMcp(r.name)
 			break
 		}
 		if r.kind == "info" {

@@ -543,6 +543,10 @@ func TestProjectTabs(t *testing.T) {
 		wait("collapsed tools", func() bool { return !strings.Contains(view(), "berry.txt") })
 		rowOf := func(needle string) int {
 			for y, line := range strings.Split(view(), "\n") {
+				// OMP's randomized welcome tips can also contain ⎋.
+				if needle == "⎋" && !strings.Contains(line, "tokens") {
+					continue
+				}
 				if strings.Contains(line, needle) {
 					return y
 				}
@@ -692,7 +696,7 @@ func TestProjectTabs(t *testing.T) {
 		}
 		toggle("2 条命令")
 		wait("close second", func() bool { return !strings.Contains(view(), "SECOND-PROBE") })
-		send("\x0f")
+		send("\x1b[111;6u")
 		wait("native cards", func() bool { return !strings.Contains(view(), "条命令") && strings.Contains(view(), "SOUND-PROBE") })
 		send("\x0f")
 		has("运行 1 条命令  #1 ▸")
@@ -879,7 +883,7 @@ func TestProjectTabs(t *testing.T) {
 		})
 		toggle("任务名未匹配")
 		wait("Todo closed", func() bool { return !strings.Contains(view(), "MISSING-TODO-412") })
-		send("\x0f")
+		send("\x1b[27u\x0f") // release local selection before native details
 		has("Injecting rule:")
 		has("MISSING-TODO-412")
 		send("\x0f")
@@ -932,6 +936,31 @@ func TestProjectTabs(t *testing.T) {
 		send("scroll-anchor-request\r")
 		has("End of scroll fixture.")
 		time.Sleep(350 * time.Millisecond)
+		// Native tool expansion above the viewport must not move the prose
+		// we're reading. Verify that each toggle actually reached the host.
+		send("\x1b[5~")
+		wait("reading earlier paragraphs", func() bool {
+			return !strings.Contains(view(), "End of scroll fixture.") && strings.Contains(view(), "Following paragraph")
+		})
+		before := strings.Split(view(), "\n")[1:7]
+		for _, native := range []bool{true, false} {
+			send("\x0f")
+			wait("native expansion state", func() bool {
+				paths, _ := filepath.Glob(filepath.Join(tmp, "omp-tabs-ctrl-*", "*.close.cards"))
+				for _, path := range paths {
+					var index cardIndex
+					b, err := os.ReadFile(path)
+					if err == nil && json.Unmarshal(b, &index) == nil && index.Native == native && index.Version == 1 {
+						return true
+					}
+				}
+				return false
+			})
+			time.Sleep(450 * time.Millisecond)
+			if got := strings.Split(view(), "\n")[1:7]; strings.Join(got, "\n") != strings.Join(before, "\n") {
+				t.Fatalf("native=%v moved prose from %q to %q", native, before, got)
+			}
+		}
 		heading := func() int {
 			for i, line := range strings.Split(view(), "\n") {
 				if strings.Contains(line, "#8 ") {

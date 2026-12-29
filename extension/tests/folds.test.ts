@@ -613,6 +613,15 @@ test("MCP history keeps errors, empty inputs and safe text without replay or med
   expect(text).toContain("Rejected!");
   expect(card.compact.rows[0][1].s).toBe("error");
   expect(text).not.toContain("RAW_BINARY");
+  expect(text).toContain("[image] · " + appearance.nativeHint);
+  const hint = appearance.nativeHint;
+  try {
+    appearance.nativeHint = "Alt+K";
+    toggle.restyle();
+    expect(bodyText(show(name, "c"))).toContain("[image] · Alt+K");
+  } finally {
+    appearance.nativeHint = hint;
+  }
   expect(text).not.toContain("\x1b");
   fire("session_shutdown");
 });

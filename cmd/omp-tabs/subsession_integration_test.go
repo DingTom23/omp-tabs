@@ -252,7 +252,7 @@ func TestSubsessionNativeIrc(t *testing.T) {
 			return "IRCHILD_FINAL_REPORT", "", nil
 		}
 		if strings.Contains(req.Last, "NATIVE_IRC_TASK") {
-			return "", "send_message", map[string]any{"message": "IRCHILD_TO_PARENT_MARKER from child"}
+			return "", "message_session", map[string]any{"message": "IRCHILD_TO_PARENT_MARKER from child", "mode": "steer"}
 		}
 		return "CHILD_OTHER", "", nil
 	})

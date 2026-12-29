@@ -441,7 +441,11 @@ function toolLabel(name, args, en) {
   if (/^(edit|apply_patch|ast_edit)$/i.test(name)) return en ? "Edit" : "编辑";
   if (/^(grep|search|find|glob)$/i.test(name)) return en ? "Search" : "搜索";
   if (/^(bash|shell|exec)$/i.test(name)) return en ? "Run" : "运行";
-  if (/^send_message$/.test(name)) return en ? "Message parent" : "发消息给主会话";
+  if (/^(?:message_session|send_message)$/.test(name)) {
+    const dest = String(arg.target ?? arg.to ?? "").trim().toLowerCase();
+    if (!dest || dest === "parent" || dest === "main" || dest === "主会话") return en ? "Message parent" : "发消息给主会话";
+    return en ? "Message session" : "发消息给会话";
+  }
   if (name === "ask") return en ? "Ask" : "询问";
   if (name === "task") return en ? "Subagent" : "子任务";
   return name;
@@ -674,6 +678,36 @@ export function installSubsessions(pi, channel, options = {}) {
       if (sub) return sub.name;
     }
     return undefined;
+  }
+
+  function resolveSub(id) {
+    const raw = String(id ?? "")
+      .trim()
+      .replace(/^agent:\/\//i, "")
+      .split(/[?#]/, 1)[0];
+    if (!raw) return undefined;
+    const head = raw.split("/", 1)[0];
+    const low = head.toLowerCase();
+    let sub;
+    if (/^\d+$/.test(head)) {
+      const pid = Number(head);
+      sub = S.subs.find((candidate) => Number(candidate.pid || 0) === pid);
+    }
+    if (!sub) {
+      sub = S.subs.find(
+        (candidate) =>
+          candidate.id === head ||
+          candidate.sessionId === head ||
+          (candidate.name && candidate.name.toLowerCase() === low),
+      );
+    }
+    if (!sub) return undefined;
+    return {
+      id: sub.id,
+      name: sub.name,
+      pid: Number(sub.pid || 0),
+      sessionId: sub.sessionId || "",
+    };
   }
 
   function resolveSubAddress(sub, id) {
@@ -1610,7 +1644,7 @@ export function installSubsessions(pi, channel, options = {}) {
         if (!sub.toolArgs) sub.toolArgs = new Map();
         sub.toolArgs.set(callId, frame.args);
       }
-      if (name === "send_message") return;
+      if (name === "message_session" || name === "send_message") return;
       if (sub.groupIndex < 0 || !sub.blocks[sub.groupIndex] || sub.blocks[sub.groupIndex].k !== "group") {
         sub.blocks.push({ k: "group", rows: [] });
         sub.groupIndex = sub.blocks.length - 1;
@@ -1638,11 +1672,11 @@ export function installSubsessions(pi, channel, options = {}) {
       const callId = String(frame.toolCallId || "");
       const args = parseArgs(frame.args ?? sub.toolArgs?.get(callId));
       sub.toolArgs?.delete(callId);
-      if (name === "send_message") {
+      if (name === "message_session" || name === "send_message") {
         if (S.crossInstance && ircSink?.record) {
           const text = String(args?.message ?? "").trim();
           if (text) {
-            const requested = String(args?.to ?? "parent").trim();
+            const requested = String(args?.target ?? args?.to ?? "parent").trim();
             const low = requested.toLowerCase();
             let to = mainLabel();
             if (low !== "parent" && low !== "main" && requested !== "主会话") {
@@ -2361,7 +2395,7 @@ export function installSubsessions(pi, channel, options = {}) {
     // report interrupts the parent's model streaming.
     interruptible: false,
     description:
-      "Start and coordinate named subsessions that work in parallel with their own context. A subsession keeps its own persistent model session and reports its final answer automatically when each turn finishes, waking you if idle. Use task (in-process subagent) for lightweight, one-shot exploration, file/code searches, or quick checks; use subsession for long-running or multi-turn work that needs a persistent isolated session, full MCP and environment access, interactive visibility in the sidebar, or follow-up steering. Avoid spawning many heavy-resource subsessions concurrently. spawn returns immediately; send messages a running worker (delivered at its next step boundary without aborting tools) or continues a finished/cancelled worker in its existing context; stop ends the current run but keeps its context; list shows compact status. Do not poll for reports.",
+      "Start and coordinate named subsessions that work in parallel with their own context. A subsession keeps its own persistent model session and reports its final answer automatically when each turn finishes, waking you if idle. Use task (in-process subagent) for lightweight, one-shot exploration, file/code searches, or quick checks; use subsession for long-running or multi-turn work that needs a persistent isolated session, full MCP and environment access, interactive visibility in the sidebar, or follow-up steering. Avoid spawning many heavy-resource subsessions concurrently. spawn returns immediately; send messages a running worker (delivered at its next step boundary without aborting tools) or continues a finished/cancelled worker in its existing context; stop ends the current run but keeps its context; list shows compact status. For general cross-session messaging between tabs, siblings or projects, use message_session. Do not poll for reports.",
     parameters: pi.typebox.Type.Object({
       action: pi.typebox.Type.Union([
         pi.typebox.Type.Literal("spawn"),
@@ -2535,5 +2569,5 @@ export function installSubsessions(pi, channel, options = {}) {
   const busy = () =>
     S.subs.some((sub) => sub.state === "running" || sub.state === "waiting" || sub.starting || Boolean(sub.turn));
   const waiting = () => S.subs.some((sub) => sub.state === "waiting" || Boolean(sub.prompt));
-  return { poll, resolveName, busy, waiting };
+  return { poll, resolveName, resolveSub, busy, waiting };
 }

@@ -202,7 +202,7 @@ func TestSubsessionModelAndEffort(t *testing.T) {
 				t.Fatalf("child exposed forbidden tool %q: %v", name, req.Tools)
 			}
 		}
-		if !strings.Contains(strings.Join(req.Tools, ","), "send_message") {
+		if !strings.Contains(strings.Join(req.Tools, ","), "message_session") {
 			t.Fatalf("child bridge tool missing: %v", req.Tools)
 		}
 	}

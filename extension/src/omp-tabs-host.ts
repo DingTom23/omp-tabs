@@ -1,9 +1,13 @@
 // Loaded only by omp-tabs. Signalling never types into the user's composer.
 import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { resolve, normalize } from "node:path";
+import { resolve, normalize, dirname } from "node:path";
 import { installAdmin } from "./omp-tabs-admin.ts";
 import { installBuddy } from "./omp-tabs-buddy.ts";
+import { readNativePeers } from "./omp-tabs-buddy-observe.ts";
+import { installSessionRelay } from "./omp-tabs-buddy-relay.ts";
+import { createPartyFormatter } from "./omp-tabs-mesh.ts";
 import { installProjectMemory } from "./omp-tabs-memory.ts";
+import { installProjectMcp } from "./omp-tabs-mcp.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
 import { installLibrary } from "./omp-tabs-library.ts";
 import { installWatch } from "./omp-tabs-views.ts";
@@ -533,14 +537,45 @@ export default function tabHost(pi) {
   if (process.platform === "win32" || process.platform === "linux")
     installAdmin(pi, { exe: process.env.OMP_TABS_EXE, mode: process.env.OMP_TABS_ADMIN ?? "off" });
   if (process.env.OMP_TABS_MESSAGES !== "classic") installCompactMessages(pi);
-  const toggle = process.env.OMP_TABS_FOLDS === "1" ? installFolds(pi) : undefined;
+  let subsessions, active, timer, confirmUntil = 0;
+  let peerCache = [], peerRefreshAt = 0, peerRefreshing = false;
+  const updatePeers = (list) => {
+    if (Array.isArray(list) && list.length) peerCache = list;
+  };
+  const refreshPeers = (ctx) => {
+    const now = Date.now();
+    if (!ctx || peerRefreshing || now - peerRefreshAt < 5000) return;
+    peerRefreshing = true;
+    peerRefreshAt = now;
+    void readNativePeers(pi, ctx, undefined, { allProjects: true })
+      .then((list) => updatePeers(list))
+      .catch(() => {})
+      .finally(() => { peerRefreshing = false; });
+  };
+  const formatParty = createPartyFormatter({
+    controlDir: dirname(channel),
+    resolveSub: (id) => subsessions?.resolveSub?.(id),
+    resolveName: (id) => subsessions?.resolveName?.(id),
+    getPeers: () => peerCache,
+    en: process.env.OMP_TABS_LANG !== "zh",
+  });
+  const publishIndex = (index) => {
+    const path = channel + ".cards";
+    writeFileSync(path + ".tmp", JSON.stringify(index), { mode: 0o600 });
+    renameSync(path + ".tmp", path);
+  };
+  const toggle = process.env.OMP_TABS_FOLDS === "1"
+    ? installFolds(pi, undefined, undefined, undefined, undefined, { formatParty, publishIndex })
+    : undefined;
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
   const buddyGate = { suppressCompletion: false };
-  installBuddy(pi, channel, process.env, { proactiveGate: buddyGate });
+  installBuddy(pi, channel, process.env, { proactiveGate: buddyGate, onPeers: updatePeers });
+  if (process.env.OMP_TABS_BUDDY !== "1") {
+    installSessionRelay(pi, { role: "main", channel, env: process.env, onPeers: updatePeers });
+  }
   installProjectMemory(pi, process.env);
   if (process.env.OMP_TABS_BUDDY !== "1") installShellGuidance(pi);
-  let subsessions, active, timer, confirmUntil = 0;
   const state = installStateBeacon(
     pi,
     (doc) => {
@@ -574,6 +609,8 @@ export default function tabHost(pi) {
   );
   const irc = installIrc(pi, {
     resolveName: (id) => subsessions?.resolveName?.(id),
+    formatParty,
+    onUnknownParty: () => refreshPeers(active),
     onMessage: () => state.message(),
   });
   subsessions = installSubsessions(pi, channel, {
@@ -581,6 +618,7 @@ export default function tabHost(pi) {
     onMessage: () => state.message(),
   });
   const voice = installVoice(pi, channel);
+  const projectMcp = installProjectMcp(pi, channel);
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =
@@ -598,6 +636,7 @@ export default function tabHost(pi) {
     if (ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
     active = ctx;
     confirmUntil = 0;
+    refreshPeers(ctx);
     if (timer) return;
     timer = setInterval(() => {
       progress();
@@ -605,6 +644,7 @@ export default function tabHost(pi) {
       library();
       subsessions.poll();
       voice.poll();
+      projectMcp.poll();
       state.sync();
       const look = channel + ".look";
       if (existsSync(look)) {
@@ -621,13 +661,14 @@ export default function tabHost(pi) {
       }
       toggle?.resize();
       toggle?.syncExpanded?.();
+      toggle?.publishIndex?.();
       if (toggle && existsSync(foldPath)) {
         try {
           const packet = foldPath + ".read";
           renameSync(foldPath, packet);
           const requested = readFileSync(packet, "utf8");
           unlinkSync(packet);
-          for (const op of requested.split("\n")) if (op.length <= 28) toggle(op);
+          for (const op of requested.split("\n")) if (op.length <= 80) toggle(op);
         } catch {
           /* The tab may have closed. */
         }

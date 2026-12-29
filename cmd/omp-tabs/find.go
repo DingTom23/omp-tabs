@@ -426,6 +426,27 @@ func (a *app) findUpdate(f *findState, pick bool) {
 		return
 	}
 	if hasPrev {
+		// Replacing a block in the middle of history defeats suffix/prefix
+		// overlap. A still-present card is a stronger anchor than row shift.
+		if ref := f.tab.cardFocus; ref != "" {
+			best, distance := -1, len(rows)+len(f.rows)+prev.row
+			for i, m := range matches {
+				d := max(m.row-prev.row, prev.row-m.row)
+				if d > distance || (d == distance && m.start != prev.start) {
+					continue
+				}
+				if findCardRef(rows, m.row) == ref {
+					best, distance = i, d
+					if d == 0 && m.start == prev.start {
+						break
+					}
+				}
+			}
+			if best >= 0 {
+				f.current = best
+				return
+			}
+		}
 		if prev.row < shift {
 			// The focused row itself was evicted: move to the nearest match
 			// after it, without moving the view.
@@ -513,7 +534,7 @@ func findCardRef(rows []string, row int) string {
 			}
 		}
 		// The heading may be above a footer that fell out of the scan.
-		for j := row; j >= 0 && onRail(rows[j]); j-- {
+		for j := row; j >= 0 && j >= row-detailRows && onRail(rows[j]); j-- {
 			if j > 0 {
 				if ref := foldHeading(rows[j-1]); ref != "" {
 					return ref
@@ -522,33 +543,18 @@ func findCardRef(rows []string, row int) string {
 		}
 		return ""
 	}
-	// Output previews, group branches and other indented rows directly under
-	// a card heading belong to it; unindented prose does not.
-	if !cardChildRow(line) {
-		return ""
-	}
-	for j := row - 1; j >= 0; j-- {
-		if ref := foldHeading(rows[j]); ref != "" {
-			return ref
+	// Indentation alone is ambiguous: a reply can also start two cells in.
+	// Require a preview marker before accepting its wrapped continuations.
+	for j := row; j > 0 && j >= row-detailRows; j-- {
+		s := strings.TrimSpace(rows[j])
+		if strings.HasPrefix(s, "⎿") || strings.HasPrefix(s, "├") || strings.HasPrefix(s, "└") {
+			return foldHeading(rows[j-1])
 		}
-		if !cardChildRow(rows[j]) {
+		if s == "" || indent(rows[j]) < 4 || detailFooter.MatchString(rows[j]) {
 			break
 		}
 	}
 	return ""
-}
-
-// cardChildRow reports whether line reads as part of a card's body rather
-// than prose: a detail rail, an output preview or branch, or an indented row.
-func cardChildRow(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" {
-		return false
-	}
-	if onRail(line) || strings.HasPrefix(trimmed, "⎿") || strings.HasPrefix(trimmed, "├") || strings.HasPrefix(trimmed, "└") {
-		return true
-	}
-	return indent(line) >= 2
 }
 
 // syncFindCard points card focus at the card owning the focused match.
@@ -606,6 +612,7 @@ func (a *app) findReveal() {
 }
 
 func (a *app) findScrollTo(t *tab, m findMatch) {
+	t.cancelReadingReplay()
 	n := t.vt.ScrollbackLen()
 	fill := max(0, min(t.fill, n))
 	maxScroll := max(0, n-fill)
@@ -679,7 +686,7 @@ func (a *app) findKey(k press) bool {
 	if len(seq) == 0 {
 		return true
 	}
-	if c, ok := readChord(seq); ok {
+	if c, ok := readChord(seq); ok && !a.pasting {
 		switch {
 		case c == chord{keyEsc, 0}:
 			a.closeFind()
@@ -724,6 +731,11 @@ func (a *app) findKey(k press) bool {
 		}
 		if action, bound := a.shortcuts().actions[c]; bound {
 			switch action {
+			case globalDetails:
+				if f.tab == a.active && f.tab.vt != nil && !f.tab.vt.IsAltScreen() {
+					a.nativeDetails(f.tab, k, true)
+				}
+				return true
 			case findAction:
 				a.closeFind()
 				return true

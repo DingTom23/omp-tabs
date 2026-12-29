@@ -22,6 +22,7 @@ func (t *tab) watchHistory() {
 }
 
 func (t *tab) bottom() {
+	t.cancelReadingReplay()
 	t.foldView = nil
 	t.scrollEsc = time.Time{}
 	if t.watch != "" && t.channel != "" {

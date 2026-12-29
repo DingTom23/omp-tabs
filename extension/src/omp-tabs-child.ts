@@ -18,9 +18,9 @@ import { dirname, join } from "node:path";
 import {
   consumePendingReport,
   readRoutes,
-  resolveRouteTarget,
   routeName,
 } from "./omp-tabs-mesh.ts";
+import { installSessionRelay } from "./omp-tabs-buddy-relay.ts";
 
 const MARKER = "<!-- omp-tabs-mesh-routes -->";
 
@@ -53,7 +53,7 @@ export function meshSystemPrompt(existing, routes, en = true) {
   ];
   if (routes?.crossInstance === false) {
     lines.push(
-      "Cross-instance AgentMesh messaging is disabled in OMP settings (task.crossInstance: false). Use the `send_message` tool for the parent session; it falls back to the private inbox.",
+      "Cross-instance AgentMesh messaging is disabled in OMP settings (task.crossInstance: false). Use the `message_session` tool for the parent session; it falls back to the private inbox.",
     );
   } else {
     if (parent?.pid) {
@@ -72,8 +72,8 @@ export function meshSystemPrompt(existing, routes, en = true) {
       );
     }
     lines.push(
-      "Use `write` (`path: \"agent://<pid>\"`, `content: \"...\"`) to message the parent or a sibling. `send_message` is a convenience alias for the same IRC channel and accepts a logical name, subId, sessionId or pid as `to` (default: parent).",
-      "For sessions in other projects on this machine, read `agent://peers?all` (or `agent://peers?json`) to discover their pid/title, then write `agent://<pid>` as usual.",
+      "Use `message_session` (defaults to `target: \"parent\"`, `mode: \"aside\"` / `?progress`; pass `mode: \"steer\"` to wake or interrupt immediately, and `scope: \"all\"` for other projects). Native `write` (`agent://<pid>`) reaches the same IRC channel.",
+      "For sessions in other projects on this machine, `message_session` with `scope: \"all\"` (or `read(\"agent://peers?all\")`) discovers their pid/title.",
     );
   }
   const base = Array.isArray(existing) ? existing : typeof existing === "string" ? [existing] : [];
@@ -82,7 +82,7 @@ export function meshSystemPrompt(existing, routes, en = true) {
 }
 
 /** Invoke OMP's native write tool inside this process for agent:// delivery. */
-export async function sendNativeIrc(pi, ctx, targetPid, body, signal) {
+export async function sendNativeIrc(pi, ctx, targetPid, body, signal, progress = false) {
   const pid = Number(targetPid) || 0;
   if (!pid) throw new Error("IRC target pid is missing");
   const registry = pi?.pi?.AgentRegistry?.global?.();
@@ -92,9 +92,10 @@ export async function sendNativeIrc(pi, ctx, targetPid, body, signal) {
   const tool = session?.getToolByName?.("write");
   if (!tool?.execute) throw new Error("OMP native write tool is unavailable in this process");
   const callId = `omp-tabs-irc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const path = progress ? `agent://${pid}?progress` : `agent://${pid}`;
   const result = await tool.execute(
     callId,
-    { path: `agent://${pid}`, content: String(body ?? "") },
+    { path, content: String(body ?? "") },
     signal,
     undefined,
     ctx,
@@ -131,7 +132,7 @@ export function installChildBridge(pi, options = {}) {
     return { active: false };
   }
   const routesOf = () => options.routes ?? readRoutes(dir);
-  const sendIrc = options.sendNativeIrc ?? ((pid, body, ctx, signal) => sendNativeIrc(pi, ctx, pid, body, signal));
+  const sendIrc = options.sendNativeIrc ?? ((pid, body, ctx, signal, progress = false) => sendNativeIrc(pi, ctx, pid, body, signal, progress));
   const subName = options.name || process.env.OMP_TABS_SUB_NAME || routesOf()?.self?.name || "subsession";
   let retrying = false;
   let started = false;
@@ -360,61 +361,24 @@ export function installChildBridge(pi, options = {}) {
     throw new Error("The parent session did not respond.");
   }
 
-  const T = pi.typebox?.Type;
-  if (pi.registerTool && T) {
-    const fields = {
-      message: T.String({ description: "The message for the target session. Keep it short and self-contained." }),
-    };
-    if (typeof T.Optional === "function") {
-      fields.to = T.Optional(
-        T.String({
-          description:
-            "Optional recipient: parent/main (default), a sibling name or subId (s1, s2), sessionId, or a process pid. Native AgentMesh delivers it.",
-        }),
-      );
-    }
-    pi.registerTool({
-      name: "send_message",
-      label: "Message session",
-      loadMode: "essential",
-      description:
-        "Send a concise IRC message to the parent session that started this subsession (default) or to a sibling subsession by name/subId/pid. When native AgentMesh (task.crossInstance) is enabled this is a thin alias for write({path:\"agent://<pid>\", content}) on the same IRC channel; when it is disabled it falls back to the private parent inbox. Your final answer at the end of the turn is delivered automatically as the report: do not send it here, and do not send acknowledgements.",
-      parameters: T.Object(fields),
-      async execute(_id, params, signal, _onUpdate, ctx) {
-        const text = String(params?.message ?? "").trim();
-        if (!text) throw new Error("message is required");
-        const routes = routesOf();
-        const native = routes && routes.crossInstance !== false;
-        if (native) {
-          const requested = params?.to ?? "parent";
-          const target = resolveRouteTarget(routes, requested, en ? "main" : "主会话");
-          if (target?.pid) {
-            try {
-              await sendIrc(target.pid, text, ctx, signal);
-              if (target.pid === Number(routes?.parent?.pid)) noteIrcSend();
-              return { content: [{ type: "text", text: `Delivered to ${target.name} via IRC.` }] };
-            } catch (error) {
-              const isParent = target.pid === Number(routes?.parent?.pid);
-              const message = error instanceof Error ? error.message : String(error);
-              if (!isParent) throw new Error(`IRC delivery to ${target.name} failed: ${message}`);
-              return await sendFallback(text, signal);
-            }
-          }
-          if (params?.to && String(params.to).trim().toLowerCase() !== "parent" && String(params.to).trim() !== "主会话") {
-            const known = [];
-            if (routes?.parent?.name) known.push(routes.parent.name);
-            for (const sibling of routes?.siblings ?? []) if (sibling?.name) known.push(sibling.name);
-            throw new Error(
-              `Unknown IRC peer "${params.to}". Known targets: ${known.join(", ") || "(none)"}. Use agent://<pid> for other sessions.`,
-            );
-          }
-        } else if (params?.to && !["parent", "main", "主会话"].includes(String(params.to).trim().toLowerCase())) {
-          throw new Error("Native IRC is disabled (task.crossInstance: false); send_message can only reach the parent session.");
-        }
-        return await sendFallback(text, signal);
-      },
-    });
-  }
+  const sendViaRelay = options.sendNativeIrc
+    ? async (path, content, signal, execCtx) => {
+        const cleaned = String(path ?? "").replace(/^agent:\/\//i, "");
+        const [head, query = ""] = cleaned.split("?", 2);
+        const pid = Number(head.split("/", 1)[0]) || 0;
+        const progress = /(?:^|&)progress(?:=|&|$)/.test(query);
+        return await sendIrc(pid, content, execCtx, signal, progress);
+      }
+    : undefined;
+  installSessionRelay(pi, {
+    role: "child",
+    env: { ...process.env, OMP_TABS_LANG: en ? "en" : "zh" },
+    getRoutes: routesOf,
+    mainName: en ? "main" : "主会话",
+    send: sendViaRelay,
+    sendFallback,
+    onParentIrcSent: () => noteIrcSend(),
+  });
 
   return {
     active: true,

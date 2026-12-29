@@ -8,6 +8,8 @@ Under Shortcuts, press **Enter** or click a row, then press the new shortcut. Th
 
 Under Voice, use **←→** to change choices and **Enter** to rebind the voice shortcut or activate Download model, the dictionary editor or Microphone test. The dictionary editor uses **n** to add, **Enter** to edit, **Del** to remove and **Esc** to go back; edits save immediately.
 
+Under Project MCP (or via `/pmcp`), toggle discovered MCP servers with **Space**, **Enter**, **←→** or click. Unchecked servers are saved as `mcp:<name>` entries under `disabledExtensions` in `<project>/.omp/config.yml` (blacklist only, preserving comments and non-`mcp:` items). Disabling hides tools immediately in running tabs; re-enabling a server that was not loaded at startup takes effect after a new tab or `/reload`. **Backspace** clears the project MCP blacklist. `/pmcp` also accepts `list`, `off <name...>`, `on <name...>`, `only <name...>` and `reset`.
+
 Changes save automatically to the user file below. If it doesn't exist, the defaults apply until you make your first change.
 
 | System | Location |
@@ -38,6 +40,7 @@ keys:
   nextTab: [Alt+Right, Alt+.]
   prevCard: Alt+Up
   nextCard: Alt+Down
+  globalDetails: Ctrl+Shift+O
   sidebar: [Alt+B, Alt+Shift+B]
   jump: Alt
   pageUp: PageUp
@@ -151,6 +154,7 @@ keys:
 | `moveTabLeft`, `moveTabRight` | Move the current tab left or right within its zone | |
 | `prevTab`, `nextTab` | Switch to the tab on the left or right | Move by word. Ctrl+Left / Right also does this in OMP |
 | `prevCard`, `nextCard` | Select the previous or next foldable card and scroll it into view. With nothing selected, they start from the viewport edges | |
+| `globalDetails` | Toggle native tool details across the whole transcript even when a card is selected | |
 | `sidebar` | Toggle the sidebar | Move back one word |
 | `settings` | Toggle OMP Tabs settings | |
 | `jump` | Go straight to a tab, together with 1 to 9. Takes modifiers only | |
@@ -167,6 +171,8 @@ Keys are written as in `keybindings.yml`, in any letter case. Modifiers are `Ctr
 Every foldable card in the conversation — a command group, a command detail, a sub-session tool card or an IRC notice — can be selected on its own. **Alt+Up** / **Alt+Down** (`keys.prevCard` / `keys.nextCard`) move the selection between cards in scrollback and on screen and scroll just enough to keep the selected heading visible; with nothing selected they pick the nearest card from the viewport edge (nextCard from the top down, prevCard from the bottom up). The selected card gets a soft background band over its heading and, once open, its detail rail and footer.
 
 - **Ctrl+O** with a card selected expands or collapses only that card through the folding host instead of asking OMP to expand the whole transcript. With no card selected, Ctrl+O keeps its original OMP behaviour.
+- **Ctrl+Shift+O** (`keys.globalDetails`) toggles native details across the transcript, including from the search bar. If your terminal cannot distinguish the two shortcuts, press **Esc** to clear the selection in the conversation, then **Ctrl+O**.
+- When a live group closes automatically, focus returns to the parent group. Scrolling away keeps the card selected. **Ctrl+O** brings it back into view.
 - **Esc** clears the selection and is consumed instead of interrupting OMP; typing any text or other key into OMP also clears it. While reading history, the first Esc only drops the selection and the next one returns to the bottom as before.
 - Clicking a card heading, its detail rail, footer or buttons selects that card; clicking any other conversation row clears the selection.
 - Card focus is inactive on OMP's full-screen pages and while settings, prompts, subsessions, the switcher or rename menus are open.

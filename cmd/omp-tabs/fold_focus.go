@@ -219,6 +219,7 @@ func (a *app) scrollCardIntoView(t *tab, row int) {
 		base = display + fill
 	}
 	t.scroll = max(0, min(maxScroll, target-base))
+	t.cancelReadingReplay()
 	t.foldView = nil
 	t.detailFocus = ""
 	t.scrollEsc = time.Time{}
@@ -258,30 +259,23 @@ func (a *app) cardFocusMask(t *tab, live []string, visibleHistory int) map[int]b
 			}
 		}
 	}
+	// A finished live group can close while its selected child is idle.
+	// Move the highlight to the visible parent immediately.
+	if parent, _, child := strings.Cut(ref, "."); child && a.find == nil {
+		for _, line := range rows {
+			if foldClosed(line) && foldHeading(line) == parent {
+				ref = parent
+				a.setCardFocus(t, ref)
+				t.detailFocus = ""
+				break
+			}
+		}
+	}
+	context, offset := t.withCardContext(rows, visibleHistory)
 	mark := map[int]bool{}
-	for p, line := range rows {
-		if foldHeading(line) == ref {
+	for p := range rows {
+		if findCardRef(context, offset+p) == ref {
 			mark[p] = true
-			continue
-		}
-		if m := detailFooter.FindStringSubmatch(line); m != nil && m[1] == ref {
-			mark[p] = true
-			continue
-		}
-		if !onRail(line) {
-			continue
-		}
-		// A rail row belongs to the detail whose footer closes it below.
-		for j := p; j < len(rows) && j <= p+detailRows+1; j++ {
-			if m := detailFooter.FindStringSubmatch(rows[j]); m != nil {
-				if m[1] == ref {
-					mark[p] = true
-				}
-				break
-			}
-			if j > p && !onRail(rows[j]) {
-				break
-			}
 		}
 	}
 	return mark
@@ -313,8 +307,125 @@ func (a *app) clickCardFocus(p pointer) {
 	ref := ""
 	if id := a.foldedAt(p); id != "" {
 		ref, _, _ = strings.Cut(id, ":")
-	} else if owner, _ := a.detailAt(y); owner != "" {
-		ref = owner
+	} else {
+		ref = a.frameCardRef(y)
 	}
 	a.setCardFocus(t, ref)
+}
+
+func (a *app) frameCardRef(y int) string {
+	rows := make([]string, len(a.frames))
+	for i, s := range a.frames {
+		rows[i] = ansi.Strip(s)
+	}
+	t := a.active
+	context, offset := t.withCardContext(rows, t.scroll+t.fill)
+	return findCardRef(context, offset+y)
+}
+
+// A short window can clip both the heading and footer. Read just enough
+// history above the pane to identify a rail or a continued output preview.
+func (t *tab) withCardContext(rows []string, visibleHistory int) ([]string, int) {
+	if len(rows) == 0 || !onRail(rows[0]) && indent(rows[0]) < 2 {
+		return rows, 0
+	}
+	top := t.vt.ScrollbackLen() - visibleHistory
+	if top <= 0 {
+		return rows, 0
+	}
+	start := top
+	for start > 0 && top-start < detailRows+1 {
+		start--
+		line := t.vt.Scrollback().Line(start).String()
+		if !onRail(line) && (indent(line) < 2 || foldHeading(line) != "") {
+			break
+		}
+	}
+	context := make([]string, top-start, top-start+len(rows))
+	for i := range context {
+		context[i] = t.vt.Scrollback().Line(start + i).String()
+	}
+	return append(context, rows...), top - start
+}
+
+// The configured global shortcut always means OMP's Ctrl+O. Do not forward
+// the physical key (or its release) under the user's custom binding.
+func (a *app) nativeDetails(t *tab, k press, remap bool) {
+	a.setCardFocus(t, "")
+	t.foldView, t.detailFocus, a.foldDown = nil, "", nil
+	t.scrollEsc = time.Time{}
+	t.beginReadingReplay()
+	if !remap {
+		a.deliver(t, k)
+		return
+	}
+	if t.modes[9001] {
+		r := keyRecord{vk: 'O', scan: 24, char: 15, down: 1, state: 8, repeat: 1}
+		down := r.String()
+		r.down = 0
+		t.send([]byte(down + r.String()))
+		return
+	}
+	t.send(t.spell([]byte("\x1b[111;5u")))
+}
+
+// A collapsed group hides its children, whereas merely scrolling past a
+// card must keep the selection. Resolve against the entire retained buffer
+// only when the user invokes the shortcut.
+func (a *app) toggleSelectedCard(t *tab) bool {
+	if t.cards != nil && t.cards.Native {
+		return false
+	}
+	ref := t.cardFocus
+	// Most toggles hit the current frame. Don't walk thousands of rows
+	// for a visible card, especially on key repeat.
+	if !a.dirty {
+		for _, frame := range a.frames {
+			line := ansi.Strip(frame)
+			m := detailFooter.FindStringSubmatch(line)
+			if foldHeading(line) == ref || m != nil && m[1] == ref {
+				a.sendFold(t, ref)
+				return true
+			}
+		}
+	}
+	rows := findScanLines(t)
+	parent, _, child := strings.Cut(ref, ".")
+	target, fallback := -1, -1
+	for i, line := range rows {
+		h := foldHeading(line)
+		if h == ref {
+			target = i
+			break
+		}
+		if child && h == parent && foldClosed(line) {
+			fallback = i
+		}
+		if m := detailFooter.FindStringSubmatch(line); m != nil && m[1] == ref {
+			target = i
+		}
+	}
+	if target < 0 && fallback >= 0 {
+		ref, target = parent, fallback
+		a.setCardFocus(t, ref)
+	}
+	if target < 0 {
+		a.setCardFocus(t, "")
+		return false
+	}
+	top := a.findTopRow(t)
+	if target < top || target >= top+a.h {
+		a.scrollCardIntoView(t, target)
+		// The previous frame cannot supply a pin for an offscreen card.
+		if t.scroll > 0 {
+			p := &foldAnchor{ref: ref, row: target - a.findTopRow(t), index: target}
+			if foldClosed(rows[target]) {
+				p.opening = time.Now().Add(3 * time.Second)
+				p.reveal = true
+			}
+			t.foldView = p
+		}
+	}
+	a.sendFold(t, ref)
+	return true
 }

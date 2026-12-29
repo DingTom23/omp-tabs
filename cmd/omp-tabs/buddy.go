@@ -277,6 +277,7 @@ func (a *app) renumberTabs() {
 		n++
 		t.number = n
 	}
+	a.writeRoster()
 }
 
 // ordinaryTabIndex maps a 0-based ordinary-tab ordinal (Alt+1..9) to its
@@ -353,6 +354,7 @@ func (a *app) learnBuddySessionDir(sessionDir string) {
 		}
 	}
 	a.maybeRestoreBuddy()
+	a.writeRoster()
 	a.barDirty, a.dirty = true, true
 }
 
@@ -502,6 +504,7 @@ func (a *app) saveBuddy() bool {
 			t.buddyPaused = a.buddy.Paused
 		}
 	}
+	a.writeRoster()
 	a.barDirty, a.dirty = true, true
 	return true
 }

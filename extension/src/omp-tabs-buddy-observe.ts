@@ -4,6 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { readWindowRoster } from "./omp-tabs-mesh.ts";
 import { readSubsessionStates, readTree } from "./omp-tabs-tree.ts";
 
 export const SNAPSHOT_TOKEN_BUDGET = 400;
@@ -117,6 +118,8 @@ export function collectTabs(controlDir, options = {}) {
     groups.set(m[1], g);
   }
   const sessionDir = options.sessionDir || "";
+  const roster = readWindowRoster(controlDir);
+  const rosterTabs = Array.isArray(roster?.tabs) ? roster.tabs : [];
   const states = sessionDir ? readSubsessionStates(sessionDir) : new Map();
   const tree = sessionDir ? readTree(sessionDir) : { overrides: {} };
   const tabs = [];
@@ -149,7 +152,12 @@ export function collectTabs(controlDir, options = {}) {
       });
     }
     const serial = Number(base.split(".")[0]) || 0;
-    tabs.push({ id, role: cleanText(role, 60), status, subs, serial, base });
+    const rTab = id ? rosterTabs.find((r) => r.id === id) : undefined;
+    tabs.push({
+      id, role: cleanText(role, 60), status, subs, serial, base,
+      ...(rTab && !rTab.buddy && rTab.number > 0 ? { number: rTab.number } : {}),
+      ...(rTab?.name ? { customName: cleanText(rTab.name, 60) } : {}),
+    });
   }
   tabs.sort((a, b) => a.serial - b.serial || a.base.localeCompare(b.base));
   return tabs;
@@ -281,11 +289,12 @@ export function buildProjectSnapshot(observation, options = {}) {
   const tabs = Array.isArray(observation?.tabs) ? observation.tabs : [];
   lines.push(`Tabs (${tabs.length}):`);
   for (const tab of tabs.slice(0, 12)) {
-    const label = cleanText(tab.title || tab.role || String(tab.id || "").replace(/-/g, "").slice(0, 8) || "?", 56);
+    const label = cleanText(tab.customName || tab.title || tab.role || String(tab.id || "").replace(/-/g, "").slice(0, 8) || "?", 56);
     const subs = (tab.subs ?? []).slice(0, 4).map((sub) => `${sub.id ? sub.id + " " : ""}${sub.name}[${sub.state}${sub.promoted ? ",promoted" : ""}]`);
     if ((tab.subs?.length ?? 0) > 4) subs.push(`+${tab.subs.length - 4}`);
     const id = String(tab.id || "").replace(/-/g, "").slice(0, 8);
-    lines.push(`- [${tab.status}] ${label}${id ? ` (${id})` : ""}${subs.length ? ` · subs: ${subs.join("; ")}` : ""}`);
+    const badge = tab.number > 0 ? `#${tab.number} ${tab.status}` : tab.status;
+    lines.push(`- [${badge}] ${label}${id ? ` (${id})` : ""}${subs.length ? ` · subs: ${subs.join("; ")}` : ""}`);
   }
   if (tabs.length > 12) lines.push(`- … +${tabs.length - 12} more tabs`);
   if (Array.isArray(git.recent) && git.recent.length) {

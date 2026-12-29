@@ -16,12 +16,13 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// Scrolling depends on what has focus, so typeKey resolves these three.
+// Scrolling and native expansion depend on focus, so typeKey resolves them.
 // Every other action runs as soon as the parser sees its shortcut.
 const (
-	pageUp   = -20
-	pageDown = -21
-	toBottom = -22
+	pageUp        = -20
+	pageDown      = -21
+	toBottom      = -22
+	globalDetails = -23
 	// Alt+1..9 (or the configured jump modifier) address ordinary tabs by
 	// ordinal, independently of their index in a.tabs (Buddy stays unnumbered).
 	jumpTabBase = -30
@@ -45,6 +46,7 @@ var keyActions = []struct {
 	{"nextTab", nextTab, []string{"Alt+Right", "Alt+."}},
 	{"prevCard", prevCard, []string{"Alt+Up"}},
 	{"nextCard", nextCard, []string{"Alt+Down"}},
+	{"globalDetails", globalDetails, []string{"Ctrl+Shift+O"}},
 	{"sidebar", toggleSidebar, []string{"Alt+B", "Alt+Shift+B"}},
 	{"pageUp", pageUp, []string{"PageUp"}},
 	{"pageDown", pageDown, []string{"PageDown"}},
@@ -188,12 +190,20 @@ type appearanceSettings struct {
 	TabWidth     string `json:"-"`
 }
 
+func (s settings) nativeHint() string {
+	if s.keys != nil && s.keys.labels[globalDetails] != "" {
+		return s.keys.labels[globalDetails]
+	}
+	return "Esc → Ctrl+O"
+}
+
 // look is what the extension in each tab needs to know.
 func (s settings) look() []byte {
 	data, _ := json.Marshal(struct {
 		appearanceSettings
-		ChimeAfter int `json:"chimeAfter"`
-	}{s.appearance, s.sound.after})
+		ChimeAfter int    `json:"chimeAfter"`
+		NativeHint string `json:"nativeHint"`
+	}{s.appearance, s.sound.after, s.nativeHint()})
 	return data
 }
 
@@ -634,11 +644,7 @@ func parseSettings(data []byte) (settings, []error) {
 	return result, problems
 }
 
-// The file sits beside OMP's keybindings.yml, so an upgrade never touches it.
-func settingsPath() string {
-	if path := os.Getenv("OMP_TABS_CONFIG"); path != "" {
-		return path
-	}
+func ompAgentDir() string {
 	dir := os.Getenv("PI_CODING_AGENT_DIR")
 	if dir == "" {
 		home, err := os.UserHomeDir()
@@ -646,6 +652,18 @@ func settingsPath() string {
 			return ""
 		}
 		dir = filepath.Join(home, ".omp", "agent")
+	}
+	return dir
+}
+
+// The file sits beside OMP's keybindings.yml, so an upgrade never touches it.
+func settingsPath() string {
+	if path := os.Getenv("OMP_TABS_CONFIG"); path != "" {
+		return path
+	}
+	dir := ompAgentDir()
+	if dir == "" {
+		return ""
 	}
 	return filepath.Join(dir, "omp-tabs.yml")
 }

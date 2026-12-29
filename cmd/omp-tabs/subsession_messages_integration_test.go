@@ -236,7 +236,7 @@ func testChildMessagesParent(t *testing.T, config string) {
 			return "CHILD_PING_FINAL", "", nil
 		}
 		if strings.Contains(req.Last, "PING_TASK") {
-			return "", "send_message", map[string]any{"message": "CHILD_PING_MSG from the child"}
+			return "", "message_session", map[string]any{"message": "CHILD_PING_MSG from the child", "mode": "steer"}
 		}
 		return "CHILD_OTHER", "", nil
 	})
@@ -276,11 +276,11 @@ func testChildMessagesParent(t *testing.T, config string) {
 		if strings.Contains(req.Last, "CHILD_PING_FINAL") {
 			reportSeen++
 			joined := strings.Join(req.Messages, "\n")
-			if strings.Contains(joined, "send_message\"") {
+			if strings.Contains(joined, "message_session\"") {
 				// Only the final answer and the explicit message should reach
 				// the parent, never the child's internal tool call history.
 				for _, line := range strings.Split(joined, "\n") {
-					if strings.HasPrefix(line, "assistant: ") && strings.Contains(line, "send_message") {
+					if strings.HasPrefix(line, "assistant: ") && strings.Contains(line, "message_session") {
 						t.Fatalf("child internal tool call leaked into parent context:\n%s", joined)
 					}
 				}

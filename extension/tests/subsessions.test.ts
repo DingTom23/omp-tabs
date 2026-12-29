@@ -1121,21 +1121,19 @@ test("child bridge injects mesh routes, aliases send_message to native IRC, and 
   const ev = await handlers.get("before_agent_start")[0]({ systemPrompt: ["base"] }, {});
   expect(ev.systemPrompt.join("\n")).toContain("agent://9999");
 
-  // send_message: native alias resolves logical names/pids; unknown fails.
-  const tool = tools.get("send_message");
-  expect((await tool.execute("c1", { message: "to parent" }, undefined, undefined, {})).content[0].text).toContain("IRC");
+  // message_session replaces send_message: resolves parent/sibling/pid, defaults to aside (?progress), fails on unknown.
+  expect(tools.has("send_message")).toBe(false);
+  const tool = tools.get("message_session");
+  expect(tool).toBeTruthy();
+  expect((await tool.execute("c1", { message: "to parent" }, undefined, undefined, {})).content[0].text).toContain("aside");
   expect(sent.at(-1)).toEqual({ pid: 9999, body: "to parent" });
-  await tool.execute("c2", { message: "to sibling", to: "Tester" }, undefined, undefined, {});
+  await tool.execute("c2", { message: "to sibling", target: "Tester", mode: "steer" }, undefined, undefined, {});
   expect(sent.at(-1)).toEqual({ pid: 8888, body: "to sibling" });
-  await tool.execute("c3", { message: "by pid", to: "8888" }, undefined, undefined, {});
+  await tool.execute("c3", { message: "by pid", target: "8888", mode: "steer" }, undefined, undefined, {});
   expect(sent.at(-1)).toEqual({ pid: 8888, body: "by pid" });
-  let unknownError;
-  try {
-    await tool.execute("c4", { message: "x", to: "Nobody" }, undefined, undefined, {});
-  } catch (error) {
-    unknownError = error;
-  }
-  expect(String(unknownError)).toContain("Nobody");
+  const unknownRes = await tool.execute("c4", { message: "x", target: "Nobody" }, undefined, undefined, {});
+  expect(unknownRes.details.ok).toBe(false);
+  expect(unknownRes.content[0].text).toContain("Nobody");
 
   // Deterministic completion report: only for a parent-launched pending turn.
   writePendingReport(dir, { turnId: "t1" });
@@ -1196,7 +1194,7 @@ test("child bridge injects mesh routes, aliases send_message to native IRC, and 
     report: true,
   });
 
-  // crossInstance: false: send_message falls back to outbox/ack, not silence.
+  // crossInstance: false: message_session falls back to outbox/ack, not silence.
   writeRoutes(dir, { ...routes, crossInstance: false });
   const falling = tool.execute("c5", { message: "offline fallback" }, undefined, undefined, {});
   let ackId;
@@ -1210,13 +1208,9 @@ test("child bridge injects mesh routes, aliases send_message to native IRC, and 
   expect(ackId).toBeTruthy();
   writeFileSync(join(dir, "ack", ackId), JSON.stringify({ ok: true }));
   expect((await falling).content[0].text).toContain("Delivered");
-  let disabledError;
-  try {
-    await tool.execute("c6", { message: "x", to: "Tester" }, undefined, undefined, {});
-  } catch (error) {
-    disabledError = error;
-  }
-  expect(String(disabledError)).toContain("disabled");
+  const disabledRes = await tool.execute("c6", { message: "x", target: "Tester" }, undefined, undefined, {});
+  expect(disabledRes.details.ok).toBe(false);
+  expect(disabledRes.content[0].text).toContain("disabled");
 });
 
 test("crossInstance detection honors OMP settings and explicit env override", () => {

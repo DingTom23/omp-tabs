@@ -424,6 +424,7 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
     installBuddyRelay(pi, {
       ...(options.relay ?? {}), env, channel, getContext, sessionDir: options.sessionDir, sessions: options.sessions,
       listSessions: options.listSessions, peers: options.peers, listPeers: options.listPeers,
+      onPeers: options.onPeers ?? options.relay?.onPeers,
       selfPid: options.selfPid, excludeSessionId: options.excludeSessionId,
       send: options.send, guard: options.guard, routes: options.routes,
     });

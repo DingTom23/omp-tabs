@@ -287,7 +287,7 @@ func (a *app) saveLayout(active *tab) {
 
 func (a *app) restore(saved checkpoint) error {
 	a.booting = true
-	defer func() { a.booting = false; a.checkpoint() }()
+	defer func() { a.booting = false; a.checkpoint(); a.writeRoster() }()
 	pinned := make(map[string]bool, len(saved.Pinned))
 	for _, id := range saved.Pinned {
 		pinned[id] = true

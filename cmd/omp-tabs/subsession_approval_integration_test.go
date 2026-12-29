@@ -42,7 +42,7 @@ func TestSubsessionApproval(t *testing.T) {
 			t.Log("approval requests:\n" + mockDump(mock))
 		}
 	})
-	extra := "tools:\n  approvalMode: always-ask\n  approval:\n    subsession: allow\n    send_message: allow\n    read: allow\n    task: allow\n"
+	extra := "tools:\n  approvalMode: always-ask\n  approval:\n    subsession: allow\n    message_session: allow\n    read: allow\n    task: allow\n"
 	project := newSubProject(t, "subs-approval", server.URL, extra)
 	w := project.start(120, 36)
 	w.send("spawn-approval\r")

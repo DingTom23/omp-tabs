@@ -17,14 +17,15 @@ const draw = (look, { width = 100, at = 0, wall = 10_000 } = {}) => {
   return { rows, ticks };
 };
 
-function setup(lang = "zh", history = []) {
+function setup(lang = "zh", history = [], options = {}) {
   const events = new Map();
   let present;
   const toggle = installFolds(
     { on: (name, fn) => events.set(name, fn), registerTranscriptPresenter: (fn) => (present = fn) },
     lang,
     undefined,
-    async () => ({ labels: true, dispose() {} })
+    async () => ({ labels: true, dispose() {} }),
+    undefined, options
   );
   const ctx = {
     mode: "tui",
@@ -50,6 +51,41 @@ function setup(lang = "zh", history = []) {
       fire("message_update", { message: { role: "assistant", timestamp }, assistantMessageEvent: { type: "text_delta", delta } }),
   };
 }
+
+test("card index follows insertions, rejects stale requests and never exports tool content", async () => {
+  let index;
+  const s = setup("en", [], { publishIndex(value) { index = value; } });
+  await s.fire("session_start");
+  s.start("secret_a");
+  s.start("secret_b");
+  s.toggle.publishIndex();
+  const initial = index;
+  const slot = index.refs["1.2"];
+  expect(slot).toBeGreaterThan(0);
+  s.fire("tool_execution_end", {
+    toolCallId: "secret_a",
+    result: { details: { changes: [{ tool: "write", args: { path: "secret.txt", content: "secret" } }] } },
+  });
+  await Promise.resolve();
+  expect(index.refs["1.3"]).toBe(slot);
+  expect(index.refs["1.2"]).not.toBe(slot);
+  expect(JSON.stringify(index)).not.toContain("secret");
+  const prefix = "@" + initial.epoch + "/" + slot + "/";
+  s.toggle(prefix + "1.2");
+  expect(s.text("secret_a").join("\n")).toContain("#1.2 ▸");
+  s.toggle(prefix + "1.3");
+  expect(s.text("secret_a").join("\n")).toContain("#1.3 ▾");
+  s.fire("session_switch");
+  s.start("foo");
+  s.start("bar");
+  s.toggle.publishIndex();
+  expect(index.epoch).not.toBe(initial.epoch);
+  s.toggle("@" + initial.epoch + "/0/1");
+  expect(s.text("foo")[0]).toContain("#1 ▾");
+  s.toggle("1");
+  expect(s.text("foo")[0]).toContain("#1 ▸");
+  s.fire("session_shutdown");
+});
 
 test("the newest group opens by itself and turns into one line when the next words come", async () => {
   const s = setup();

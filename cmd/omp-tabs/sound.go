@@ -92,6 +92,8 @@ func (t *tab) removeChannel() {
 	_ = os.Remove(t.channel + ".cue.tmp")
 	_ = os.Remove(t.channel + ".fold")
 	_ = os.Remove(t.channel + ".fold.read")
+	_ = os.Remove(t.channel + ".cards")
+	_ = os.Remove(t.channel + ".cards.tmp")
 	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list", ".watch", ".activity", ".state", ".state.tmp", ".catalog", ".library", ".library.tmp", ".insert", ".insert.read", ".role", ".role.tmp", ".subs", ".subs.tmp", ".voice", ".voice.tmp"} {
 		_ = os.Remove(t.channel + suffix)
 	}

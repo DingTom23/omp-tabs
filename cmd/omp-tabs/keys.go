@@ -214,7 +214,7 @@ func (s *parser) press(h inputHandler, k press, repeat int) {
 			c, action, bound = s.shortcuts().lookup([]byte{27, latin})
 		}
 	}
-	if bound && !scrolls(action) && !h.owns(c) {
+	if bound && !scrolls(action) && action != globalDetails && !h.owns(c) {
 		h.action(action)
 		return
 	}
@@ -250,7 +250,8 @@ func (s *parser) tokens(h inputHandler, p []byte) {
 				c, _, bound := s.shortcuts().lookup([]byte{b})
 				// Settings handles control keys locally. A PTY can deliver
 				// e.g. Ctrl+U and Enter together in a single read.
-				return bound || h.owns(c)
+				// Ctrl+O is resolved by typeKey even without a keymap entry.
+				return b == '\x0f' || bound || h.owns(c)
 			}); q >= 0 {
 				if q > 0 {
 					h.typeKey(press{seq: p[:q]})

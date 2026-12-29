@@ -69,10 +69,12 @@ type foldAnchor struct {
 }
 
 func foldHeading(line string) string {
-	if onRail(line) {
+	if onRail(line) || strings.HasPrefix(strings.TrimSpace(line), "⎿") {
 		return "" // output of a command, whatever it looks like
 	}
-	if m := foldTail.FindStringSubmatch(line); m != nil {
+	// Look headings start in the dot column or two cells in. Continuation
+	// lines of output previews start at least four cells in.
+	if m := foldTail.FindStringSubmatch(line); m != nil && indent(line) < 4 {
 		return m[1]
 	}
 	if m := commandItem.FindStringSubmatch(line); m != nil {
@@ -258,7 +260,7 @@ func (a *app) pageDetail(action string) bool {
 // detailAt finds the detail whose rail is on this row, by its last row. The
 // heading may be above the viewport.
 func (a *app) detailAt(row int) (ref, footer string) {
-	if row < 0 {
+	if row < 0 || row >= len(a.frames) {
 		return "", ""
 	}
 	for j := row; j < len(a.frames) && j <= row+detailRows; j++ {
@@ -270,11 +272,19 @@ func (a *app) detailAt(row int) (ref, footer string) {
 			break
 		}
 	}
+	if onRail(ansi.Strip(a.frames[row])) {
+		return a.frameCardRef(row), ""
+	}
 	return "", ""
 }
 
 func (a *app) sendFold(t *tab, id string) {
 	ref, _, _ := strings.Cut(id, ":")
+	id = t.foldPacket(ref, id)
+	if id == "" {
+		return
+	}
+	t.cancelReadingReplay()
 	if isDetail(ref) {
 		t.detailFocus = ref
 	} else {

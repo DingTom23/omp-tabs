@@ -3,7 +3,8 @@
 // `?progress` asides, wrap explicit steer requests in <advisory>, and stop
 // hard on rate limits or the recipient's WakeBudget refusal.
 import { renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { pidOf, readRoutes, resolveRouteTarget } from "./omp-tabs-mesh.ts";
+import { dirname } from "node:path";
+import { folderOf, parseScopedTarget, pidOf, readRoutes, readWindowRoster, resolveRouteTarget } from "./omp-tabs-mesh.ts";
 import { readSubsessionStates } from "./omp-tabs-tree.ts";
 import { contentText, readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
@@ -78,9 +79,10 @@ function normalizeMode(mode) {
   return m;
 }
 
-export function buildTargets(peers, sessionDir = "", sessions = []) {
+export function buildTargets(peers, sessionDir = "", sessions = [], roster = undefined) {
   const states = sessionDir ? readSubsessionStates(sessionDir) : new Map();
   const titles = new Map((Array.isArray(sessions) ? sessions : []).map((s) => [s?.id, s?.title || s?.firstMessage || ""]));
+  const rosterTabs = Array.isArray(roster?.tabs) ? roster.tabs : [];
   const out = [], seen = new Set();
   const add = (target) => {
     if (!target?.path || seen.has(target.path)) return;
@@ -93,17 +95,25 @@ export function buildTargets(peers, sessionDir = "", sessions = []) {
     if (!pid) continue;
     const sessionId = String(peer.sessionId || "").trim();
     const state = sessionId ? states.get(sessionId) : undefined;
-    const title = String(peer.title || titles.get(sessionId) || "").trim();
-    const name = String(state?.name || title || (sessionId ? `session ${sessionId.slice(0, 8)}` : `pid ${pid}`)).slice(0, 120);
+    const rTab = rosterTabs.find((r) => (sessionId && r.id && r.id === sessionId) || (r.pid && Number(r.pid) === pid));
+    const title = String(peer.title || titles.get(sessionId) || rTab?.title || "").trim();
+    const customName = String(rTab?.name || "").trim();
+    const name = String(state?.name || customName || title || (sessionId ? `session ${sessionId.slice(0, 8)}` : `pid ${pid}`)).slice(0, 120);
+    const cwd = peer.cwd || peer.project || "";
     add({
       pid, path: `agent://${pid}`, kind: "peer", name, title: title.slice(0, 160), sessionId,
-      subId: state?.subId || "", status: String(peer.status || "unknown"), cwd: peer.cwd || peer.project || "",
+      subId: state?.subId || "", status: String(peer.status || "unknown"), cwd,
+      folder: folderOf(cwd),
+      ...(rTab?.buddy ? { buddy: true } : {}),
+      ...(rTab && !rTab.buddy && rTab.number > 0 ? { tabNumber: rTab.number } : {}),
+      ...(customName ? { customName } : {}),
     });
     for (const agent of Array.isArray(peer.agents) ? peer.agents : []) {
       if (!agent?.id) continue;
       add({
         pid, path: `agent://${pid}/${agent.id}`, kind: "subagent", name: String(agent.id), title: "",
-        sessionId: "", subId: String(agent.id), status: String(agent.status || "unknown"), cwd: peer.cwd || peer.project || "",
+        sessionId: "", subId: String(agent.id), status: String(agent.status || "unknown"), cwd,
+        folder: folderOf(cwd),
       });
     }
   }
@@ -113,8 +123,10 @@ export function buildTargets(peers, sessionDir = "", sessions = []) {
 function candidateList(candidates, empty = "(none)") {
   if (!candidates?.length) return `- ${empty}`;
   return candidates.slice(0, 8).map((t) => {
-    const meta = [t.subId, t.sessionId ? t.sessionId.slice(0, 8) : "", t.pid ? `pid ${t.pid}` : ""].filter(Boolean).join(" · ");
-    return `- ${t.name || t.title || t.path}${meta ? ` (${meta})` : ""}`;
+    const prefix = t.buddy ? "◇ " : t.tabNumber ? `#${t.tabNumber} ` : "";
+    const externalAnchor = !t.buddy && !t.tabNumber && t.folder && t.pid ? `${t.folder}:${t.pid}` : "";
+    const meta = [externalAnchor, t.subId, t.sessionId ? t.sessionId.slice(0, 8) : "", !externalAnchor && t.pid ? `pid ${t.pid}` : ""].filter(Boolean).join(" · ");
+    return `- ${prefix}${t.name || t.title || t.path}${meta ? ` (${meta})` : ""}`;
   }).join("\n");
 }
 
@@ -130,7 +142,50 @@ export function resolveRelayTarget(target, targets, options = {}) {
     seen.add(t.path);
     all.push(t);
   }
+  const scoped = parseScopedTarget(raw);
+  if (scoped?.kind === "tabNumber") {
+    const rosterTabs = Array.isArray(options.roster?.tabs) ? options.roster.tabs : [];
+    const tab = rosterTabs.find((t) => !t.buddy && Number(t.number) === scoped.number);
+    if (!tab) {
+      return {
+        ok: false, reason: "not_found", candidates: all.slice(0, 8),
+        message: `No tab #${scoped.number} in this window. Nothing was sent. Known targets:\n${candidateList(all)}`,
+      };
+    }
+    if ((tab.pid && Number(tab.pid) === Number(selfPid)) || (tab.id && options.excludeSessionId && tab.id === options.excludeSessionId)) {
+      return { ok: false, reason: "self", candidates: [], message: `Tab #${scoped.number} is the current session. Nothing was sent.` };
+    }
+    const hit = all.find((t) => t.kind === "peer" && ((tab.id && t.sessionId === tab.id) || (tab.pid && Number(t.pid) === Number(tab.pid))));
+    if (hit) return { ok: true, target: hit };
+    return {
+      ok: false, reason: "not_found",
+      wakeSessionId: tab.id || "",
+      wakeLabel: tab.name || tab.title || `#${scoped.number}`,
+      candidates: all.slice(0, 8),
+      message: `Tab #${scoped.number} is not currently live in AgentMesh.`,
+    };
+  }
   if (!all.length) return { ok: false, reason: "not_found", candidates: [], message: "No live peer sessions are reachable through AgentMesh." };
+  if (scoped?.kind === "scopedPid") {
+    const hit = all.find((t) => t.kind === "peer" && Number(t.pid) === scoped.pid);
+    if (hit) {
+      if (hit.cwd) {
+        const actual = folderOf(hit.cwd, 64);
+        if (actual && actual.toLowerCase() !== scoped.folder.toLowerCase()) {
+          return {
+            ok: false, reason: "not_found", candidates: all.slice(0, 8),
+            message: `PID ${scoped.pid} belongs to project "${actual}", not "${scoped.folder}". Nothing was sent.`,
+          };
+        }
+      }
+      return { ok: true, target: hit };
+    }
+    const hint = options.scope !== "all" ? ' Use scope="all" to reach live peers in other projects.' : "";
+    return {
+      ok: false, reason: "not_found", candidates: all.slice(0, 8),
+      message: `No live session matches "${raw}".${hint} Nothing was sent. Known targets:\n${candidateList(all)}`,
+    };
+  }
   const low = raw.toLowerCase();
   const cleaned = raw.replace(/^agent:\/\//i, "").split(/[?#]/, 1)[0];
   const lowClean = cleaned.toLowerCase();
@@ -235,30 +290,87 @@ export async function sendSessionMessage(options = {}) {
   if (!mode) return { ok: false, reason: "invalid-mode", message: 'mode must be "aside" (default) or "steer".' };
   const message = String(options.message ?? "").trim();
   if (!message) return { ok: false, reason: "empty", message: "message is required." };
-  if (mode === "steer") {
+  const advisory = options.advisory !== false;
+  const requireExplicitSteer = options.requireExplicitSteer !== false;
+  if (mode === "steer" && requireExplicitSteer) {
     const prompt = typeof options.userPrompt === "string" ? options.userPrompt.trim() : "";
     if (options.explicitUserRequest === false || (prompt && !explicitSteerRequested(prompt))) {
       return { ok: false, reason: "steer-not-requested", message: 'Steer mode is only allowed when the user explicitly asks for an immediate reminder. Use mode "aside" by default.' };
     }
   }
-  const initialTargets = options.targets ?? buildTargets(options.peers ?? [], options.sessionDir || "", options.sessions ?? []);
-  let resolved = resolveRelayTarget(options.target, initialTargets, options);
+  const rawTarget = String(options.target ?? "").trim() || String(options.defaultTarget ?? "").trim();
+  const mainName = options.mainName || "main";
+  const isParentTarget = (t) => {
+    const low = String(t ?? "").toLowerCase();
+    return !low || low === "parent" || low === "main" || t === "主会话" || Boolean(options.routes?.parent?.sessionId && t === options.routes.parent.sessionId);
+  };
+  if (options.crossInstance === false) {
+    if (!isParentTarget(rawTarget)) {
+      return { ok: false, reason: "cross-instance-disabled", message: "Native IRC is disabled (task.crossInstance: false); message_session can only reach the parent session." };
+    }
+    if (typeof options.sendFallback === "function") {
+      try {
+        const fb = await options.sendFallback(message, options.signal);
+        const text = typeof fb === "string" ? fb : contentText(fb?.content) || "Delivered to the parent session.";
+        return { ok: true, mode, fallback: true, text, message: text };
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err ?? "");
+        return { ok: false, reason: "delivery-failed", message: detail || "The parent session did not accept the message." };
+      }
+    }
+    return { ok: false, reason: "cross-instance-disabled", message: "Native IRC is disabled (task.crossInstance: false); message_session cannot deliver." };
+  }
+  const roster = options.roster ?? (options.controlDir ? readWindowRoster(options.controlDir) : options.channel ? readWindowRoster(dirname(options.channel)) : undefined);
+  const initialTargets = options.targets ?? buildTargets(options.peers ?? [], options.sessionDir || "", options.sessions ?? [], roster);
+  let resolved = resolveRelayTarget(rawTarget, initialTargets, { ...options, roster });
+  if (!resolved.ok && resolved.reason === "not_found" && options.routes) {
+    const route = resolveRouteTarget(options.routes, rawTarget, mainName);
+    if (route?.pid) {
+      resolved = {
+        ok: true,
+        target: {
+          pid: route.pid, path: `agent://${route.pid}`, kind: "peer", name: route.name || mainName,
+          title: "", sessionId: "", subId: "", status: "live", cwd: "",
+        },
+      };
+    } else if (!initialTargets.length) {
+      const known = [];
+      if (options.routes.parent?.name || options.routes.parent?.pid) {
+        known.push(`- ${options.routes.parent.name || mainName}${options.routes.parent.pid ? ` (pid ${options.routes.parent.pid})` : ""}`);
+      }
+      for (const s of options.routes.siblings ?? []) {
+        if (s?.pid) known.push(`- ${s.name || s.subId || s.sessionId}${s.subId ? ` (${s.subId} · pid ${s.pid})` : ` (pid ${s.pid})`}`);
+      }
+      if (known.length) {
+        resolved = {
+          ok: false, reason: "not_found", candidates: [],
+          message: `No live session matches "${rawTarget}". Nothing was sent. Known targets:\n${known.join("\n")}`,
+        };
+      }
+    }
+  }
   let woke = false;
   if (!resolved.ok && resolved.reason === "not_found") {
     const wakeSession = typeof options.wakeSession === "function"
       ? options.wakeSession
       : options.channel ? (id) => publishOpenSession(options.channel, id, true) : null;
     const hasCatalog = Array.isArray(options.sessions) || typeof options.loadSessions === "function";
-    if (wakeSession && hasCatalog) {
-      let catalog = [];
-      try { catalog = Array.isArray(options.sessions) ? options.sessions : await options.loadSessions(); } catch {}
-      const saved = resolveSessionTarget(options.target, catalog, { sessionDir: options.sessionDir, peers: options.peers });
-      if (saved.reason === "ambiguous") {
-        const list = (saved.candidates ?? []).slice(0, 8)
-          .map((s) => `- ${s.title || s.name || s.id} (${[s.subId, s.id].filter(Boolean).join(" · ")})`).join("\n");
-        return { ok: false, reason: "ambiguous", candidates: saved.candidates ?? [], message: `Ambiguous saved session "${options.target}". Nothing was woken or sent. Candidates:\n${list}` };
+    const directWakeId = resolved.wakeSessionId && SESSION_UUID_RE.test(String(resolved.wakeSessionId)) ? String(resolved.wakeSessionId) : "";
+    if (wakeSession && (directWakeId || hasCatalog)) {
+      let catalog = Array.isArray(options.sessions) ? options.sessions : [];
+      let sid = directWakeId;
+      let wakeLabel = resolved.wakeLabel || sid;
+      if (!sid) {
+        try { catalog = Array.isArray(options.sessions) ? options.sessions : await options.loadSessions(); } catch {}
+        const saved = resolveSessionTarget(rawTarget, catalog, { sessionDir: options.sessionDir, peers: options.peers });
+        if (saved.reason === "ambiguous") {
+          const list = (saved.candidates ?? []).slice(0, 8)
+            .map((s) => `- ${s.title || s.name || s.id} (${[s.subId, s.id].filter(Boolean).join(" · ")})`).join("\n");
+          return { ok: false, reason: "ambiguous", candidates: saved.candidates ?? [], message: `Ambiguous saved session "${rawTarget}". Nothing was woken or sent. Candidates:\n${list}` };
+        }
+        sid = saved.ok ? String(saved.session?.id || "") : "";
+        wakeLabel = saved.session?.title || sid;
       }
-      const sid = saved.ok ? String(saved.session?.id || "") : "";
       if (sid && SESSION_UUID_RE.test(sid) && sid !== options.excludeSessionId) {
         let opened = false;
         try { opened = (await wakeSession(sid)) !== false; } catch (err) {
@@ -274,13 +386,13 @@ export async function sendSessionMessage(options = {}) {
         while (!options.signal?.aborted) {
           let fresh = [];
           try { fresh = await pollPeers(); } catch {}
-          const candidates = buildTargets(fresh, options.sessionDir || "", catalog);
+          const candidates = buildTargets(fresh, options.sessionDir || "", catalog, roster);
           found = candidates.find((t) => t.kind === "peer" && t.sessionId === sid && Number(t.pid) !== Number(selfPid));
           if (found || Date.now() >= deadline) break;
           await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), options.signal);
         }
         if (!found) {
-          return { ok: false, reason: "wake-timeout", sessionId: sid, message: `Session ${saved.session?.title || sid} was requested to wake in the background, but did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s. Do not retry blindly.` };
+          return { ok: false, reason: "wake-timeout", sessionId: sid, message: `Session ${wakeLabel} was requested to wake in the background, but did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s. Do not retry blindly.` };
         }
         resolved = { ok: true, target: found };
         woke = true;
@@ -293,14 +405,16 @@ export async function sendSessionMessage(options = {}) {
   const admitted = guard.admit(target, message);
   if (!admitted.allowed) return { ok: false, reason: admitted.reason, target, message: admitted.message };
   const path = mode === "steer" ? target.path : `${target.path}?progress`;
-  const content = mode === "steer" ? wrapAdvisory(message) : message;
+  const content = mode === "steer" && advisory ? wrapAdvisory(message) : message;
   const send = options.send ?? ((p, c, signal) => sendNativeWrite(options.pi, options.ctx, p, c, signal));
   try {
     const receipt = await send(path, content, options.signal);
     const text = typeof receipt === "string" ? receipt : contentText(receipt?.content) || "Delivered.";
+    try { options.onDelivered?.({ target, mode, path, woke }); } catch {}
+    const modeLabel = mode === "aside" ? "aside (?progress)" : advisory ? "steer advisory" : "steer";
     return {
       ok: true, target, mode, path, text, ...(woke ? { woke: true } : {}),
-      message: `${woke ? `Woke ${target.name} in background and delivered` : `Delivered to ${target.name}`} via ${mode === "aside" ? "aside (?progress)" : "steer advisory"}: ${text}`,
+      message: `${woke ? `Woke ${target.name} in background and delivered` : `Delivered to ${target.name}`} via ${modeLabel}: ${text}`,
     };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error ?? "");
@@ -311,17 +425,41 @@ export async function sendSessionMessage(options = {}) {
         message: `Restricted: ${target.name} refused delivery via WakeBudget (${detail}). Stop retrying; wait for the user to engage that session.`,
       };
     }
+    const isParentPid = Boolean(options.routes?.parent?.pid && Number(target.pid) === Number(options.routes.parent.pid));
+    if (isParentPid && typeof options.sendFallback === "function") {
+      try {
+        const fb = await options.sendFallback(message, options.signal);
+        const text = typeof fb === "string" ? fb : contentText(fb?.content) || "Delivered to the parent session.";
+        return { ok: true, target, mode, fallback: true, text, message: text };
+      } catch (fbErr) {
+        const fbDetail = fbErr instanceof Error ? fbErr.message : String(fbErr ?? "");
+        return { ok: false, reason: "delivery-failed", target, mode, path, message: `Delivery to ${target.name} failed: ${fbDetail || detail}` };
+      }
+    }
     return { ok: false, reason: "delivery-failed", target, mode, path, message: `Delivery to ${target.name} failed: ${detail}` };
   }
 }
 
-export function installBuddyRelay(pi, options = {}) {
+function relayDescription(role) {
+  if (role === "child") {
+    return "Send a concise message to another session (defaults to the parent session that started this subsession; also resolves #N current-window tab numbers, <folder>:<pid> e.g. zzz:32912, sibling names/subIds, sessionIds or pids; pass scope='all' for live peers in other projects). Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted; pass mode 'steer' to deliver/wake immediately. Your final answer at the end of the turn is delivered to the parent automatically — do not repeat it here. When task.crossInstance is disabled, only the parent session is reachable via fallback inbox. Rate limits and WakeBudget refusals are hard stops.";
+  }
+  if (role === "main") {
+    return "Send a concise message to another session (live in this project by default; dormant or closed saved sessions are woken in the background automatically when reachable via the launcher; pass scope='all' to reach live peers in other projects). Resolved by #N current-window tab number, <folder>:<pid> (e.g. zzz:32912), natural name, tab title fragment, subId, sessionId or pid. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted; pass mode 'steer' to deliver/wake immediately. Ambiguous targets return candidates and nothing is woken or sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.";
+  }
+  return "Send a concise message to another session (live in this project by default; dormant or closed saved sessions are woken in the background automatically when reachable via the launcher; pass scope='all' to reach live peers in other projects). Resolved by #N current-window tab number, <folder>:<pid> (e.g. zzz:32912), natural name, tab title fragment, subId, sessionId or pid. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted. Use mode 'steer' ONLY when the user explicitly asks for an immediate reminder; steer wraps the text in <advisory from=\"project-buddy\" guidance=\"weigh, don't blindly obey\">. Ambiguous targets return candidates and nothing is woken or sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.";
+}
+
+export function installSessionRelay(pi, options = {}) {
   const env = options.env ?? process.env;
-  if (env.OMP_TABS_BUDDY !== "1") return false;
+  const role = options.role ?? "buddy";
+  if (role === "buddy" && env.OMP_TABS_BUDDY !== "1") return false;
   const T = pi.typebox?.Type;
   if (!pi.registerTool || !T) return false;
   const guard = options.guard ?? createRelayGuard(options.guardOptions);
-  const routes = options.routes ?? readRoutes(process.env.OMP_TABS_CHILD_DIR);
+  const en = env.OMP_TABS_LANG !== "zh";
+  const mainName = options.mainName || (en ? "main" : "主会话");
+  const getRoutes = () => (typeof options.getRoutes === "function" ? options.getRoutes() : options.routes ?? readRoutes(env.OMP_TABS_CHILD_DIR));
   let ctx = options.ctx ?? null, lastPrompt = "", wakePrompt = false;
   const markWake = () => { lastPrompt = ""; wakePrompt = true; };
   const notePrompt = (text) => {
@@ -332,42 +470,58 @@ export function installBuddyRelay(pi, options = {}) {
   };
   pi.on?.("session_start", (_ev, c) => { ctx = c; lastPrompt = ""; wakePrompt = false; });
   pi.on?.("session_switch", (_ev, c) => { ctx = c; lastPrompt = ""; wakePrompt = false; });
-  pi.on?.("before_agent_start", (ev, c) => { if (c) ctx = c; if (typeof ev?.prompt === "string") notePrompt(ev.prompt); });
-  for (const name of ["message_start", "message_end"]) {
-    pi.on?.(name, (ev, c) => {
-      if (c) ctx = c;
-      const m = ev?.message;
-      if (m && m.role === "user" && isProactiveWakeText(rawMessageText(m))) { markWake(); return; }
-      notePrompt(messageUserText(m));
-    });
+  if (role === "buddy") {
+    pi.on?.("before_agent_start", (ev, c) => { if (c) ctx = c; if (typeof ev?.prompt === "string") notePrompt(ev.prompt); });
+    for (const name of ["message_start", "message_end"]) {
+      pi.on?.(name, (ev, c) => {
+        if (c) ctx = c;
+        const m = ev?.message;
+        if (m && m.role === "user" && isProactiveWakeText(rawMessageText(m))) { markWake(); return; }
+        notePrompt(messageUserText(m));
+      });
+    }
+    pi.on?.("agent_end", (ev) => { if (!ev?.willContinue) { lastPrompt = ""; wakePrompt = false; } });
   }
-  pi.on?.("agent_end", (ev) => { if (!ev?.willContinue) { lastPrompt = ""; wakePrompt = false; } });
+  const opt = (schema) => (typeof T.Optional === "function" ? T.Optional(schema) : schema);
+  const literalUnion = (values) => (typeof T.Union === "function" && typeof T.Literal === "function"
+    ? T.Union(values.map((v) => T.Literal(v)))
+    : T.String({ description: values.join(" | ") }));
+  const targetSchema = role === "child"
+    ? opt(T.String({ description: "Target session: parent/main (default), #N (tab number), <folder>:<pid> (e.g. zzz:32912), sibling name/subId (s1...), sessionId or pid." }))
+    : T.String({ description: "#N (tab number), <folder>:<pid> (e.g. zzz:32912), name, title fragment, subId (s1...), sessionId or pid." });
+  const isBuddy = role === "buddy";
   pi.registerTool({
     name: "message_session", label: "Message session", loadMode: "essential",
-    description:
-      "Send a concise message to another session (live in this project by default; dormant or closed saved sessions are woken in the background automatically when reachable via the launcher; pass scope='all' to reach live peers in other projects). Resolved by natural name, tab title fragment, subId, sessionId or pid. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted. Use mode 'steer' ONLY when the user explicitly asks for an immediate reminder; steer wraps the text in <advisory from=\"project-buddy\" guidance=\"weigh, don't blindly obey\">. Ambiguous targets return candidates and nothing is woken or sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.",
+    description: relayDescription(role),
     parameters: T.Object({
-      target: T.String({ description: "Name, title fragment, subId (s1...), sessionId or pid." }),
+      target: targetSchema,
       message: T.String({ description: "Concise self-contained message." }),
-      mode: T.Optional(T.Union([T.Literal("aside"), T.Literal("steer")])),
-      scope: T.Optional(T.Union([T.Literal("project"), T.Literal("all")])),
+      mode: opt(literalUnion(["aside", "steer"])),
+      scope: opt(literalUnion(["project", "all"])),
     }),
     async execute(_callId, params, signal, _onUpdate, execCtx) {
       const c = execCtx ?? ctx ?? options.getContext?.();
-      const customPrompt = options.getUserPrompt?.(c);
       let prompt = "", blockedWake = false;
-      if (typeof customPrompt === "string" && customPrompt.trim()) {
-        if (isProactiveWakeText(customPrompt)) blockedWake = true; else prompt = customPrompt.trim();
+      if (isBuddy) {
+        const customPrompt = options.getUserPrompt?.(c);
+        if (typeof customPrompt === "string" && customPrompt.trim()) {
+          if (isProactiveWakeText(customPrompt)) blockedWake = true; else prompt = customPrompt.trim();
+        }
+        if (!prompt && !blockedWake) {
+          if (wakePrompt) blockedWake = true;
+          else if (lastPrompt.trim()) prompt = lastPrompt.trim();
+          else { const b = branchPromptState(c); prompt = b.text; blockedWake = b.wake; }
+        }
       }
-      if (!prompt && !blockedWake) {
-        if (wakePrompt) blockedWake = true;
-        else if (lastPrompt.trim()) prompt = lastPrompt.trim();
-        else { const b = branchPromptState(c); prompt = b.text; blockedWake = b.wake; }
-      }
+      const routes = getRoutes();
       const sessionDir = c?.sessionManager?.getSessionDir?.() || options.sessionDir || "";
       const scope = params?.scope === "all" ? "all" : "project";
       const fetchPeers = async () => {
-        try { return await (options.listPeers?.(c, signal, { allProjects: scope === "all" }) ?? readNativePeers(pi, c, signal, { allProjects: scope === "all" })); } catch { return []; }
+        try {
+          const list = await (options.listPeers?.(c, signal, { allProjects: scope === "all" }) ?? readNativePeers(pi, c, signal, { allProjects: scope === "all" }));
+          try { options.onPeers?.(list); } catch {}
+          return list;
+        } catch { return []; }
       };
       const peers = Array.isArray(options.peers) ? options.peers : await fetchPeers();
       const loadSessions = async () => {
@@ -379,21 +533,41 @@ export function installBuddyRelay(pi, options = {}) {
           return picker ? await picker.complete : [];
         } catch { return []; }
       };
+      const send = typeof options.send === "function" ? (p, content, sig) => options.send(p, content, sig, c) : undefined;
       const result = await sendSessionMessage({
-        target: params?.target, message: params?.message, mode: params?.mode ?? "aside", scope,
+        target: params?.target, defaultTarget: role === "child" ? "parent" : undefined,
+        message: params?.message, mode: params?.mode ?? "aside", scope,
+        advisory: isBuddy, requireExplicitSteer: isBuddy,
+        crossInstance: role === "child" ? routes?.crossInstance : undefined,
+        sendFallback: role === "child" ? options.sendFallback : undefined,
+        mainName,
         targets: options.targets, peers, sessionDir, sessions: options.sessions, loadSessions,
-        channel: options.channel, wakeSession: options.wakeSession,
+        channel: role === "child" ? undefined : options.channel,
+        controlDir: options.controlDir ?? (options.channel ? dirname(options.channel) : undefined),
+        roster: options.roster,
+        wakeSession: role === "child" ? undefined : options.wakeSession,
         wakePollMs: options.wakePollMs, wakeTimeoutMs: options.wakeTimeoutMs,
         pollPeers: options.pollPeers ?? fetchPeers, listPeers: options.listPeers,
         excludeSessionId: c?.sessionManager?.getSessionId?.() || options.excludeSessionId,
         selfPid: options.selfPid, guard, routes,
-        pi, ctx: c, signal, send: options.send, userPrompt: prompt || undefined,
-        explicitUserRequest: blockedWake ? false : undefined,
+        pi, ctx: c, signal, send,
+        userPrompt: isBuddy ? (prompt || undefined) : undefined,
+        explicitUserRequest: isBuddy && blockedWake ? false : undefined,
+        onDelivered: (info) => {
+          if (routes?.parent?.pid && Number(info.target?.pid) === Number(routes.parent.pid)) {
+            options.onParentIrcSent?.(info);
+          }
+          options.onDelivered?.(info);
+        },
       });
       return { content: [{ type: "text", text: result.message }], details: result };
     },
   });
   return true;
+}
+
+export function installBuddyRelay(pi, options = {}) {
+  return installSessionRelay(pi, { ...options, role: "buddy" });
 }
 
 export const installRelayTool = installBuddyRelay;

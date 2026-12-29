@@ -5,11 +5,11 @@ import { installFolds as realFolds } from "./folds-under-test.ts";
 
 // Keep extension helpers that do not require folding enabled available to
 // sibling extensions when the real folds module is replaced in integration.
-export { isAgentMessage } from "./folds-under-test.ts";
+export { IRC_TYPES, isAgentMessage } from "./folds-under-test.ts";
 
-export function installFolds(pi, lang) {
+export function installFolds(pi, lang, _copy, attach, wrap, options) {
   return realFolds(pi, lang, (text) => {
     if (process.env.OMP_TABS_RECORD_TEST !== "1") throw Error("Not a test session");
     writeFileSync(join(process.env.USERPROFILE, "detail-copy.txt"), text);
-  });
+  }, attach, wrap, options);
 }

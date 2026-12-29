@@ -136,5 +136,6 @@ func (a *app) cleanup() {
 			_ = os.Remove(t.channel + ".buddy.tmp")
 		}
 	}
+	a.removeRoster()
 	_ = os.Remove(a.controlDir)
 }

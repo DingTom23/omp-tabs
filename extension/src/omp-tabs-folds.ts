@@ -190,6 +190,7 @@ const recordTools = new Map([
   ["apply_patch", "Patch"],
   ["task", "Task"],
   ["subsession", "Subsession"],
+  ["message_session", "IRC"],
   ["lsp", "LSP"],
   ["checkpoint", "Checkpoint"],
   ["rewind", "Rewind"],
@@ -246,7 +247,7 @@ function subsessionDetail(args, result, failed, running, en) {
     const body = textParts(result);
     for (const text of body) put(text, failed ? red : "text");
     if (!body.length) {
-      put(running ? (en ? "Running…" : "执行中…") : en ? "No text · Ctrl+O" : "无文本 · Ctrl+O", muted);
+      put(running ? (en ? "Running…" : "执行中…") : (en ? "No text · " : "无文本 · ") + appearance.nativeHint, muted);
     }
     const entries = Object.entries(args ?? {});
     if (!entries.length) return;
@@ -296,17 +297,21 @@ function ircTime(ts) {
 // the first line and the usual fold reference. The open card shows the whole
 // message, who sent it to whom, when, and its metadata (mode, reply, id).
 function ircCard(fields, en) {
-  const { kind = "relay", replyTo, mode, id, timestamp, failed } = fields;
+  const { kind = "relay", replyTo, mode, deliveryMode, woke, id, timestamp, failed } = fields;
   const body = String(fields.body ?? "").trim();
   if (!body) return;
   const main = en ? "main" : "主会话";
   const from = clean(fields.from, 40) || "?";
   const to = clean(fields.to || main, 40) || main;
+  const fromDetail = clean(fields.fromDetail || from, 140) || from;
+  const toDetail = clean(fields.toDetail || to, 140) || to;
   const receipt = String(fields.receipt ?? "").trim();
+  const modeTag = clean(deliveryMode || (kind === "workpool" ? mode : ""), 24);
   const tags = [];
   if (kind === "autoreply") tags.push("auto");
-  if (kind === "workpool" && mode) tags.push(clean(mode, 24));
+  if (modeTag) tags.push(modeTag);
   if (replyTo) tags.push("reply");
+  if (woke) tags.push(en ? "woke" : "已唤醒");
   if (failed) tags.push(en ? "failed" : "失败");
   const first = body.replace(/\r\n?/g, "\n").split("\n").find((line) => line.trim()) ?? body;
   const summary = [`${from} → ${to}`, ...tags, clean(first, 96)].filter(Boolean).join(" · ");
@@ -315,13 +320,15 @@ function ircCard(fields, en) {
     summary,
     ink: failed ? red : kind === "autoreply" ? green : kind === "relay" || kind === "outgoing" ? blue : purple,
     detail(put) {
-      put(`◇ ${from} → ${to}`, failed ? red : blue);
+      put(`◇ ${fromDetail} → ${toDetail}`, failed ? red : blue);
       const meta = [];
       const time = ircTime(timestamp);
       if (time) meta.push(time);
       meta.push(kind);
-      if (mode) meta.push("mode " + clean(mode, 24));
+      if (deliveryMode) meta.push(clean(deliveryMode, 24));
+      if (mode && mode !== deliveryMode) meta.push("mode " + clean(mode, 24));
       if (replyTo) meta.push("reply");
+      if (woke) meta.push(en ? "woke" : "已唤醒");
       if (id) meta.push("id " + clean(id, 40));
       if (failed) meta.push(en ? "failed" : "失败");
       put(meta.join(" · "), failed ? red : muted);
@@ -331,21 +338,49 @@ function ircCard(fields, en) {
   };
 }
 
-function ircCardFromMessage(m, d, en) {
+function formatIrcParty(formatParty, spec, fallback) {
+  if (typeof formatParty !== "function") return { compact: fallback, detail: fallback };
+  try {
+    const res = formatParty(spec);
+    if (res && typeof res === "object") {
+      return {
+        compact: clean(res.compact, 40) || fallback,
+        detail: clean(res.detail, 140) || clean(res.compact, 40) || fallback,
+      };
+    }
+  } catch {}
+  return { compact: fallback, detail: fallback };
+}
+
+function ircCardFromMessage(m, d, en, formatParty) {
   const kind = ircKinds[m.customType] ?? "relay";
   const body = String(
     (kind === "incoming" ? d.message : d.body) ?? d.message ?? d.body ?? textParts(m).join("\n") ?? "",
   );
   if (!body.trim()) return;
+  const main = en ? "main" : "主会话";
   const fromRaw = kind === "workpool" ? `pool:${d.pool || d.from || "?"}` : d.fromLabel || d.from || "?";
-  const toRaw = kind === "incoming" ? d.to || "" : d.toLabel || d.to || "";
+  const toRaw = kind === "incoming" ? d.to || main : d.toLabel || d.to || main;
+  const fromFmt = formatIrcParty(
+    formatParty,
+    { id: d.from, label: kind === "workpool" ? fromRaw : (d.fromLabel || d.from), kind, pool: d.pool },
+    fromRaw,
+  );
+  const toFmt = formatIrcParty(
+    formatParty,
+    { id: d.to, label: d.toLabel || d.to || main },
+    toRaw,
+  );
   return ircCard({
     kind,
-    from: fromRaw,
-    to: toRaw,
+    from: fromFmt.compact,
+    fromDetail: fromFmt.detail,
+    to: toFmt.compact,
+    toDetail: toFmt.detail,
     body,
     replyTo: !!d.replyTo,
     mode: d.mode || "",
+    deliveryMode: d.deliveryMode || (kind !== "workpool" ? d.mode || "" : ""),
     id: d.id || "",
     timestamp: m.timestamp,
     failed: !!(m.isError || d.isError || d.error || d.failed || d.deliveryError || d.status === "failed"),
@@ -354,26 +389,49 @@ function ircCardFromMessage(m, d, en) {
 
 // A folded card for an IRC message painted by OMP's native `card|omp.irc`
 // painter. OMP hands the painter the same fields omp-tabs-irc.ts collects.
-export function ircPaintedCard(message, en = true) {
+export function ircPaintedCard(message, en = true, formatParty) {
   if (!message || typeof message !== "object") return;
   const kind = ["incoming", "autoreply", "relay", "workpool", "outgoing"].includes(message.kind) ? message.kind : "relay";
   const body = String(message.body ?? "");
   if (!body.trim()) return;
+  const main = en ? "main" : "主会话";
   const rawFrom = kind === "workpool"
     ? (String(message.from ?? "").startsWith("pool:")
       ? String(message.from)
       : `pool:${message.pool || message.from || "?"}`)
     : message.from || "?";
-  const rawTo = message.toLabel || message.to || "";
+  const rawTo = message.toLabel || message.to || main;
+  const fromFmt = formatIrcParty(
+    formatParty,
+    {
+      id: message.fromPid || message.fromId || message.from,
+      label: kind === "workpool" ? rawFrom : (message.fromLabel || message.from),
+      kind,
+      pool: message.pool,
+    },
+    rawFrom,
+  );
+  const toFmt = formatIrcParty(
+    formatParty,
+    {
+      id: message.toPid || message.toId || message.to,
+      label: message.toLabel || message.to || main,
+    },
+    rawTo,
+  );
   const ts = Number(message.timestamp) || 0;
   const mode = typeof message.mode === "string" ? message.mode : "";
+  const deliveryMode = typeof message.deliveryMode === "string" ? message.deliveryMode : "";
   const card = ircCard({
     kind,
-    from: rawFrom,
-    to: rawTo,
+    from: fromFmt.compact,
+    fromDetail: fromFmt.detail,
+    to: toFmt.compact,
+    toDetail: toFmt.detail,
     body,
     replyTo: !!message.replyTo,
     mode,
+    deliveryMode,
     timestamp: ts,
     failed: !!message.error,
   }, en);
@@ -405,7 +463,7 @@ function writePreview(content) {
 
 // Outgoing agent:// messages, proc:// controls and cfg:// writes render as
 // their own compact record cards: IRC / Process / Config.
-function specialWriteCard(block, en) {
+function specialWriteCard(block, en, formatParty) {
   const args = block.args && typeof block.args === "object" ? block.args : {};
   const info = specialWrite(args);
   if (!info) return;
@@ -417,11 +475,24 @@ function specialWriteCard(block, en) {
   const timestamp = Number(block.timestamp) || 0;
   const state = failed ? (en ? "failed" : "失败") : running ? (en ? "running…" : "执行中…") : "";
   if (info.scheme === "agent") {
-    const target = info.rest.split(/[?#]/, 1)[0].replace(/\/+$/, "");
+    const qIdx = info.rest.search(/[?#]/);
+    const target = (qIdx >= 0 ? info.rest.slice(0, qIdx) : info.rest).replace(/\/+$/, "");
+    const query = qIdx >= 0 ? info.rest.slice(qIdx) : "";
+    const deliveryMode = /\bprogress\b/i.test(query) ? "aside" : "steer";
+    const main = en ? "main" : "主会话";
+    const msg = result?.details?.message;
+    const toFmt = formatIrcParty(
+      formatParty,
+      { id: target, label: msg?.toLabel || msg?.to || target },
+      msg?.toLabel || target || "?",
+    );
     return ircCard({
       kind: "outgoing",
-      from: en ? "main" : "主会话",
-      to: target || "?",
+      from: main,
+      fromDetail: main,
+      to: toFmt.compact,
+      toDetail: toFmt.detail,
+      deliveryMode,
       body: content,
       timestamp,
       failed,
@@ -523,7 +594,46 @@ export function sectionPaintedCard(role, term, en = true) {
   };
 }
 
-function recordCard(block, en) {
+function messageSessionCard(block, en, formatParty) {
+  const args = block.args && typeof block.args === "object" ? block.args : {};
+  const result = block.result;
+  const details = result?.details && typeof result.details === "object" ? result.details : {};
+  const t = details.target && typeof details.target === "object" ? details.target : undefined;
+  const body = String(args.message ?? "").trim();
+  if (!body) return;
+  const main = en ? "main" : "主会话";
+  const rawTo = t?.name || t?.title || args.target || (en ? "parent" : "父会话");
+  const toFmt = formatIrcParty(
+    formatParty,
+    {
+      id: t?.pid || t?.sessionId || args.target || "",
+      label: t?.name || t?.title || args.target || "",
+      subId: t?.subId,
+      sessionId: t?.sessionId,
+      cwd: t?.cwd,
+    },
+    rawTo,
+  );
+  const failed = Boolean(block.isError || result?.isError || details.ok === false);
+  const running = !failed && (block.isPartial || !result);
+  const receiptText = textParts(result).join("\n").trim();
+  const deliveryMode = String(details.mode || args.mode || "aside").toLowerCase();
+  return ircCard({
+    kind: "outgoing",
+    from: main,
+    fromDetail: main,
+    to: toFmt.compact,
+    toDetail: toFmt.detail,
+    deliveryMode,
+    woke: Boolean(details.woke),
+    body,
+    timestamp: Number(block.timestamp) || 0,
+    failed,
+    receipt: running ? (en ? "Sending…" : "发送中…") : receiptText,
+  }, en);
+}
+
+function recordCard(block, en, formatParty) {
   // Subsession traffic has its own compact rows and renders its reports itself,
   // rather than folding them into generic background-job notices.
   if (block.type === "message") {
@@ -566,8 +676,12 @@ function recordCard(block, en) {
   }
   if (block.type === "toolCall") {
     if (block.toolName === "write") {
-      const special = specialWriteCard(block, en);
+      const special = specialWriteCard(block, en, formatParty);
       if (special) return special;
+    }
+    if (block.toolName === "message_session") {
+      const msgCard = messageSessionCard(block, en, formatParty);
+      if (msgCard) return msgCard;
     }
     const name = recordTools.get(block.toolName);
     if (!name) return;
@@ -595,7 +709,7 @@ function recordCard(block, en) {
             for (const t of p.tasks) put("[" + t.status + "] " + t.content, "text");
           }
         } else if (!body.length) {
-          put(running ? (en ? "Running…" : "执行中…") : (en ? "No text · Ctrl+O" : "无文本 · Ctrl+O"), muted);
+          put(running ? (en ? "Running…" : "执行中…") : (en ? "No text · " : "无文本 · ") + appearance.nativeHint, muted);
         }
         if (Object.keys(args).length) {
           put(en ? "Arguments" : "参数", blue);
@@ -608,7 +722,7 @@ function recordCard(block, en) {
   const m = block.message;
   if (!m || m.display === false || m.role !== "custom") return;
   const d = m.details ?? {};
-  if (IRC_TYPES.has(m.customType)) return ircCardFromMessage(m, d, en);
+  if (IRC_TYPES.has(m.customType)) return ircCardFromMessage(m, d, en, formatParty);
   if (m.customType === "lsp-late-diagnostic" && d.files?.length) {
     const failed = d.files.some((file) => file.errored);
     return {
@@ -852,12 +966,8 @@ function fileDetail(entry, put, en) {
         ? "Running…"
         : "执行中…"
       : media && media !== "text"
-        ? en
-          ? "Non-text result · Ctrl+O"
-          : "非文本结果 · Ctrl+O"
-        : en
-          ? "No recorded text · Ctrl+O"
-          : "没有保存文本结果 · Ctrl+O";
+        ? (en ? "Non-text result · " : "非文本结果 · ") + appearance.nativeHint
+        : (en ? "No recorded text · " : "没有保存文本结果 · ") + appearance.nativeHint;
     put(note, muted);
   }
   if (!read && !hasText(details.diff) && typeof details.newText !== "string" && hasText(a.input)) {
@@ -884,7 +994,7 @@ function structuredDetail(entry, put, en) {
     const indent = "  ".repeat(depth);
     const label = indent + (name ? formatText(name).replaceAll("\n", "\\n") : '""');
     if (--budget < 0 || depth > 24) {
-      put(label + "  … Ctrl+O", amber);
+      put(label + "  … " + appearance.nativeHint, amber);
       return;
     }
     if (value !== null && typeof value === "object") {
@@ -925,7 +1035,7 @@ function structuredDetail(entry, put, en) {
   const media = Array.isArray(entry.result?.content)
     ? entry.result.content.filter((p) => p?.type && p.type !== "text")
     : [];
-  for (const p of media) put("[" + clean(p.type, 24) + "] · Ctrl+O", muted);
+  for (const p of media) put("[" + clean(p.type, 24) + "] · " + appearance.nativeHint, muted);
   if (!parts.length && !media.length)
     put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
 }
@@ -1222,7 +1332,7 @@ function detailLines(entry, width, en) {
     }
   }
   if (remaining <= 0)
-    lines.push(span(en ? "… Ctrl+O for the native card" : "… 按 Ctrl+O 查看原生详情", amber));
+    lines.push(span(en ? "… " + appearance.nativeHint + " for the native card" : "… 按 " + appearance.nativeHint + " 查看原生详情", amber));
   entry.cache = { width, tall, head, lines, plain, outputStart, clipped: remaining <= 0 };
   return lines;
 }
@@ -1600,8 +1710,9 @@ async function copyDetailText(text) {
   await copyToClipboard(text);
 }
 
-export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = copyDetailText, attach = attachLook, wrap = wrapPainter) {
+export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = copyDetailText, attach = attachLook, wrap = wrapPainter, options = {}) {
   const en = lang === "en";
+  const formatParty = typeof options?.formatParty === "function" ? options.formatParty : undefined;
   const terminals = terminalHistory();
   function toolInfo(name) {
     if (!tools) {
@@ -1650,12 +1761,39 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     nativeExpanded = false,
     unlistenInput,
     restorePainters;
+  // #group.position is a display label. File effects, retries and splitAt
+  // can move a command after the launcher has already selected it. Share
+  // only opaque numbers with the launcher, never arguments or call IDs.
+  let epoch = "", slot = 0, indexDirty = false;
+  const slots = new WeakMap();
+  function publishIndex() {
+    if (!indexDirty || !owner || !options.publishIndex) return;
+    const refs = {};
+    for (const group of groups.values()) {
+      for (const [i, item] of group.items.entries()) {
+        if (!slots.has(item)) slots.set(item, ++slot);
+        refs[group.seq + "." + (i + 1)] = slots.get(item);
+      }
+    }
+    try {
+      options.publishIndex({ v: 1, epoch, native: nativeExpanded, refs });
+      indexDirty = false;
+    } catch {
+      // Retry from the host poll if the atomic replace raced a reader.
+    }
+  }
+  function indexChanged() {
+    if (indexDirty || !options.publishIndex) return;
+    indexDirty = true;
+    queueMicrotask(publishIndex);
+  }
   const expandKey = /\x0f|\x1b\[(?:111|79);(?:5|6|13|14)(?::[12])?u|\x1b\[79;\d+;\d+;1;[^_]*_/;
   function syncExpanded() {
     if (!owner?.ui?.getToolsExpanded) return;
     const next = Boolean(owner.ui.getToolsExpanded());
     if (next === nativeExpanded) return;
     nativeExpanded = next;
+    indexChanged();
     clearTimeout(timer);
     timer = undefined;
     dirty.clear();
@@ -1800,7 +1938,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const native = next(node, cx);
     try {
       const props = node?.props?.() ?? {};
-      const entry = ircPaintedCard(props.term?.message, en);
+      const entry = ircPaintedCard(props.term?.message, en, formatParty);
       if (entry) return paintPainted(entry, cx, native);
     } catch {
       /* keep the native card if its props don't match */
@@ -1902,6 +2040,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     terminals.bind(item);
     if (last.items.length === 1 && last.items[0].open) last.open = true;
     last.items.push(item);
+    indexChanged();
     calls.set(id, item);
     if (started) {
       early.add(item);
@@ -1917,6 +2056,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       at = group.items.indexOf(item);
     if (at <= 0 || group.seq !== serial) return;
     const moved = group.items.splice(at);
+    indexChanged();
     last = { seq: ++serial, items: moved, open: false };
     groups.set(last.seq, last);
     for (const entry of moved) entry.group = last;
@@ -1929,6 +2069,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   // OMP replaces the old card with a new one at the bottom, so the call
   // leaves its old run unless it already starts the newest one.
   function replay(item) {
+    indexChanged();
     const old = item.group;
     if (item.hasFileCards) {
       old.items.splice(old.items.indexOf(item) + 1, old.items.filter((x) => x.owner === item).length);
@@ -2013,6 +2154,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     fileCards.add(item.id + ":changes");
     if (group.items.length === 1 && item.open) group.open = true;
     group.items.splice(group.items.indexOf(item) + 1, 0, ...cards);
+    indexChanged();
     refresh(group);
   }
 
@@ -2127,6 +2269,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   }
   function load(ctx, keepNotices = false) {
     clearCommands();
+    epoch = crypto.randomUUID();
+    indexChanged();
     const shown = keepNotices ? [] : clearNotices();
     owner = ctx;
     const wasExpanded = nativeExpanded;
@@ -2266,6 +2410,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const next = Boolean(owner.ui.getToolsExpanded());
     if (next === nativeExpanded) return;
     nativeExpanded = next;
+    indexChanged();
     wakePainted();
   });
 
@@ -2296,7 +2441,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     // compact/hidden/undefined and "full" so OMP's inline host replays retired
     // blocks on Ctrl+O even when a session has no folded commands.
     if (nativeExpanded && block?.id) return "full";
-    const card = recordCard(block, en);
+    const card = recordCard(block, en, formatParty);
     if (card && block.id) {
       if (card.todoError) todoErrors.add(card.todoError);
       const key = noticeKey(block);
@@ -2419,12 +2564,25 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }, 1300).unref?.();
   };
   const toggle = (code) => {
+    // Older launchers send the bare ref. Versioned packets must still
+    // refer to the very same session and item at consumption time.
+    let expected;
+    if (typeof code === "string" && code.startsWith("@")) {
+      const packet = /^@([0-9a-f-]{36})\/(\d{1,10})\/(.+)$/.exec(code);
+      if (!packet || packet[1] !== epoch || nativeExpanded) return;
+      expected = Number(packet[2]);
+      code = packet[3];
+    }
     const match = /^(N?[1-9]\d{0,8})(?:\.([1-9]\d{0,8}))?(?::(up|down|prev|next|copy|cmd|raw|input)(\d{0,2}))?$/.exec(String(code));
     if (!match || (match[4] && match[3] !== "up" && match[3] !== "down")) return;
     const notice = match[1].startsWith("N");
     if (notice && match[2]) return;
     const group = notice ? notices.get(match[1]) : groups.get(Number(match[1]));
     if (!group) return;
+    if (expected !== undefined) {
+      const actual = match[2] ? slots.get(group.items[Number(match[2]) - 1]) : 0;
+      if (expected !== actual) return;
+    }
     if (!notice && !match[2]) {
       if (match[3]) return;
       if (group.items.length < 2) return;
@@ -2496,5 +2654,6 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if ((g.open || g.auto || g.items.length === 1) && g.items.some((x) => x.open)) refresh(g);
   };
   toggle.syncExpanded = syncExpanded;
+  toggle.publishIndex = publishIndex;
   return toggle;
 }

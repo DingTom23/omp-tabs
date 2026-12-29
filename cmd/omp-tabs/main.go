@@ -41,10 +41,12 @@ type tab struct {
 	channel                 string
 	detailFocus             string
 	cardFocus               string // selected fold card ref, for the local Ctrl+O
+	cards                   *cardIndex
 	foldView                *foldAnchor
 	dock                    dockLayout
 	subs                    subsState
 	voice                   voiceTabState
+	mcpLoaded               []string
 	stateRaw                string
 	stateSeq                uint64
 	attentionSeq            uint64 // trigger order for Ctrl+Q pending priority
@@ -55,6 +57,7 @@ type tab struct {
 	rebuildUntil            time.Time
 	rebuildAt               time.Time
 	ctrlOReplay             time.Time
+	reading                 *readingAnchor
 	scrollEsc               time.Time
 	watch                   string
 	fresh                   bool
@@ -149,6 +152,7 @@ type app struct {
 	buddyResetPending bool
 	buddyPurgePending bool
 	buddyReturn       *tab
+	rosterLast        string
 }
 
 // Keep both sides of each PTY serviced even when another tab has focus.
@@ -342,6 +346,8 @@ func (a *app) startTab(t *tab) error {
 	t.started = time.Now()
 	t.dormant, t.failed = false, false
 	t.channel = channel
+	t.cards, t.cardFocus, t.detailFocus, t.foldView = nil, "", "", nil
+	t.cancelReadingReplay()
 	t.voice = voiceTabState{}
 	t.stateRaw, t.stateSeq = "", 0
 	t.attentionSeq = 0
@@ -362,6 +368,7 @@ func (a *app) startTab(t *tab) error {
 	})
 	a.listen(t)
 	t.pump(cmd, a.events)
+	a.writeRoster()
 	return nil
 }
 
@@ -382,7 +389,11 @@ func (a *app) retitle(t *tab, raw string) {
 			newlyUnread = true
 		}
 	}
+	prevName := t.name
 	t.name, t.busy, t.waiting = name, busy, wait
+	if prevName != name {
+		a.writeRoster()
+	}
 	if (wait && !wasWaiting) || newlyUnread {
 		a.touchAttention(t)
 	}
@@ -746,16 +757,14 @@ func (a *app) typeKey(k press) {
 		a.scrollBy(-a.settings.scrolling.page(a.h))
 		return
 	}
-	if c, ok := readChord(k.seq); ok && c == (chord{'o', ctrlMod}) && !a.pasting {
-		if focused {
-			// Toggle just the selected card instead of OMP's global expand.
-			a.sendFold(t, t.cardFocus)
+	c, action, _ := a.shortcuts().lookup(k.seq)
+	forceGlobal := action == globalDetails && a.cardFocusable(t)
+	if !a.pasting && (forceGlobal || c == (chord{'o', ctrlMod})) {
+		if focused && !forceGlobal && a.toggleSelectedCard(t) {
 			return
 		}
-		// Ctrl+O redraws the transcript in place. Let history tracking keep
-		// our scroll position, without following a now-hidden compact fold.
-		t.foldView, t.detailFocus, a.foldDown = nil, "", nil
-		t.ctrlOReplay = time.Now().Add(rebuildWait)
+		a.nativeDetails(t, k, forceGlobal)
+		return
 	} else if t.scroll != 0 {
 		a.backToBottom()
 	}
@@ -834,6 +843,7 @@ func (t *tab) kitty() int {
 }
 func (a *app) scrollBy(delta int) {
 	t := a.active
+	t.cancelReadingReplay()
 	t.foldView = nil
 	t.detailFocus = ""
 	t.scrollEsc = time.Time{}
@@ -1291,11 +1301,13 @@ func (a *app) paint() {
 	t := a.active
 	if a.find != nil && (a.find.tab != t || t == nil || t.vt == nil) {
 		a.find = nil
-	} else if a.find != nil && a.find.stale {
-		a.findUpdate(a.find, false)
 	}
 	var lines []string
 	if a.dirty && !subview {
+		if t.reading != nil && t.rebuilding(time.Now()) && a.frames != nil {
+			return
+		}
+		a.syncCardIndex(t)
 		lines = strings.Split(t.vt.Render(), "\n")
 		dock, fill := t.layoutDock(lines, a.w), 0
 		if !t.vt.IsAltScreen() {
@@ -1316,6 +1328,10 @@ func (a *app) paint() {
 			t.scroll = max(0, t.scroll-fill+previous)
 		}
 		t.dock = dock
+	}
+	// A partial replay may not contain the selected match yet.
+	if a.find != nil && a.find.stale {
+		a.findUpdate(a.find, false)
 	}
 	if !subview {
 		if t.vt.IsAltScreen() {
@@ -1506,7 +1522,7 @@ var launcherAssets = []string{
 	"omp-tabs-voice.ts", "omp-tabs-irc.ts", "omp-tabs-tree.ts", "omp-tabs-mesh.ts",
 	"omp-tabs-buddy.ts", "omp-tabs-buddy-observe.ts", "omp-tabs-buddy-search.ts",
 	"omp-tabs-buddy-memory.ts", "omp-tabs-buddy-relay.ts", "omp-tabs-buddy-proactive.ts",
-	"omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts",
+	"omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts", "omp-tabs-mcp.ts",
 }
 
 func run() error {

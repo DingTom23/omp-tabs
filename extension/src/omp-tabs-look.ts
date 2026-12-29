@@ -6,7 +6,7 @@
 export const DOT = "●";
 const FLASH_MS = 600;
 export const appearance = (() => {
-  const defaults = { motion: "subtle", liveGroup: "auto", outputPreview: 2, highlightFailures: true, detailRows: 0, chimeAfter: 5 };
+  const defaults = { motion: "subtle", liveGroup: "auto", outputPreview: 2, highlightFailures: true, detailRows: 0, chimeAfter: 5, nativeHint: "Esc → Ctrl+O" };
   try {
     return { ...defaults, ...JSON.parse(process.env.OMP_TABS_APPEARANCE || "{}") };
   } catch {

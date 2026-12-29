@@ -77,21 +77,41 @@ const kindMap = {
   "irc:workpool": "workpool",
 };
 
-export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !== "zh", resolve) {
+function applyFormatParty(formatParty, spec, fallback) {
+  if (typeof formatParty !== "function") return { compact: fallback, detail: undefined, unknown: false };
+  try {
+    const res = formatParty(spec);
+    if (res && typeof res === "object") {
+      return {
+        compact: plain(res.compact, 40) || fallback,
+        detail: plain(res.detail, 140) || plain(res.compact, 40) || fallback,
+        unknown: Boolean(res.unknown),
+      };
+    }
+  } catch {}
+  return { compact: fallback, detail: fallback, unknown: false };
+}
+
+export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !== "zh", resolve, formatParty) {
   if (!message || typeof message !== "object") return null;
   const main = en ? "main" : "主会话";
   if (message.role === "user" && message.parentIrc && typeof message.parentIrc === "object") {
     const p = message.parentIrc;
     const body = String(p.body ?? "").trim();
     if (!body) return null;
-    const from = plain(labelParty(p.from || "parent", resolve, main, en), 40) || "parent";
-    return {
+    const rawFrom = p.from || "parent";
+    const fallbackFrom = plain(labelParty(rawFrom, resolve, main, en), 40) || "parent";
+    const fromFmt = applyFormatParty(formatParty, { id: rawFrom, label: fallbackFrom }, fallbackFrom);
+    const entry = {
       kind: "incoming",
-      from,
+      from: fromFmt.compact,
+      ...(fromFmt.detail ? { fromDetail: fromFmt.detail, toDetail: main } : {}),
       to: main,
       body,
       ts: Number(message.timestamp) || Date.now(),
     };
+    if (fromFmt.unknown) Object.defineProperty(entry, "_unknownParty", { value: true, enumerable: false });
+    return entry;
   }
   if (message.display === false) return null;
   const type = message.customType;
@@ -103,41 +123,67 @@ export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !=
   // Prefer the readable fromLabel OMP computed from the AgentMesh roster;
   // otherwise resolve numeric pids through the caller's route map.
   const rawFrom = kind === "workpool" ? `pool:${d.pool || d.from || "?"}` : d.fromLabel || d.from || "?";
-  const from = plain(kind === "workpool" ? rawFrom : labelParty(rawFrom, resolve, main, en), 40) || "?";
+  const fallbackFrom = plain(kind === "workpool" ? rawFrom : labelParty(rawFrom, resolve, main, en), 40) || "?";
+  const fromFmt = applyFormatParty(
+    formatParty,
+    { id: d.from, label: kind === "workpool" ? rawFrom : (d.fromLabel || d.from), kind, pool: d.pool },
+    fallbackFrom,
+  );
   const rawTo = kind === "incoming" ? d.to || main : d.toLabel || d.to || main;
-  const to = plain(labelParty(rawTo, resolve, main, en), 40) || main;
-  return {
+  const fallbackTo = plain(labelParty(rawTo, resolve, main, en), 40) || main;
+  const toFmt = applyFormatParty(formatParty, { id: d.to, label: d.toLabel || d.to || main }, fallbackTo);
+  const entry = {
     ...(typeof d.id === "string" && d.id ? { id: d.id } : {}),
     kind,
-    from,
-    to,
+    from: fromFmt.compact,
+    to: toFmt.compact,
+    ...(fromFmt.detail ? { fromDetail: fromFmt.detail } : {}),
+    ...(toFmt.detail ? { toDetail: toFmt.detail } : {}),
     body,
     ...(d.replyTo ? { replyTo: true } : {}),
     ...(d.mode ? { mode: plain(d.mode, 24) } : {}),
+    ...(d.deliveryMode ? { deliveryMode: plain(d.deliveryMode, 24) } : {}),
     ts: Number(message.timestamp) || Date.now(),
   };
+  if (fromFmt.unknown || toFmt.unknown) Object.defineProperty(entry, "_unknownParty", { value: true, enumerable: false });
+  return entry;
 }
 
-export function extractIrcFromCard(msg, en = process.env.OMP_TABS_LANG !== "zh", resolve) {
+export function extractIrcFromCard(msg, en = process.env.OMP_TABS_LANG !== "zh", resolve, formatParty) {
   if (!msg || typeof msg !== "object") return null;
   const body = String(msg.body ?? "").trim();
   if (!body) return null;
   const main = en ? "main" : "主会话";
   const kind = msg.kind || "relay";
   const rawFrom = kind === "workpool" ? `pool:${msg.pool || msg.from || "?"}` : msg.from || "?";
-  const from = plain(kind === "workpool" ? rawFrom : labelParty(rawFrom, resolve, main, en), 40) || "?";
+  const fallbackFrom = plain(kind === "workpool" ? rawFrom : labelParty(rawFrom, resolve, main, en), 40) || "?";
+  const fromFmt = applyFormatParty(
+    formatParty,
+    { id: msg.fromPid || msg.fromId || msg.from, label: kind === "workpool" ? rawFrom : (msg.fromLabel || msg.from), kind, pool: msg.pool },
+    fallbackFrom,
+  );
   const rawTo = msg.toLabel || msg.to || main;
-  const to = plain(labelParty(rawTo, resolve, main, en), 40) || main;
-  return {
+  const fallbackTo = plain(labelParty(rawTo, resolve, main, en), 40) || main;
+  const toFmt = applyFormatParty(
+    formatParty,
+    { id: msg.toPid || msg.toId || msg.to, label: msg.toLabel || msg.to || main },
+    fallbackTo,
+  );
+  const entry = {
     ...(typeof msg.id === "string" && msg.id ? { id: msg.id } : {}),
     kind,
-    from,
-    to,
+    from: fromFmt.compact,
+    to: toFmt.compact,
+    ...(fromFmt.detail ? { fromDetail: fromFmt.detail } : {}),
+    ...(toFmt.detail ? { toDetail: toFmt.detail } : {}),
     body,
     ...(msg.replyTo ? { replyTo: true } : {}),
     ...(msg.mode ? { mode: plain(msg.mode, 24) } : {}),
+    ...(msg.deliveryMode ? { deliveryMode: plain(msg.deliveryMode, 24) } : {}),
     ts: Number(msg.timestamp) || Date.now(),
   };
+  if (fromFmt.unknown || toFmt.unknown) Object.defineProperty(entry, "_unknownParty", { value: true, enumerable: false });
+  return entry;
 }
 
 export function extractIrcFromWrite(
@@ -147,23 +193,81 @@ export function extractIrcFromWrite(
   en = process.env.OMP_TABS_LANG !== "zh",
   ts = Date.now(),
   resolve,
+  formatParty,
 ) {
   if (!isAgentMessage("write", args)) return null;
   const body = String(args?.content ?? "").trim();
   if (!body) return null;
   const main = en ? "main" : "主会话";
   const msg = result?.details?.message;
-  const target = String(args.path).trim().replace(/^agent:\/\//i, "").split(/[?#]/, 1)[0];
-  const to = plain(labelParty(msg?.toLabel || msg?.to || target || "?", resolve, main, en), 40) || "?";
+  const rawPath = String(args.path).trim().replace(/^agent:\/\//i, "");
+  const qIdx = rawPath.search(/[?#]/);
+  const target = (qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath).replace(/\/+$/, "");
+  const query = qIdx >= 0 ? rawPath.slice(qIdx) : "";
+  const deliveryMode = /\bprogress\b/i.test(query) ? "aside" : "steer";
+  const fallbackTo = plain(labelParty(msg?.toLabel || msg?.to || target || "?", resolve, main, en), 40) || "?";
+  const toFmt = applyFormatParty(
+    formatParty,
+    { id: target, label: msg?.toLabel || msg?.to || target },
+    fallbackTo,
+  );
   const failed = Boolean(isError || result?.isError);
-  return {
+  const entry = {
     kind: "outgoing",
     from: main,
-    to,
+    to: toFmt.compact,
+    ...(toFmt.detail ? { fromDetail: main, toDetail: toFmt.detail } : {}),
+    deliveryMode,
     body,
     ...(failed ? { error: true } : {}),
     ts: Number(ts) || Date.now(),
   };
+  if (toFmt.unknown) Object.defineProperty(entry, "_unknownParty", { value: true, enumerable: false });
+  return entry;
+}
+
+export function extractIrcFromMessageSession(
+  args,
+  result,
+  isError = false,
+  en = process.env.OMP_TABS_LANG !== "zh",
+  ts = Date.now(),
+  resolve,
+  formatParty,
+) {
+  const body = String(args?.message ?? "").trim();
+  if (!body) return null;
+  const main = en ? "main" : "主会话";
+  const details = result?.details && typeof result.details === "object" ? result.details : {};
+  const t = details.target && typeof details.target === "object" ? details.target : undefined;
+  const rawLabel = t?.name || t?.title || args?.target || (en ? "parent" : "父会话");
+  const fallbackTo = plain(labelParty(rawLabel, resolve, main, en), 40) || "?";
+  const toFmt = applyFormatParty(
+    formatParty,
+    {
+      id: t?.pid || t?.sessionId || args?.target || "",
+      label: t?.name || t?.title || args?.target || "",
+      subId: t?.subId,
+      sessionId: t?.sessionId,
+      cwd: t?.cwd,
+    },
+    fallbackTo,
+  );
+  const deliveryMode = plain(details.mode || args?.mode || "aside", 24);
+  const failed = Boolean(isError || result?.isError || details.ok === false);
+  const entry = {
+    kind: "outgoing",
+    from: main,
+    to: toFmt.compact,
+    ...(toFmt.detail ? { fromDetail: main, toDetail: toFmt.detail } : {}),
+    ...(deliveryMode ? { deliveryMode } : {}),
+    ...(details.woke ? { woke: true } : {}),
+    body,
+    ...(failed ? { error: true } : {}),
+    ts: Number(ts) || Date.now(),
+  };
+  if (toFmt.unknown) Object.defineProperty(entry, "_unknownParty", { value: true, enumerable: false });
+  return entry;
 }
 
 function directionLabel(entry) {
@@ -206,10 +310,13 @@ export function formatIrcReaderLines(entries, en = process.env.OMP_TABS_LANG !==
     const time = clockTime(entry.ts);
     if (time) meta.push(time);
     if (entry.kind === "autoreply") meta.push("auto");
-    if (entry.kind === "workpool" && entry.mode) meta.push(entry.mode);
+    if (entry.deliveryMode) meta.push(entry.deliveryMode);
+    if (entry.mode && entry.mode !== entry.deliveryMode) meta.push(entry.mode);
     if (entry.replyTo) meta.push("reply");
+    if (entry.woke) meta.push(en ? "woke" : "已唤醒");
     if (entry.error) meta.push(en ? "failed" : "失败");
-    const head = `◇ ${directionLabel(entry)}${meta.length ? "  ·  " + meta.join(" · ") : ""}`;
+    const headDir = `${entry.fromDetail || entry.from || "?"} → ${entry.toDetail || entry.to || "?"}`;
+    const head = `◇ ${headDir}${meta.length ? "  ·  " + meta.join(" · ") : ""}`;
     lines.push([head, entry.error ? "error" : "accent"]);
     const bodyLines = String(entry.body ?? "").replace(/\r\n?/g, "\n").split("\n");
     for (const line of bodyLines) lines.push(["  " + line, "text"]);
@@ -221,6 +328,8 @@ export function installIrc(pi, options = {}) {
   const en = (options.lang ?? process.env.OMP_TABS_LANG) !== "zh";
   const wrap = options.wrap ?? wrapPainter;
   const resolve = options.resolveName;
+  const formatParty = typeof options.formatParty === "function" ? options.formatParty : undefined;
+  const onUnknownParty = typeof options.onUnknownParty === "function" ? options.onUnknownParty : undefined;
   const onMessage = typeof options.onMessage === "function" ? options.onMessage : undefined;
   const main = en ? "main" : "主会话";
   let owner = null;
@@ -245,13 +354,22 @@ export function installIrc(pi, options = {}) {
   function normalizeEntry(entry) {
     if (!entry) return entry;
     const copy = { ...entry };
-    if (typeof copy.from === "string") copy.from = labelParty(copy.from, resolve, main, en);
-    if (typeof copy.to === "string") copy.to = labelParty(copy.to, resolve, main, en);
+    if (typeof copy.from === "string" && typeof copy.fromDetail !== "string") {
+      copy.from = labelParty(copy.from, resolve, main, en);
+    }
+    if (typeof copy.to === "string" && typeof copy.toDetail !== "string") {
+      copy.to = labelParty(copy.to, resolve, main, en);
+    }
     return copy;
   }
 
   function record(entry, { notify = true } = {}) {
     if (!entry) return false;
+    if (entry._unknownParty && onUnknownParty) {
+      try {
+        onUnknownParty();
+      } catch {}
+    }
     entry = normalizeEntry(entry);
     const ck = contentKey(entry);
     if (entry.id && seenIds.has(entry.id)) return false;
@@ -309,7 +427,7 @@ export function installIrc(pi, options = {}) {
               }
             : null;
         if (!msg) continue;
-        const extracted = extractIrcFromMessage(msg, en, resolve);
+        const extracted = extractIrcFromMessage(msg, en, resolve, formatParty);
         if (extracted) record(extracted, { show: true, notify: false });
       }
     } catch {
@@ -327,7 +445,7 @@ export function installIrc(pi, options = {}) {
         (next, node, cx) => {
           try {
             const msg = node?.props?.()?.term?.message;
-            const entry = extractIrcFromCard(msg, en, resolve);
+            const entry = extractIrcFromCard(msg, en, resolve, formatParty);
             if (entry) record(entry, { show: true });
           } catch {
             /* never disrupt OMP card painting */
@@ -366,23 +484,30 @@ export function installIrc(pi, options = {}) {
   });
   onMain("message_end", (ev, ctx) => {
     owner = ctx;
-    const entry = extractIrcFromMessage(ev?.message, en, resolve);
+    const entry = extractIrcFromMessage(ev?.message, en, resolve, formatParty);
     if (entry) record(entry, { show: true });
   });
-  // Remember args from start so tool_execution_end can extract outgoing agent:// messages
-  // even when OMP omits args on the end event.
+  // Remember args from start so tool_execution_end can extract outgoing
+  // agent:// and message_session messages even when OMP omits args on end.
   const pendingWrites = new Map();
   onMain("tool_execution_start", (ev) => {
-    if (ev?.toolCallId && isAgentMessage(ev.toolName, ev.args)) {
-      pendingWrites.set(ev.toolCallId, ev.args);
+    if (ev?.toolCallId && (isAgentMessage(ev.toolName, ev.args) || ev.toolName === "message_session")) {
+      pendingWrites.set(ev.toolCallId, { toolName: ev.toolName, args: ev.args });
     }
   });
   onMain("tool_execution_end", (ev, ctx) => {
     owner = ctx;
-    if (ev?.toolName && ev.toolName !== "write") return;
-    const args = ev?.args ?? pendingWrites.get(ev?.toolCallId);
+    const pending = pendingWrites.get(ev?.toolCallId);
     pendingWrites.delete(ev?.toolCallId);
-    const entry = extractIrcFromWrite(args, ev?.result, ev?.isError, en, Date.now(), resolve);
+    const toolName = ev?.toolName || pending?.toolName;
+    const args = ev?.args ?? pending?.args;
+    if (toolName === "message_session") {
+      const entry = extractIrcFromMessageSession(args, ev?.result, ev?.isError, en, Date.now(), resolve, formatParty);
+      if (entry) record(entry, { show: true });
+      return;
+    }
+    if (toolName && toolName !== "write") return;
+    const entry = extractIrcFromWrite(args, ev?.result, ev?.isError, en, Date.now(), resolve, formatParty);
     if (entry) record(entry, { show: true });
   });
 

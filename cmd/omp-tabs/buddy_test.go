@@ -1396,7 +1396,7 @@ func TestBuddyDisabledProjectBehaviorUnchanged(t *testing.T) {
 	// Nothing created a Buddy storage directory in the working/control dir.
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if strings.Contains(e.Name(), "buddy") || strings.Contains(e.Name(), ".json") {
+		if e.Name() != rosterFile && (strings.Contains(e.Name(), "buddy") || strings.Contains(e.Name(), ".json")) {
 			t.Fatalf("disabled project created unexpected file %q", e.Name())
 		}
 	}

@@ -593,18 +593,29 @@ func TestLiveLook(t *testing.T) {
 	})
 	w.has("step-5")
 	w.has("● 运行 2 条命令  #1 ▾")
+	// Select the last child while the live group is still open.
+	w.send("\x1b[1;3A")
+	time.Sleep(150 * time.Millisecond)
 	finish()
 	w.has("● All done here.")
 	w.wait("one quiet line", func(v string) bool {
 		return strings.Contains(v, "\n  运行 2 条命令  #1 ▸") && !strings.Contains(v, "step-5")
 	})
-	for y, line := range strings.Split(w.view(), "\n") {
-		if strings.Contains(line, "#1 ▸") {
-			w.click(8, y+1)
-		}
-	}
+	w.send("\x0f")
 	w.has("Slow step")
 	w.has("#1 ▾")
+	w.send("\x1b[1;3B\x0f")
+	w.has("复制   #1.1")
+	w.send("\x1b[111;6u")
+	w.wait("forced native tools", func(v string) bool { return !strings.Contains(v, "#1.1") && strings.Contains(v, "QUICK-OUT") })
+	w.send("\x0f")
+	w.has("复制   #1.1")
+	w.send("\x1bfQuick step")
+	w.has("Ctrl+O")
+	w.send("\x0f")
+	w.has("#1.1 ▸")
+	w.send("\x1b[27u\x0f")
+	w.has("复制   #1.1")
 }
 
 func TestPromptInspector(t *testing.T) {

@@ -300,6 +300,7 @@ func (a *app) commitRename() {
 		} else {
 			r.tab.customName = name
 			a.checkpoint()
+			a.writeRoster()
 		}
 	}
 	a.dirty, a.barDirty = true, true

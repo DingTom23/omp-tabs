@@ -62,6 +62,7 @@ func TestSettingsPage(t *testing.T) {
 		t.Fatal("reset didn't restore auto height")
 	}
 	press("\x1b[Z")
+	press("\x1b[Z")
 	press("\r")
 	press("\x1bw")
 	if !a.page.capture || a.page.message == "" || len(a.tabs) != 1 {
@@ -109,7 +110,7 @@ func TestSettingsLayoutAndMouse(t *testing.T) {
 	if a.settings.scrolling.lines() != 4 {
 		t.Fatal("missed wheel setting")
 	}
-	click(left+w/2, 3)
+	click(left+w/len(settingsGroups)+2, 3)
 	if a.page.group != 1 {
 		t.Fatal("missed category")
 	}
@@ -118,7 +119,7 @@ func TestSettingsLayoutAndMouse(t *testing.T) {
 	if a.settings.sound.after != 4 {
 		t.Fatal(a.settings.sound)
 	}
-	for g := 0; g < 3; g++ {
+	for g := 0; g < len(settingsGroups); g++ {
 		a.page.group = g
 		a.page.index = len(a.preferences()) - 1
 		for _, width := range []int{20, 32, 45, 80, 135} {

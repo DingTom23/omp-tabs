@@ -25,6 +25,57 @@ const ctrlORebuildQuiet = 120 * time.Millisecond
 
 type markRow struct{ text, styled string }
 
+// A native-details redraw can move the history end in either direction
+// without changing the lines the reader is looking at. Keep a small context
+// from the viewport, not the entire pre-redraw transcript.
+type readingAnchor struct {
+	rows []string
+	tail string
+}
+
+func (t *tab) beginReadingReplay() {
+	t.ctrlOReplay = time.Now().Add(rebuildWait)
+	if t.scroll == 0 || t.reading != nil {
+		return
+	}
+	rows := findScanLines(t)
+	top := max(0, t.vt.ScrollbackLen()-t.fill-t.scroll)
+	t.reading = &readingAnchor{rows: slices.Clone(rows[top:min(len(rows), top+min(12, t.vt.Height()))])}
+}
+
+func (t *tab) cancelReadingReplay() {
+	if t.reading != nil {
+		t.rebuild = nil
+		t.reading = nil
+		t.rebuildAt = time.Time{}
+	}
+	t.ctrlOReplay = time.Time{}
+}
+
+func (t *tab) restoreReadingPosition() {
+	old := t.reading.rows
+	rows := findScanLines(t)
+	end := t.vt.ScrollbackLen() - t.fill
+	want := end - t.scroll
+	best, score := want, 0
+	// Score each possible top row by matching nearby nonblank lines.
+	// Repeated prompts or separators should not outweigh adjacent prose.
+	for top := 0; top <= end; top++ {
+		n := 0
+		for i, s := range old {
+			if top+i < len(rows) && rows[top+i] == s && strings.TrimSpace(s) != "" {
+				n += len(old) - i
+			}
+		}
+		if n > score || n == score && max(top-want, want-top) < max(best-want, want-best) {
+			best, score = top, n
+		}
+	}
+	if score > 0 {
+		t.scroll = end - best
+	}
+}
+
 func (t *tab) historyMark() []markRow {
 	sb := t.vt.Scrollback()
 	var rows []markRow
@@ -63,6 +114,20 @@ func (t *tab) findMark(mark []markRow, last, first int) int {
 }
 
 func (t *tab) rebuilding(now time.Time) bool {
+	if t.reading != nil {
+		expired := now.After(t.ctrlOReplay)
+		if t.rebuild != nil {
+			if !expired && now.Sub(t.rebuildAt) < ctrlORebuildQuiet {
+				return true
+			}
+			t.restoreReadingPosition()
+			t.cancelReadingReplay()
+			return false
+		}
+		if expired {
+			t.cancelReadingReplay()
+		}
+	}
 	if !t.ctrlOReplay.IsZero() && now.After(t.ctrlOReplay) {
 		t.ctrlOReplay = time.Time{}
 	}
@@ -80,10 +145,21 @@ func (t *tab) rebuilding(now time.Time) bool {
 // rows being read in place. A view pinned to a fold follows its own anchor.
 func (t *tab) output(data []byte, now time.Time) error {
 	if t.scroll == 0 || t.foldView != nil {
+		t.cancelReadingReplay()
 		t.rebuild = nil
 		t.rebuildAt = time.Time{}
-		t.ctrlOReplay = time.Time{}
 		return t.writeTracked(data)
+	}
+	if t.reading != nil {
+		if t.rebuilding(now) {
+			// Do not restart the quiet period for every spinner tick.
+			n := t.vt.ScrollbackLen()
+			_, err := t.vt.Write(data)
+			if t.vt.ScrollbackLen() != n || n == t.vt.Scrollback().MaxLines() {
+				t.rebuildAt = now
+			}
+			return err
+		}
 	}
 	n, mark := t.vt.ScrollbackLen(), t.historyMark()
 	if _, err := t.vt.Write(data); err != nil {
@@ -93,6 +169,20 @@ func (t *tab) output(data []byte, now time.Time) error {
 	// The marked rows can only have moved towards the start.
 	end := t.findMark(mark, min(n, size)-1, 0)
 	found := end >= 0 || n == 0
+	if a := t.reading; a != nil {
+		// ED 3 may be split across reads. A complete replay can already
+		// exceed the old scrollback length by the end of this very write.
+		const clearHistory = "\x1b[3J"
+		chunk := a.tail + string(data)
+		a.tail = strings.Clone(chunk[max(0, len(chunk)-len(clearHistory)+1):])
+		if !found || strings.Contains(chunk, clearHistory) {
+			t.rebuild, t.rebuildAt = mark, now
+			if t.rebuild == nil {
+				t.rebuild = []markRow{}
+			}
+			return nil
+		}
+	}
 	pushed := max(0, size-n)
 	if end >= 0 {
 		pushed = size - 1 - end

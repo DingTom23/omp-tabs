@@ -1,11 +1,12 @@
 // Native AgentMesh (OMP IRC) routing and address helpers. Each OMP process
 // joins the mesh under its own pid; child sessions learn the parent's pid and
 // their siblings through a small routes.json inside their private bridge dir.
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 export const ROUTES_FILE = "routes.json";
 export const PENDING_REPORT_FILE = "pending-report.json";
+export const ROSTER_FILE = "roster.json";
 
 export function routesPath(bridgeDir) {
   return join(bridgeDir, ROUTES_FILE);
@@ -217,4 +218,281 @@ export function detectCrossInstance(pi, env = process.env) {
     /* hosts without the settings registry keep OMP's default */
   }
   return true;
+}
+
+const rosterCache = new Map();
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function textWidth(text) {
+  if (typeof Bun !== "undefined" && typeof Bun.stringWidth === "function") return Bun.stringWidth(text);
+  return [...String(text ?? "")].length;
+}
+
+function truncateWidth(text, maxCols) {
+  const s = String(text ?? "");
+  const limit = Math.max(1, Number(maxCols) || 1);
+  if (textWidth(s) <= limit) return s;
+  if (limit === 1) return "…";
+  let out = "";
+  let cols = 0;
+  for (const { segment } of graphemeSegmenter.segment(s)) {
+    const w = textWidth(segment);
+    if (cols + w > limit - 1) break;
+    out += segment;
+    cols += w;
+  }
+  return out.trimEnd() + "…";
+}
+
+function stripPlain(value, max = 120) {
+  const s = String(value ?? "")
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
+    .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  return [...s].slice(0, max).join("");
+}
+
+function stripLeadingEmoji(text) {
+  return String(text ?? "").replace(/^[\p{Extended_Pictographic}\p{So}\uFE0F\u200D\s]+/u, "").trim();
+}
+
+function normalizeMatch(text) {
+  return stripLeadingEmoji(stripPlain(text, 160)).toLowerCase();
+}
+
+/**
+ * Read this window's ephemeral roster.json from controlDir, cached by mtime+size
+ * so synchronous paint hooks stay cheap. Returns undefined if absent/invalid.
+ */
+export function readWindowRoster(controlDir) {
+  if (!controlDir) return undefined;
+  const file = join(controlDir, ROSTER_FILE);
+  try {
+    const st = statSync(file);
+    const stamp = `${st.mtimeMs}:${st.size}`;
+    const cached = rosterCache.get(file);
+    if (cached && cached.stamp === stamp) return cached.doc;
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.tabs)) {
+      rosterCache.delete(file);
+      return undefined;
+    }
+    const tabs = raw.tabs
+      .filter((t) => t && typeof t === "object")
+      .map((t) => ({
+        number: Number(t.number) || 0,
+        id: typeof t.id === "string" ? t.id : "",
+        pid: Number(t.pid) || 0,
+        name: typeof t.name === "string" ? t.name : "",
+        title: typeof t.title === "string" ? t.title : "",
+        buddy: Boolean(t.buddy),
+        dormant: Boolean(t.dormant),
+      }));
+    const doc = { folder: typeof raw.folder === "string" ? raw.folder : "", tabs };
+    rosterCache.set(file, { stamp, doc });
+    return doc;
+  } catch {
+    rosterCache.delete(file);
+    return undefined;
+  }
+}
+
+/** Extract a short project folder name from POSIX or Windows paths. */
+export function folderOf(cwd, maxCols = 12) {
+  const raw = String(cwd ?? "").trim().replace(/[\\/]+$/, "");
+  if (!raw) return "";
+  const parts = raw.split(/[\\/]+/).filter(Boolean);
+  const name = parts.length ? parts[parts.length - 1] : basename(raw);
+  return truncateWidth(stripPlain(name, 80), maxCols);
+}
+
+/** Strip ANSI, control chars and leading emoji, then truncate by display width. */
+export function cleanShortTitle(value, maxCols = 10) {
+  const cleaned = stripLeadingEmoji(stripPlain(value, 160));
+  if (!cleaned) return "";
+  return truncateWidth(cleaned, maxCols);
+}
+
+/**
+ * Parse compact addressing anchors:
+ *   #3           -> { kind: "tabNumber", number: 3 }
+ *   zzz:32912    -> { kind: "scopedPid", folder: "zzz", pid: 32912 }
+ */
+export function parseScopedTarget(raw) {
+  const text = String(raw ?? "").trim();
+  const tabMatch = /^#([1-9]\d*)$/.exec(text);
+  if (tabMatch) return { kind: "tabNumber", number: Number(tabMatch[1]) };
+  const scopedMatch = /^([^:\s/#]+):(\d+)$/.exec(text);
+  if (scopedMatch) {
+    const pid = Number(scopedMatch[2]);
+    if (pid > 0) return { kind: "scopedPid", folder: scopedMatch[1], pid };
+  }
+  return undefined;
+}
+
+/**
+ * Unified party formatter shared by IRC cards, message_session cards and /irc.
+ * Compact names stay anchored (#N, ◇ Buddy, s1, folder:pid) while detail views
+ * preserve the full title and canonical pid.
+ */
+export function createPartyFormatter(options = {}) {
+  const en = options.en !== false;
+  const main = en ? "main" : "主会话";
+  const selfPid = Number(options.selfPid ?? process.pid) || 0;
+  const controlDir = options.controlDir || "";
+  const getRoster = typeof options.getRoster === "function" ? options.getRoster : () => readWindowRoster(controlDir);
+  const resolveSub = typeof options.resolveSub === "function" ? options.resolveSub : undefined;
+  const resolveName = typeof options.resolveName === "function" ? options.resolveName : undefined;
+  const getPeers = typeof options.getPeers === "function" ? options.getPeers : () => [];
+
+  function uniqueMatch(items, predicate) {
+    let found;
+    for (const item of items) {
+      if (!predicate(item)) continue;
+      if (found) return undefined;
+      found = item;
+    }
+    return found;
+  }
+
+  return function formatParty(input) {
+    const spec = typeof input === "string" ? { id: input, label: "" } : (input && typeof input === "object" ? input : {});
+    const idRaw = String(spec.id ?? "").trim();
+    const labelRaw = String(spec.label ?? "").trim();
+    const kind = spec.kind || "";
+    const pool = spec.pool ? String(spec.pool).trim() : "";
+
+    if (kind === "workpool" || idRaw.startsWith("pool:") || labelRaw.startsWith("pool:")) {
+      const p = pool || idRaw.replace(/^pool:/, "") || labelRaw.replace(/^pool:/, "") || "?";
+      const text = `pool:${stripPlain(p, 32) || "?"}`;
+      return { compact: text, detail: text, unknown: false };
+    }
+
+    const raw = idRaw || labelRaw;
+    if (!raw) return { compact: "?", detail: "?", unknown: false };
+
+    const low = raw.toLowerCase();
+    const pid = pidOf(idRaw) || pidOf(labelRaw);
+    const sid = String(spec.sessionId ?? "").trim();
+    const subHint = String(spec.subId ?? "").trim();
+    const cleanLabel = stripPlain(labelRaw || (pid ? "" : idRaw), 120);
+    const cleanLabelNoPid = cleanLabel && !/^\d+$/.test(cleanLabel) ? cleanLabel : "";
+
+    // "parent" in child sessions should respect resolveName first when it maps to a real name.
+    if (low === "parent") {
+      try {
+        const parentName = resolveName?.("parent");
+        if (parentName) {
+          const cleanParent = stripPlain(parentName, 80);
+          return { compact: cleanShortTitle(cleanParent, 16) || cleanParent, detail: cleanParent, unknown: false };
+        }
+      } catch {}
+    }
+    if (low === "main" || raw === "主会话" || (pid > 0 && selfPid > 0 && pid === selfPid)) {
+      return { compact: main, detail: main, unknown: false };
+    }
+
+    // 1. Managed subsession.
+    let sub;
+    try {
+      sub = (subHint ? resolveSub?.(subHint) : undefined)
+        ?? (idRaw ? resolveSub?.(idRaw) : undefined)
+        ?? (labelRaw ? resolveSub?.(labelRaw) : undefined)
+        ?? (pid > 0 ? resolveSub?.(String(pid)) : undefined);
+    } catch {}
+    if (sub && typeof sub === "object") {
+      const subId = stripPlain(sub.id || subHint, 16);
+      const subName = stripPlain(sub.name || subId, 80);
+      const short = cleanShortTitle(subName, 10);
+      const compact = subId && short && short.toLowerCase() !== subId.toLowerCase()
+        ? `${subId} ${short}`
+        : (subId || short || "?");
+      const sPid = Number(sub.pid) || pid;
+      const head = subId && subName && subName.toLowerCase() !== subId.toLowerCase()
+        ? `${subId} ${subName}`
+        : (subName || subId || "?");
+      const detail = `${head}${sPid ? ` (pid ${sPid})` : ""}`;
+      return { compact, detail, unknown: false };
+    }
+
+    // 2. Current window roster (#N / ◇ Buddy).
+    let roster;
+    try { roster = getRoster(); } catch {}
+    const tabs = Array.isArray(roster?.tabs) ? roster.tabs : [];
+    if (tabs.length) {
+      const normLabel = normalizeMatch(cleanLabelNoPid);
+      let tab = pid > 0 ? tabs.find((t) => Number(t.pid) === pid) : undefined;
+      if (!tab && sid) tab = tabs.find((t) => t.id && t.id === sid);
+      if (!tab && normLabel) {
+        tab = uniqueMatch(tabs, (t) =>
+          (t.name && normalizeMatch(t.name) === normLabel) ||
+          (t.title && normalizeMatch(t.title) === normLabel));
+      }
+      if (tab) {
+        const tPid = Number(tab.pid) || pid;
+        if (tab.buddy) {
+          const bName = stripPlain(tab.name, 40) || "Buddy";
+          return {
+            compact: `◇ ${cleanShortTitle(bName, 12) || "Buddy"}`,
+            detail: `◇ ${bName}${tPid ? ` (pid ${tPid})` : ""}`,
+            unknown: false,
+          };
+        }
+        if (tab.number > 0) {
+          const preferred = stripPlain(tab.name, 80) || stripPlain(tab.title, 80) || cleanLabelNoPid;
+          const short = cleanShortTitle(preferred, 10);
+          const full = stripPlain(tab.name || tab.title || preferred, 100);
+          return {
+            compact: short ? `#${tab.number} ${short}` : `#${tab.number}`,
+            detail: `#${tab.number}${full ? " " + full : ""}${tPid ? ` (pid ${tPid})` : ""}`,
+            unknown: false,
+          };
+        }
+      }
+    }
+
+    // 3. External live peer (other window or other project -> folder:pid).
+    let peers = [];
+    try { const p = getPeers(); if (Array.isArray(p)) peers = p; } catch {}
+    if (peers.length) {
+      const normLabel = normalizeMatch(cleanLabelNoPid);
+      let peer = pid > 0 ? peers.find((p) => Number(p?.pid) === pid) : undefined;
+      if (!peer && sid) peer = peers.find((p) => p?.sessionId && p.sessionId === sid);
+      if (!peer && normLabel) {
+        peer = uniqueMatch(peers, (p) => p?.title && normalizeMatch(p.title) === normLabel);
+      }
+      if (peer) {
+        const pPid = Number(peer.pid) || pid;
+        const folder = folderOf(peer.project || peer.cwd || spec.cwd);
+        const anchor = folder && pPid ? `${folder}:${pPid}` : (pPid ? `pid ${pPid}` : folder || "?");
+        const full = stripPlain(peer.title || cleanLabelNoPid, 100);
+        return {
+          compact: anchor,
+          detail: full ? `${anchor} · ${full}` : anchor,
+          unknown: false,
+        };
+      }
+    }
+
+    // 4. Fallback.
+    if (spec.cwd && pid > 0) {
+      const folder = folderOf(spec.cwd);
+      if (folder) {
+        const anchor = `${folder}:${pid}`;
+        return { compact: anchor, detail: cleanLabelNoPid ? `${anchor} · ${cleanLabelNoPid}` : anchor, unknown: false };
+      }
+    }
+    const resolved = stripPlain(labelParty(labelRaw || idRaw, resolveName, main, en), 120)
+      || stripPlain(labelParty(idRaw, resolveName, main, en), 120)
+      || raw;
+    const onlyNumericPid = pid > 0 && (resolved === String(pid) || resolved === `agent://${pid}`);
+    if (onlyNumericPid) {
+      return { compact: String(pid), detail: `pid ${pid}`, unknown: true };
+    }
+    if (textWidth(resolved) > 16) {
+      return { compact: cleanShortTitle(resolved, 16) || truncateWidth(resolved, 16), detail: resolved, unknown: false };
+    }
+    return { compact: resolved, detail: resolved, unknown: false };
+  };
 }
