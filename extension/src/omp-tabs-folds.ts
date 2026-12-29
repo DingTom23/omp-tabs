@@ -2394,7 +2394,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   }
   function on(name, fn) {
     pi.on(name, (ev, ctx) => {
-      if (ctx.mode === "tui" && ctx.agent.kind === "main") fn(ev, ctx);
+      if (ctx?.mode === "tui" && ctx?.agent?.kind === "main") fn(ev, ctx);
     });
   }
   // /resume, /new and /clear draw the transcript again. A rewind or fork

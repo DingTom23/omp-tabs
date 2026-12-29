@@ -342,39 +342,62 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
   const usage = "/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]";
   let latestCtx = null, onboardingInjected = false;
   const flushRef = { save: null };
+  const nextBuddyTools = () => {
+    const active = pi.getActiveTools?.();
+    if (!Array.isArray(active)) return undefined;
+    const next = [];
+    const seen = new Set();
+    for (const name of active) {
+      if (BUDDY_ACTIVE_TOOL_SET.has(name) && !seen.has(name)) {
+        seen.add(name);
+        next.push(name);
+      }
+    }
+    // Restored or reloaded Buddy sessions may have persisted an older
+    // activeTools list without newer essential tools (create_session).
+    for (const name of BUDDY_ESSENTIAL_TOOLS) {
+      if (!seen.has(name)) {
+        seen.add(name);
+        next.push(name);
+      }
+    }
+    if (next.length === active.length && next.every((name, i) => name === active[i])) return undefined;
+    return next;
+  };
+  const applyNextTools = (next) => {
+    try {
+      // setActiveTools replaces the active list (and waits for pending tool
+      // registrations in OMP); await it before the model request is built.
+      return Promise.resolve(pi.setActiveTools?.(next))
+        .catch(() => {})
+        .then(() => undefined);
+    } catch {
+      return undefined;
+    }
+  };
   const prepareBuddySession = (ctx) => {
-    if (env.OMP_TABS_BUDDY !== "1") return;
+    if (env.OMP_TABS_BUDDY !== "1") return undefined;
     try {
       const current = pi.getSessionName?.() ?? ctx?.sessionManager?.getSessionName?.() ?? "";
       if (!String(current).trim()) pi.setSessionName?.(BUDDY_SESSION_NAME);
     } catch {}
-    try {
-      const active = pi.getActiveTools?.();
-      if (Array.isArray(active)) {
-        const next = [];
-        const seen = new Set();
-        for (const name of active) {
-          if (BUDDY_ACTIVE_TOOL_SET.has(name) && !seen.has(name)) {
-            seen.add(name);
-            next.push(name);
-          }
-        }
-        // Restored or reloaded Buddy sessions may have persisted an older
-        // activeTools list without newer essential tools (create_session).
-        for (const name of BUDDY_ESSENTIAL_TOOLS) {
-          if (!seen.has(name)) {
-            seen.add(name);
-            next.push(name);
-          }
-        }
-        if (next.length !== active.length || next.some((name, i) => name !== active[i])) {
-          void Promise.resolve(pi.setActiveTools?.(next)).catch(() => {});
-        }
-      }
-    } catch {}
+    let next;
+    try { next = nextBuddyTools(); } catch { return undefined; }
+    return next ? applyNextTools(next) : undefined;
   };
-  pi.on?.("session_start", (_ev, ctx) => { latestCtx = ctx; prepareBuddySession(ctx); });
-  pi.on?.("session_switch", (_ev, ctx) => { latestCtx = ctx; prepareBuddySession(ctx); });
+  pi.on?.("session_start", (_ev, ctx) => { latestCtx = ctx; return prepareBuddySession(ctx); });
+  pi.on?.("session_switch", (_ev, ctx) => { latestCtx = ctx; return prepareBuddySession(ctx); });
+  pi.on?.("before_agent_start", (_ev, ctx) => {
+    if (env.OMP_TABS_BUDDY !== "1") return;
+    const c = ctx ?? latestCtx;
+    if (c?.agent && c.agent.kind !== "main") return;
+    try {
+      const next = nextBuddyTools();
+      return next ? applyNextTools(next) : undefined;
+    } catch {
+      return undefined;
+    }
+  });
 
   const openMemoryViewer = async (ctx) => {
     const sessionDir = sessionDirOf(ctx, env);

@@ -84,50 +84,142 @@ export function trimMessageFrame(block, cx, { stripEscapes, visibleWidth, sliceC
   return { ...block, rows: body.slice(1, -1).map((line) => rail + line) };
 }
 
-function installCompactMessages(pi) {
-  let restore;
-  async function attach(_ev, ctx) {
-    if (restore || ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
+// Keyed by the painter module instance and shared across /reload module loads,
+// so every reload agrees on which wrapper is ours and what native painter is beneath.
+const COMPACT_PAINTERS_KEY = Symbol.for("omp-tabs.compactMessages.registries.v1");
+
+function compactPainterStore(painters, helpers) {
+  let registries = Reflect.get(globalThis, COMPACT_PAINTERS_KEY);
+  if (!registries) {
+    registries = new WeakMap();
+    Reflect.set(globalThis, COMPACT_PAINTERS_KEY, registries);
+  }
+  let store = registries.get(painters);
+  if (store) {
+    if (helpers) store.helpers = helpers;
+    return store;
+  }
+  const paintFns = new Set();
+  const entries = [
+    ["omp.user", compactUserBlock],
+    ["omp.hook", trimMessageFrame],
+    ["omp.custom", trimMessageFrame],
+  ].map(([role, transform]) => {
+    const entry = { role, original: null, paint: null };
+    entry.paint = (message, cx) => {
+      const native = entry.original(message, cx);
+      try {
+        return transform(native, cx, store.helpers);
+      } catch {
+        return native;
+      }
+    };
+    paintFns.add(entry.paint);
+    return entry;
+  });
+  store = { painters, helpers, entries, paintFns, owners: new Set() };
+  registries.set(painters, store);
+  return store;
+}
+
+function attachCompactStore(store) {
+  const { painters } = store;
+  for (const entry of store.entries) {
+    const node = { kind: "card", props: () => ({ role: entry.role }) };
+    const current = painters.painterFor(node);
+    // Already our wrapper: leave it in place instead of wrapping it again.
+    if (current === entry.paint) continue;
+    if (typeof current !== "function" || store.paintFns.has(current)) continue;
+    entry.original = current;
+    painters.defineRolePainter("card", entry.role, entry.paint);
+  }
+}
+
+function restoreCompactStore(store) {
+  const { painters } = store;
+  for (const entry of store.entries) {
+    if (typeof entry.original !== "function") continue;
+    const node = { kind: "card", props: () => ({ role: entry.role }) };
     try {
-      const { painterFor, defineRolePainter, rolePainterRegistrations } = await import(
-        "@oh-my-pi/pi-tui/term/paint"
-      );
-      const { stripEscapes } = await import("@oh-my-pi/pi-tui/text/ansi");
-      const { sliceColumns, visibleWidth } = await import("@oh-my-pi/pi-tui/text/width");
-      if (restore) return;
-      const helpers = { stripEscapes, visibleWidth, sliceColumns };
-      const undo = [];
-      restore = () => undo.forEach((fn) => fn());
-      for (const role of ["omp.user", "omp.hook", "omp.custom"]) {
-        if (rolePainterRegistrations().get("card|" + role) !== 1) continue;
-        const node = { kind: "card", props: () => ({ role }) };
-        const original = painterFor(node);
-        if (!original) continue;
-        const transform = role === "omp.user" ? compactUserBlock : trimMessageFrame;
-        const paint = (message, cx) => {
-          const native = original(message, cx);
-          try {
-            return transform(native, cx, helpers);
-          } catch {
-            return native;
-          }
-        };
-        defineRolePainter("card", role, paint);
-        undo.push(() => {
-          if (painterFor(node) === paint) defineRolePainter("card", role, original);
-        });
+      if (painters.painterFor(node) === entry.paint) {
+        painters.defineRolePainter("card", entry.role, entry.original);
       }
     } catch {
-      // Other OMP versions may not expose the terminal painter registry.
+      // Painter registry may already be gone during teardown.
     }
   }
-  pi.on("session_start", attach);
-  pi.on("session_switch", attach);
+}
+
+export function installCompactMessages(pi, options = {}) {
+  const diagnose = (error) => {
+    try {
+      if (options.onError) options.onError(error);
+      else console.error("[omp-tabs] compact message painters:", error);
+    } catch {
+      // Diagnostics must never break a lifecycle event.
+    }
+  };
+  let modulesPromise;
+  // pi-tui is provided by the host runtime and is absent from node_modules in tests.
+  function loadModules() {
+    if (!modulesPromise) {
+      modulesPromise = (async () => {
+        const painters = options.api ?? (await import("@oh-my-pi/pi-tui/term/paint"));
+        const textTools = options.textTools ?? {
+          stripEscapes: (await import("@oh-my-pi/pi-tui/text/ansi")).stripEscapes,
+          sliceColumns: (await import("@oh-my-pi/pi-tui/text/width")).sliceColumns,
+          visibleWidth: (await import("@oh-my-pi/pi-tui/text/width")).visibleWidth,
+        };
+        return { painters, helpers: textTools };
+      })();
+    }
+    return modulesPromise;
+  }
+
+  const owner = Symbol("compact-messages-owner");
+  let store = null;
+  let released = false;
+  async function sync(ctx, checkContext) {
+    try {
+      if (released) return;
+      if (checkContext && ctx && (ctx.mode !== "tui" || ctx?.agent?.kind !== "main")) return;
+      const { painters, helpers } = await loadModules();
+      if (released) return;
+      const nextStore = compactPainterStore(painters, helpers);
+      store = nextStore;
+      nextStore.owners.add(owner);
+      attachCompactStore(nextStore);
+    } catch (error) {
+      diagnose(error);
+    }
+  }
+  const release = () => {
+    try {
+      if (released) return;
+      released = true;
+      if (!store) return;
+      store.owners.delete(owner);
+      if (store.owners.size === 0) restoreCompactStore(store);
+    } catch (error) {
+      diagnose(error);
+    }
+  };
+
+  pi.on("session_start", (_ev, ctx) => sync(ctx, true));
+  pi.on("session_switch", (_ev, ctx) => sync(ctx, true));
+  pi.on("before_agent_start", (_ev, ctx) => sync(ctx, true));
   pi.on("session_shutdown", (_ev, ctx) => {
-    if (ctx.agent.kind !== "main") return;
-    restore?.();
-    restore = undefined;
+    try {
+      if (ctx && ctx.agent && ctx.agent.kind !== "main") return;
+    } catch {
+      // Ignore malformed context; still clean up our owner below.
+    }
+    release();
   });
+  // Attach at extension load as well as session events: compact painters must
+  // survive extension reloads even if no session event follows.
+  void sync(undefined, false);
+  return release;
 }
 
 // A chime describes a settled user turn. Title changes and terminal BEL are
