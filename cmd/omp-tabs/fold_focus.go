@@ -22,9 +22,53 @@ const (
 // foreground colour inside the row and only fills the pane width.
 const cardFocusBG = "\x1b[48;2;38;56;84m"
 
-// SGR resets that also clear the background. Other sequences (such as a
-// foreground reset) leave the band alone.
-var cardFocusReset = regexp.MustCompile(`\x1b\[(?:0|49)?(?:;\d+)*m`)
+// SGR sequence matcher used by reapplyCardFocusBG.
+var cardFocusSGR = regexp.MustCompile(`\x1b\[([0-9;]*)m`)
+
+// sgrResetsCardFocusBG reports whether an SGR parameter list clears the
+// background without setting a new explicit background later in the sequence.
+// Color payload bytes in 38;5;n, 38;2;r;g;b, 48;5;n and 48;2;r;g;b are skipped
+// so RGB channels equal to 0 or 49 are never mistaken for resets.
+func sgrResetsCardFocusBG(params string) bool {
+	if params == "" {
+		return true
+	}
+	parts := strings.Split(params, ";")
+	resets := false
+	for i := 0; i < len(parts); i++ {
+		p := parts[i]
+		switch p {
+		case "", "0", "49":
+			resets = true
+		case "38", "48":
+			if p == "48" {
+				resets = false
+			}
+			if i+1 < len(parts) {
+				switch parts[i+1] {
+				case "5":
+					i += 2
+				case "2":
+					i += 4
+				}
+			}
+		case "40", "41", "42", "43", "44", "45", "46", "47",
+			"100", "101", "102", "103", "104", "105", "106", "107":
+			resets = false
+		}
+	}
+	return resets
+}
+
+func reapplyCardFocusBG(s string) string {
+	return cardFocusSGR.ReplaceAllStringFunc(s, func(seq string) string {
+		params := seq[2 : len(seq)-1]
+		if sgrResetsCardFocusBG(params) {
+			return seq + cardFocusBG
+		}
+		return seq
+	})
+}
 
 // cardFocusable reports whether card focus navigation and the local Ctrl+O
 // act on t right now: the tab is in front on the normal screen and no modal,
@@ -243,13 +287,17 @@ func (a *app) cardFocusMask(t *tab, live []string, visibleHistory int) map[int]b
 	return mark
 }
 
-// paintCardFocus overlays the soft focus band on one content row, padding it
-// to the pane width so the band reads as one continuous card.
+// paintCardFocus overlays the soft focus band on one content row, clamping
+// first and measuring actual display width so already-padded lines never
+// overflow width or wrap onto the row below.
 func paintCardFocus(line string, width int) string {
-	plain := ansi.Strip(line)
-	w := ansi.StringWidth(strings.TrimRight(plain, " "))
+	if width <= 0 {
+		return line
+	}
+	clipped := ansi.Cut(line, 0, width)
+	w := ansi.StringWidth(ansi.Strip(clipped))
 	pad := max(0, width-w)
-	body := cardFocusReset.ReplaceAllString(line, "${0}"+cardFocusBG)
+	body := reapplyCardFocusBG(clipped)
 	return cardFocusBG + body + strings.Repeat(" ", pad) + reset
 }
 

@@ -67,7 +67,7 @@
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.12.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.12.1-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -106,7 +106,7 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 | 按住左键拖到正文上沿或下沿 | 停留片刻自动滚动。拖选时也可用滚轮跨屏 |
 | 选中后按 PgUp / PgDn | 跨页移动选区末端，反向翻页可缩回选区 |
 | 详情中的 **复制** | 一次复制所有页的文字，去掉卡片边框和自动折行。**复制预览** 表示只能复制已有片段 |
-| **Ctrl+Shift+F** | 搜索当前标签的滚动历史与屏幕。**Enter** / **Shift+Enter** 或 **F3** / **Shift+F3** 切换命中，**Alt+C** 切换大小写敏感，**Alt+R** 切换正则模式，**Esc** 关闭并保留当前滚动位置 |
+| **Alt+F**（或 **Ctrl+Shift+F**） | 搜索当前标签的滚动历史与屏幕。**Enter** / **Shift+Enter** 或 **F3** / **Shift+F3** 切换命中，**Alt+C** 切换大小写敏感，**Alt+R** 切换正则模式，**Esc** 关闭并保留当前滚动位置 |
 | **Alt+J** | 打开第一个运行中或等待中的子会话；在子会话里再按切到下一个 |
 | 选中时按 Esc | 取消选区，恢复实时画面 |
 | 点 **有新动态 · ↓ 回到底部**，或按 Esc、Ctrl+End | 从滚动历史回到最新输出。空闲时连按两下 Esc 会回到最新输出并交给 OMP 打开回退；已在底部时 Esc 直接交给 OMP |
@@ -335,7 +335,7 @@ Linux 和 macOS 使用以下命令打包并测试刚生成的压缩包。
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.12.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.12.1-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 Windows 使用 PowerShell 7。可选加 `-Race` 开启竞态检测。

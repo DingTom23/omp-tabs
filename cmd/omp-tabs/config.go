@@ -49,7 +49,7 @@ var keyActions = []struct {
 	{"pageUp", pageUp, []string{"PageUp"}},
 	{"pageDown", pageDown, []string{"PageDown"}},
 	{"bottom", toBottom, []string{"Ctrl+End"}},
-	{"find", findAction, []string{"Ctrl+Shift+F"}},
+	{"find", findAction, []string{"Alt+F", "Ctrl+Shift+F"}},
 	{"settings", openSettings, []string{"Alt+Shift+S"}},
 }
 

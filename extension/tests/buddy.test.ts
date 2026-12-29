@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_MEMORY_MARKER, BUDDY_ONBOARDING_MARKER,
-  BUDDY_PROMPT, BUDDY_PROMPT_MARKER,
+  BUDDY_ONBOARDING_TEXT, BUDDY_PROMPT, BUDDY_PROMPT_MARKER, applyBuddySystemPrompt,
   buddyConfigPath, buddyStatusSummary, buildBuddyContext, installBuddy, markBuddyOnboarded,
   parseBuddyAction, parseBuddyCommand, readBuddyConfig, readBuddyOnboarded,
 } from "../src/omp-tabs-buddy.ts";
@@ -211,13 +211,17 @@ test("the Buddy process gets a concise identity prompt, normal sessions do not",
   const buddy = host({ env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" } });
   const base = { systemPrompt: ["base prompt"] };
   const out = buddy.fire("before_agent_start", base);
-  expect(out.systemPrompt.slice(0, 2)).toEqual(["base prompt", BUDDY_PROMPT]);
+  expect(out.systemPrompt.slice(0, 2)).toEqual([BUDDY_PROMPT, "base prompt"]);
   expect(out.systemPrompt[2]).toContain(BUDDY_CONTEXT_MARKER);
   expect(BUDDY_PROMPT).toContain(BUDDY_PROMPT_MARKER);
   expect(BUDDY_PROMPT).toContain("long-lived companion");
   expect(BUDDY_PROMPT.toLowerCase()).toContain("project progress");
   expect(BUDDY_PROMPT.toLowerCase()).toContain("continuity");
   expect(BUDDY_PROMPT).toContain("verify with read-only tools");
+  expect(BUDDY_PROMPT).toContain("NOT a generic coding assistant");
+  expect(BUDDY_PROMPT).toContain("NEVER recite a brochure/list of your tools");
+  expect(BUDDY_ONBOARDING_TEXT).toContain("Do NOT give a self-introduction");
+  expect(BUDDY_ONBOARDING_TEXT).toContain("empty, non-git, or scratch directory");
   // Already injected and unchanged: never duplicate on later turns.
   expect(buddy.fire("before_agent_start", out)).toBeUndefined();
   // Subagents and malformed prompts are left alone.
@@ -229,12 +233,33 @@ test("the Buddy process gets a concise identity prompt, normal sessions do not",
   const other = host({ env: { OMP_TABS_BUDDY: "0" } });
   expect(other.fire("before_agent_start", base)).toBeUndefined();
 
-  // Existing unrelated blocks are preserved when appending.
+  // Existing unrelated blocks are preserved after BUDDY_PROMPT.
   const tagged = host({ env: { OMP_TABS_BUDDY: "1" } });
   const res = tagged.fire("before_agent_start", { systemPrompt: ["a", "b"] });
-  expect(res.systemPrompt.slice(0, 2)).toEqual(["a", "b"]);
-  expect(res.systemPrompt[2]).toBe(BUDDY_PROMPT);
+  expect(res.systemPrompt.slice(0, 3)).toEqual([BUDDY_PROMPT, "a", "b"]);
   expect(res.systemPrompt[3]).toContain(BUDDY_CONTEXT_MARKER);
+});
+
+test("applyBuddySystemPrompt replaces OMP coding-assistant persona while preserving runtime and MCP blocks", () => {
+  const combined = [
+    "You are omp's trusted coding assistant.\n\n# Engineering\n- Delete deadweight.\n\n⁂ Runtime\n\n# Internal URLs\n- agent://<id>",
+    "# Tool Policy\n- Keep MCP instructions",
+  ];
+  const out = applyBuddySystemPrompt(combined, { memoryBlock: "MEM", volatileBlock: "VOL" });
+  expect(out[0]).toBe(BUDDY_PROMPT);
+  expect(out[1]).toContain("# Internal URLs");
+  expect(out[1]).not.toContain("trusted coding assistant");
+  expect(out[1]).not.toContain("# Engineering");
+  expect(out[2]).toBe("# Tool Policy\n- Keep MCP instructions");
+  expect(out[3]).toBe("MEM");
+  expect(out[4]).toBe("VOL");
+
+  const standalone = [
+    "You are omp's trusted coding assistant.\n\n# Engineering\n- Write code.",
+    "# Tool Inventory\nread, bash, write",
+  ];
+  const out2 = applyBuddySystemPrompt(standalone, { volatileBlock: "VOL" });
+  expect(out2).toEqual([BUDDY_PROMPT, "# Tool Inventory\nread, bash, write", "VOL"]);
 });
 
 test("/buddy memory opens a five-file read-only viewer without touching launcher control files", async () => {

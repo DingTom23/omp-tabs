@@ -67,7 +67,7 @@ Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and 
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.12.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.12.1-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -106,7 +106,7 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | Hold the left button near the top or bottom row | Scroll automatically after a short pause. You can also use the wheel while dragging |
 | **PgUp / PgDn** with a selection | Move the selection endpoint by a page. Reverse direction to shrink it |
 | **Copy** in a detail | Copy text across all pages without the frame or soft wraps. **Copy preview** indicates clipped content |
-| **Ctrl+Shift+F** | Search this tab's scrollback and screen. **Enter** / **Shift+Enter** or **F3** / **Shift+F3** move between hits, **Alt+C** toggles case, **Alt+R** toggles regex, **Esc** closes and keeps the scroll position |
+| **Alt+F** (or **Ctrl+Shift+F**) | Search this tab's scrollback and screen. **Enter** / **Shift+Enter** or **F3** / **Shift+F3** move between hits, **Alt+C** toggles case, **Alt+R** toggles regex, **Esc** closes and keeps the scroll position |
 | **Alt+J** | Open the first running or waiting subsession; press again inside a subsession to move to the next one |
 | **Esc** with a selection | Clear the selection and resume the live display |
 | Click **New activity · ↓ Back to bottom**, press **Esc** or **Ctrl+End** | Return from scrollback to the latest output. When idle, pressing Esc twice also opens OMP rewind; at the bottom, Esc goes straight to OMP |
@@ -333,7 +333,7 @@ On Linux or macOS, build and test the packaged launcher.
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.12.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.12.1-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 On Windows, use PowerShell 7. Add `-Race` to the integration command for race detection.

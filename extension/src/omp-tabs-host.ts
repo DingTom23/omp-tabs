@@ -539,7 +539,7 @@ export default function tabHost(pi) {
   const buddyGate = { suppressCompletion: false };
   installBuddy(pi, channel, process.env, { proactiveGate: buddyGate });
   installProjectMemory(pi, process.env);
-  installShellGuidance(pi);
+  if (process.env.OMP_TABS_BUDDY !== "1") installShellGuidance(pi);
   let subsessions, active, timer, confirmUntil = 0;
   const state = installStateBeacon(
     pi,

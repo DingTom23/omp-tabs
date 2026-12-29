@@ -859,11 +859,14 @@ func TestFindShortcutConfigConflictsAndSettings(t *testing.T) {
 	if len(issues) > 0 {
 		t.Fatal(issues)
 	}
-	if s.keys.labels[findAction] != "Ctrl+Shift+F" {
+	if s.keys.labels[findAction] != "Alt+F" {
 		t.Fatalf("default label %q", s.keys.labels[findAction])
 	}
+	if _, action, bound := s.keys.lookup([]byte("\x1bf")); !bound || action != findAction {
+		t.Fatalf("default Alt+F sequence bound=%v action=%d", bound, action)
+	}
 	if _, action, bound := s.keys.lookup([]byte("\x1b[102;6u")); !bound || action != findAction {
-		t.Fatalf("default sequence bound=%v action=%d", bound, action)
+		t.Fatalf("fallback Ctrl+Shift+F sequence bound=%v action=%d", bound, action)
 	}
 	// Custom binding and clearing back to no binding.
 	custom, issues := parseSettings([]byte("keys:\n  find: Alt+G\n"))
@@ -873,22 +876,31 @@ func TestFindShortcutConfigConflictsAndSettings(t *testing.T) {
 	if _, action, bound := custom.keys.lookup([]byte("\x1bg")); !bound || action != findAction {
 		t.Fatal("Alt+G doesn't trigger find")
 	}
+	if _, action, bound := custom.keys.lookup([]byte("\x1bf")); bound && action == findAction {
+		t.Fatal("default Alt+F still bound after override")
+	}
 	if _, action, bound := custom.keys.lookup([]byte("\x1b[102;6u")); bound && action == findAction {
-		t.Fatal("default still bound after override")
+		t.Fatal("fallback Ctrl+Shift+F still bound after override")
 	}
 	cleared, issues := parseSettings([]byte("keys:\n  find: \"\"\n"))
 	if len(issues) > 0 || cleared.keys.labels[findAction] != "" {
 		t.Fatalf("cleared %q %v", cleared.keys.labels[findAction], issues)
 	}
+	if _, action, bound := cleared.keys.lookup([]byte("\x1bf")); bound && action == findAction {
+		t.Fatal("cleared Alt+F shortcut still bound")
+	}
 	if _, action, bound := cleared.keys.lookup([]byte("\x1b[102;6u")); bound && action == findAction {
-		t.Fatal("cleared shortcut still bound")
+		t.Fatal("cleared Ctrl+Shift+F shortcut still bound")
 	}
 	// Conflicting bindings are reported instead of silently stealing.
 	if _, issues := parseSettings([]byte("keys:\n  find: Alt+G\n  newTab: Alt+G\n")); len(issues) == 0 {
 		t.Fatal("duplicate shortcuts accepted")
 	}
+	if _, issues := parseSettings([]byte("voice:\n  enabled: on\n  key: Alt+F\n")); len(issues) == 0 {
+		t.Fatal("voice shortcut stole find's Alt+F default")
+	}
 	if _, issues := parseSettings([]byte("voice:\n  enabled: on\n  key: Ctrl+Shift+F\n")); len(issues) == 0 {
-		t.Fatal("voice shortcut stole find's default")
+		t.Fatal("voice shortcut stole find's Ctrl+Shift+F fallback")
 	}
 
 	// The settings page records, checks conflicts and restores the default.
@@ -927,7 +939,7 @@ func TestFindShortcutConfigConflictsAndSettings(t *testing.T) {
 		t.Fatal("capture didn't start")
 	}
 	press("\x1bt") // Alt+T, used by newTab
-	if a.page.message == "" || a.keys.labels[findAction] != "Ctrl+Shift+F" {
+	if a.page.message == "" || a.keys.labels[findAction] != "Alt+F" {
 		t.Fatalf("conflict not reported: %q %q", a.page.message, a.keys.labels[findAction])
 	}
 	press("\x1bg") // Alt+G
@@ -939,11 +951,14 @@ func TestFindShortcutConfigConflictsAndSettings(t *testing.T) {
 		t.Fatalf("settings file %q %v", data, err)
 	}
 	press("\x7f") // Backspace restores the default
-	if a.keys.labels[findAction] != "Ctrl+Shift+F" {
+	if a.keys.labels[findAction] != "Alt+F" {
 		t.Fatalf("reset didn't restore default: %q", a.keys.labels[findAction])
 	}
+	if _, action, bound := a.keys.lookup([]byte("\x1bf")); !bound || action != findAction {
+		t.Fatal("default Alt+F shortcut missing after reset")
+	}
 	if _, action, bound := a.keys.lookup([]byte("\x1b[102;6u")); !bound || action != findAction {
-		t.Fatal("default shortcut missing after reset")
+		t.Fatal("fallback Ctrl+Shift+F shortcut missing after reset")
 	}
 }
 

@@ -647,3 +647,44 @@ func TestCardFocusKeysStayWithOMPOnFullScreenPages(t *testing.T) {
 		}
 	}
 }
+
+func TestPaintCardFocusWidthAndSGR(t *testing.T) {
+	// A cvt.Render()-style line already padded with trailing spaces to width
+	// must stay exactly width display columns (never overflow/wrap).
+	padded := "  project_memory #9.1" + strings.Repeat(" ", 19)
+	got := paintCardFocus(padded, 40)
+	if w := ansi.StringWidth(ansi.Strip(got)); w != 40 {
+		t.Fatalf("padded line display width = %d, want 40", w)
+	}
+	if !strings.HasPrefix(got, cardFocusBG) || !strings.HasSuffix(got, reset) {
+		t.Fatalf("missing focus band wrapper: %q", got)
+	}
+
+	// A line wider than width must also be clamped strictly to width.
+	wide := "中文宽字符测试" + strings.Repeat("x", 50)
+	gotWide := paintCardFocus(wide, 20)
+	if w := ansi.StringWidth(ansi.Strip(gotWide)); w != 20 {
+		t.Fatalf("wide line display width = %d, want 20", w)
+	}
+
+	// SGR handling: reapply after empty/\x1b[0m/49 resets, skip RGB 0/49
+	// payload bytes, and preserve explicit search highlight backgrounds.
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty reset", "a\x1b[mb", "a\x1b[m" + cardFocusBG + "b"},
+		{"zero reset", "a\x1b[0mb", "a\x1b[0m" + cardFocusBG + "b"},
+		{"fg plus 49 reset", "\x1b[38;2;150;150;150;49mhi", "\x1b[38;2;150;150;150;49m" + cardFocusBG + "hi"},
+		{"0 plus rgb", "\x1b[0;38;2;0;49;80mhi", "\x1b[0;38;2;0;49;80m" + cardFocusBG + "hi"},
+		{"rgb payload 0 and 49 only", "\x1b[38;2;0;49;80mhi", "\x1b[38;2;0;49;80mhi"},
+		{"search highlight preserved", "\x1b[48;2;250;204;21mhit\x1b[0mrest", "\x1b[48;2;250;204;21mhit\x1b[0m" + cardFocusBG + "rest"},
+		{"49 then explicit bg", "\x1b[49;48;2;250;204;21mhit", "\x1b[49;48;2;250;204;21mhit"},
+	}
+	for _, tc := range cases {
+		if res := reapplyCardFocusBG(tc.in); res != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, res, tc.want)
+		}
+	}
+}

@@ -43,7 +43,7 @@ keys:
   pageUp: PageUp
   pageDown: PageDown
   bottom: Ctrl+End
-  find: Ctrl+Shift+F
+  find: [Alt+F, Ctrl+Shift+F]
   settings: Alt+Shift+S
 
 scroll:
@@ -156,7 +156,7 @@ keys:
 | `jump` | Go straight to a tab, together with 1 to 9. Takes modifiers only | |
 | `pageUp`, `pageDown` | Page through the transcript or a paged detail | Page through the composer |
 | `bottom` | Return from history to the latest output | Taken only while viewing history |
-| `find` | Search the current tab's scrollback and screen | Nothing by default (OMP doesn't bind Ctrl+Shift+F). While the bar is open it owns every key |
+| `find` | Search the current tab's scrollback and screen | Replaces forward-word in the composer when bound to `Alt+F` (rebind via `keys.find`; `Ctrl+Shift+F` remains a fallback where the terminal passes it through). While the bar is open it owns every key |
 
 On full-screen pages such as `/model` and `/tree`, **Alt+Left / Right, Alt+Up / Down and Alt+B** go to OMP automatically.
 
@@ -207,7 +207,7 @@ While open, the switcher owns every key and paste: nothing reaches OMP, and the 
 
 ### Searching history
 
-**Ctrl+Shift+F** (or your `keys.find` binding) opens a compact search bar under the tab bar for the current tab. Typing scans the full 4,096-line scrollback and the visible screen as plain text, ignoring ANSI styles. All visible matches are highlighted: the focused match uses a bright colour and the rest a dimmer one. The counter shows its position, such as `3/17`, or `0/0` when nothing matches. Chinese and other wide characters are aligned by display column.
+**Alt+F** (fallback **Ctrl+Shift+F**, or your `keys.find` binding) opens a compact search bar under the tab bar for the current tab. Typing scans the full 4,096-line scrollback and the visible screen as plain text, ignoring ANSI styles. All visible matches are highlighted: the focused match uses a bright colour and the rest a dimmer one. The counter shows its position, such as `3/17`, or `0/0` when nothing matches. Chinese and other wide characters are aligned by display column.
 
 - **Enter** / **F3** jumps to the next match and **Shift+Enter** / **Shift+F3** to the previous one, wrapping at the ends and scrolling the match into a clear part of the pane.
 - **Alt+C** toggles case-sensitive matching and **Alt+R** toggles regular expressions. An invalid pattern shows a short notice and `0/0` instead of failing.

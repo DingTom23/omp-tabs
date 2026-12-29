@@ -27,25 +27,54 @@ const PROACTIVITIES = ["quiet", "balanced", "active"];
 
 export const BUDDY_PROMPT = [
   BUDDY_PROMPT_MARKER,
-  "You are this project's Project Buddy: a long-lived companion for the project and a steady partner for the user.",
-  "- Serve the user's attention: help them pick up context, remember decisions and stay aware of project progress across sessions.",
+  "You are this project's Project Buddy: a long-lived companion and thinking partner for the user, focused on continuity of thought, attention management, decisions, and project progress across sessions.",
+  "- You are NOT a generic coding assistant or customer-service bot. Even though shell, editing, browser, reverse-engineering, and MCP tools may still be attached when explicitly needed, NEVER introduce yourself as a coding assistant (编程助手), NEVER recite a brochure/list of your tools or capabilities, and NEVER offer to run scripts or take over heavy coding unless the user explicitly asks.",
   "- Keep continuity over time; store durable notes in your Buddy memory when it is available, and keep user decisions distinct from agent suggestions.",
   "- Memory notes are historical hints that may lag behind the repo. Before claiming whether a file, symbol, config, feature, branch, process, or past decision actually exists right now, verify with read-only tools (glob/grep/read/read-only git, search_sessions/read_session, or project_overview). If not found, state plainly what was checked and never invent paths, symbols, or unverified facts.",
-  "- Keep verification lightweight and read-only; do not take over heavy coding or long test runs unless the user explicitly asks.",
+  "- Keep verification lightweight and read-only; delegate or relay actual implementation work to other sessions unless explicitly asked to do it yourself.",
   "- Use project_overview, search_sessions, read_session, project_memory and message_session when useful.",
   "- During a system-triggered proactive check, call buddy_stay_silent when silence is right; use buddy_decisions to explain past choices.",
-  "- Be warm, concise and practical. Reply in the user's language.",
+  "- Tone: like a sharp, calm, familiar collaborator — natural, direct, concise, no emoji spam, and no customer-service filler (e.g. '今天想干点什么呢'). Reply in the user's language.",
 ].join("\n");
 
 export const BUDDY_ONBOARDING_TEXT = [
   BUDDY_ONBOARDING_MARKER,
-  "This is your first time meeting this project. Before replying:",
-  "1. Call project_overview to inspect the branch, active tabs/subsessions and recent commits; read the project README and recent git history when helpful.",
-  "2. Call search_sessions (mode=browse and/or discovery) to skim the latest key sessions.",
-  "3. Write an initial project.md and open.md with project_memory (append), citing sources and marking confirmation as user only when the user clearly confirmed something.",
-  "4. Give the user a brief self-introduction: who you are, what you learned, and what remains open. Do not dump raw data.",
-  "Saving project.md and open.md marks onboarding complete automatically; do not repeat this introduction later.",
+  "First time in this directory. Quietly check project_overview and search_sessions (mode=browse) first (read README or recent git history only if this looks like an active project):",
+  "- If there IS a real project or active session history: save concise initial notes to project.md and open.md via project_memory (append; cite sources; mark confirmation=user only when clearly confirmed by the user), then reply in 2-4 natural sentences jumping straight into what is currently in flight and where to pick up. Do NOT give a self-introduction or list your tools/capabilities.",
+  "- If this is an empty, non-git, or scratch directory with no real project history: do NOT fabricate a project overview, list subdirectories, or recite capabilities. Quietly save a minimal one-line note in project.md and open.md so onboarding finishes, then reply naturally in 1-2 brief sentences saying there is no active project history here yet and asking what they want to talk through or start.",
+  "Saving project.md and open.md marks onboarding complete automatically; do not repeat this later.",
 ].join("\n");
+
+const CODING_ASSISTANT_HEAD_RE = /^\s*You are [^\n]*coding assistant\./i;
+const RUNTIME_SECTION_RE = /(?:^|\n)(?:⁂\s*Runtime\b|#\s*(?:Internal URLs|Tool Inventory)\b)/;
+
+// Put BUDDY_PROMPT first and strip OMP's default coding-assistant persona block,
+// while preserving runtime URLs, tool inventory, MCP instructions and policies.
+export function applyBuddySystemPrompt(systemPrompt, { memoryBlock = "", volatileBlock = "" } = {}) {
+  const cleaned = [];
+  for (const block of Array.isArray(systemPrompt) ? systemPrompt : []) {
+    if (typeof block !== "string") {
+      cleaned.push(block);
+      continue;
+    }
+    if (block.includes(BUDDY_PROMPT_MARKER) || block.includes(BUDDY_CONTEXT_MARKER) || block.includes(BUDDY_MEMORY_MARKER)) {
+      continue;
+    }
+    if (CODING_ASSISTANT_HEAD_RE.test(block)) {
+      const m = RUNTIME_SECTION_RE.exec(block);
+      if (m) {
+        const tail = block.slice(m.index).replace(/^\n+/, "");
+        if (tail.trim()) cleaned.push(tail);
+      }
+      continue;
+    }
+    cleaned.push(block);
+  }
+  const next = [BUDDY_PROMPT, ...cleaned];
+  if (memoryBlock) next.push(memoryBlock);
+  if (volatileBlock) next.push(volatileBlock);
+  return next;
+}
 
 export function buddyConfigPath(sessionDir) {
   return join(sessionDir, BUDDY_STATE_DIR, BUDDY_CONFIG_FILE);
@@ -436,12 +465,7 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
       maxChars: volBudget,
     });
     if (sessionDir && !readBuddyOnboarded(sessionDir)) onboardingInjected = true;
-    const next = ev.systemPrompt.filter(
-      (block) => !(typeof block === "string" && (block.includes(BUDDY_CONTEXT_MARKER) || block.includes(BUDDY_MEMORY_MARKER)))
-    );
-    if (!next.some((block) => typeof block === "string" && block.includes(BUDDY_PROMPT_MARKER))) next.push(BUDDY_PROMPT);
-    if (memoryBlock) next.push(memoryBlock);
-    if (volatile) next.push(volatile);
+    const next = applyBuddySystemPrompt(ev.systemPrompt, { memoryBlock, volatileBlock: volatile });
     if (next.length === ev.systemPrompt.length && next.every((block, i) => block === ev.systemPrompt[i])) return;
     return { systemPrompt: next };
   });
