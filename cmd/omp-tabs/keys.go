@@ -30,6 +30,11 @@ type press struct {
 	seq    []byte
 	record []byte
 	vk     int
+	// textStream marks a press produced by the parser's text-stream path
+	// (relayed IME/composed text, or strict's text-enter classification).
+	// CR/LF in seq are inline text, never a submit key. Programmatic typeIn
+	// and physical keys through press() never carry this mark.
+	textStream bool
 }
 
 type inputHandler interface {
@@ -44,19 +49,59 @@ type inputHandler interface {
 }
 
 type parser struct {
-	keys    *keymap
-	records bool // the console was asked for key records
-	partial []byte
-	high    rune // first half of a surrogate pair
-	pending []byte
-	since   time.Time
-	pasting bool
+	keys         *keymap
+	records      bool // the console was asked for key records
+	partial      []byte
+	high         rune // first half of a surrogate pair
+	pending      []byte
+	since        time.Time
+	pasting      bool
+	imeEnter     string        // keys.imeEnter: off, smart or strict; empty means smart
+	imeWindow    time.Duration // strict no-key window; zero means 80ms
+	now          func() time.Time
+	lastNonASCII time.Time
 }
 
 const (
 	colorReply = "\x1b]11;"
+	pasteStart = "\x1b[200~"
 	pasteEnd   = "\x1b[201~"
 )
+
+const defaultIMEEnterWindow = 80 * time.Millisecond
+
+// imeMode returns the effective keys.imeEnter mode. An unset parser follows
+// the empty-config default, smart.
+func (s *parser) imeMode() string {
+	switch s.imeEnter {
+	case "off", "smart", "strict":
+		return s.imeEnter
+	default:
+		return "smart"
+	}
+}
+
+func (s *parser) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *parser) strictWindow() time.Duration {
+	if s.imeWindow > 0 {
+		return s.imeWindow
+	}
+	return defaultIMEEnterWindow
+}
+
+func (s *parser) recentNonASCII(now time.Time) bool {
+	if s.lastNonASCII.IsZero() {
+		return false
+	}
+	elapsed := now.Sub(s.lastNonASCII)
+	return elapsed >= 0 && elapsed <= s.strictWindow()
+}
 
 func (s *parser) flush(h inputHandler) {
 	if len(s.partial)+len(s.pending) == 0 {
@@ -104,11 +149,23 @@ func (s *parser) feed(h inputHandler, p []byte) {
 		s.partial = nil
 	}
 	var text []byte
+	relayedText := false
+	relayedInFeed := false
 	settle := func() {
 		if len(text) > 0 {
-			s.tokens(h, text)
+			s.emitTokens(h, text, relayedText)
 			text = nil
+			relayedText = false
 		}
+	}
+	addCharacter := func(text []byte, r keyRecord) []byte {
+		before := len(text)
+		text = s.character(text, r)
+		if len(text) > before {
+			relayedText = true
+			relayedInFeed = true
+		}
+		return text
 	}
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, 27)
@@ -132,8 +189,17 @@ func (s *parser) feed(h inputHandler, p []byte) {
 		raw := p[:n]
 		p = p[n:]
 		if r.relayed() {
-			text = s.character(text, r)
+			text = addCharacter(text, r)
 			continue
+		}
+		// Ignored records (a relayed character's key-up, modifiers) must not
+		// split a relayed text run: keeping them together pairs CRLF and lets
+		// one IME segment become one paste block.
+		if !s.pasting {
+			switch r.vk {
+			case 0, vkPacket, 16, 17, vkMenu, 20, 91, 92, 93, 144, 145, 160, 161, 162, 163, 164, 165:
+				continue
+			}
 		}
 		// The relayed bytes before this key may have opened or closed a paste.
 		if !s.pasting || len(s.pending) > 0 || bytes.IndexByte(text, 27) >= 0 {
@@ -143,7 +209,7 @@ func (s *parser) feed(h inputHandler, p []byte) {
 			// The host picks some key that types each pasted character, such
 			// as Ctrl+J for a line feed. Only the character was pasted.
 			if r.down != 0 {
-				text = s.character(text, r)
+				text = addCharacter(text, r)
 			}
 			continue
 		}
@@ -163,7 +229,25 @@ func (s *parser) feed(h inputHandler, p []byte) {
 			h.typeKey(press{seq: s.pending})
 			s.pending = nil
 		}
-		s.press(h, press{seq: []byte(seq), record: raw, vk: r.vk}, max(1, r.repeat))
+		mode := s.imeMode()
+		plainEnter := r.vk == int(keyEnter) && r.state&0x1f == 0
+		if mode == "strict" && plainEnter && (relayedInFeed || s.recentNonASCII(s.clock())) {
+			// Strict treats this Enter as IME/text input: keep the record so
+			// local editors and full-screen pages see the original key, but
+			// mark it so the composer inserts a newline instead of submitting.
+			k := press{seq: []byte("\r"), record: raw, vk: r.vk, textStream: true}
+			for range max(1, min(r.repeat, 1000)) {
+				h.typeKey(k)
+			}
+		} else {
+			s.press(h, press{seq: []byte(seq), record: raw, vk: r.vk}, max(1, r.repeat))
+		}
+		relayedInFeed = false
+		if mode == "strict" {
+			// A physical key breaks the non-ASCII burst. This also makes the
+			// second Enter after an intercepted one submit normally.
+			s.lastNonASCII = time.Time{}
+		}
 	}
 	settle()
 }
@@ -231,10 +315,35 @@ func (s *parser) press(h inputHandler, k press, repeat int) {
 // The console can deliver an escape sequence across several reads. Treat
 // bracketed pastes as literal text even if they contain a shortcut sequence.
 func (s *parser) tokens(h inputHandler, p []byte) {
+	s.emitTokens(h, p, false)
+}
+
+func (s *parser) emitTokens(h inputHandler, p []byte, fromText bool) {
 	if len(s.pending) > 0 {
 		p = append(s.pending, p...)
 		s.pending = nil
 	}
+	mode := s.imeMode()
+	now := s.clock()
+	blockText := false
+	printable, nonASCII, hasCR := scanIMEBlock(p, s.pasting)
+	if mode != "off" {
+		if fromText {
+			blockText = true
+		} else if printable && hasCR {
+			blockText = true
+		} else if mode == "strict" && !s.pasting && bytes.Equal(p, []byte("\r")) && s.recentNonASCII(now) {
+			blockText = true
+			s.lastNonASCII = time.Time{}
+		}
+		if mode == "strict" && nonASCII && !fromText {
+			s.lastNonASCII = now
+		}
+	}
+	if mode == "strict" && fromText && nonASCII {
+		s.lastNonASCII = now
+	}
+	mark := blockText
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, 27)
 		if !s.pasting {
@@ -248,13 +357,19 @@ func (s *parser) tokens(h inputHandler, p []byte) {
 					return false
 				}
 				c, _, bound := s.shortcuts().lookup([]byte{b})
+				// A text-stream line break is literal text in the composer;
+				// never let it trigger a launcher shortcut. Local editors
+				// still split it exactly as they did with this guard off.
+				if mark && (b == '\r' || b == '\n') && !h.owns(c) {
+					return false
+				}
 				// Settings handles control keys locally. A PTY can deliver
 				// e.g. Ctrl+U and Enter together in a single read.
 				// Ctrl+O is resolved by typeKey even without a keymap entry.
 				return b == '\x0f' || bound || h.owns(c)
 			}); q >= 0 {
 				if q > 0 {
-					h.typeKey(press{seq: p[:q]})
+					h.typeKey(press{seq: p[:q], textStream: mark})
 				}
 				s.press(h, press{seq: p[q : q+1]}, 1)
 				p = p[q+1:]
@@ -262,11 +377,11 @@ func (s *parser) tokens(h inputHandler, p []byte) {
 			}
 		}
 		if i < 0 {
-			h.typeKey(press{seq: p})
+			h.typeKey(press{seq: p, textStream: mark})
 			return
 		}
 		if i > 0 {
-			h.typeKey(press{seq: p[:i]})
+			h.typeKey(press{seq: p[:i], textStream: mark})
 			p = p[i:]
 		}
 		if s.pasting {
@@ -333,7 +448,7 @@ func (s *parser) tokens(h inputHandler, p []byte) {
 		}
 		seq := string(p[:n])
 		switch {
-		case seq == "\x1b[200~":
+		case seq == pasteStart:
 			s.pasting = true
 			h.pasteMode(true)
 		case seq == "\x1b[I", seq == "\x1b[O":
@@ -359,6 +474,93 @@ func (s *parser) tokens(h inputHandler, p []byte) {
 		s.pending = bytes.Clone(p)
 		s.since = time.Now()
 	}
+}
+
+// scanIMEBlock reports whether a token block contains external printable or
+// non-ASCII text (outside escapes and bracketed paste) and whether it has a
+// carriage return outside a paste block. Escape payload bytes do not count as
+// typed text; paste contents are already protected by the paste markers.
+func scanIMEBlock(p []byte, pasting bool) (printable, nonASCII, hasCR bool) {
+	for i := 0; i < len(p); {
+		if pasting {
+			j := bytes.Index(p[i:], []byte(pasteEnd))
+			if j < 0 {
+				return
+			}
+			i += j + len(pasteEnd)
+			pasting = false
+			continue
+		}
+		if bytes.HasPrefix(p[i:], []byte(pasteStart)) {
+			pasting = true
+			i += len(pasteStart)
+			continue
+		}
+		if p[i] == 27 {
+			n := escapeLength(p[i:])
+			if n < 1 {
+				n = 1
+			}
+			i += n
+			continue
+		}
+		r, size := utf8.DecodeRune(p[i:])
+		if r == utf8.RuneError && size == 1 {
+			if p[i] >= utf8.RuneSelf {
+				nonASCII = true
+			}
+			i++
+			continue
+		}
+		if r == '\r' {
+			hasCR = true
+		}
+		if unicode.IsPrint(r) {
+			printable = true
+		}
+		if r >= utf8.RuneSelf {
+			nonASCII = true
+		}
+		i += size
+	}
+	return
+}
+
+// escapeLength estimates the byte length of the escape sequence at p[0] for
+// block scanning. The real token parser stays authoritative.
+func escapeLength(p []byte) int {
+	if len(p) < 2 {
+		return 1
+	}
+	switch p[1] {
+	case '[':
+		for i := 2; i < len(p); i++ {
+			if p[i] >= 0x40 && p[i] <= 0x7e {
+				return i + 1
+			}
+		}
+		return len(p)
+	case ']', 'P', 'X', '^', '_':
+		for i := 2; i < len(p); i++ {
+			if p[i] == 0x07 {
+				return i + 1
+			}
+			if p[i] == 27 && i+1 < len(p) && p[i+1] == '\\' {
+				return i + 2
+			}
+		}
+		return len(p)
+	case 'O':
+		if len(p) >= 3 {
+			return 3
+		}
+		return len(p)
+	}
+	_, size := utf8.DecodeRune(p[1:])
+	if size < 1 {
+		size = 1
+	}
+	return 1 + size
 }
 
 // sequenceLen is the length of the UTF-8 character p starts with, whether or

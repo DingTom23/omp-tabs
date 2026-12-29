@@ -135,6 +135,7 @@ type recorder struct {
 	input            strings.Builder
 	chunks           []string
 	records, replies []string
+	streams          []bool
 	ups              []int
 	owned            chord
 	mice             []pointer
@@ -145,6 +146,7 @@ func (r *recorder) typeKey(k press) {
 	r.input.Write(k.seq)
 	r.chunks = append(r.chunks, string(k.seq))
 	r.records = append(r.records, string(k.record))
+	r.streams = append(r.streams, k.textStream)
 }
 func (r *recorder) keyUp(vk int, _ []byte) { r.ups = append(r.ups, vk) }
 func (r *recorder) owns(c chord) bool      { return c == r.owned }

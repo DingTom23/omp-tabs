@@ -19,7 +19,7 @@ Changes save automatically to the user file below. If it doesn't exist, the defa
 
 It sits beside OMP's own `keybindings.yml`, so upgrading OMP Tabs never overwrites it. When `PI_CODING_AGENT_DIR` is set, the file is read from that directory. `OMP_TABS_CONFIG` can name a full path instead. The file of the same name beside the launcher is OMP configuration that ships with the program. Leave that one alone.
 
-Scrolling, appearance, chimes and shortcuts take effect immediately. Other windows pick up changes in about a second. If a manual edit introduces an error, the bar reports it and the window keeps its last valid settings. Edit forwarding and Administrator options in the file and restart the launcher for those changes.
+Scrolling, appearance, chimes, shortcuts and the IME Enter guard take effect immediately. Other windows pick up changes in about a second. If a manual edit introduces an error, the bar reports it and the window keeps its last valid settings. Edit forwarding and Administrator options in the file and restart the launcher for those changes.
 
 ## Every setting and its default
 
@@ -48,6 +48,7 @@ keys:
   bottom: Ctrl+End
   find: [Alt+F, Ctrl+Shift+F]
   settings: Alt+Shift+S
+  imeEnter: smart
 
 scroll:
   wheel: 3
@@ -99,6 +100,21 @@ admin:
 - `appearance.tabBarHeight` accepts `1`, `2` or `3` rows (default `1`). Two rows add a full-width rule with a bold blue bar under the active tab; three rows add an extra active fill row above the tab strip. Very short windows fall back to one row so the content keeps at least three rows. All bar rows share the same click targets.
 - `appearance.tabWidth` accepts `compact`, `normal` (default) or `wide`. Compact hugs titles; normal gives regular tabs a comfortable minimum of 24 cells (soft cap 38); wide uses 30 cells (soft cap 44). When space tightens, padding shrinks back to natural title widths before close buttons are hidden.
 - `sound.chimes` accepts `on` or `off`. Set `sound.after` to 0–600 seconds to mute shorter turns. Zero allows turns of any length. The environment variables `OMP_TABS_SOUND=off` and `PI_NOTIFICATIONS=off` take priority.
+
+## IME Enter guard
+
+`keys.imeEnter` protects the main composer from multiline or voice input methods that commit text with a trailing bare Enter (`\r` or `\r\n`). It has three values: `off`, `smart` (default) and `strict`. An invalid value is reported like any other setting error. Change it in **Settings → Shortcuts → IME Enter guard** or under `keys:` in `omp-tabs.yml`; changes save immediately, hot-reload in this window and are picked up by other windows in about a second.
+
+- `off` keeps the old behavior: a bare Enter from the text stream submits immediately.
+- `smart` (default) has zero delay and never intercepts a physical Enter. With Windows key records, any `\r` or `\r\n` arriving in relayed/composed text is an inline line break and never submits; physical Enter key records keep going straight through. Without key records (plain VT input), when a single input block contains printable text together with `\r`, the block's `\r`/`\r\n` become inline line breaks; a block containing only a bare `\r` still submits immediately. A `\r\n` pair is normalized to one line break, even when the two halves arrive in separate reads.
+- A line-break segment sent to a tab with bracketed paste mode (`mode 2004`) is wrapped in `\x1b[200~` … `\x1b[201~`; inside the paste an inline line break is spelled as one `\r` (OMP drops LF inside a paste block) and ESC bytes are removed so text cannot close the paste early or inject escapes. If the target has not enabled mode 2004, the line break is degraded to an ordinary space to keep the text on one unsent line, because the tested OMP 19.8.16 still submits on a bare LF (`0x0A`) in the composer.
+- `strict` adds two heuristics on top of `smart`: a physical-style Enter key record arriving later in the same input read block directly after relayed text (with no other non-text function key between), and a lone bare `\r` arriving within 80 ms after a non-ASCII text input burst (for example Chinese IME speech). An intercepted Enter is always inserted as a newline or placed in the paste block and is never replayed as a submit; the window/rule resets afterwards. Ordinary ASCII typing followed by physical Enter is not intercepted. In strict mode, pressing Enter immediately after finishing non-ASCII input may only insert a line break; press Enter once more to submit.
+- The guard applies only to the ordinary main composer. Rename, quick switcher, search, tab menu, settings, approval/password dialogs, sidebar keyboard focus and subsession draft input behave exactly as with `off`. Full-screen AltScreen pages are conservatively left untouched, as is programmatic launcher input such as paste markers or voice auto-insert.
+
+```yaml
+keys:
+  imeEnter: strict   # off | smart (default) | strict
+```
 
 ## Voice input
 

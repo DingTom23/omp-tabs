@@ -210,13 +210,25 @@ func (a *app) preferences() []preference {
 		for _, k := range keyActions {
 			names := a.shortcuts().names(k.action)
 			rows = append(rows, preference{section: "keys", kind: "keys", name: k.name, label: labels[k.action], value: strings.Join(names, " · "), action: k.action, help: local("Enter 改第一个键，保留其他绑定。Del 清空这项。", "Enter replaces the first shortcut. Del clears all bindings for this action.")})
+			if k.action == addTab {
+				rows = append(rows, preference{
+					section: "keys", name: "imeEnter",
+					label: local("输入法回车保护", "IME Enter guard"),
+					help: local(
+						"智能档只把输入法/文本流带来的回车当换行，普通物理回车零延迟直达；严格档还会拦紧随文本或中文输入后 80 毫秒内的回车，说完立刻按的第一下可能只是换行，需再按一下。",
+						"Smart treats Enter from IMEs and text streams as a line break while physical Enter passes straight through. Strict also guards Enter right after text or within 80 ms after non-ASCII input; the first press may only add a line, so press again.",
+					),
+					value:   cmp.Or(s.imeEnter, "smart"),
+					options: []string{"off", "smart", "strict"},
+				})
+			}
 		}
 	}
 	return rows
 }
 
 func (r preference) display() string {
-	if r.section == "keys" {
+	if r.section == "keys" && r.kind == "keys" {
 		return cmp.Or(r.value, local("未绑定", "Unbound"))
 	}
 	if r.kind == "info" || r.kind == "action" || r.kind == "keycap" {
@@ -249,6 +261,7 @@ func (r preference) display() string {
 	return map[string]string{
 		"on": local("开启", "On"), "off": local("关闭", "Off"), "auto": local("自动", "Auto"), "half": local("半页", "Half page"), "collapsed": local("折叠", "Collapsed"), "subtle": local("轻微", "Subtle"), "full": local("完整", "Full"),
 		"compact": local("紧凑", "Compact"), "normal": local("标准", "Normal"), "wide": local("宽松", "Wide"),
+		"smart": local("智能", "Smart"), "strict": local("严格", "Strict"),
 	}[r.value]
 }
 

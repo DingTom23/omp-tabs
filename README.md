@@ -280,6 +280,7 @@ Without OMP Tabs, OMP offers `SYSTEM_TEMPLATE.md` to replace its whole template 
 ## Preferences
 
 - Shortcuts, terminal forwarding and the Administrator mode live in `~/.omp/agent/omp-tabs.yml`. See [settings](docs/configuration.md) for every option and its default.
+- Bare Enter from a multiline or voice IME commit no longer splits a message: `keys.imeEnter` defaults to `smart`, keeping line breaks in the composer until one physical Enter submits the whole draft. Choose `strict` or `off` as needed (`strict` may turn the first immediate Enter after speech into a line break, requiring one more press). See [IME Enter guard](docs/configuration.md#ime-enter-guard).
 - The main session shows elapsed time and output tokens for this turn, including streamed reasoning, text and tool arguments across requests. Prompts, history, tool results and other agents are excluded. **≈** marks local estimates. While a request streams, the higher of the local estimate and the provider's count is shown. Its final provider usage takes precedence once it completes. Counts reset on a new turn, compaction or retry.
 - While waiting for the first output, only elapsed time is shown. After output starts, eight seconds of silence adds an idle indicator, except during tool execution. While reading scrollback, new output or a tool status change shows a jump button. Animations and elapsed time alone do not trigger it.
 

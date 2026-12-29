@@ -121,7 +121,8 @@ type settings struct {
 	scrolling  scrolling
 	sound      soundSettings
 	voice      voiceSettings
-	sidebar    int // columns, or 0 for a quarter of the window
+	sidebar    int    // columns, or 0 for a quarter of the window
+	imeEnter   string // keys.imeEnter: "off", "smart" or "strict"
 }
 
 // voiceSettings never leaves the machine: recognition uses OMP's local worker
@@ -222,6 +223,7 @@ func parseSettings(data []byte) (settings, []error) {
 	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, TabBarHeight: 1, TabWidth: "normal"}
 	result.sound.after = 5
 	result.voice = voiceSettings{Key: "Alt+X", Trigger: "both", Model: "whisper-large-v3-turbo", Language: "zh", Preview: true}
+	result.imeEnter = "smart"
 	var voiceKeyNode *yaml.Node
 	jump := altMod
 
@@ -254,6 +256,21 @@ func parseSettings(data []byte) (settings, []error) {
 				return
 			}
 			jump = mods
+			return
+		}
+		if strings.EqualFold(name.Value, "imeEnter") {
+			if value.Kind != yaml.ScalarNode {
+				fail(value, errors.New(local("keys.imeEnter 只能是 off、smart 或 strict", "keys.imeEnter is off, smart or strict")))
+				return
+			}
+			switch v := strings.ToLower(strings.TrimSpace(value.Value)); v {
+			case "", "smart":
+				result.imeEnter = "smart"
+			case "off", "strict":
+				result.imeEnter = v
+			default:
+				fail(value, errors.New(local("keys.imeEnter 只能是 off、smart 或 strict", "keys.imeEnter is off, smart or strict")))
+			}
 			return
 		}
 		for _, k := range keyActions {

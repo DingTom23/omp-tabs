@@ -264,7 +264,7 @@ func TestDocumentedSettings(t *testing.T) {
 		_, rest, _ := strings.Cut(strings.ReplaceAll(string(data), "\r\n", "\n"), "```yaml\n")
 		sample, _, ok := strings.Cut(rest, "```")
 		s, problems := parseSettings([]byte(sample))
-		if !ok || problems != nil || s.forward != (forwarding{}) || s.appearance != (appearanceSettings{"subtle", "auto", 2, true, 0, 1, "normal"}) || fmt.Sprint(s.keys.actions) != fmt.Sprint(defaultKeys.actions) {
+		if !ok || problems != nil || s.forward != (forwarding{}) || s.appearance != (appearanceSettings{"subtle", "auto", 2, true, 0, 1, "normal"}) || s.imeEnter != "smart" || fmt.Sprint(s.keys.actions) != fmt.Sprint(defaultKeys.actions) {
 			t.Fatalf("%s must list the defaults: %v %+v\n%v", name, problems, s.forward, s.keys.actions)
 		}
 	}

@@ -122,6 +122,7 @@ type app struct {
 	shown                     *prompt
 	pasting, pasteThrough     bool // a paste is under way, and it began in the tab
 	pastePrompt               *prompt
+	imeCRPending              bool // last marked composer text ended in a bare CR
 	tabs                      []*tab
 	keys                      *keymap
 	held                      map[int]*tab // where each key now down was sent
@@ -646,6 +647,9 @@ func (a *app) owns(c chord) bool {
 	return c.mods == altMod && (c.key == keyLeft || c.key == keyRight || c.key == keyUp || c.key == keyDown || c.key == 'b')
 }
 
+// typeIn is the launcher's own programmatic input (paste markers and local
+// automation). It never carries textStream: programmatic CR/LF keeps its old
+// meaning and must not be converted as IME text.
 func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 
 func (a *app) typeKey(k press) {
@@ -799,6 +803,14 @@ func (a *app) typeKey(k press) {
 // for key records at startup and translates them for whatever runs inside,
 // so an editor opened from OMP still sees ordinary keys.
 func (a *app) deliver(t *tab, k press) {
+	if k.textStream && a.imeTextComposer(t) {
+		if data, ok := a.imeTextPayload(t, k.seq); ok {
+			t.send(data)
+			return
+		}
+	} else {
+		a.imeCRPending = false
+	}
 	if k.record == nil || !t.modes[9001] {
 		t.send(t.spell(k.seq))
 		return
@@ -808,6 +820,116 @@ func (a *app) deliver(t *tab, k press) {
 	}
 	a.held[k.vk] = t
 	t.send(k.record)
+}
+
+// imeTextComposer reports whether the active surface is the ordinary main
+// composer. Local editors, prompts, the full-screen pages and an active outer
+// paste keep their original behavior; only this surface converts text-stream
+// line breaks.
+func (a *app) imeTextComposer(t *tab) bool {
+	if t == nil || t.vt == nil || t.vt.IsAltScreen() || a.pasting {
+		return false
+	}
+	if a.rename != nil || a.switcher != nil || a.menu != nil || a.find != nil || a.page != nil || a.shown != nil {
+		return false
+	}
+	if a.frontPrompt() != nil || a.activePrompt() != nil {
+		return false
+	}
+	if a.side.focus || a.side.open && a.side.width == a.total {
+		return false
+	}
+	if a.subviewActive(t) {
+		return false
+	}
+	return true
+}
+
+// imeTextPayload converts a marked text-stream segment containing CR/LF.
+// Plain segments without a line break return false and follow the normal
+// key path. A LF beginning the next marked segment after a bare CR is the
+// second half of one CRLF pair and is dropped. With mode 2004 the segment is
+// sent as one bracketed paste. Without mode 2004, current OMP still submits on
+// a bare LF (0x0A) in the composer, so the newline degrades to an ordinary
+// space to keep the text in one unsent line.
+func (a *app) imeTextPayload(t *tab, seq []byte) ([]byte, bool) {
+	pairedLF := a.imeCRPending && len(seq) > 0 && seq[0] == '\n'
+	if pairedLF {
+		seq = seq[1:]
+	}
+	a.imeCRPending = false
+	if bytes.IndexAny(seq, "\r\n") < 0 {
+		if pairedLF {
+			content, _ := normalizeIMEText(seq)
+			if len(content) == 0 {
+				return nil, true
+			}
+			return content, true
+		}
+		return nil, false
+	}
+	content, trailingCR := normalizeIMEText(seq)
+	a.imeCRPending = trailingCR
+	if !t.modes[2004] {
+		return flattenIMEText(content), true
+	}
+	content = pasteIMEText(content)
+	data := make([]byte, 0, len(pasteStart)+len(content)+len(pasteEnd))
+	data = append(data, pasteStart...)
+	data = append(data, content...)
+	data = append(data, pasteEnd...)
+	return data, true
+}
+
+// flattenIMEText keeps non-2004 input on one unsent line because OMP submits
+// on a bare LF in the composer.
+func flattenIMEText(content []byte) []byte {
+	for i := range content {
+		if content[i] == '\n' {
+			content[i] = ' '
+		}
+	}
+	return content
+}
+
+// pasteIMEText spells an inline line break the way OMP's bracketed paste
+// handler understands it: a single CR. OMP drops LF inside a paste block.
+func pasteIMEText(content []byte) []byte {
+	for i := range content {
+		if content[i] == '\n' {
+			content[i] = '\r'
+		}
+	}
+	return content
+}
+
+// normalizeIMEText turns CRLF and lone CR into LF (one newline per pair) and
+// drops ESC so text can never close the paste block early or inject a
+// terminal escape sequence. The bool reports a bare CR at the very end, whose
+// LF may arrive in the next text-stream segment.
+func normalizeIMEText(seq []byte) ([]byte, bool) {
+	out := make([]byte, 0, len(seq))
+	trailingCR := false
+	for i := 0; i < len(seq); i++ {
+		c := seq[i]
+		if c == 27 {
+			continue
+		}
+		if c == '\r' {
+			if i+1 < len(seq) && seq[i+1] == '\n' {
+				i++
+				out = append(out, '\n')
+				trailingCR = false
+				continue
+			}
+			out = append(out, '\n')
+			trailingCR = i == len(seq)-1
+			continue
+		}
+		out = append(out, c)
+		trailingCR = false
+	}
+	return out, trailingCR
 }
 
 // A release goes only where its press went. OMP needs it to end
@@ -1631,7 +1753,7 @@ func run() error {
 	}
 	timer := time.NewTicker(25 * time.Millisecond)
 	defer timer.Stop()
-	keys := parser{keys: a.keys, records: keyRecords}
+	keys := parser{keys: a.keys, records: keyRecords, imeEnter: a.settings.imeEnter}
 	last := time.Now()
 	if early.ended {
 		return early.err
@@ -1643,6 +1765,7 @@ func run() error {
 			return nil
 		case e := <-a.events:
 			keys.keys = a.keys
+			keys.imeEnter = a.settings.imeEnter
 			if e.call != nil {
 				e.call()
 			} else if e.t == nil {
@@ -1672,6 +1795,7 @@ func run() error {
 			}
 		case now := <-timer.C:
 			keys.keys = a.keys
+			keys.imeEnter = a.settings.imeEnter
 			keys.flush(a)
 			a.selectionTick(now)
 			a.voiceTick(now)
