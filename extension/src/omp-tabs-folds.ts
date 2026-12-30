@@ -1890,6 +1890,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     run = 0,
     owner,
     look, // the painters, once they are attached
+    paintRevision, // reactive signal OMP's painter cache re-reads on toggle
     front, // the newest group: open by itself until something follows it
     busy = false, // a run is under way
     replied, // timestamp of the last reply that ended
@@ -2049,13 +2050,20 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const rows = [];
     if (item.open) paintDetails(rows, item, ref, en, "", 0, 1);
     const lookRows = noticeLook(item, ref, rows);
-    // Static notice cards never read OMP's clock; toggles and copy status wake
-    // a fast tick through `wake`, and paintRows reads the clock only while moving.
+    // OMP caches a painter's rows in a reactive memo and re-runs the painter
+    // only when a signal it read changes. Static cards never read the clock,
+    // so a clock tick cannot wake them; reading our revision signal subscribes
+    // this card to the wake below. paintRows still reads the clock while moving.
     const wall = Date.now();
     const now = typeof cx.now === "function" ? (fast) => cx.now(fast) : undefined;
-    try {
-      if (now) item.wake = () => now(true);
-    } catch {}
+    if (paintRevision) {
+      paintRevision.read();
+      item.wake = paintRevision.bump;
+    } else {
+      try {
+        if (now) item.wake = () => now(true);
+      } catch {}
+    }
     const out = paintRows(
       lookRows,
       cx.width,
@@ -2108,6 +2116,18 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     return native;
   };
   async function attachPainted() {
+    if (!paintRevision) {
+      try {
+        const reactive = options.reactive ?? (await import("@oh-my-pi/pi-tui/reactive"));
+        const revision = reactive.s(0);
+        paintRevision = {
+          read: () => revision(),
+          bump: () => revision.set(revision.peek() + 1),
+        };
+      } catch {
+        /* older hosts fall back to the clock tick */
+      }
+    }
     const off = [];
     const add = async (register) => {
       try {

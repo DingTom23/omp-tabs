@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
 import { installFolds, ircPaintedCard, sectionPaintedCard } from "../src/omp-tabs-folds.ts";
 import { installIrc } from "../src/omp-tabs-irc.ts";
 import { wrapPainter } from "../src/omp-tabs-look.ts";
@@ -197,7 +197,8 @@ test("wrapPainter takes over IRC, compaction, branch and handoff cards and chain
   expect(notified).toHaveLength(1);
   expect(notified[0]).toMatchObject({ kind: "incoming", body: "hello from peer\nsecond line" });
   expect(nativeCalls).toBeGreaterThan(0);
-  // Static cards don't read OMP's clock; toggles ask for a fast tick.
+  // Static cards don't read OMP's clock; without a reactive module toggles
+  // fall back to asking for a fast tick.
   expect(nowCalls).toEqual([]);
 
   // Clicking / local Ctrl+O sends N1 through the existing fold channel.
@@ -343,4 +344,112 @@ test("wrapPainter takes over IRC, compaction, branch and handoff cards and chain
   expect(inputHandler).toBeUndefined();
   expect(painted(node)).toEqual(["NATIVE IRC CARD"]);
   expect(irc.getEntries()).toHaveLength(0);
+});
+
+test("painted cards subscribe to a reactive revision so cached rows repaint on toggle", async () => {
+  let reads = 0;
+  let bumps = 0;
+  const reactive = {
+    s(initial) {
+      let current = initial;
+      const read = () => {
+        reads++;
+        return current;
+      };
+      read.peek = () => current;
+      read.set = (next) => {
+        current = next;
+        bumps++;
+      };
+      return read;
+    },
+  };
+  const painters = new Map();
+  const fakePaint = {
+    rolePainterRegistrations: () => new Map(),
+    defineRolePainter: (kind, role, paint) => painters.set(`${kind}|${role}`, paint),
+    painterFor: (node) => {
+      const role = node.props?.()?.role;
+      return role ? painters.get(`${node.kind}|${role}`) : undefined;
+    },
+  };
+  for (const role of ["omp.compaction", "omp.branch", "omp.handoff"]) {
+    fakePaint.defineRolePainter("section", role, () => ({ rows: ["NATIVE " + role] }));
+  }
+  const wrap = (kind, role, apply, opts = {}) => wrapPainter(kind, role, apply, { ...opts, api: fakePaint });
+  const theme = {
+    dark: true,
+    depth: "truecolor",
+    hex: () => "",
+    fg: (_token, text) => `\x1b[36m${text}\x1b[39m`,
+    style: (_tokens, text) => `\x1b[35m${text}\x1b[39m`,
+  };
+  const nowCalls = [];
+  const cx = {
+    width: 80,
+    theme,
+    reduceMotion: true,
+    now: (fast) => {
+      nowCalls.push(!!fast);
+      return 1_700_000_000_000;
+    },
+    focused: () => false,
+    hovered: () => undefined,
+    hyperlinks: false,
+    textSizing: false,
+    images: {},
+  };
+  const handlers = new Map();
+  const pi = {
+    on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
+    registerCommand: () => {},
+    registerTranscriptPresenter: () => {},
+    getAllTools: () => [],
+  };
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => [] },
+    ui: {
+      setWidget() {},
+      refreshTranscript() {},
+      getToolsExpanded: () => false,
+      onTerminalInput: () => () => {},
+    },
+  };
+  const toggle = installFolds(pi, "en", async () => {}, async () => ({ labels: true, dispose() {} }), wrap, { reactive });
+  const nativeSection = painters.get("section|omp.compaction");
+  for (const fn of handlers.get("session_start") ?? []) await fn({ type: "session_start" }, ctx);
+  for (let i = 0; i < 100 && painters.get("section|omp.compaction") === nativeSection; i++) await Promise.resolve();
+
+  const node = {
+    kind: "section",
+    props: () => ({
+      role: "omp.compaction",
+      collapsible: true,
+      collapsed: () => true,
+      term: () => ({ label: "Soft compacted · 595K→91K", warning: false, detail: "**Summary** earlier work", marks: [] }),
+    }),
+  };
+  const painted = () => (fakePaint.painterFor(node)(node, cx).rows ?? []).map((row) => Bun.stripANSI(row).trimEnd());
+  let out = painted();
+  expect(out[0]).toMatch(/#N\d+ ▸$/);
+  expect(reads).toBe(1);
+  expect(bumps).toBe(0);
+
+  const ref = out[0].match(/#(N\d+) ▸$/)[1];
+  vi.useFakeTimers();
+  try {
+    toggle(ref);
+    vi.advanceTimersByTime(20);
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(bumps).toBe(1);
+  out = painted();
+  expect(reads).toBe(2);
+  expect(out[0]).toMatch(new RegExp(`#${ref} ▾$`));
+  expect(out.join("\n")).toContain("Summary earlier work");
+  // The wake no longer depends on OMP's clock tick for static cards.
+  expect(nowCalls).toEqual([]);
 });
