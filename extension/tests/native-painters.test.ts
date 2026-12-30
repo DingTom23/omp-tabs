@@ -350,7 +350,7 @@ test("painted cards subscribe to a reactive revision so cached rows repaint on t
   let reads = 0;
   let bumps = 0;
   const reactive = {
-    s(initial) {
+    signal(initial) {
       let current = initial;
       const read = () => {
         reads++;

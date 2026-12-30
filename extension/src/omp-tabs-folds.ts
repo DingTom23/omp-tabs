@@ -2118,11 +2118,12 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   async function attachPainted() {
     if (!paintRevision) {
       try {
-        const reactive = options.reactive ?? (await import("@oh-my-pi/pi-tui/reactive"));
-        const revision = reactive.s(0);
+        // Lazy attach-time load keeps non-TUI runs and unit tests free of an eager pi-tui import.
+        const reactive = options.reactive ?? (await import("@oh-my-pi/pi-tui"));
+        const revision = reactive.signal(0);
         paintRevision = {
           read: () => revision(),
-          bump: () => revision.set(revision.peek() + 1),
+          bump: () => { revision.set(revision.peek() + 1); },
         };
       } catch {
         /* older hosts fall back to the clock tick */
