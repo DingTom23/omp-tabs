@@ -1895,6 +1895,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     replied, // timestamp of the last reply that ended
     timer,
     nativeExpanded = false,
+    loaded = false, // load() rebuilt the calls for this session
     unlistenInput,
     restorePainters;
   // #group.position is a display label. File effects, retries and splitAt
@@ -2268,6 +2269,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     refresh(last);
   }
 
+  // OMP emits separate native blocks derived from a tool call's result
+  // (`<callId>:change:<n>` and `<callId>:changes` for bash/eval file changes).
+  // They are represented inside the fold group already.
+  function derivedBlock(id) {
+    const m = /^(.+):(?:change:\d+|changes)$/.exec(id);
+    return !!m && (calls.has(m[1]) || fileCards.has(id));
+  }
   function placeFileCards(item) {
     if (item.hasFileCards || (item.name !== "bash" && item.name !== "eval")) return;
     const changes = item.result?.details?.changes;
@@ -2397,6 +2405,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     pending.clear();
     claimed = new Set();
     tools = writeTimer = undefined;
+    loaded = false;
     terminals.reset();
     for (const g of dirty) if (typeof g.seq === "number") dirty.delete(g);
     calls.clear();
@@ -2439,6 +2448,15 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       else if (entry.type === "custom" && entry.data && typeof entry.data === "object" && entry.data.marker) last = undefined;
     }
     last = undefined;
+    // A reload or switch can ask the presenter before load() has rebuilt the
+    // calls (empty calls, idle): ask OMP to evaluate every rebuilt block again
+    // now that its fold group is known, so no native row stays cached.
+    loaded = true;
+    const ids = new Set();
+    for (const g of groups.values()) for (const item of g.items) ids.add(item.id);
+    for (const id of fileCards) ids.add(id);
+    for (const item of calls.values()) if (item.hasFileCards) ids.add(item.id + ":changes");
+    if (ids.size) owner?.ui?.refreshTranscript?.([...ids]);
     // Ask again for any row still showing a forgotten notice, so its number
     // never names a different notice.
     refresh({ items: shown });
@@ -2647,13 +2665,29 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     if (block.type !== "toolCall") return;
     if (fileCards.has(block.id) && !calls.has(block.id)) return "hidden";
+    // OMP draws derived data as extra native blocks named after their call
+    // (`<callId>:change:<n>`, `<callId>:changes` for bash/eval file changes).
+    // The fold group already carries those rows, so never let a derived block
+    // reach the native renderer.
+    if (!calls.has(block.id) && derivedBlock(block.id)) return "hidden";
     if (!calls.has(block.id) && !supported(block.toolName, block.args)) return;
     const item = calls.get(block.id),
       g = item?.group;
     if (!g) {
+      // A reload registers the presenter before session_start rebuilds the
+      // calls: hide unknown blocks during that window so OMP never paints a
+      // native flash beside the fold.
+      if (!loaded) return "hidden";
+      // Outside a live run, or without the look painters, OMP's native
+      // compact row is the fallback for a call we do not know.
+      if (!look?.labels || !busy) return "compact";
+      // OMP can ask for a read group or a file-change block with its result
+      // before the call's events reach us. Hide it instead of letting a
+      // native card surface beside the fold; refresh(group) re-asks once the
+      // call is known.
+      if (block.result) return "hidden";
       // The model is still writing this call. Its row has no result yet, so
       // OMP keeps it out of the history and it may move.
-      if (!look?.labels || !busy || block.result) return "compact";
       drafts.add(block.id);
       const args = block.args && typeof block.args === "object" ? block.args : {};
       const draft = { name: block.toolName, args, en, what: what(block.toolName, args),
