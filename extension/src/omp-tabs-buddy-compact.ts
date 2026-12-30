@@ -9,7 +9,7 @@ export const BUDDY_COMPACTION_PROMPT = [
   "1. **Resume hook (接着想)**: Exactly what the user was last thinking about, deciding, or about to do before compaction, so the next reply can pick up seamlessly.",
   "2. **Confirmed decisions vs rejected directions**: Every decision the user explicitly confirmed (with dates and brief reasons) and every direction they explicitly rejected or postponed. Keep agent/advisor suggestions strictly separate — NEVER promote an agent suggestion into a user decision.",
   "3. **Active WorkThreads & open questions**: Ongoing topics, unresolved questions, user preferences, phrasing nuances, and any commitments.",
-  "4. **Cross-session context**: Which tabs, subsessions, or historical sessions relate to or conflict with each other.",
+  "4. **Cross-session context**: Which tabs, subsessions, or historical sessions relate to or conflict with each other. Record stable session identities (full sessionId or the short id shown in project_overview, plus name/title); never preserve an ephemeral tab display number #N as an identity because it renumbers when tabs close.",
   "5. **Unpersisted thoughts**: Important ideas, conclusions, or follow-ups discussed in chat that do NOT yet appear in the persisted ledger index provided in context.",
   "6. **Verified vs unverified claims**: Keep clear which facts were checked against the repo/sessions versus merely recalled or suggested.",
   "",

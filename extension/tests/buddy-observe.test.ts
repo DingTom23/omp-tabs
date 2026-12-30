@@ -198,10 +198,12 @@ test("roster is authoritative after one-shot .id files are gone and peers dedupe
   });
   const tabLines = text.split("\n").filter((line) => line.startsWith("- ["));
   expect(tabLines).toEqual([
-    "- [#1 working] 登录鉴权 (11111111) · subs: s1 Reviewer[waiting]",
-    "- [#2 waiting] Docs peer (22222222)",
+    "- [working] 登录鉴权 · id 11111111 · display #1 · subs: s1 Reviewer[waiting]",
+    "- [waiting] Docs peer · id 22222222 · display #2",
   ]);
   expect(text).toContain("Tabs (2):");
+  expect(text).toContain("stable id / name / pid");
+  expect(text).toContain("#N is the current display position only and renumbers when tabs close");
   expect(text).not.toContain("?");
   expect(text).not.toContain("◇ Buddy");
   expect(tabLines).toHaveLength(2);
@@ -211,7 +213,42 @@ test("roster is authoritative after one-shot .id files are gone and peers dedupe
   const buddySnapshot = buildProjectSnapshot({
     at: Date.parse("2026-12-29T10:00:00Z"), git: { isRepo: false }, tabs: allTabs,
   });
-  expect(buddySnapshot).toContain("- [◇ Buddy working] Buddy (00000000)");
+  expect(buddySnapshot).toContain("- [◇ Buddy working] Buddy · id 00000000");
+});
+
+test("project snapshot keeps stable identities when closing a middle tab renumbers display positions", () => {
+  const controlDir = dir();
+  const authId = "11111111-1111-4111-8111-111111111111";
+  const docsId = "22222222-2222-4222-8222-222222222223";
+  const writeRoster = (tabs) => writeFileSync(join(controlDir, ROSTER_FILE), JSON.stringify({
+    v: 1, folder: "omp-tabs", tabs,
+  }));
+  const linesOf = () => projectOverviewText({
+    cwd: "C:\\proj", controlDir, selfPid: 1,
+    git: { isRepo: false }, filterPeers: false, peers: [],
+    now: Date.parse("2026-12-29T10:00:00Z"),
+  }).split("\n").filter((line) => line.startsWith("- ["));
+  writeRoster([
+    { number: 1, id: authId, pid: 9001, name: "登录鉴权", title: "Auth Flow", serial: 1 },
+    { number: 2, id: docsId, pid: 9002, name: "文档", title: "Docs", serial: 2 },
+  ]);
+  const before = linesOf();
+  expect(before).toEqual([
+    "- [idle] 登录鉴权 · id 11111111 · display #1",
+    "- [idle] 文档 · id 22222222 · display #2",
+  ]);
+
+  // Closing the middle tab shifts the display number, never the stable identity.
+  writeRoster([
+    { number: 1, id: docsId, pid: 9002, name: "文档", title: "Docs", serial: 2 },
+  ]);
+  const after = linesOf();
+  expect(after).toEqual([
+    "- [idle] 文档 · id 22222222 · display #1",
+  ]);
+  expect(after[0]).toContain("id 22222222");
+  expect(after[0]).toContain("文档");
+  expect(after[0]).not.toContain("id 11111111");
 });
 
 test("readNativePeers prefers current-session invokeTool, retries transient failures and records errors", async () => {

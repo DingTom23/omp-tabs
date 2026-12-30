@@ -445,15 +445,21 @@ export function buildProjectSnapshot(observation, options = {}) {
   }
   const tabs = Array.isArray(observation?.tabs) ? observation.tabs : [];
   lines.push(`Tabs (${tabs.length}):`);
+  lines.push("Identity: use stable id / name / pid in memory and references. #N is the current display position only and renumbers when tabs close.");
   for (const tab of tabs.slice(0, 12)) {
-    const label = cleanText(tab.customName || tab.title || tab.role || String(tab.id || "").replace(/-/g, "").slice(0, 8) || "?", 56);
+    const rawId = String(tab.id || "").trim();
+    const compactId = rawId.replace(/-/g, "");
+    const pid = Number(tab.pid) || 0;
+    const stableId = rawId && !rawId.startsWith("pid:")
+      ? (/^[0-9a-f]{4,}$/i.test(compactId) ? compactId.slice(0, 8) : cleanText(rawId, 16))
+      : "";
+    const label = cleanText(tab.customName || tab.title || tab.role || stableId || (pid ? `pid ${pid}` : "unnamed"), 56);
     const subs = (tab.subs ?? []).slice(0, 4).map((sub) => `${sub.id ? sub.id + " " : ""}${sub.name}[${sub.state}${sub.promoted ? ",promoted" : ""}]`);
     if ((tab.subs?.length ?? 0) > 4) subs.push(`+${tab.subs.length - 4}`);
-    const id = String(tab.id || "").replace(/-/g, "").slice(0, 8);
-    const badge = tab.buddy
-      ? `◇ Buddy ${tab.status}`
-      : tab.number > 0 ? `#${tab.number} ${tab.status}` : tab.status;
-    lines.push(`- [${badge}] ${label}${id ? ` (${id})` : ""}${subs.length ? ` · subs: ${subs.join("; ")}` : ""}`);
+    const identity = stableId ? ` · id ${stableId}` : pid ? ` · pid ${pid}` : "";
+    const display = !tab.buddy && tab.number > 0 ? ` · display #${tab.number}` : "";
+    const badge = tab.buddy ? `◇ Buddy ${tab.status}` : tab.status;
+    lines.push(`- [${badge}] ${label}${identity}${display}${subs.length ? ` · subs: ${subs.join("; ")}` : ""}`);
   }
   if (tabs.length > 12) lines.push(`- … +${tabs.length - 12} more tabs`);
   if (Array.isArray(git.recent) && git.recent.length) {
@@ -477,7 +483,7 @@ export function installBuddyObserve(pi, options = {}) {
     label: "Project overview",
     loadMode: "essential",
     description:
-      "Return the latest compact project snapshot: git branch and dirty state, active/waiting/failed/completed tabs and subsession tree, same-project peers (including worktrees), and recent commits.",
+      "Return the latest compact project snapshot: git branch and dirty state, active/waiting/failed/completed tabs and subsession tree, same-project peers (including worktrees), and recent commits. Each tab lists a stable session id/name/pid; #N is only the current display position and renumbers when tabs close.",
     parameters: T.Object({}),
     async execute(_callId, _params, signal, _onUpdate, ctx) {
       const c = ctx ?? options.getContext?.();

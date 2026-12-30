@@ -138,14 +138,34 @@ export function buildTargets(peers, sessionDir = "", sessions = [], roster = und
   return out;
 }
 
+function shortSessionId(value) {
+  const raw = String(value ?? "").trim();
+  const compact = raw.replace(/-/g, "");
+  return /^[0-9a-f]{4,}$/i.test(compact) ? compact.slice(0, 8) : raw.slice(0, 12);
+}
+
+function stableTargetRef(t) {
+  if (!t) return "";
+  if (t.sessionId) return `sessionId ${t.sessionId}`;
+  if (t.subId) return `subId ${t.subId}`;
+  if (Number(t.pid) > 0) return `pid ${t.pid}`;
+  return "";
+}
+
 function candidateList(candidates, empty = "(none)") {
   if (!candidates?.length) return `- ${empty}`;
   return candidates.slice(0, 8).map((t) => {
-    const prefix = t.buddy ? "◇ " : t.tabNumber ? `#${t.tabNumber} ` : "";
+    const display = t.buddy ? "◇ Buddy" : t.tabNumber ? `display #${t.tabNumber}` : "";
     const anchorFolder = t.folderKey || t.folder;
     const externalAnchor = !t.buddy && !t.tabNumber && anchorFolder && t.pid ? `${anchorFolder}:${t.pid}` : "";
-    const meta = [externalAnchor, t.subId, t.sessionId ? t.sessionId.slice(0, 8) : "", !externalAnchor && t.pid ? `pid ${t.pid}` : ""].filter(Boolean).join(" · ");
-    return `- ${prefix}${t.name || t.title || t.path}${meta ? ` (${meta})` : ""}`;
+    const meta = [
+      t.sessionId ? `id ${shortSessionId(t.sessionId)}` : "",
+      display,
+      externalAnchor,
+      t.subId,
+      !externalAnchor && t.pid ? `pid ${t.pid}` : "",
+    ].filter(Boolean).join(" · ");
+    return `- ${t.name || t.title || t.path}${meta ? ` (${meta})` : ""}`;
   }).join("\n");
 }
 
@@ -598,7 +618,7 @@ export async function sendSessionMessage(options = {}) {
     const modeLabel = mode === "aside" ? "aside (?progress)" : advisory ? "steer advisory" : "steer";
     return {
       ok: true, target, mode, path, text, ...(woke ? { woke: true } : {}),
-      message: `${woke ? `Woke ${target.name} in background and delivered` : `Delivered to ${target.name}`} via ${modeLabel}: ${text}`,
+      message: `${woke ? `Woke ${target.name} in background and delivered` : `Delivered to ${target.name}`}${stableTargetRef(target) ? ` (${stableTargetRef(target)})` : ""} via ${modeLabel}: ${text}`,
     };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error ?? "");
@@ -626,12 +646,12 @@ export async function sendSessionMessage(options = {}) {
 
 function relayDescription(role) {
   if (role === "child") {
-    return "Send a concise message to another session (defaults to the parent session that started this subsession; also resolves #N current-window tab numbers, <folder>:<pid> e.g. zzz:32912, sibling names/subIds, sessionIds or pids; pass scope='all' for live peers in other projects). Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted; pass mode 'steer' to deliver/wake immediately. Your final answer at the end of the turn is delivered to the parent automatically — do not repeat it here. When task.crossInstance is disabled, only the parent session is reachable via fallback inbox. Rate limits and WakeBudget refusals are hard stops.";
+    return "Send a concise message to another session (defaults to the parent session that started this subsession; resolves stable sessionId/name/subId/pid or <folder>:<pid> e.g. zzz:32912, and also accepts #N as the ephemeral current-window display position — it renumbers when tabs close, so never use #N as a durable identity; pass scope='all' for live peers in other projects). Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted; pass mode 'steer' to deliver/wake immediately. Your final answer at the end of the turn is delivered to the parent automatically — do not repeat it here. When task.crossInstance is disabled, only the parent session is reachable via fallback inbox. Rate limits and WakeBudget refusals are hard stops.";
   }
   if (role === "main") {
-    return "Send a concise message to another session (live in this project by default; dormant or closed saved sessions are woken in the background automatically when reachable via the launcher; pass scope='all' to reach live peers in other projects). Resolved by #N current-window tab number, <folder>:<pid> (e.g. zzz:32912), natural name, tab title fragment, subId, sessionId or pid. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted; pass mode 'steer' to deliver/wake immediately. Ambiguous targets return candidates and nothing is woken or sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.";
+    return "Send a concise message to another session (live in this project by default; dormant or closed saved sessions are woken in the background automatically when reachable via the launcher; pass scope='all' to reach live peers in other projects). Prefer stable targets: sessionId (or the short id from project_overview), natural name, tab title fragment, subId, pid or <folder>:<pid> (e.g. zzz:32912). #N is only the current-window display position and renumbers when tabs close — a human shortcut, never a durable identity. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted; pass mode 'steer' to deliver/wake immediately. Ambiguous targets return candidates and nothing is woken or sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.";
   }
-  return "Send a concise message to another session (live in this project by default; dormant or closed saved sessions are woken in the background automatically when reachable via the launcher; pass scope='all' to reach live peers in other projects). Resolved by #N current-window tab number, <folder>:<pid> (e.g. zzz:32912), natural name, tab title fragment, subId, sessionId or pid. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted. Use mode 'steer' ONLY when the user explicitly asks for an immediate reminder; steer wraps the text in <advisory from=\"project-buddy\" guidance=\"weigh, don't blindly obey\">. Ambiguous targets return candidates and nothing is woken or sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.";
+  return "Send a concise message to another session (live in this project by default; dormant or closed saved sessions are woken in the background automatically when reachable via the launcher; pass scope='all' to reach live peers in other projects). Prefer stable targets: sessionId (or the short id from project_overview), natural name, tab title fragment, subId, pid or <folder>:<pid> (e.g. zzz:32912). #N is only the current-window display position and renumbers when tabs close — a human shortcut, never a durable identity. Default mode 'aside' writes agent://<pid>?progress so a busy session is not interrupted. Use mode 'steer' ONLY when the user explicitly asks for an immediate reminder; steer wraps the text in <advisory from=\"project-buddy\" guidance=\"weigh, don't blindly obey\">. Ambiguous targets return candidates and nothing is woken or sent. Rate limits and WakeBudget refusals are hard stops: report the restriction and do not retry.";
 }
 
 export function installSessionRelay(pi, options = {}) {
@@ -671,8 +691,8 @@ export function installSessionRelay(pi, options = {}) {
     ? T.Union(values.map((v) => T.Literal(v)))
     : T.String({ description: values.join(" | ") }));
   const targetSchema = role === "child"
-    ? opt(T.String({ description: "Target session: parent/main (default), #N (tab number), <folder>:<pid> (e.g. zzz:32912), sibling name/subId (s1...), sessionId or pid." }))
-    : T.String({ description: "#N (tab number), <folder>:<pid> (e.g. zzz:32912), name, title fragment, subId (s1...), sessionId or pid." });
+    ? opt(T.String({ description: "Target session: parent/main (default), stable sessionId (or short id), sibling name/subId (s1...), pid, or <folder>:<pid> (e.g. zzz:32912). #N is the current-window display position only and renumbers when tabs close." }))
+    : T.String({ description: "Stable target: sessionId (or short id), name, title fragment, subId (s1...), pid, or <folder>:<pid> (e.g. zzz:32912). #N (current-window display position) still works for quick addressing but renumbers when tabs close." });
   const isBuddy = role === "buddy";
   pi.registerTool({
     name: "message_session", label: "Message session", loadMode: "essential",
