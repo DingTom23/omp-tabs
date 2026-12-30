@@ -2616,6 +2616,15 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     return key;
   }
 
+  // OMP's read-group block paints a native `• Read path` row when one of its
+  // entries changes from a compact label to `hidden` while its column slot is
+  // still mounted. An empty look paints no rows through every transition.
+  function blankRead() {
+    const label = [span("", "muted")];
+    label[0].look = { rows: [] };
+    return { compact: { label } };
+  }
+
   pi.registerTranscriptPresenter((block) => {
     if (block?.id) {
       // A visible custom notice sent without triggerTurn is delivered live
@@ -2677,7 +2686,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       // A reload registers the presenter before session_start rebuilds the
       // calls: hide unknown blocks during that window so OMP never paints a
       // native flash beside the fold.
-      if (!loaded) return "hidden";
+      if (!loaded) return block.toolName === "read" ? blankRead() : "hidden";
       // Outside a live run, or without the look painters, OMP's native
       // compact row is the fallback for a call we do not know.
       if (!look?.labels || !busy) return "compact";
@@ -2685,7 +2694,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       // before the call's events reach us. Hide it instead of letting a
       // native card surface beside the fold; refresh(group) re-asks once the
       // call is known.
-      if (block.result) return "hidden";
+      if (block.result) return block.toolName === "read" ? blankRead() : "hidden";
       // The model is still writing this call. Its row has no result yet, so
       // OMP keeps it out of the history and it may move.
       drafts.add(block.id);
@@ -2710,7 +2719,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (look?.labels) label[0].look = groupLook(g, en);
       return { compact: item.open ? { label, rows } : { label } };
     }
-    if (g.items[0] !== item) return "hidden";
+    if (g.items[0] !== item) return block.toolName === "read" ? blankRead() : "hidden";
     const counts = new Map();
     let failed = 0,
       running = 0;
