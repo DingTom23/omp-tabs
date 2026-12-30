@@ -1438,7 +1438,7 @@ func TestBuddyCreateSessionOpensNamedBackgroundTab(t *testing.T) {
 	if wantName != "Review PR" {
 		t.Fatalf("normalizeTabName fixture = %q", wantName)
 	}
-	req, err := json.Marshal(buddyRequest{Action: "create-session", ID: id, Name: raw})
+	req, err := json.Marshal(buddyRequest{Action: "create-session", ID: id, Name: raw, Model: "local-fixture/worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1482,14 +1482,21 @@ func TestBuddyCreateSessionOpensNamedBackgroundTab(t *testing.T) {
 
 	// A duplicate create-session for a live id must not open a second tab.
 	before := len(a.tabs)
-	dup, _ := json.Marshal(buddyRequest{Action: "create-session", ID: id, Name: "Other"})
+	dup, _ := json.Marshal(buddyRequest{Action: "create-session", ID: id, Name: "Other", Model: "local-fixture/worker"})
 	a.handleBuddyRequest(dup)
 	if len(a.tabs) != before || a.active != one || a.current != 1 {
 		t.Fatalf("duplicate create-session changed tabs: %d -> %d active=%v current=%d", before, len(a.tabs), a.active == one, a.current)
 	}
 
-	// Invalid and empty IDs are rejected with an alert and no new tab.
-	for _, bad := range []string{`{"action":"create-session","id":"not-a-uuid","name":"Bad"}`, `{"action":"create-session","name":"Bad"}`} {
+	// Invalid and empty IDs, missing models and malformed models are rejected
+	// with an alert and no new tab or retry.
+	for _, bad := range []string{
+		`{"action":"create-session","id":"not-a-uuid","name":"Bad","model":"local-fixture/worker"}`,
+		`{"action":"create-session","name":"Bad","model":"local-fixture/worker"}`,
+		`{"action":"create-session","id":"66666666-6666-4666-8666-666666666666","name":"No model"}`,
+		`{"action":"create-session","id":"77777777-7777-4777-8777-777777777777","name":"Bad model","model":"worker"}`,
+		`{"action":"create-session","id":"88888888-8888-4888-8888-888888888888","name":"Star","model":"local-fixture/*"}`,
+	} {
 		a.notice = ""
 		a.handleBuddyRequest([]byte(bad))
 		if len(a.tabs) != before {
@@ -1497,6 +1504,19 @@ func TestBuddyCreateSessionOpensNamedBackgroundTab(t *testing.T) {
 		}
 		if a.notice == "" {
 			t.Fatalf("invalid request %s did not alert", bad)
+		}
+	}
+}
+
+func TestValidCreateSessionModel(t *testing.T) {
+	for _, good := range []string{"local-fixture/worker", "openrouter/z-ai/glm@cerebras", "a/b:c"} {
+		if !validCreateSessionModel(good) {
+			t.Fatalf("validCreateSessionModel(%q) = false", good)
+		}
+	}
+	for _, bad := range []string{"", " ", "worker", "provider/", "/model", "local-fixture/*", "-local-fixture/worker", "local fixture/worker", "local-fixture/worker extra", "local-fixture/worker@", "local-fixture/worker@a@b", "local-fixture/@pin", "a@b/model"} {
+		if validCreateSessionModel(bad) {
+			t.Fatalf("validCreateSessionModel(%q) = true", bad)
 		}
 	}
 }
@@ -1509,7 +1529,7 @@ func TestOpenTabInBackground(t *testing.T) {
 	a.current = 1
 
 	// Live tab is a no-op and never steals focus.
-	if err := a.openTabInBackground(two.id); err != nil {
+	if err := a.openTabInBackground(two.id, ""); err != nil {
 		t.Fatalf("live openTabInBackground: %v", err)
 	}
 	if a.active != one || a.current != 1 {
@@ -1529,7 +1549,7 @@ func TestOpenTabInBackground(t *testing.T) {
 	if err := os.WriteFile(otherFile, []byte(`{"tabs":["`+otherID+`"]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.openTabInBackground(otherID); err == nil {
+	if err := a.openTabInBackground(otherID, ""); err == nil {
 		t.Fatal("expected ownedElsewhere error")
 	}
 	if a.active != one || a.current != 1 {
@@ -1537,7 +1557,7 @@ func TestOpenTabInBackground(t *testing.T) {
 	}
 
 	// Invalid UUID fails cleanly.
-	if err := a.openTabInBackground("not-a-uuid"); err == nil {
+	if err := a.openTabInBackground("not-a-uuid", ""); err == nil {
 		t.Fatal("expected invalid UUID error")
 	}
 }
