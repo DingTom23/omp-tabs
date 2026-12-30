@@ -165,7 +165,9 @@ func TestDockPreservesLists(t *testing.T) {
 func TestDockPullThroughPulseAndQueue(t *testing.T) {
 	lines := []string{"result", "", " ✳ Thinking · 101 tokens", "", "", "", " Steering · 1", " 1. note", " └ Alt+↑ to edit", "", "  ⎋ Checking files", "status", "", ""}
 	layout := packDock(lines, 80)
-	if !strings.Contains(ansi.Strip(lines[2]), "Thinking · 101 tokens · Checking files") || lines[4] != " 1. note" || lines[6] != "status" || layout.sourceY(4) != 7 || layout.sourceY(6) != 11 || layout.visibleY(12) != 7 {
+	if lines[2] != " Steering · 1" || lines[3] != " 1. note" || lines[4] != " └ Alt+↑ to edit" ||
+		!strings.Contains(ansi.Strip(lines[5]), "Thinking · 101 tokens · Checking files") || lines[6] != "status" ||
+		layout.sourceY(2) != 6 || layout.sourceY(4) != 8 || layout.sourceY(5) != 10 || layout.sourceY(6) != 11 || layout.visibleY(12) != 7 {
 		t.Fatal(lines, layout)
 	}
 }
@@ -189,7 +191,11 @@ func TestDockIgnoresContentAndProtectsEmptyEditor(t *testing.T) {
 func TestDockThinkingWithTodoAndBackgroundJob(t *testing.T) {
 	lines := []string{"message", "", " ✳ Thinking · 101 tokens", "", "", "", " TODO", "  ├─ tests", "  └─────", "", "  ⎋ Checking files", "  └─ Preview", "status", "draft"}
 	d := packDock(lines, 80)
-	if !strings.Contains(ansi.Strip(lines[2]), "Thinking · 101 tokens · Checking files") || lines[3] != " TODO" || lines[6] != "  └─ Preview" || d.sourceY(4) != 7 || d.visibleY(13) != 8 {
+	// The TODO tree stays above the joined status row in both phases.
+	if lines[2] != " TODO" || lines[3] != "  ├─ tests" || lines[4] != "  └─────" ||
+		!strings.Contains(ansi.Strip(lines[5]), "Thinking · 101 tokens · Checking files") ||
+		lines[6] != "  └─ Preview" || lines[7] != "status" || lines[8] != "draft" ||
+		d.sourceY(2) != 6 || d.sourceY(4) != 8 || d.sourceY(5) != 10 || d.visibleY(13) != 8 {
 		t.Fatal(lines, d)
 	}
 	for _, broken := range [][]string{{"TODO", "incomplete tree"}, {"Subagents · "}} {

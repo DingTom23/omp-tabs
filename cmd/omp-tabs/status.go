@@ -39,21 +39,29 @@ type statusLayout struct {
 	pendingAt, pendingRows int
 }
 
+// The joined status sits below the pending panels, matching the no-pulse
+// dock order: queued prompts, TODO and subagents stay above the meter.
 func (s statusLayout) visibleY(y int) int {
-	if s.removed == 0 || y <= s.at {
+	if s.removed == 0 || y < s.at {
 		return y
 	}
+	if s.pendingRows > 0 && y >= s.pendingAt && y < s.pendingAt+s.pendingRows {
+		return s.at + y - s.pendingAt
+	}
 	if y <= s.at+s.pendingRows+s.removed {
-		return s.at + min(s.pendingRows, max(0, y-s.pendingAt+1))
+		return s.at + s.pendingRows
 	}
 	return y - s.removed
 }
 func (s statusLayout) sourceY(y int) int {
-	if s.removed == 0 || y <= s.at {
+	if s.removed == 0 || y < s.at {
 		return y
 	}
-	if y <= s.at+s.pendingRows {
-		return s.pendingAt + y - s.at - 1
+	if s.pendingRows > 0 && y < s.at+s.pendingRows {
+		return s.pendingAt + y - s.at
+	}
+	if y == s.at+s.pendingRows {
+		return s.at + s.pendingRows + s.removed
 	}
 	return y + s.removed
 }
@@ -166,9 +174,11 @@ func packStatus(lines []string, width int) statusLayout {
 					}
 				}
 			}
-			lines[i] = cut(full, width) + reset
-			copy(lines[i+1:], lines[layout.pendingAt:layout.pendingAt+layout.pendingRows])
-			copy(lines[i+1+layout.pendingRows:], lines[j+1:])
+			// Keep the dock order stable: pending panels first, then the
+			// joined status row at the bottom (where the working row was).
+			copy(lines[i:i+layout.pendingRows], lines[layout.pendingAt:layout.pendingAt+layout.pendingRows])
+			lines[i+layout.pendingRows] = cut(full, width) + reset
+			copy(lines[i+layout.pendingRows+1:], lines[j+1:])
 			layout.removed = j - i - layout.pendingRows
 			clear(lines[len(lines)-layout.removed:])
 			return layout
