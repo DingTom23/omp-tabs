@@ -4,7 +4,7 @@
 // outgoing agent:// writes, and session history without writing to session
 // JSONL or changing model context. No persistent widget is mounted above the
 // editor; only stale widgets from older versions are cleaned up.
-import { IRC_TYPES, isAgentMessage } from "./omp-tabs-folds.ts";
+import { IRC_TYPES, isAgentMessage, originalIncomingMode } from "./omp-tabs-folds.ts";
 import { cut, wrapPainter } from "./omp-tabs-look.ts";
 import { labelParty } from "./omp-tabs-mesh.ts";
 import { reader } from "./omp-tabs-views.ts";
@@ -126,14 +126,22 @@ export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !=
   const fallbackFrom = plain(kind === "workpool" ? rawFrom : labelParty(rawFrom, resolve, main, en), 40) || "?";
   const fromFmt = applyFormatParty(
     formatParty,
-    { id: d.from, label: kind === "workpool" ? rawFrom : (d.fromLabel || d.from), kind, pool: d.pool },
+    {
+      id: d.from,
+      label: kind === "workpool" ? rawFrom : (d.fromLabel || d.from),
+      kind,
+      pool: d.pool,
+      ...(kind === "incoming" ? { stable: true } : {}),
+    },
     fallbackFrom,
   );
   const rawTo = kind === "incoming" ? d.to || main : d.toLabel || d.to || main;
   const fallbackTo = plain(labelParty(rawTo, resolve, main, en), 40) || main;
   const toFmt = applyFormatParty(formatParty, { id: d.to, label: d.toLabel || d.to || main }, fallbackTo);
+  const originalId = typeof d.id === "string" && d.id ? d.id : (typeof d.ompTabsId === "string" ? d.ompTabsId : "");
+  const mode = originalIncomingMode(d.mode);
   const entry = {
-    ...(typeof d.id === "string" && d.id ? { id: d.id } : {}),
+    ...(originalId ? { id: originalId } : {}),
     kind,
     from: fromFmt.compact,
     to: toFmt.compact,
@@ -141,7 +149,7 @@ export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !=
     ...(toFmt.detail ? { toDetail: toFmt.detail } : {}),
     body,
     ...(d.replyTo ? { replyTo: true } : {}),
-    ...(d.mode ? { mode: plain(d.mode, 24) } : {}),
+    ...(mode ? { mode: plain(mode, 24) } : {}),
     ...(d.deliveryMode ? { deliveryMode: plain(d.deliveryMode, 24) } : {}),
     ts: Number(message.timestamp) || Date.now(),
   };

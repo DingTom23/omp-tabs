@@ -46,6 +46,28 @@ export const IRC_TYPES = new Set([
   "irc:relay",
   "irc:workpool",
 ]);
+export const INCOMING_PERSIST_PREFIX = "omp-tabs:persist";
+export const incomingPersistMode = (mode) =>
+  INCOMING_PERSIST_PREFIX + (typeof mode === "string" && mode ? ":" + mode : "");
+const isIncomingPersistMode = (mode) =>
+  typeof mode === "string" && (mode === INCOMING_PERSIST_PREFIX || mode.startsWith(INCOMING_PERSIST_PREFIX + ":"));
+export const originalIncomingMode = (mode) => {
+  if (typeof mode !== "string") return "";
+  if (mode === INCOMING_PERSIST_PREFIX) return "";
+  if (mode.startsWith(INCOMING_PERSIST_PREFIX + ":")) return mode.slice(INCOMING_PERSIST_PREFIX.length + 1);
+  return mode;
+};
+function incomingContentKey(message) {
+  const d = message?.details && typeof message.details === "object" ? message.details : {};
+  const from = String(d.fromLabel || d.from || "");
+  const body = String(d.message ?? d.body ?? message?.content ?? "").trim();
+  if (!body) return "";
+  try {
+    return Bun.hash(JSON.stringify([from, body])).toString(36);
+  } catch {
+    return from + ":" + body.slice(0, 120);
+  }
+}
 // Outgoing agent:// peer messages (not /model or /effort controls) keep their
 // native IRC card so inter-session communication stays visible on the main page.
 export function isAgentMessage(name, args) {
@@ -390,7 +412,7 @@ function ircCard(fields, en) {
     summary,
     ink: failed ? red : kind === "autoreply" ? green : kind === "relay" || kind === "outgoing" ? blue : purple,
     detail(put) {
-      put(`◇ ${fromDetail} → ${toDetail}`, failed ? red : blue);
+      put(`${fromDetail.startsWith("◇ ") ? fromDetail : "◇ " + fromDetail} → ${toDetail}`, failed ? red : blue);
       const meta = [];
       const time = ircTime(timestamp);
       if (time) meta.push(time);
@@ -433,7 +455,13 @@ function ircCardFromMessage(m, d, en, formatParty) {
   const toRaw = kind === "incoming" ? d.to || main : d.toLabel || d.to || main;
   const fromFmt = formatIrcParty(
     formatParty,
-    { id: d.from, label: kind === "workpool" ? fromRaw : (d.fromLabel || d.from), kind, pool: d.pool },
+    {
+      id: d.from,
+      label: kind === "workpool" ? fromRaw : (d.fromLabel || d.from),
+      kind,
+      pool: d.pool,
+      ...(kind === "incoming" ? { stable: true } : {}),
+    },
     fromRaw,
   );
   const toFmt = formatIrcParty(
@@ -449,9 +477,9 @@ function ircCardFromMessage(m, d, en, formatParty) {
     toDetail: toFmt.detail,
     body,
     replyTo: !!d.replyTo,
-    mode: d.mode || "",
-    deliveryMode: d.deliveryMode || (kind !== "workpool" ? d.mode || "" : ""),
-    id: d.id || "",
+    mode: originalIncomingMode(d.mode),
+    deliveryMode: d.deliveryMode || (kind !== "workpool" ? originalIncomingMode(d.mode) : ""),
+    id: d.id || d.ompTabsId || "",
     timestamp: m.timestamp,
     failed: !!(m.isError || d.isError || d.error || d.failed || d.deliveryError || d.status === "failed"),
   }, en);
@@ -478,6 +506,7 @@ export function ircPaintedCard(message, en = true, formatParty) {
       label: kind === "workpool" ? rawFrom : (message.fromLabel || message.from),
       kind,
       pool: message.pool,
+      ...(kind === "incoming" ? { stable: true } : {}),
     },
     rawFrom,
   );
@@ -490,7 +519,7 @@ export function ircPaintedCard(message, en = true, formatParty) {
     rawTo,
   );
   const ts = Number(message.timestamp) || 0;
-  const mode = typeof message.mode === "string" ? message.mode : "";
+  const mode = originalIncomingMode(typeof message.mode === "string" ? message.mode : "");
   const deliveryMode = typeof message.deliveryMode === "string" ? message.deliveryMode : "";
   const card = ircCard({
     kind,
@@ -1880,6 +1909,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     painted = new Map(),
     fileCards = new Set(),
     seenIds = new Set(),
+    scheduledIncoming = new Set(),
+    incomingTimers = new Set(),
+    incomingWidgets = new Map(),
+    incomingPending = new Map(),
+    historicalIncoming = new Set(),
     // Calls that started before their reply's message_end confirmed them.
     early = new Set(),
     noticeKeys = new WeakMap();
@@ -1887,6 +1921,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     lastCompaction = "",
     serial = 0,
     noticeSerial = 0,
+    incomingPollTimer,
     run = 0,
     owner,
     look, // the painters, once they are attached
@@ -2101,13 +2136,39 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const native = next(node, cx);
     try {
       const props = node?.props?.() ?? {};
-      const entry = ircPaintedCard(props.term?.message, en, formatParty);
-      if (entry) return paintPainted(entry, cx, native);
+      const raw = props.term?.message;
+      if (isIncomingPersistMode(raw?.mode)) return { ...(native && typeof native === "object" ? native : {}), rows: [] };
+      const entry = ircPaintedCard(raw, en, formatParty);
+      if (entry) {
+        if (raw?.kind === "incoming") {
+          const message = paintedIncomingMessage(raw);
+          if (!historicalIncoming.has(incomingKey(message))) persistIncoming(message, owner);
+        }
+        return paintPainted(entry, cx, native);
+      }
     } catch {
       /* keep the native card if its props don't match */
     }
     return native;
   };
+  function paintedIncomingMessage(raw) {
+    const details = {
+      from: raw?.from ?? "",
+      message: String(raw?.body ?? ""),
+      ...(raw?.replyTo ? { replyTo: true } : {}),
+      ...(raw?.pool ? { pool: raw.pool } : {}),
+      ...(raw?.mode ? { mode: raw.mode } : {}),
+    };
+    return {
+      role: "custom",
+      customType: "irc:incoming",
+      content: "",
+      display: true,
+      details,
+      attribution: "agent",
+      timestamp: Number(raw?.timestamp) || Date.now(),
+    };
+  }
   const sectionPaintApply = (role) => (next, node, cx) => {
     const native = next(node, cx);
     try {
@@ -2472,8 +2533,148 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     notices.clear();
     todoErrors.clear();
     seenIds.clear();
+    scheduledIncoming.clear();
+    historicalIncoming.clear();
+    for (const timer of incomingTimers) clearTimeout(timer);
+    incomingTimers.clear();
+    incomingPending.clear();
+    clearInterval(incomingPollTimer);
+    incomingPollTimer = undefined;
+    clearIncomingWidget();
     noticeSerial = 0;
     return shown;
+  }
+  const INCOMING_WIDGET_KEY = "omp-tabs-incoming";
+  function clearIncomingWidget() {
+    incomingWidgets.clear();
+    const ui = owner?.ui;
+    if (!ui?.setWidget) return;
+    try {
+      ui.setWidget(INCOMING_WIDGET_KEY, undefined);
+    } catch {}
+  }
+  function renderIncomingWidget() {
+    const ui = owner?.ui;
+    if (!ui?.setWidget) return;
+    try {
+      if (!incomingWidgets.size) {
+        ui.setWidget(INCOMING_WIDGET_KEY, undefined);
+        return;
+      }
+      ui.setWidget(INCOMING_WIDGET_KEY, [...incomingWidgets.values()].slice(-3), { placement: "aboveEditor" });
+    } catch {}
+  }
+  function ensureIncomingPoll() {
+    if (incomingPollTimer) return;
+    incomingPollTimer = setInterval(() => {
+      if (!owner || owner.isIdle?.() === false) return;
+      clearInterval(incomingPollTimer);
+      incomingPollTimer = undefined;
+      const jobs = [...incomingPending.values()];
+      incomingPending.clear();
+      clearIncomingWidget();
+      for (const job of jobs) {
+        try { job(); } catch {}
+      }
+    }, 600);
+    incomingPollTimer.unref?.();
+  }
+  function watchIncomingWidget(key, message, details) {
+    const card = ircCardFromMessage(message, details, en, formatParty);
+    const summary = clean(card?.summary || "", 120);
+    if (summary) incomingWidgets.set(key, `\x1b[38;2;132;186;241m● IRC  \x1b[38;2;215;225;237m${summary}\x1b[0m`);
+    renderIncomingWidget();
+  }
+  function hasPersistedIncoming(m) {
+    try {
+      const key = incomingContentKey(m);
+      if (!key) return false;
+      for (const entry of owner?.sessionManager?.getBranch?.() ?? []) {
+        if (entry.type !== "custom_message" || !entry.display || !IRC_TYPES.has(entry.customType)) continue;
+        const d = entry.details && typeof entry.details === "object" ? entry.details : {};
+        if (d.ompTabsPersistent === true) continue;
+        if (incomingContentKey({ details: d, content: entry.content }) === key) return true;
+      }
+    } catch {}
+    return false;
+  }
+  function incomingKey(message) {
+    if (!message || typeof message !== "object") return "";
+    const content = incomingContentKey(message);
+    if (!content) return "";
+    const ts = Number(message.timestamp) || 0;
+    return ts ? `c:${content}:${ts}` : `c:${content}`;
+  }
+  // OMP removes live custom irc:incoming cards after ten seconds. Once that
+  // deadline passes, append a display-only twin (excluded from model context)
+  // to make OMP repaint the persisted message as a durable folded card; while
+  // a turn is still running keep a compact line above the composer instead.
+  function persistIncoming(m, ctx) {
+    if (ctx) owner = ctx;
+    if (!m || m.role !== "custom" || m.display === false || !IRC_TYPES.has(m.customType)) return;
+    const details = m.details && typeof m.details === "object" ? m.details : {};
+    if (details.ompTabsPersistent === true) return;
+    const key = incomingKey(m);
+    if (!key || scheduledIncoming.has(key)) return;
+    scheduledIncoming.add(key);
+    const sessionId = String((ctx ?? owner)?.sessionManager?.getSessionId?.() ?? "");
+    const ts = Number(m.timestamp) || Date.now();
+    const due = ts + 10_000 + 250;
+    const dispatch = () => {
+      if (!owner || (sessionId && String(owner?.sessionManager?.getSessionId?.() ?? "") !== sessionId)) return;
+      const hasOriginal = hasPersistedIncoming(m);
+      const next = { ...details };
+      const originalId = typeof next.id === "string" ? next.id : "";
+      if (originalId) {
+        delete next.id;
+        next.ompTabsId = originalId;
+      }
+      next.ompTabsPersistent = true;
+      if (hasOriginal) next.mode = incomingPersistMode(typeof next.mode === "string" ? next.mode : "");
+      const twin = {
+        role: "custom",
+        customType: m.customType,
+        content: typeof m.content === "string" || Array.isArray(m.content) ? m.content : textParts(m).join("\n"),
+        display: true,
+        details: next,
+        attribution: "agent",
+        excludeFromContext: true,
+        timestamp: ts,
+      };
+      try {
+        if (typeof pi.sendMessage === "function") {
+          pi.sendMessage(twin, {});
+          return;
+        }
+        if (typeof owner?.agent?.emitExternalEvent === "function") {
+          owner.agent.emitExternalEvent({ type: "message_start", message: twin });
+          owner.agent.emitExternalEvent({ type: "message_end", message: twin });
+        }
+      } catch {
+        /* older hosts keep the original card */
+      }
+    };
+    const send = () => {
+      if (!owner || (sessionId && String(owner?.sessionManager?.getSessionId?.() ?? "") !== sessionId)) return;
+      if (typeof owner?.isIdle === "function" && owner.isIdle() === false) {
+        watchIncomingWidget(incomingContentKey(m) || key, m, details);
+        incomingPending.set(key, dispatch);
+        ensureIncomingPoll();
+        return;
+      }
+      dispatch();
+    };
+    const delay = Math.max(0, due - Date.now());
+    if (delay === 0) {
+      send();
+      return;
+    }
+    const timer = setTimeout(() => {
+      incomingTimers.delete(timer);
+      send();
+    }, delay);
+    timer.unref?.();
+    incomingTimers.add(timer);
   }
   function load(ctx, keepNotices = false) {
     clearCommands();
@@ -2484,9 +2685,18 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const wasExpanded = nativeExpanded;
     nativeExpanded = Boolean(ctx?.ui?.getToolsExpanded?.());
     if (nativeExpanded !== wasExpanded && keepNotices) wakePainted();
+    const branch = ctx.sessionManager.getBranch();
+    for (const entry of branch) {
+      if (entry.type !== "custom_message" || !entry.display || !IRC_TYPES.has(entry.customType)) continue;
+      const d = entry.details && typeof entry.details === "object" ? entry.details : {};
+      if (d.ompTabsPersistent === true) continue;
+      const ts = Date.parse(entry.timestamp ?? "") || 0;
+      const key = incomingKey({ role: "custom", details: d, content: entry.content, timestamp: ts });
+      if (key) historicalIncoming.add(key);
+    }
     // Rebuild on /resume and /chats, including old sessions made before
     // this extension. No session files or model-visible messages are edited.
-    for (const entry of ctx.sessionManager.getBranch()) {
+    for (const entry of branch) {
       if (entry.type === "message") message(entry.message);
       else if (entry.type === "custom_message" && entry.display) {
         if (entry.id) seenIds.add(entry.id);
@@ -2570,7 +2780,15 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     settleFront();
     busy = true;
   });
-  on("message_end", (ev) => {
+  on("message_end", (ev, ctx) => {
+    if (ev?.message?.role === "custom") {
+      const d = ev.message.details && typeof ev.message.details === "object" ? ev.message.details : {};
+      if (d.ompTabsPersistent === true) {
+        const key = incomingContentKey(ev.message);
+        if (key && incomingWidgets.delete(key)) renderIncomingWidget();
+      }
+      persistIncoming(ev.message, ctx);
+    }
     if (ev.message?.role === "assistant") replied = ev.message.timestamp;
     message(ev.message);
     if (ev.message?.role !== "assistant") return;
@@ -2631,6 +2849,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       front.ended = true;
       refresh(front);
     }
+  });
+  on("irc_message", (ev, ctx) => {
+    persistIncoming(ev?.message, ctx);
   });
   for (const event of ["ttsr_triggered", "todo_reminder"]) on(event, () => { last = undefined; });
   pi.on("agent_view_changed", () => {

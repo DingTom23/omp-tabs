@@ -212,6 +212,7 @@ export function sessionBranch(entries, id) {
 export function transcript(entries, id, en) {
   const branch = sessionBranch(entries, id);
   const ircTypes = new Set(["irc:incoming", "irc:autoreply", "irc:relay", "irc:workpool"]);
+  const seenIncoming = new Set();
   const textOf = (content) =>
     typeof content === "string"
       ? content
@@ -280,9 +281,14 @@ export function transcript(entries, id, en) {
       }
       if (ircTypes.has(m.customType)) {
         const main = en ? "main" : "主会话";
+        const incomingKind = m.customType === "irc:incoming";
         const from = m.customType === "irc:workpool" ? `pool:${safe(d.pool || d.from || "?")}` : safe(d.fromLabel || d.from || "?");
-        const to = m.customType === "irc:incoming" ? safe(d.to || main) : safe(d.toLabel || d.to || main);
-        const body = String((m.customType === "irc:incoming" ? d.message : d.body) ?? d.message ?? d.body ?? textOf(m.content) ?? "");
+        const to = incomingKind ? safe(d.to || main) : safe(d.toLabel || d.to || main);
+        const body = String((incomingKind ? d.message : d.body) ?? d.message ?? d.body ?? textOf(m.content) ?? "");
+        const id = typeof d.id === "string" && d.id ? d.id : (typeof d.ompTabsId === "string" ? d.ompTabsId : "");
+        const key = id ? `id:${id}` : `c:${from}:${to}:${body}`;
+        if (seenIncoming.has(key)) continue;
+        seenIncoming.add(key);
         lines.push([""], [`◇ ${from} → ${to}`, "accent"]);
         for (const l of safe(body).split("\n")) lines.push(["  " + l]);
         continue;

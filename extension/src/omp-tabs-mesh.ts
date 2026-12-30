@@ -478,6 +478,15 @@ export function createPartyFormatter(options = {}) {
           const preferred = stripPlain(tab.name, 80) || stripPlain(tab.title, 80) || cleanLabelNoPid;
           const short = cleanShortTitle(preferred, 10);
           const full = stripPlain(tab.name || tab.title || preferred, 100);
+          if (spec.stable) {
+            const label = short || `session ${String(tab.id || "").slice(0, 8) || "?"}`;
+            const id = String(tab.id || "").trim();
+            return {
+              compact: label,
+              detail: `${full || label}${id ? ` (session ${id.slice(0, 8)})` : ""}`,
+              unknown: false,
+            };
+          }
           return {
             compact: short ? `#${tab.number} ${short}` : `#${tab.number}`,
             detail: `#${tab.number}${full ? " " + full : ""}${tPid ? ` (pid ${tPid})` : ""}`,
@@ -498,6 +507,44 @@ export function createPartyFormatter(options = {}) {
         peer = uniqueMatch(peers, (p) => p?.title && normalizeMatch(p.title) === normLabel);
       }
       if (peer) {
+        if (spec.stable) {
+          const peerSessionId = String(peer.sessionId || "").trim();
+          let peerTab = peerSessionId ? tabs.find((t) => t.id && t.id === peerSessionId) : undefined;
+          if (!peerTab && peer.title) {
+            const peerTitle = normalizeMatch(peer.title);
+            peerTab = uniqueMatch(tabs, (t) =>
+              (t.name && normalizeMatch(t.name) === peerTitle) || (t.title && normalizeMatch(t.title) === peerTitle));
+          }
+          if (peerTab?.buddy) {
+            const bName = stripPlain(peerTab.name, 40) || "Buddy";
+            return {
+              compact: `◇ ${cleanShortTitle(bName, 12) || "Buddy"}`,
+              detail: `◇ ${bName}${peerSessionId ? ` (session ${peerSessionId.slice(0, 8)})` : ""}`,
+              unknown: false,
+            };
+          }
+          if (peerTab) {
+            const preferred = stripPlain(peerTab.name, 80) || stripPlain(peerTab.title, 80) || "";
+            const short = cleanShortTitle(preferred, 16);
+            const id = peerSessionId || String(peerTab.id || "").trim();
+            return {
+              compact: short || `session ${id.slice(0, 8) || "?"}`,
+              detail: preferred ? `${preferred}${id ? ` (session ${id.slice(0, 8)})` : ""}` : `session ${id || "?"}`,
+              unknown: false,
+            };
+          }
+          if (peerSessionId) {
+            const title = stripPlain(peer.title, 120);
+            if (title) {
+              return {
+                compact: cleanShortTitle(title, 16) || truncateWidth(title, 16),
+                detail: title,
+                unknown: false,
+              };
+            }
+            return { compact: `session ${peerSessionId.slice(0, 8)}`, detail: `session ${peerSessionId}`, unknown: false };
+          }
+        }
         const pPid = Number(peer.pid) || pid;
         const folder = folderKey(peer.project || peer.cwd || spec.cwd);
         const anchor = folder && pPid ? `${folder}:${pPid}` : (pPid ? `pid ${pPid}` : folder || "?");
