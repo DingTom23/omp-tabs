@@ -5,7 +5,7 @@ import { installFolds as realFolds } from "./folds-under-test.ts";
 
 // Keep extension helpers that do not require folding enabled available to
 // sibling extensions when the real folds module is replaced in integration.
-export { IRC_TYPES, isAgentMessage } from "./folds-under-test.ts";
+export { IRC_TYPES, isAgentMessage, originalIncomingMode } from "./folds-under-test.ts";
 
 export function installFolds(pi, lang, _copy, attach, wrap, options) {
   return realFolds(pi, lang, (text) => {
