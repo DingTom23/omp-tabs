@@ -11,6 +11,33 @@ export const REVISIT_INTERVAL_MS = 15 * 60_000, DEFAULT_AWAY_MS = 10 * 60_000;
 const OUTCOMES = new Set(["notify", "silent", "cancelled-stale", "skipped-paused", "skipped-quiet", "skipped-no-change", "skipped-cooldown"]);
 const SUB_STATUS = { running: "active", active: "active", working: "active", waiting: "waiting", ask: "waiting", approval: "waiting", completed: "completed", done: "completed", failed: "failed", error: "failed" };
 const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+// OMP's native terminal-tool-result reason (pi-agent-core): after the tool result is committed
+// the loop stops without a follow-up model request, without user-abort queue withdrawal, and
+// runs normal turn_end/agent_end bookkeeping. Decides only this tool's own run, never global retry settings.
+const TERMINAL_TOOL_RESULT_REASON = Symbol.for("pi-agent-core.terminal-tool-result");
+// Public ExtensionContext only exposes agent identity; pi.pi.AgentRegistry resolves this session's live
+// Agent so we can pass TERMINAL_TOOL_RESULT_REASON to Agent.abort (the same stop OMP's yield tool uses).
+// Skips mixed batches so sibling tool calls are never cut off; returns false if unsupported so the
+// silent decision still stands on its own.
+function endSilentTurn(pi, ctx) {
+  try {
+    if (ctx?.agent?.kind === "sub") return false;
+    const calls = ctx?.toolContext?.toolCall?.toolCalls;
+    if (Array.isArray(calls) && calls.length > 1) return false;
+    const agentId = ctx?.agent?.id;
+    if (!agentId) return false;
+    const registry = pi?.pi?.AgentRegistry?.global?.();
+    if (!isObj(registry) || typeof registry.get !== "function") return false;
+    const ref = registry.get(agentId);
+    const agent = isObj(ref) && isObj(ref.session) ? ref.session.agent : null;
+    if (!isObj(agent) || typeof agent.abort !== "function") return false;
+    if (isObj(agent.state) && agent.state.isStreaming === false) return false;
+    agent.abort(TERMINAL_TOOL_RESULT_REASON);
+    return true;
+  } catch {
+    return false;
+  }
+}
 const num = (v, fallback = 0) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : fallback);
 const plain = (v, max = 500) => String(v ?? "").replace(/[\p{Cc}\p{Cf}]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
 const subStatus = (s) => SUB_STATUS[String(s ?? "").toLowerCase()] || "idle";
@@ -365,9 +392,18 @@ export function installBuddyProactive(pi, options = {}) {
   if (pi.registerTool && T) {
     pi.registerTool({
       name: "buddy_stay_silent", label: "Stay silent", loadMode: "essential",
-      description: "Your only action when a proactive check does not warrant interrupting the user. Ends the turn invisibly with no reply text: records outcome 'silent' with reason/category, suppresses done/message beacon alerts, and never creates a human-facing message.",
+      description: "Your only action when a proactive check does not warrant interrupting the user. Ends the turn immediately and invisibly after this call (make it your sole tool call and write no reply text): records outcome 'silent' with reason/category, suppresses done/message beacon alerts, and never creates a human-facing message.",
       parameters: T.Object({ reason: T.String({ description: "Why the user is not being interrupted." }), category: T.Optional(T.String({ description: "Optional category, e.g. low-value completion." })) }),
-      async execute(_callId, params, _signal, _onUpdate, ctx) { const entry = ensure(ctx).staySilent(params?.reason ?? "", params?.category ?? "", now()); return { content: [], details: entry }; },
+      async execute(_callId, params, _signal, _onUpdate, ctx) {
+        const entry = ensure(ctx).staySilent(params?.reason ?? "", params?.category ?? "", now());
+        const ended = endSilentTurn(pi, ctx);
+        return {
+          // Tool-protocol status text only: never rendered in TUI, never answered in this turn,
+          // and keeps tool message content non-empty for later real turns on strict providers.
+          content: [{ type: "text", text: ended ? "Silent recorded; turn ended." : "Silent recorded." }],
+          details: entry,
+        };
+      },
       renderCall() { return { render: () => [], invalidate() {} }; },
       renderResult() { return { render: () => [], invalidate() {} }; },
     });

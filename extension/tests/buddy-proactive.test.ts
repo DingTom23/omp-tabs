@@ -376,7 +376,7 @@ test("buddy_stay_silent records silent and suppresses done/message beacon alerts
   expect(loadProactiveState(fx.sessionDir).lastSeenUserAt).toBe(30_000);
 
   const silent = await stayTool.execute("id", { reason: "Nothing urgent", category: "low-value" }, undefined, undefined, ctx);
-  expect(silent.content).toEqual([]);
+  expect(silent.content).toEqual([{ type: "text", text: "Silent recorded." }]);
   expect(silent.details.outcome).toBe("silent");
   expect(silent.details.reason).toContain("Nothing urgent");
   expect(stayTool.renderCall({}, {}).render(80)).toEqual([]);
@@ -529,6 +529,95 @@ test("defaultWake sends only invisible sendMessage, settles notify/attention on 
   await combined.fireAsync("agent_start", {}, ctx3);
   await combined.fireAsync("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctx3);
   expect(emitted.some((d) => d.state === "done")).toBe(true);
+});
+
+test("buddy_stay_silent ends its own run via terminal-tool-result abort, keeps decision log, and never kills sibling or queued user turns", async () => {
+  const TERMINAL_REASON = Symbol.for("pi-agent-core.terminal-tool-result");
+  const setupRunHost = (options = {}) => {
+    const fx = setup();
+    const gate = { suppressCompletion: false };
+    const h = fakePi();
+    const abortReasons = [];
+    const lookups = [];
+    const runAgent = { state: { isStreaming: options.isStreaming ?? true }, abort: (reason) => { abortReasons.push(reason); } };
+    const ref = { id: "Main", kind: "main", session: { agent: runAgent } };
+    const registry = {
+      get: (id) => { lookups.push(id); if (options.throwOnGet) throw new Error("registry unavailable"); return ref; },
+    };
+    if (!options.noPiPi) Object.defineProperty(h.pi, "pi", { value: { AgentRegistry: { global: () => registry } }, configurable: true });
+    installBuddyProactive(h.pi, {
+      env: { OMP_TABS_BUDDY: "1" }, sessionDir: fx.sessionDir, controlDir: fx.controlDir, cwd: fx.cwd,
+      now: () => 5000, gate, scanIntervalMs: 600000, wake: () => true,
+    });
+    const runCtx = (overrides = {}) => ({
+      ...fakeCtx(fx),
+      agent: { kind: options.agentKind ?? "main", id: options.agentId ?? "Main" },
+      toolContext: { toolCall: { id: "c1", name: "buddy_stay_silent", toolCalls: options.batch ?? [{ id: "c1", name: "buddy_stay_silent" }] } },
+      ...overrides,
+    });
+    return { fx, gate, h, runAgent, abortReasons, lookups, runCtx, stay: h.tools.get("buddy_stay_silent") };
+  };
+
+  // 1) Sole silent tool call in main streaming run aborts with official terminal reason and preserves exact decision reason.
+  const solo = setupRunHost();
+  const ctx = solo.runCtx();
+  const silent = await solo.stay.execute("c1", { reason: "routine completion noise", category: "low-value" }, undefined, undefined, ctx);
+  expect(solo.abortReasons).toEqual([TERMINAL_REASON]);
+  expect(solo.lookups).toEqual(["Main"]);
+  expect(silent.content).toEqual([{ type: "text", text: "Silent recorded; turn ended." }]);
+  expect(silent.details.outcome).toBe("silent");
+  expect(solo.stay.renderCall({}, {}).render(80)).toEqual([]);
+  expect(solo.stay.renderResult(silent, {}).render(80)).toEqual([]);
+  expect(solo.gate.suppressCompletion).toBe(true);
+
+  // After loop exits cleanly, agent_end maintenance/settle hooks must not overwrite the silent reason.
+  await solo.h.fireAsync("agent_end", { messages: [{ role: "assistant", stopReason: "stop", content: [] }] }, ctx);
+  let saved = loadProactiveState(solo.fx.sessionDir);
+  const silentEntries = saved.decisionLog.filter((d) => d.outcome === "silent");
+  expect(silentEntries).toHaveLength(1);
+  expect(silentEntries[0].reason).toBe("routine completion noise [low-value]");
+  expect(saved.decisionLog.some((d) => d.reason === "no visible reply" || d.outcome === "notify")).toBe(false);
+
+  // 2) Next real user input, subsequent real turn settle and normal buddy_decisions tool all work untouched.
+  solo.h.fire("message_start", { message: { role: "user", content: "请直接回复收到两个字" } }, ctx);
+  expect(loadProactiveState(solo.fx.sessionDir).lastSeenUserAt).toBe(5000);
+  expect(solo.gate.suppressCompletion).toBe(true);
+  await solo.h.fireAsync("agent_start", {}, ctx);
+  expect(solo.gate.suppressCompletion).toBe(false);
+  const decisions = await solo.h.tools.get("buddy_decisions").execute("c2", {}, undefined, undefined, ctx);
+  expect(decisions.details.decisionLog.some((d) => d.reason === "routine completion noise [low-value]")).toBe(true);
+  expect(solo.abortReasons).toHaveLength(1);
+
+  // 3) Mixed batch: sibling normal tools run in the same turn -> do not abort the shared batch, still record silent.
+  const mixed = setupRunHost({ batch: [{ id: "c1", name: "buddy_stay_silent" }, { id: "c2", name: "project_overview" }] });
+  const mixedSilent = await mixed.stay.execute("c1", { reason: "also quiet" }, undefined, undefined, mixed.runCtx());
+  expect(mixed.abortReasons).toHaveLength(0);
+  expect(mixedSilent.content).toEqual([{ type: "text", text: "Silent recorded." }]);
+  expect(mixedSilent.details.outcome).toBe("silent");
+  expect(mixedSilent.details.reason).toContain("also quiet");
+
+  // 4) Safe fallbacks: subagent runs, non-streaming agents, missing host SDK or throwing registry never throw or abort wrongly.
+  const sub = setupRunHost({ agentKind: "sub", agentId: "sub-1" });
+  const subSilent = await sub.stay.execute("c1", { reason: "sub quiet" }, undefined, undefined, sub.runCtx());
+  expect(sub.abortReasons).toHaveLength(0);
+  expect(sub.lookups).toHaveLength(0);
+  expect(subSilent.details.outcome).toBe("silent");
+
+  const idle = setupRunHost({ isStreaming: false });
+  await idle.stay.execute("c1", { reason: "idle" }, undefined, undefined, idle.runCtx());
+  expect(idle.abortReasons).toHaveLength(0);
+
+  const legacyHost = setupRunHost({ noPiPi: true });
+  const legacySilent = await legacyHost.stay.execute("c1", { reason: "legacy" }, undefined, undefined, legacyHost.runCtx());
+  expect(legacyHost.abortReasons).toHaveLength(0);
+  expect(legacySilent.details.outcome).toBe("silent");
+
+  const brokenRegistry = setupRunHost({ throwOnGet: true });
+  const brokenSilent = await brokenRegistry.stay.execute("c1", { reason: "broken registry" }, undefined, undefined, brokenRegistry.runCtx());
+  expect(brokenRegistry.abortReasons).toHaveLength(0);
+  expect(brokenSilent.details.outcome).toBe("silent");
+  saved = loadProactiveState(brokenRegistry.fx.sessionDir);
+  expect(saved.decisionLog.at(-1).reason).toContain("broken registry");
 });
 
 test("restart catch-up skips unchanged state with zero wake, wakes on changes or residual pending signals", () => {
