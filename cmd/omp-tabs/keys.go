@@ -326,11 +326,16 @@ func (s *parser) emitTokens(h inputHandler, p []byte, fromText bool) {
 	mode := s.imeMode()
 	now := s.clock()
 	blockText := false
-	printable, nonASCII, hasCR := scanIMEBlock(p, s.pasting)
+	printable, nonASCII, hasCR, multiline := scanIMEBlock(p, s.pasting)
 	if mode != "off" {
 		if fromText {
 			blockText = true
-		} else if printable && hasCR {
+		} else if printable && hasCR && (nonASCII || multiline) {
+			// Plain VT input is a raw byte stream: a single ASCII line ending
+			// in CR is an ordinary submit, even when the terminal, a paste or
+			// automation coalesces it into one read. Only non-ASCII or
+			// multiline blocks are IME/text-stream commits whose CR stays in
+			// the composer.
 			blockText = true
 		} else if mode == "strict" && !s.pasting && bytes.Equal(p, []byte("\r")) && s.recentNonASCII(now) {
 			blockText = true
@@ -477,10 +482,12 @@ func (s *parser) emitTokens(h inputHandler, p []byte, fromText bool) {
 }
 
 // scanIMEBlock reports whether a token block contains external printable or
-// non-ASCII text (outside escapes and bracketed paste) and whether it has a
-// carriage return outside a paste block. Escape payload bytes do not count as
-// typed text; paste contents are already protected by the paste markers.
-func scanIMEBlock(p []byte, pasting bool) (printable, nonASCII, hasCR bool) {
+// non-ASCII text (outside escapes and bracketed paste), whether it has a
+// carriage return outside a paste block, and whether printable text follows a
+// line break (multiline text). Escape payload bytes do not count as typed
+// text; paste contents are already protected by the paste markers.
+func scanIMEBlock(p []byte, pasting bool) (printable, nonASCII, hasCR, multiline bool) {
+	afterBreak := false
 	for i := 0; i < len(p); {
 		if pasting {
 			j := bytes.Index(p[i:], []byte(pasteEnd))
@@ -514,9 +521,14 @@ func scanIMEBlock(p []byte, pasting bool) (printable, nonASCII, hasCR bool) {
 		}
 		if r == '\r' {
 			hasCR = true
-		}
-		if unicode.IsPrint(r) {
+			afterBreak = true
+		} else if r == '\n' {
+			afterBreak = true
+		} else if unicode.IsPrint(r) {
 			printable = true
+			if afterBreak {
+				multiline = true
+			}
 		}
 		if r >= utf8.RuneSelf {
 			nonASCII = true

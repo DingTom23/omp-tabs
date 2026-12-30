@@ -321,6 +321,32 @@ func TestIMEEnterSmartAndStrictVT(t *testing.T) {
 			}
 		}
 	})
+	t.Run("smart raw single ASCII line with CR submits", func(t *testing.T) {
+		for _, paste := range []bool{false, true} {
+			app, tab := imeApp(t, "smart", paste, false)
+			k := imeParser(app, "smart", false, nil)
+			k.feed(app, []byte("alpha-request\r"))
+			if got := imeJoin(tab); got != "alpha-request\r" {
+				t.Fatalf("paste=%v smart VT ASCII line = %q, want direct submit", paste, got)
+			}
+		}
+		var r recorder
+		k := &parser{records: false, imeEnter: "smart"}
+		k.feed(&r, []byte("status\r"))
+		if !reflect.DeepEqual(r.chunks, []string{"status\r"}) || !reflect.DeepEqual(r.streams, []bool{false}) {
+			t.Fatalf("raw ASCII line classification = chunks %q streams %v", r.chunks, r.streams)
+		}
+	})
+	t.Run("smart raw multiline ASCII stays text", func(t *testing.T) {
+		app, tab := imeApp(t, "smart", true, false)
+		k := imeParser(app, "smart", false, nil)
+		k.feed(app, []byte("line-one\rline-two\r"))
+		got := imeJoin(tab)
+		want := pasteStart + "line-one\rline-two\r" + pasteEnd
+		if got != want {
+			t.Fatalf("smart VT multiline ASCII = %q want %q", got, want)
+		}
+	})
 	t.Run("smart pure CR stays direct", func(t *testing.T) {
 		app, tab := imeApp(t, "smart", true, false)
 		k := imeParser(app, "smart", false, nil)
