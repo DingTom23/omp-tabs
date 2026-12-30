@@ -52,6 +52,8 @@ test("session.compacting returns Buddy compaction prompt, ledger index, preserve
   expect(res.prompt).toContain("Resume hook");
   expect(res.prompt).toContain("Confirmed decisions vs rejected directions");
   expect(res.prompt).toContain("<previous-summary>");
+  expect(res.prompt).toContain("Record stable session identities");
+  expect(res.prompt).toContain("never preserve an ephemeral tab display number #N as an identity");
   expect(res.context).toHaveLength(1);
   expect(res.context[0]).toContain("Split cache blocks");
   expect(res.context[0]).toContain("Cross-project relay");

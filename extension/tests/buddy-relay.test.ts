@@ -83,6 +83,8 @@ test("target resolution supports natural name, title fragment, subId, sessionId 
   expect(ambiguous.candidates.map((c) => c.pid).sort()).toEqual([1002, 1004]);
   expect(ambiguous.message).toContain("Nothing was sent");
   expect(ambiguous.message).toContain("Cooking helper");
+  expect(ambiguous.message).toContain("id 22222222");
+  expect(ambiguous.message).toContain("p:1002");
 
   let sent = 0;
   const blocked = await sendSessionMessage({
@@ -98,6 +100,64 @@ test("target resolution supports natural name, title fragment, subId, sessionId 
   expect(missing.reason).toBe("not_found");
   expect(missing.candidates.length).toBeGreaterThan(0);
   expect(missing.message).toContain("Known targets");
+});
+
+test("stable session ids keep resolving after a closed tab renumbers #N display positions", async () => {
+  const authId = "11111111-1111-4111-8111-111111111111";
+  const docsId = "22222222-2222-4222-8222-222222222223";
+  const shortDocs = "22222222";
+  const peers = [
+    { pid: 1001, project: "/p", title: "Auth", sessionId: authId, status: "idle" },
+    { pid: 1002, project: "/p", title: "Docs", sessionId: docsId, status: "idle" },
+  ];
+  const beforeRoster = { folder: "omp-tabs", tabs: [
+    { number: 1, id: authId, pid: 1001, name: "登录鉴权", title: "Auth", serial: 1 },
+    { number: 2, id: docsId, pid: 1002, name: "文档", title: "Docs", serial: 2 },
+  ] };
+  const afterRoster = { folder: "omp-tabs", tabs: [
+    { number: 1, id: docsId, pid: 1002, name: "文档", title: "Docs", serial: 2 },
+  ] };
+  const beforeTargets = buildTargets(peers, "", [], beforeRoster);
+  expect(resolveRelayTarget("#1", beforeTargets, { selfPid: 1, roster: beforeRoster }))
+    .toMatchObject({ ok: true, target: { pid: 1001, sessionId: authId } });
+
+  // Closing the first tab makes Docs #1; its stable ids still resolve to Docs.
+  const afterTargets = buildTargets(peers, "", [], afterRoster);
+  expect(resolveRelayTarget("#1", afterTargets, { selfPid: 1, roster: afterRoster }))
+    .toMatchObject({ ok: true, target: { pid: 1002, sessionId: docsId } });
+  expect(resolveRelayTarget(shortDocs, afterTargets, { selfPid: 1, roster: afterRoster }))
+    .toMatchObject({ ok: true, target: { pid: 1002, sessionId: docsId } });
+  expect(resolveRelayTarget(docsId, afterTargets, { selfPid: 1, roster: afterRoster }))
+    .toMatchObject({ ok: true, target: { pid: 1002, sessionId: docsId } });
+
+  const sent = [];
+  const res = await sendSessionMessage({
+    target: shortDocs, message: "follow up", peers, roster: afterRoster, selfPid: 1,
+    send: async (path, content) => { sent.push([path, content]); return "Delivered."; },
+  });
+  expect(res.ok).toBe(true);
+  expect(res.path).toBe("agent://1002?progress");
+  expect(res.target.sessionId).toBe(docsId);
+  expect(res.message).toContain("Delivered to 文档");
+  expect(res.message).toContain(`sessionId ${docsId}`);
+  expect(sent).toEqual([["agent://1002?progress", "follow up"]]);
+});
+
+test("message_session resolves a short stable session id for a closed saved session and wakes it", async () => {
+  const closedId = "55555555-5555-4555-8555-555555555555";
+  const woke = [];
+  const result = await sendSessionMessage({
+    target: "55555555", message: "resume work", peers: [],
+    sessions: [{ id: closedId, title: "Release checklist" }], selfPid: 1,
+    wakeSession: async (id) => { woke.push(id); return true; },
+    wakePollMs: 10, wakeTimeoutMs: 100,
+    pollPeers: async () => [{ pid: 2001, project: "/p", title: "Release checklist", sessionId: closedId, status: "idle" }],
+    send: async () => "Delivered.",
+  });
+  expect(result.ok).toBe(true);
+  expect(result.woke).toBe(true);
+  expect(result.path).toBe("agent://2001?progress");
+  expect(woke).toEqual([closedId]);
 });
 
 test("aside is the default and uses ?progress without advisory wrapping", async () => {
@@ -248,6 +308,10 @@ test("message_session tool registers only for Buddy sessions and respects explic
   expect(tool.description).toContain("aside");
   expect(tool.description).toContain("ONLY when the user explicitly asks");
   expect(tool.description).toContain("WakeBudget");
+  expect(tool.description).toContain("Prefer stable targets");
+  expect(tool.description).toContain("renumbers when tabs close");
+  expect(tool.parameters.fields.target.description).toContain("Stable target");
+  expect(tool.parameters.fields.target.description).toContain("renumbers when tabs close");
   const ctx = {
     sessionManager: {
       getSessionDir: () => fx.sessionDir, getSessionId: () => A,
