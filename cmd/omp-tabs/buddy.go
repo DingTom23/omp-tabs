@@ -653,14 +653,33 @@ func (a *app) deleteBuddy(purge bool) {
 }
 
 type buddyRequest struct {
-	V           int    `json:"v,omitempty"`
-	Action      string `json:"action"`
-	Purge       bool   `json:"purge,omitempty"`
-	SessionDir  string `json:"sessionDir,omitempty"`
-	Name        string `json:"name,omitempty"`
-	Proactivity string `json:"proactivity,omitempty"`
-	ID          string `json:"id,omitempty"`
-	Model       string `json:"model,omitempty"`
+	V               int    `json:"v,omitempty"`
+	Action          string `json:"action"`
+	Purge           bool   `json:"purge,omitempty"`
+	SessionDir      string `json:"sessionDir,omitempty"`
+	Name            string `json:"name,omitempty"`
+	Proactivity     string `json:"proactivity,omitempty"`
+	ID              string `json:"id,omitempty"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+var createSessionEfforts = map[string]bool{
+	"auto": true, "off": true, "minimal": true, "low": true, "medium": true,
+	"high": true, "xhigh": true, "max": true, "persistent": true,
+}
+
+// normalizeReasoningEffort accepts the same thinking levels as OMP's
+// --thinking flag. Empty means "omit the flag and keep OMP's default".
+func normalizeReasoningEffort(raw string) (string, bool) {
+	effort := strings.ToLower(strings.TrimSpace(raw))
+	if effort == "" {
+		return "", true
+	}
+	if !createSessionEfforts[effort] {
+		return "", false
+	}
+	return effort, true
 }
 
 // validCreateSessionModel requires an exact provider/model-id selector. It
@@ -725,7 +744,12 @@ func (a *app) handleBuddyRequest(data []byte) {
 			a.alert(fmt.Sprintf(local("无法创建会话：模型 %q 不是精确的 provider/model-id 格式，未创建标签", "Could not create session: model %q is not an exact provider/model-id selector; no tab was created"), model))
 			return
 		}
-		if err := a.openTabInBackground(id, model); err != nil {
+		effort, ok := normalizeReasoningEffort(req.ReasoningEffort)
+		if !ok {
+			a.alert(fmt.Sprintf(local("无法创建会话：思考强度 %q 无效（可选值：auto、off、minimal、low、medium、high、xhigh、max、persistent），未创建标签", "Could not create session: reasoning_effort %q is invalid (valid: auto, off, minimal, low, medium, high, xhigh, max, persistent); no tab was created"), req.ReasoningEffort))
+			return
+		}
+		if err := a.openTabInBackground(id, model, effort); err != nil {
 			a.alert(err.Error())
 			return
 		}

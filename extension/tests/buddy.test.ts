@@ -239,6 +239,7 @@ test("the Buddy process gets a concise identity prompt, normal sessions do not",
   expect(BUDDY_PROMPT).toContain("low-cost model");
   expect(BUDDY_PROMPT).toContain("ordinary Worker sessions");
   expect(BUDDY_PROMPT).toContain("never authorizes an expensive model");
+  expect(BUDDY_PROMPT).toContain("reasoning_effort");
   expect(BUDDY_ONBOARDING_TEXT).toContain("Do NOT give a self-introduction");
   expect(BUDDY_ONBOARDING_TEXT).toContain("empty, non-git, or scratch directory");
   // Already injected and unchanged: never duplicate on later turns.

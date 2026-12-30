@@ -291,10 +291,12 @@ test("create_session registers only for Buddy sessions with a required model and
   const tool = buddy.tools.get("create_session");
   expect(tool.loadMode).toBe("essential");
   expect(tool.parameters.fields.model.optional).toBeUndefined();
+  expect(tool.parameters.fields.reasoning_effort.optional).toBe(true);
   expect(tool.parameters.fields.name.optional).toBe(true);
   expect(tool.parameters.fields.prompt.optional).toBe(true);
   expect(tool.description).toContain("background");
   expect(tool.description).toContain("provider/model-id");
+  expect(tool.description).toContain("reasoning_effort");
   expect(tool.description).toContain("low-cost");
   expect(tool.description).toContain("never inherits Buddy's model");
   expect(tool.description).toContain("message_session");
@@ -1155,6 +1157,22 @@ test("model report evaluation fails closed on mismatch, fallback, unavailability
     ok: false, reason: "model-unconfirmed",
   });
   expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker", fallback: false }, "worker").ok).toBe(false);
+  // Effort is optional when not requested, and exact when requested.
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker", fallback: false }, "local-fixture/worker", "max")).toMatchObject({
+    ok: false, reason: "effort-unconfirmed", thinkingLevel: "",
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker", fallback: false, thinkingLevel: "max" }, "local-fixture/worker", "max")).toMatchObject({
+    ok: true, actualModel: "local-fixture/worker", thinkingLevel: "max",
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker", fallback: false, thinkingLevel: "high" }, "local-fixture/worker", "max")).toMatchObject({
+    ok: false, reason: "effort-mismatch", thinkingLevel: "high",
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/other", fallback: false, thinkingLevel: "max" }, "local-fixture/worker", "max")).toMatchObject({
+    ok: false, reason: "model-mismatch", thinkingLevel: "max",
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker", fallback: false }, "local-fixture/worker")).toMatchObject({
+    ok: true, thinkingLevel: "",
+  });
 });
 
 test("create_session never delivers when the new session model is mismatched, fallback, unknown or unconfirmed", async () => {
@@ -1280,4 +1298,126 @@ test("create_session ignores a report for another session and succeeds exactly o
   expect(delivered).toBe("Deliver once");
   expect(res.content[0].text).toContain(`指定模型 "${CREATE_MODEL}"`);
   expect(res.content[0].text).toContain(`实际模型 "${CREATE_MODEL}"`);
+});
+
+test("create_session rejects invalid reasoning_effort before requesting a tab", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const fake = fakePi();
+  let polls = 0, sends = 0;
+  installCreateSession(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel, sessionDir: work, selfPid: 1,
+    listPeers: async () => { polls++; return []; },
+    send: async () => { sends++; return "unexpected"; },
+  });
+  const tool = fake.tools.get("create_session");
+  for (const bad of ["turbo", "inherit", "1", "max high"]) {
+    const res = await tool.execute("bad", { model: CREATE_MODEL, reasoning_effort: bad, prompt: "Do not deliver" }, undefined, undefined, {});
+    expect(res.details.ok).toBe(false);
+    expect(res.details.created).toBe(false);
+    expect(res.details.reason).toBe("effort-invalid");
+    expect(res.details.requestedEffort).toBe(bad);
+    expect(res.content[0].text).toContain("思考强度");
+    expect(res.content[0].text).toContain("可选值");
+    expect(res.content[0].text).toContain("未创建标签");
+    expect(existsSync(channel + ".buddy")).toBe(false);
+  }
+  expect(polls).toBe(0);
+  expect(sends).toBe(0);
+});
+
+test("create_session passes reasoning_effort and succeeds once after the actual level is verified", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const fake = fakePi();
+  let request = null, sends = 0;
+  installCreateSession(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel, sessionDir: work, selfPid: 1, createPollMs: 10, createTimeoutMs: 100,
+    listPeers: async () => {
+      if (!existsSync(channel + ".buddy")) return [];
+      request = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      writeFileSync(join(work, "roster.json"), JSON.stringify({
+        v: 1, tabs: [{ number: 3, id: request.id, name: "Max Worker", title: "", pid: 9301, buddy: false, dormant: false, serial: 6 }],
+      }));
+      writeFileSync(join(work, "6.close.model"), JSON.stringify({
+        v: 1, sessionId: request.id, model: CREATE_MODEL, fallback: false, thinkingLevel: "max",
+      }));
+      return [{ pid: 9301, project: work, title: "Max Worker", sessionId: request.id, status: "idle" }];
+    },
+    send: async () => { sends++; return "Delivered."; },
+  });
+  const res = await fake.tools.get("create_session").execute(
+    "id", { name: "Max Worker", model: CREATE_MODEL, reasoning_effort: " MAX ", prompt: "Work at max" }, undefined, undefined, {},
+  );
+  expect(request).toMatchObject({ action: "create-session", model: CREATE_MODEL, reasoning_effort: "max" });
+  expect(res.details.ok).toBe(true);
+  expect(res.details.created).toBe(true);
+  expect(res.details.promptDelivered).toBe(true);
+  expect(res.details.requestedModel).toBe(CREATE_MODEL);
+  expect(res.details.actualModel).toBe(CREATE_MODEL);
+  expect(res.details.reasoningEffort).toBe("max");
+  expect(res.details.thinkingLevel).toBe("max");
+  expect(sends).toBe(1);
+  expect(res.content[0].text).toContain(`指定思考强度 "max"`);
+  expect(res.content[0].text).toContain(`实际思考强度 "max"`);
+});
+
+test("create_session fails closed when effort is mismatched, unconfirmed, or the model check still fails", async () => {
+  const cases = [
+    {
+      name: "effort-mismatch",
+      report: { model: CREATE_MODEL, fallback: false, thinkingLevel: "high" },
+      reason: "effort-mismatch",
+      needles: ["思考强度核验失败", `指定思考强度 "max"`, `实际思考强度为 "high"`, "未投递初始任务"],
+    },
+    {
+      name: "effort-unconfirmed",
+      report: { model: CREATE_MODEL, fallback: false },
+      reason: "effort-unconfirmed",
+      needles: ["无法确认新会话的实际思考强度", `指定思考强度 "max"`, "未投递初始任务"],
+    },
+    {
+      name: "model-still-fails",
+      report: { model: "local-fixture/other", fallback: false, thinkingLevel: "max" },
+      reason: "model-mismatch",
+      needles: ["模型核验失败", "不一致", `"local-fixture/other"`, "未投递初始任务"],
+    },
+  ];
+  for (const tc of cases) {
+    const work = dir();
+    const channel = join(work, "1.close");
+    const fake = fakePi();
+    let sends = 0, requestId = "";
+    installCreateSession(fake.pi, {
+      env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+      channel, sessionDir: work, selfPid: 1, createPollMs: 10, createTimeoutMs: 80,
+      listPeers: async () => {
+        if (!existsSync(channel + ".buddy")) return [];
+        const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+        requestId = req.id;
+        writeFileSync(join(work, "roster.json"), JSON.stringify({
+          v: 1, tabs: [{ number: 3, id: req.id, name: "Effort Worker", title: "", pid: 9401, buddy: false, dormant: false, serial: 7 }],
+        }));
+        writeFileSync(join(work, "7.close.model"), JSON.stringify({ v: 1, sessionId: req.id, ...tc.report }));
+        return [{ pid: 9401, project: work, title: "Effort Worker", sessionId: req.id, status: "idle" }];
+      },
+      send: async () => { sends++; return "unexpected"; },
+    });
+    const res = await fake.tools.get("create_session").execute(
+      "id", { name: "Effort Worker", model: CREATE_MODEL, reasoning_effort: "max", prompt: "Do not deliver" }, undefined, undefined, {},
+    );
+    expect(res.details.ok).toBe(false);
+    expect(res.details.created).toBe(true);
+    expect(res.details.reason).toBe(tc.reason);
+    expect(res.details.requestedModel).toBe(CREATE_MODEL);
+    expect(res.details.reasoningEffort).toBe("max");
+    expect(res.details.promptDelivered).toBe(false);
+    expect(res.details.sessionId).toBe(requestId);
+    expect(sends).toBe(0);
+    for (const needle of tc.needles) expect(res.content[0].text).toContain(needle);
+    expect(res.content[0].text).toContain("请勿再次调用 create_session");
+    expect(res.content[0].text).not.toContain("投递了初始任务");
+  }
 });

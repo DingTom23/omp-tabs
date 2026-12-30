@@ -1438,7 +1438,7 @@ func TestBuddyCreateSessionOpensNamedBackgroundTab(t *testing.T) {
 	if wantName != "Review PR" {
 		t.Fatalf("normalizeTabName fixture = %q", wantName)
 	}
-	req, err := json.Marshal(buddyRequest{Action: "create-session", ID: id, Name: raw, Model: "local-fixture/worker"})
+	req, err := json.Marshal(buddyRequest{Action: "create-session", ID: id, Name: raw, Model: "local-fixture/worker", ReasoningEffort: "max"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1496,6 +1496,8 @@ func TestBuddyCreateSessionOpensNamedBackgroundTab(t *testing.T) {
 		`{"action":"create-session","id":"66666666-6666-4666-8666-666666666666","name":"No model"}`,
 		`{"action":"create-session","id":"77777777-7777-4777-8777-777777777777","name":"Bad model","model":"worker"}`,
 		`{"action":"create-session","id":"88888888-8888-4888-8888-888888888888","name":"Star","model":"local-fixture/*"}`,
+		`{"action":"create-session","id":"99999999-9999-4999-8999-999999999999","name":"Bad effort","model":"local-fixture/worker","reasoning_effort":"turbo"}`,
+		`{"action":"create-session","id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Inherit effort","model":"local-fixture/worker","reasoning_effort":"inherit"}`,
 	} {
 		a.notice = ""
 		a.handleBuddyRequest([]byte(bad))
@@ -1504,6 +1506,22 @@ func TestBuddyCreateSessionOpensNamedBackgroundTab(t *testing.T) {
 		}
 		if a.notice == "" {
 			t.Fatalf("invalid request %s did not alert", bad)
+		}
+	}
+}
+
+func TestNormalizeReasoningEffort(t *testing.T) {
+	for _, good := range []string{"auto", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"} {
+		if got, ok := normalizeReasoningEffort(" " + strings.ToUpper(good) + " "); !ok || got != good {
+			t.Fatalf("normalizeReasoningEffort(%q) = %q, %v", good, got, ok)
+		}
+	}
+	if got, ok := normalizeReasoningEffort("  "); !ok || got != "" {
+		t.Fatalf("omitted effort = %q, %v", got, ok)
+	}
+	for _, bad := range []string{"turbo", "inherit", "1", "max high"} {
+		if _, ok := normalizeReasoningEffort(bad); ok {
+			t.Fatalf("normalizeReasoningEffort(%q) accepted", bad)
 		}
 	}
 }
@@ -1529,7 +1547,7 @@ func TestOpenTabInBackground(t *testing.T) {
 	a.current = 1
 
 	// Live tab is a no-op and never steals focus.
-	if err := a.openTabInBackground(two.id, ""); err != nil {
+	if err := a.openTabInBackground(two.id, "", ""); err != nil {
 		t.Fatalf("live openTabInBackground: %v", err)
 	}
 	if a.active != one || a.current != 1 {
@@ -1549,7 +1567,7 @@ func TestOpenTabInBackground(t *testing.T) {
 	if err := os.WriteFile(otherFile, []byte(`{"tabs":["`+otherID+`"]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.openTabInBackground(otherID, ""); err == nil {
+	if err := a.openTabInBackground(otherID, "", ""); err == nil {
 		t.Fatal("expected ownedElsewhere error")
 	}
 	if a.active != one || a.current != 1 {
@@ -1557,7 +1575,7 @@ func TestOpenTabInBackground(t *testing.T) {
 	}
 
 	// Invalid UUID fails cleanly.
-	if err := a.openTabInBackground("not-a-uuid", ""); err == nil {
+	if err := a.openTabInBackground("not-a-uuid", "", ""); err == nil {
 		t.Fatal("expected invalid UUID error")
 	}
 }

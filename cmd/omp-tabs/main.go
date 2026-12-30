@@ -35,40 +35,40 @@ type tab struct {
 	failed  bool   // its process ended on an error in this window; not restarted on its own
 	closing bool   // OMP acknowledged a close request
 	role    string // the role its conversation carries, as the extension reports it
-	// A new role tab's first start passes its role and model to OMP.
-	launchRole, launchModel string
-	visited                 uint64
-	channel                 string
-	detailFocus             string
-	cardFocus               string // selected fold card ref, for the local Ctrl+O
-	cards                   *cardIndex
-	frameCards              *cardIndex // card index that produced the rows in frames
-	foldView                *foldAnchor
-	foldProgress            time.Time // last full-ring write that advanced history during a replay
-	foldReplay              time.Time // last ED3 clear seen while a fold anchor is pinned
-	foldTail                string    // tail bytes of writes so a split ED3 is still seen
-	dock                    dockLayout
-	subs                    subsState
-	voice                   voiceTabState
-	mcpLoaded               []string
-	stateRaw                string
-	stateSeq                uint64
-	attentionSeq            uint64    // trigger order for Ctrl+Q pending priority
-	fill                    int       // scrollback rows shown above the live screen at the bottom
-	evicted                 int       // scrollback rows dropped from a full ring so far
-	histEpoch               uint64    // incremented when a write clears scrollback
-	histSeq                 int       // progress matching ESC[3J across writes
-	hits                    scanCache // cached plain rows for card navigation
-	scroll                  int
-	rebuild                 []markRow // end of the history OMP cleared to replay while the user reads
-	rebuildUntil            time.Time
-	rebuildAt               time.Time
-	ctrlOReplay             time.Time
-	reading                 *readingAnchor
-	scrollEsc               time.Time
-	watch                   string
-	fresh                   bool
-	closeSent, confirm      time.Time
+	// A new tab's first start passes its role/model/effort to OMP.
+	launchRole, launchModel, launchEffort string
+	visited                               uint64
+	channel                               string
+	detailFocus                           string
+	cardFocus                             string // selected fold card ref, for the local Ctrl+O
+	cards                                 *cardIndex
+	frameCards                            *cardIndex // card index that produced the rows in frames
+	foldView                              *foldAnchor
+	foldProgress                          time.Time // last full-ring write that advanced history during a replay
+	foldReplay                            time.Time // last ED3 clear seen while a fold anchor is pinned
+	foldTail                              string    // tail bytes of writes so a split ED3 is still seen
+	dock                                  dockLayout
+	subs                                  subsState
+	voice                                 voiceTabState
+	mcpLoaded                             []string
+	stateRaw                              string
+	stateSeq                              uint64
+	attentionSeq                          uint64    // trigger order for Ctrl+Q pending priority
+	fill                                  int       // scrollback rows shown above the live screen at the bottom
+	evicted                               int       // scrollback rows dropped from a full ring so far
+	histEpoch                             uint64    // incremented when a write clears scrollback
+	histSeq                               int       // progress matching ESC[3J across writes
+	hits                                  scanCache // cached plain rows for card navigation
+	scroll                                int
+	rebuild                               []markRow // end of the history OMP cleared to replay while the user reads
+	rebuildUntil                          time.Time
+	rebuildAt                             time.Time
+	ctrlOReplay                           time.Time
+	reading                               *readingAnchor
+	scrollEsc                             time.Time
+	watch                                 string
+	fresh                                 bool
+	closeSent, confirm                    time.Time
 	label
 	process *os.Process
 	p       pty.Pty
@@ -248,9 +248,9 @@ func (a *app) openTab(id string) error {
 
 // openTabInBackground wakes a dormant tab or opens a saved historical session
 // without stealing focus from the active tab. Used by Buddy's message_session
-// and create_session; a non-empty model is passed to OMP only for a brand-new
-// session's first start.
-func (a *app) openTabInBackground(id, model string) error {
+// and create_session; a non-empty model/effort is passed to OMP only for a
+// brand-new session's first start.
+func (a *app) openTabInBackground(id, model, effort string) error {
 	if !sessionUUID.MatchString(id) {
 		return errors.New("invalid session ID")
 	}
@@ -276,7 +276,7 @@ func (a *app) openTabInBackground(id, model string) error {
 	if a.storage != nil && a.storage.ownedElsewhere(id) {
 		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
 	}
-	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}, launchModel: model}
+	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}, launchModel: model, launchEffort: effort}
 	if err := a.startTab(t); err != nil {
 		return err
 	}
@@ -343,7 +343,7 @@ func (a *app) startTab(t *tab) error {
 	afterStart(p)
 	t.claim = claim
 	// The conversation records its role; later starts resume it as is.
-	t.launchRole, t.launchModel = "", ""
+	t.launchRole, t.launchModel, t.launchEffort = "", "", ""
 	t.process = cmd.Process
 	t.p = p
 	t.vt = cvt.NewEmulator(a.w, a.h)

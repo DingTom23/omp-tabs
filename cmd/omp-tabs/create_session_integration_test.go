@@ -15,11 +15,12 @@ import (
 )
 
 type createSessionModelRecord struct {
-	Model       string
-	Tools       []string
-	LastUser    string
-	AllUser     string
-	ToolResults string
+	Model           string
+	ReasoningEffort string
+	Tools           []string
+	LastUser        string
+	AllUser         string
+	ToolResults     string
 }
 
 func fixtureToolCall(w http.ResponseWriter, tool string, args any) {
@@ -64,8 +65,9 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 			return
 		}
 		var body struct {
-			Model    string `json:"model"`
-			Tools    []struct {
+			Model           string `json:"model"`
+			ReasoningEffort string `json:"reasoning_effort"`
+			Tools           []struct {
 				Function struct {
 					Name string `json:"name"`
 				} `json:"function"`
@@ -79,7 +81,7 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 			http.Error(w, "auxiliary model disabled", 400)
 			return
 		}
-		req := createSessionModelRecord{Model: body.Model}
+		req := createSessionModelRecord{Model: body.Model, ReasoningEffort: body.ReasoningEffort}
 		for _, tool := range body.Tools {
 			req.Tools = append(req.Tools, tool.Function.Name)
 		}
@@ -124,11 +126,35 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 				} else {
 					fixtureToolCall(w, "create_session", map[string]any{"name": "Unknown model", "model": "local-fixture/missing", "prompt": "UNKNOWN_TASK_MUST_NOT_RUN"})
 				}
+			case strings.Contains(req.LastUser, "invalid-effort-case"):
+				if afterTool {
+					fixtureReply(w, "INVALID_EFFORT_DONE")
+				} else {
+					fixtureToolCall(w, "create_session", map[string]any{"name": "Bad Effort", "model": "local-fixture/beta", "reasoning_effort": "turbo", "prompt": "BAD_EFFORT_TASK_MUST_NOT_RUN"})
+				}
+			case strings.Contains(req.LastUser, "effort-mismatch-case"):
+				if afterTool {
+					fixtureReply(w, "EFFORT_MISMATCH_DONE")
+				} else {
+					fixtureToolCall(w, "create_session", map[string]any{"name": "Clamped Effort", "model": "local-fixture/alpha", "reasoning_effort": "max", "prompt": "CLAMPED_TASK_MUST_NOT_RUN"})
+				}
+			case strings.Contains(req.LastUser, "default-effort-case"):
+				if afterTool {
+					fixtureReply(w, "DEFAULT_EFFORT_DONE")
+				} else {
+					fixtureToolCall(w, "create_session", map[string]any{"name": "Default Worker", "model": "local-fixture/beta", "prompt": "DEFAULT_TASK_ONCE"})
+				}
+			case strings.Contains(req.LastUser, "auto-effort-case"):
+				if afterTool {
+					fixtureReply(w, "AUTO_EFFORT_DONE")
+				} else {
+					fixtureToolCall(w, "create_session", map[string]any{"name": "Auto Worker", "model": "local-fixture/beta", "reasoning_effort": "auto", "prompt": "AUTO_TASK_ONCE"})
+				}
 			case strings.Contains(req.LastUser, "success-model-case"):
 				if afterTool {
 					fixtureReply(w, "SUCCESS_MODEL_DONE")
 				} else {
-					fixtureToolCall(w, "create_session", map[string]any{"name": "Real Worker", "model": "local-fixture/beta", "prompt": "REAL_TASK_ONCE"})
+					fixtureToolCall(w, "create_session", map[string]any{"name": "Real Worker", "model": "local-fixture/beta", "reasoning_effort": "max", "prompt": "REAL_TASK_ONCE"})
 				}
 			default:
 				fixtureReply(w, "BUDDY_IDLE")
@@ -139,11 +165,42 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 			fixtureReply(w, "WORKER_REAL_DONE")
 			return
 		}
+		if strings.Contains(req.AllUser, "DEFAULT_TASK_ONCE") {
+			fixtureReply(w, "WORKER_DEFAULT_DONE")
+			return
+		}
+		if strings.Contains(req.AllUser, "AUTO_TASK_ONCE") {
+			fixtureReply(w, "WORKER_AUTO_DONE")
+			return
+		}
 		fixtureReply(w, "UNEXPECTED_WORKER_REQUEST")
 	}))
 	defer server.Close()
 
 	project := newSubProject(t, "create-session-model", server.URL, "")
+	// Give beta enough reasoning levels for max, while alpha stays capped at
+	// high so OMP clamps max there and the effort verification can catch it.
+	modelsPath := filepath.Join(project.agent, "models.yml")
+	rawModels, err := os.ReadFile(modelsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelsDoc map[string]any
+	if err := json.Unmarshal(rawModels, &modelsDoc); err != nil {
+		t.Fatal(err)
+	}
+	provider := modelsDoc["providers"].(map[string]any)["local-fixture"].(map[string]any)
+	for _, entry := range provider["models"].([]any) {
+		model := entry.(map[string]any)
+		if model["id"] == "beta" {
+			model["thinking"] = map[string]any{"mode": "effort", "efforts": []any{"low", "high", "max"}}
+		}
+	}
+	if out, err := json.Marshal(modelsDoc); err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(modelsPath, out, 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("LOCALAPPDATA", project.localData)
 	t.Setenv("XDG_STATE_HOME", project.localData)
 	t.Setenv("PI_CODING_AGENT_DIR", project.agent)
@@ -160,6 +217,10 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 		{"missing-model-case", "MISSING_MODEL_DONE"},
 		{"invalid-model-case", "INVALID_MODEL_DONE"},
 		{"unknown-model-case", "UNKNOWN_MODEL_DONE"},
+		{"invalid-effort-case", "INVALID_EFFORT_DONE"},
+		{"effort-mismatch-case", "EFFORT_MISMATCH_DONE"},
+		{"default-effort-case", "DEFAULT_EFFORT_DONE"},
+		{"auto-effort-case", "AUTO_EFFORT_DONE"},
 		{"success-model-case", "SUCCESS_MODEL_DONE"},
 	} {
 		w.send(tc.prompt)
@@ -172,21 +233,26 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 	var reqs []createSessionModelRecord
 	for until := time.Now().Add(15 * time.Second); time.Now().Before(until); time.Sleep(100 * time.Millisecond) {
 		reqs = snapshot()
-		found := false
+		foundReal, foundDefault, foundAuto := false, false, false
 		for _, req := range reqs {
 			if strings.Contains(req.AllUser, "REAL_TASK_ONCE") {
-				found = true
-				break
+				foundReal = true
+			}
+			if strings.Contains(req.AllUser, "DEFAULT_TASK_ONCE") {
+				foundDefault = true
+			}
+			if strings.Contains(req.AllUser, "AUTO_TASK_ONCE") {
+				foundAuto = true
 			}
 		}
-		if found {
+		if foundReal && foundDefault && foundAuto {
 			break
 		}
 	}
 	time.Sleep(600 * time.Millisecond)
 	reqs = snapshot()
-	var missingResult, invalidResult, unknownResult, successResult string
-	workerRequests := 0
+	var missingResult, invalidResult, unknownResult, invalidEffortResult, effortMismatchResult, defaultSuccessResult, autoSuccessResult, successResult string
+	workerRequests, defaultWorkerRequests, autoWorkerRequests := 0, 0, 0
 	for _, req := range reqs {
 		if strings.Contains(req.LastUser, "missing-model-case") && strings.TrimSpace(req.ToolResults) != "" {
 			missingResult = req.ToolResults
@@ -197,6 +263,18 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 		if strings.Contains(req.LastUser, "unknown-model-case") && strings.TrimSpace(req.ToolResults) != "" {
 			unknownResult = req.ToolResults
 		}
+		if strings.Contains(req.LastUser, "invalid-effort-case") && strings.TrimSpace(req.ToolResults) != "" {
+			invalidEffortResult = req.ToolResults
+		}
+		if strings.Contains(req.LastUser, "effort-mismatch-case") && strings.TrimSpace(req.ToolResults) != "" {
+			effortMismatchResult = req.ToolResults
+		}
+		if strings.Contains(req.LastUser, "default-effort-case") && strings.TrimSpace(req.ToolResults) != "" {
+			defaultSuccessResult = req.ToolResults
+		}
+		if strings.Contains(req.LastUser, "auto-effort-case") && strings.TrimSpace(req.ToolResults) != "" {
+			autoSuccessResult = req.ToolResults
+		}
 		if strings.Contains(req.LastUser, "success-model-case") && strings.TrimSpace(req.ToolResults) != "" {
 			successResult = req.ToolResults
 		}
@@ -205,6 +283,9 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 			if req.Model != "beta" {
 				t.Fatalf("new ordinary tab requested model %q, want beta: %+v", req.Model, req)
 			}
+			if req.ReasoningEffort != "max" {
+				t.Logf("worker request reasoning_effort = %q (report verification is authoritative)", req.ReasoningEffort)
+			}
 			if slices.Contains(req.Tools, "create_session") {
 				t.Fatalf("new ordinary tab inherited Buddy toolset instead of a normal tab: %+v", req)
 			}
@@ -212,7 +293,25 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 				t.Fatalf("new ordinary tab has no normal tools: %+v", req)
 			}
 		}
-		for _, forbidden := range []string{"MISSING_TASK_MUST_NOT_RUN", "INVALID_TASK_MUST_NOT_RUN", "UNKNOWN_TASK_MUST_NOT_RUN"} {
+		if strings.Contains(req.AllUser, "DEFAULT_TASK_ONCE") {
+			defaultWorkerRequests++
+			if req.Model != "beta" {
+				t.Fatalf("default-effort tab requested model %q, want beta: %+v", req.Model, req)
+			}
+			if slices.Contains(req.Tools, "create_session") {
+				t.Fatalf("default-effort tab inherited Buddy toolset: %+v", req)
+			}
+		}
+		if strings.Contains(req.AllUser, "AUTO_TASK_ONCE") {
+			autoWorkerRequests++
+			if req.Model != "beta" {
+				t.Fatalf("auto-effort tab requested model %q, want beta: %+v", req.Model, req)
+			}
+			if slices.Contains(req.Tools, "create_session") {
+				t.Fatalf("auto-effort tab inherited Buddy toolset: %+v", req)
+			}
+		}
+		for _, forbidden := range []string{"MISSING_TASK_MUST_NOT_RUN", "INVALID_TASK_MUST_NOT_RUN", "UNKNOWN_TASK_MUST_NOT_RUN", "BAD_EFFORT_TASK_MUST_NOT_RUN", "CLAMPED_TASK_MUST_NOT_RUN"} {
 			if strings.Contains(req.AllUser, forbidden) {
 				t.Fatalf("a rejected session received its first task %q: %+v", forbidden, req)
 			}
@@ -220,6 +319,12 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 	}
 	if workerRequests != 1 {
 		t.Fatalf("successful first task reached the model %d times, want exactly once: %+v", workerRequests, reqs)
+	}
+	if defaultWorkerRequests != 1 {
+		t.Fatalf("default-effort first task reached the model %d times, want exactly once: %+v", defaultWorkerRequests, reqs)
+	}
+	if autoWorkerRequests != 1 {
+		t.Fatalf("auto-effort first task reached the model %d times, want exactly once: %+v", autoWorkerRequests, reqs)
 	}
 	if strings.TrimSpace(missingResult) == "" {
 		t.Fatalf("missing-model tool call produced no tool result: %+v", reqs)
@@ -230,25 +335,44 @@ func TestCreateSessionExplicitModel(t *testing.T) {
 	if !strings.Contains(unknownResult, "标签已创建") || !strings.Contains(unknownResult, "没有可用模型") || !strings.Contains(unknownResult, "未投递初始任务") {
 		t.Fatalf("unknown model result = %q", unknownResult)
 	}
-	if !strings.Contains(successResult, "指定模型") || !strings.Contains(successResult, "实际模型") || !strings.Contains(successResult, "local-fixture/beta") {
+	if !strings.Contains(invalidEffortResult, "思考强度") || !strings.Contains(invalidEffortResult, "可选值") || !strings.Contains(invalidEffortResult, "未创建标签") {
+		t.Fatalf("invalid effort result = %q", invalidEffortResult)
+	}
+	if !strings.Contains(effortMismatchResult, "标签已创建") || !strings.Contains(effortMismatchResult, "思考强度核验失败") ||
+		!strings.Contains(effortMismatchResult, `指定思考强度 "max"`) || !strings.Contains(effortMismatchResult, `实际思考强度为 "high"`) ||
+		!strings.Contains(effortMismatchResult, "未投递初始任务") {
+		t.Fatalf("effort clamp/mismatch result = %q", effortMismatchResult)
+	}
+	if !strings.Contains(defaultSuccessResult, "指定模型") || !strings.Contains(defaultSuccessResult, "实际模型") ||
+		!strings.Contains(defaultSuccessResult, "投递了初始任务") || strings.Contains(defaultSuccessResult, "指定思考强度") {
+		t.Fatalf("default-effort success result = %q", defaultSuccessResult)
+	}
+	if !strings.Contains(autoSuccessResult, `指定思考强度 "auto"`) || !strings.Contains(autoSuccessResult, `实际思考强度 "auto"`) ||
+		!strings.Contains(autoSuccessResult, "投递了初始任务") {
+		t.Fatalf("auto-effort success result = %q", autoSuccessResult)
+	}
+	if !strings.Contains(successResult, "指定模型") || !strings.Contains(successResult, "实际模型") || !strings.Contains(successResult, "local-fixture/beta") ||
+		!strings.Contains(successResult, `指定思考强度 "max"`) || !strings.Contains(successResult, `实际思考强度 "max"`) ||
+		!strings.Contains(successResult, "投递了初始任务") {
 		t.Fatalf("success result = %q", successResult)
 	}
 	if !strings.Contains(w.view(), "SUCCESS_MODEL_DONE") {
 		t.Fatalf("create_session stole focus from Buddy:\n%s", w.compact())
 	}
 
-	// Missing and invalid models created no tab; unknown and successful ones
-	// created exactly two ordinary tabs (original + 2), with Buddy attached.
+	// Missing/invalid model and invalid effort created no tab; unknown,
+	// clamped-effort, default-effort, auto-effort and max-effort success
+	// created exactly five ordinary tabs (original + 5), with Buddy attached.
 	dir, _ := workspaceDir(project.cwd)
 	stateFile := filepath.Join(dir, "window-1.json")
 	var saved checkpoint
 	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(80 * time.Millisecond) {
 		saved = loadCheckpoint(stateFile)
-		if len(saved.Tabs) == 3 && saved.Buddy != "" {
+		if len(saved.Tabs) == 6 && saved.Buddy != "" {
 			break
 		}
 	}
-	if len(saved.Tabs) != 3 || saved.Buddy == "" {
+	if len(saved.Tabs) != 6 || saved.Buddy == "" {
 		t.Fatalf("checkpoint after create_session = %+v\n%s", saved, w.compact())
 	}
 }
