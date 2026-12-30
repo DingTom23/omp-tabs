@@ -151,6 +151,14 @@ func (a *app) requestHistory() {
 	}
 	a.barDirty = true
 }
+func polledControlSuffix(suffix string) bool {
+	switch suffix {
+	case ".id", ".toggle", ".history", ".activity", ".library", ".role", ".query", ".tree", ".open", ".state", ".buddy", ".mcp-state", ".mcp-sync":
+		return true
+	}
+	return false
+}
+
 func (a *app) pollPanel() {
 	a.pollSubsessions()
 	if a.side.loading && time.Now().After(a.side.deadline) {
@@ -169,15 +177,22 @@ func (a *app) pollPanel() {
 		return
 	}
 	for _, entry := range entries {
-		suffix := filepath.Ext(entry.Name())
-		if suffix != ".id" && suffix != ".toggle" && suffix != ".history" && suffix != ".activity" && suffix != ".library" && suffix != ".role" && suffix != ".query" && suffix != ".tree" && suffix != ".open" && suffix != ".state" && suffix != ".buddy" && suffix != ".mcp-state" && suffix != ".mcp-sync" {
-			continue
-		}
 		path := filepath.Join(a.controlDir, entry.Name())
+		suffix := filepath.Ext(entry.Name())
 		var t *tab
 		for _, candidate := range a.tabs {
-			if path == candidate.channel+suffix {
+			if candidate.channel == "" {
+				continue
+			}
+			if path == candidate.channel+suffix && polledControlSuffix(suffix) {
 				t = candidate
+				break
+			}
+			// create_session writes one atomic file per request so concurrent
+			// calls cannot overwrite each other on the shared .buddy channel.
+			if rest, ok := strings.CutPrefix(entry.Name(), filepath.Base(candidate.channel)+".buddy."); ok && sessionUUID.MatchString(rest) {
+				t = candidate
+				suffix = ".buddy-create"
 				break
 			}
 		}
@@ -208,7 +223,7 @@ func (a *app) pollPanel() {
 			a.applyStateBeacon(t, b)
 			continue
 		}
-		if suffix == ".buddy" {
+		if suffix == ".buddy" || suffix == ".buddy-create" {
 			_ = os.Remove(path)
 			a.handleBuddyRequest(b)
 			continue

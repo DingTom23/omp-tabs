@@ -1510,6 +1510,92 @@ func TestBuddyCreateSessionOpensNamedBackgroundTab(t *testing.T) {
 	}
 }
 
+func TestBuddyPollPanelConsumesConcurrentCreateSessionsAndSharedCommands(t *testing.T) {
+	buddyTestLocale(t)
+	a, buddy, one, _, _, _ := newBuddyTestApp(t)
+	dir := t.TempDir()
+	a.storage = &workspace{file: filepath.Join(dir, "window-1.json")}
+	a.exe = os.Args[0]
+	a.controlDir = dir
+	a.config = filepath.Join(dir, "omp-tabs.yml")
+	a.folder = "demo"
+	a.events = make(chan event, 64)
+	a.active, a.current = one, 1
+	defer cleanupSpawnedTabs(a)
+
+	buddy.channel = filepath.Join(dir, "1.close")
+	ids := []string{newID(), newID()}
+	wants := []struct{ name, model, effort string }{
+		{"并行甲", "local-fixture/alpha", "low"},
+		{"并行乙", "local-fixture/beta", "max"},
+	}
+	for i, id := range ids {
+		raw, err := json.Marshal(buddyRequest{
+			Action: "create-session", ID: id, Name: wants[i].name, Model: wants[i].model, ReasoningEffort: wants[i].effort,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(buddy.channel+".buddy."+id, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The shared slot still carries non-create commands.
+	if err := os.WriteFile(buddy.channel+".buddy", []byte(`{"v":1,"action":"rename","name":"小伴"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	a.pollPanel()
+
+	if a.buddy.Name != "小伴" || buddy.customName != "小伴" {
+		t.Fatalf("rename alongside creates failed: cfg=%q tab=%q", a.buddy.Name, buddy.customName)
+	}
+	if len(a.tabs) != 5 {
+		t.Fatalf("tabs = %d, want 5 (3 existing + 2 new): %+v", len(a.tabs), a.tabs)
+	}
+	for i, id := range ids {
+		idx := slices.IndexFunc(a.tabs, func(tb *tab) bool { return tb != nil && tb.id == id })
+		if idx < 0 {
+			t.Fatalf("tab %s not created: tabs=%d notice=%q", id, len(a.tabs), a.notice)
+		}
+		tb := a.tabs[idx]
+		if tb.buddy || tb.dormant {
+			t.Fatalf("create-session opened wrong tab kind: buddy=%v dormant=%v", tb.buddy, tb.dormant)
+		}
+		if tb.customName != wants[i].name {
+			t.Fatalf("create-session %s customName = %q, want %q", id, tb.customName, wants[i].name)
+		}
+	}
+	if a.active != one || a.current != 1 {
+		t.Fatalf("create-session stole focus: active=%v current=%d", a.active == one, a.current)
+	}
+	for _, path := range []string{buddy.channel + ".buddy", buddy.channel + ".buddy." + ids[0], buddy.channel + ".buddy." + ids[1]} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("request %s was not consumed: %v", path, err)
+		}
+	}
+	saved := loadCheckpoint(a.storage.file)
+	for i, id := range ids {
+		if !slices.Contains(saved.Tabs, id) || saved.Names[id] != wants[i].name {
+			t.Fatalf("checkpoint missing %s %q: %+v", id, wants[i].name, saved)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, rosterFile))
+	if err != nil {
+		t.Fatalf("read roster: %v", err)
+	}
+	var doc rosterDoc
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("unmarshal roster: %v", err)
+	}
+	for i, id := range ids {
+		idx := slices.IndexFunc(doc.Tabs, func(e rosterEntry) bool { return e.ID == id })
+		if idx < 0 || doc.Tabs[idx].Name != wants[i].name || doc.Tabs[idx].PID <= 0 {
+			t.Fatalf("roster missing concurrent tab %s: %+v", id, doc.Tabs)
+		}
+	}
+}
+
 func TestNormalizeReasoningEffort(t *testing.T) {
 	for _, good := range []string{"auto", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"} {
 		if got, ok := normalizeReasoningEffort(" " + strings.ToUpper(good) + " "); !ok || got != good {

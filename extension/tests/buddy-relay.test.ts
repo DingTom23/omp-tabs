@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   ADVISORY_GUIDANCE, buildTargets, createRelayGuard, evaluateModelReport, explicitSteerRequested, installBuddyRelay,
   installCreateSession, installSessionRelay, publishOpenSession, resolveRelayTarget, sendSessionMessage, strictModelSelector, wrapAdvisory,
@@ -280,6 +280,39 @@ const writeModelReport = (work, serial, sessionId, extra = {}) => {
     v: 1, sessionId, model: CREATE_MODEL, fallback: false, ...extra,
   }));
 };
+function createRequestFiles(channel) {
+  const work = dirname(channel);
+  const base = basename(channel) + ".buddy";
+  if (!existsSync(work)) return [];
+  return readdirSync(work)
+    .filter((name) => name === base || (name.startsWith(base + ".") && CREATE_UUID_RE.test(name.slice(base.length + 1))))
+    .sort()
+    .map((name) => join(work, name));
+}
+function readCreateRequest(channel) {
+  const file = createRequestFiles(channel)[0];
+  if (!file) throw new Error(`create_session request missing for ${channel}`);
+  return JSON.parse(readFileSync(file, "utf8"));
+}
+function drainCreateRequests(channel) {
+  const work = dirname(channel);
+  const base = basename(channel) + ".buddy";
+  const drained = [];
+  for (const name of readdirSync(work)) {
+    if (name !== base && !(name.startsWith(base + ".") && CREATE_UUID_RE.test(name.slice(base.length + 1)))) continue;
+    const file = join(work, name);
+    let req;
+    try {
+      req = JSON.parse(readFileSync(file, "utf8"));
+      if (req?.action !== "create-session") continue;
+      unlinkSync(file);
+    } catch {
+      continue;
+    }
+    drained.push(req);
+  }
+  return drained;
+}
 
 test("create_session registers only for Buddy sessions with a required model and optional name/prompt schema", () => {
   const normal = fakePi();
@@ -302,7 +335,7 @@ test("create_session registers only for Buddy sessions with a required model and
   expect(tool.description).toContain("message_session");
 });
 
-test("create_session writes an atomic .buddy request with UUID and returns created tab details", async () => {
+test("create_session writes an atomic per-request buddy file with UUID and returns created tab details", async () => {
   const work = dir();
   const channel = join(work, "1.close");
   const fake = fakePi();
@@ -314,7 +347,7 @@ test("create_session writes an atomic .buddy request with UUID and returns creat
     createPollMs: 10, createTimeoutMs: 200,
     listPeers: async () => {
       polls++;
-      const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      const req = readCreateRequest(channel);
       seenRequest = req;
       writeFileSync(join(work, "roster.json"), JSON.stringify({
         v: 1,
@@ -329,8 +362,9 @@ test("create_session writes an atomic .buddy request with UUID and returns creat
     "id", { name: "Review helper", model: CREATE_MODEL }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
   );
   expect(polls).toBeGreaterThanOrEqual(1);
-  expect(existsSync(channel + ".buddy")).toBe(true);
-  expect(existsSync(channel + ".buddy.tmp")).toBe(false);
+  expect(createRequestFiles(channel)).toEqual([channel + ".buddy." + seenRequest.id]);
+  expect(existsSync(channel + ".buddy")).toBe(false);
+  expect(existsSync(channel + ".buddy." + seenRequest.id + ".tmp")).toBe(false);
   expect(seenRequest).toEqual({ action: "create-session", id: seenRequest.id, name: "Review helper", model: CREATE_MODEL });
   expect(res.details.requestedModel).toBe(CREATE_MODEL);
   expect(res.details.actualModel).toBe(CREATE_MODEL);
@@ -349,6 +383,94 @@ test("create_session writes an atomic .buddy request with UUID and returns creat
   expect(res.content[0].text).toContain("message_session");
 });
 
+test("concurrent create_session calls each create and deliver their own tab", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const fake = fakePi();
+  const tabs = new Map();
+  const delivered = [];
+  const pumpLauncher = () => {
+    for (const req of drainCreateRequests(channel)) {
+      const serial = tabs.size + 2;
+      const pid = 8100 + serial;
+      const tab = {
+        number: serial, id: req.id, name: req.name || "", title: "", pid, buddy: false, dormant: false, serial,
+      };
+      tabs.set(req.id, tab);
+      writeFileSync(join(work, "roster.json"), JSON.stringify({ v: 1, folder: "omp-tabs", tabs: [...tabs.values()] }));
+      writeFileSync(join(work, `${serial}.close.model`), JSON.stringify({
+        v: 1, sessionId: req.id, model: req.model, fallback: false, thinkingLevel: req.reasoning_effort || "",
+      }));
+    }
+  };
+  let waiting = [];
+  let pumped = false;
+  // Model the launcher's first poll landing after both concurrent callers
+  // have published. Under a single-slot .buddy file this drains only one request.
+  const waitForLauncherPoll = () => {
+    if (pumped) return Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers();
+    waiting.push(resolve);
+    if (waiting.length >= 2) {
+      pumped = true;
+      pumpLauncher();
+      const done = waiting;
+      waiting = [];
+      for (const fn of done) fn();
+    }
+    return promise;
+  };
+  installCreateSession(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en" },
+    channel, controlDir: work, sessionDir: work, selfPid: 1,
+    createPollMs: 10, createTimeoutMs: 120,
+    listPeers: async () => {
+      await waitForLauncherPoll();
+      return [...tabs.values()].map((tab) => ({
+        pid: tab.pid, project: work, title: tab.name, sessionId: tab.id, status: "idle",
+      }));
+    },
+    send: async (path, content) => {
+      delivered.push([path, content]);
+      return "Delivered.";
+    },
+  });
+  const tool = fake.tools.get("create_session");
+  const ctx = { sessionManager: { getSessionDir: () => work } };
+  const [alpha, beta] = await Promise.all([
+    tool.execute(
+      "alpha-call",
+      { name: "并行甲", model: "local-fixture/alpha", reasoning_effort: "low", prompt: "TASK_ALPHA" },
+      undefined, undefined, ctx,
+    ),
+    tool.execute(
+      "beta-call",
+      { name: "并行乙", model: "local-fixture/beta", reasoning_effort: "max", prompt: "TASK_BETA" },
+      undefined, undefined, ctx,
+    ),
+  ]);
+  expect(tabs.size).toBe(2);
+  expect(alpha.details.ok).toBe(true);
+  expect(beta.details.ok).toBe(true);
+  expect(alpha.details.sessionId).not.toBe(beta.details.sessionId);
+  expect(alpha.details).toMatchObject({
+    name: "并行甲", requestedModel: "local-fixture/alpha", actualModel: "local-fixture/alpha",
+    reasoningEffort: "low", thinkingLevel: "low", promptDelivered: true,
+  });
+  expect(beta.details).toMatchObject({
+    name: "并行乙", requestedModel: "local-fixture/beta", actualModel: "local-fixture/beta",
+    reasoningEffort: "max", thinkingLevel: "max", promptDelivered: true,
+  });
+  const alphaTab = tabs.get(alpha.details.sessionId);
+  const betaTab = tabs.get(beta.details.sessionId);
+  expect(alphaTab.name).toBe("并行甲");
+  expect(betaTab.name).toBe("并行乙");
+  expect(delivered).toHaveLength(2);
+  expect(delivered).toContainEqual([`agent://${alphaTab.pid}?progress`, "TASK_ALPHA"]);
+  expect(delivered).toContainEqual([`agent://${betaTab.pid}?progress`, "TASK_BETA"]);
+  expect(createRequestFiles(channel)).toHaveLength(0);
+});
+
 test("create_session waits for a delayed peer and delivers prompt as an aside to its path", async () => {
   const work = dir();
   const channel = join(work, "1.close");
@@ -362,7 +484,7 @@ test("create_session waits for a delayed peer and delivers prompt as an aside to
     createPollMs: 10, createTimeoutMs: 200,
     listPeers: async () => {
       polls++;
-      const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      const req = readCreateRequest(channel);
       requestId = req.id;
       writeModelReport(work, 2, req.id);
       const self = { pid: 20, project: work, title: "self", sessionId: "99999999-9999-4999-8999-999999999999", status: "idle" };
@@ -384,7 +506,7 @@ test("create_session waits for a delayed peer and delivers prompt as an aside to
   expect(res.details.requestedModel).toBe(CREATE_MODEL);
   expect(res.details.actualModel).toBe(CREATE_MODEL);
   expect(calls).toEqual([["agent://6101?progress", "Fix the failing test"]]);
-  expect(JSON.parse(readFileSync(channel + ".buddy", "utf8"))).toEqual({ action: "create-session", id: requestId, model: CREATE_MODEL });
+  expect(readCreateRequest(channel)).toEqual({ action: "create-session", id: requestId, model: CREATE_MODEL });
   expect(res.content[0].text).toContain("prompt");
   expect(res.content[0].text).toContain(requestId);
   expect(res.content[0].text).toContain(CREATE_MODEL);
@@ -425,7 +547,7 @@ test("create_session handles missing channel, peer timeout, and delivery failure
     env: { OMP_TABS_BUDDY: "1" }, channel: channel2, sessionDir: work2, selfPid: 1,
     createPollMs: 10, createTimeoutMs: 100,
     listPeers: async () => {
-      const req = JSON.parse(readFileSync(channel2 + ".buddy", "utf8"));
+      const req = readCreateRequest(channel2);
       requestId2 = req.id;
       writeModelReport(work2, 2, req.id);
       return [{ pid: 7001, project: work2, title: "Task", sessionId: req.id, status: "idle" }];
@@ -453,7 +575,7 @@ test("create_session handles missing channel, peer timeout, and delivery failure
     env: { OMP_TABS_BUDDY: "1" }, channel: channel3, sessionDir: work3, selfPid: 1,
     createPollMs: 10, createTimeoutMs: 100, deliveryTimeoutMs: 20,
     listPeers: async () => {
-      const req = JSON.parse(readFileSync(channel3 + ".buddy", "utf8"));
+      const req = readCreateRequest(channel3);
       requestId3 = req.id;
       writeModelReport(work3, 2, req.id);
       return [{ pid: 7101, project: work3, title: "Hang", sessionId: req.id, status: "idle" }];
@@ -541,8 +663,8 @@ test("create_session trusts a live launcher roster entry when peers stay empty",
     createPollMs: 10,
     createTimeoutMs: 80,
     listPeers: async () => {
-      if (!existsSync(channel + ".buddy")) return [];
-      const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      if (!createRequestFiles(channel).length) return [];
+      const req = readCreateRequest(channel);
       requestId = req.id;
       writeFileSync(join(work, "roster.json"), JSON.stringify({
         v: 1,
@@ -582,8 +704,8 @@ test("create_session trusts a live launcher roster entry when peers stay empty",
     createPollMs: 10,
     createTimeoutMs: 40,
     listPeers: async () => {
-      if (!existsSync(channel2 + ".buddy")) return [];
-      const req = JSON.parse(readFileSync(channel2 + ".buddy", "utf8"));
+      if (!createRequestFiles(channel2).length) return [];
+      const req = readCreateRequest(channel2);
       requestId2 = req.id;
       writeFileSync(join(work2, "roster.json"), JSON.stringify({
         v: 1,
@@ -1022,8 +1144,8 @@ test("create_session never reports created:false when native peer reads fail but
   const channel = join(work, "1.close");
   let newId = "";
   const mockRead = async () => {
-    if (!newId && existsSync(channel + ".buddy")) {
-      newId = JSON.parse(readFileSync(channel + ".buddy", "utf8")).id;
+    if (!newId && createRequestFiles(channel).length) {
+      newId = readCreateRequest(channel).id;
       writeFileSync(join(work, "roster.json"), JSON.stringify({
         v: 1,
         folder: "omp-tabs",
@@ -1129,7 +1251,7 @@ test("create_session rejects missing or malformed models before requesting a tab
     expect(res.details.reason).toBe(reason);
     expect(res.details.sessionId).toBeUndefined();
     expect(res.content[0].text).toContain(needle);
-    expect(existsSync(channel + ".buddy")).toBe(false);
+    expect(createRequestFiles(channel)).toHaveLength(0);
   }
   expect(polls).toBe(0);
   expect(sends).toBe(0);
@@ -1212,8 +1334,8 @@ test("create_session never delivers when the new session model is mismatched, fa
       channel, sessionDir: work, selfPid: 1,
       createPollMs: 10, createTimeoutMs: 80,
       listPeers: async () => {
-        if (!existsSync(channel + ".buddy")) return [];
-        const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+        if (!createRequestFiles(channel).length) return [];
+        const req = readCreateRequest(channel);
         requestId = req.id;
         writeFileSync(join(work, "roster.json"), JSON.stringify({
           v: 1, tabs: [{ number: 3, id: req.id, name: "Worker", title: "", pid: 8101, buddy: false, dormant: false, serial: 4 }],
@@ -1252,8 +1374,8 @@ test("create_session ignores a report for another session and succeeds exactly o
     env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
     channel, sessionDir: work, selfPid: 1, createPollMs: 10, createTimeoutMs: 50,
     listPeers: async () => {
-      if (!existsSync(channel + ".buddy")) return [];
-      const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      if (!createRequestFiles(channel).length) return [];
+      const req = readCreateRequest(channel);
       writeFileSync(join(work, "4.close.model"), JSON.stringify({ v: 1, sessionId: B, model: CREATE_MODEL, fallback: false }));
       return [{ pid: 9001, project: work, title: "Worker", sessionId: req.id, status: "idle" }];
     },
@@ -1275,8 +1397,8 @@ test("create_session ignores a report for another session and succeeds exactly o
     env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
     channel: channel2, sessionDir: work2, selfPid: 1, createPollMs: 10, createTimeoutMs: 100,
     listPeers: async () => {
-      if (!existsSync(channel2 + ".buddy")) return [];
-      const req = JSON.parse(readFileSync(channel2 + ".buddy", "utf8"));
+      if (!createRequestFiles(channel2).length) return [];
+      const req = readCreateRequest(channel2);
       writeFileSync(join(work2, "roster.json"), JSON.stringify({
         v: 1, tabs: [{ number: 3, id: req.id, name: "Worker", title: "", pid: 9201, buddy: false, dormant: false, serial: 5 }],
       }));
@@ -1321,7 +1443,7 @@ test("create_session rejects invalid reasoning_effort before requesting a tab", 
     expect(res.content[0].text).toContain("思考强度");
     expect(res.content[0].text).toContain("可选值");
     expect(res.content[0].text).toContain("未创建标签");
-    expect(existsSync(channel + ".buddy")).toBe(false);
+    expect(createRequestFiles(channel)).toHaveLength(0);
   }
   expect(polls).toBe(0);
   expect(sends).toBe(0);
@@ -1336,8 +1458,8 @@ test("create_session passes reasoning_effort and succeeds once after the actual 
     env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
     channel, sessionDir: work, selfPid: 1, createPollMs: 10, createTimeoutMs: 100,
     listPeers: async () => {
-      if (!existsSync(channel + ".buddy")) return [];
-      request = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      if (!createRequestFiles(channel).length) return [];
+      request = readCreateRequest(channel);
       writeFileSync(join(work, "roster.json"), JSON.stringify({
         v: 1, tabs: [{ number: 3, id: request.id, name: "Max Worker", title: "", pid: 9301, buddy: false, dormant: false, serial: 6 }],
       }));
@@ -1394,8 +1516,8 @@ test("create_session fails closed when effort is mismatched, unconfirmed, or the
       env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
       channel, sessionDir: work, selfPid: 1, createPollMs: 10, createTimeoutMs: 80,
       listPeers: async () => {
-        if (!existsSync(channel + ".buddy")) return [];
-        const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+        if (!createRequestFiles(channel).length) return [];
+        const req = readCreateRequest(channel);
         requestId = req.id;
         writeFileSync(join(work, "roster.json"), JSON.stringify({
           v: 1, tabs: [{ number: 3, id: req.id, name: "Effort Worker", title: "", pid: 9401, buddy: false, dormant: false, serial: 7 }],
