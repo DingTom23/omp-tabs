@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ADVISORY_GUIDANCE, buildTargets, createRelayGuard, explicitSteerRequested, installBuddyRelay,
-  installCreateSession, installSessionRelay, publishOpenSession, resolveRelayTarget, sendSessionMessage, wrapAdvisory,
+  ADVISORY_GUIDANCE, buildTargets, createRelayGuard, evaluateModelReport, explicitSteerRequested, installBuddyRelay,
+  installCreateSession, installSessionRelay, publishOpenSession, resolveRelayTarget, sendSessionMessage, strictModelSelector, wrapAdvisory,
 } from "../src/omp-tabs-buddy-relay.ts";
 
 const temp = new Set<string>();
@@ -274,8 +274,14 @@ test("message_session tool registers only for Buddy sessions and respects explic
 });
 
 const CREATE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CREATE_MODEL = "local-fixture/worker";
+const writeModelReport = (work, serial, sessionId, extra = {}) => {
+  writeFileSync(join(work, `${serial}.close.model`), JSON.stringify({
+    v: 1, sessionId, model: CREATE_MODEL, fallback: false, ...extra,
+  }));
+};
 
-test("create_session registers only for Buddy sessions with optional name/prompt schema", () => {
+test("create_session registers only for Buddy sessions with a required model and optional name/prompt schema", () => {
   const normal = fakePi();
   expect(installCreateSession(normal.pi, { env: { OMP_TABS_BUDDY: "0" }, channel: "/tmp/unused" })).toBe(false);
   expect(normal.tools.size).toBe(0);
@@ -284,9 +290,13 @@ test("create_session registers only for Buddy sessions with optional name/prompt
   expect(installCreateSession(buddy.pi, { env: { OMP_TABS_BUDDY: "1" }, channel: "" })).toBe(true);
   const tool = buddy.tools.get("create_session");
   expect(tool.loadMode).toBe("essential");
+  expect(tool.parameters.fields.model.optional).toBeUndefined();
   expect(tool.parameters.fields.name.optional).toBe(true);
   expect(tool.parameters.fields.prompt.optional).toBe(true);
   expect(tool.description).toContain("background");
+  expect(tool.description).toContain("provider/model-id");
+  expect(tool.description).toContain("low-cost");
+  expect(tool.description).toContain("never inherits Buddy's model");
   expect(tool.description).toContain("message_session");
 });
 
@@ -306,19 +316,23 @@ test("create_session writes an atomic .buddy request with UUID and returns creat
       seenRequest = req;
       writeFileSync(join(work, "roster.json"), JSON.stringify({
         v: 1,
-        tabs: [{ number: 3, id: req.id, name: "Review helper", title: "", pid: 5101, buddy: false, dormant: false }],
+        tabs: [{ number: 3, id: req.id, name: "Review helper", title: "", pid: 5101, buddy: false, dormant: false, serial: 2 }],
       }));
+      writeModelReport(work, 2, req.id);
       if (polls < 2) return [];
       return [{ pid: 5101, project: work, title: "Review helper", sessionId: req.id, status: "idle" }];
     },
   });
   const res = await fake.tools.get("create_session").execute(
-    "id", { name: "Review helper" }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
+    "id", { name: "Review helper", model: CREATE_MODEL }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
   );
   expect(polls).toBeGreaterThanOrEqual(1);
   expect(existsSync(channel + ".buddy")).toBe(true);
   expect(existsSync(channel + ".buddy.tmp")).toBe(false);
-  expect(seenRequest).toEqual({ action: "create-session", id: seenRequest.id, name: "Review helper" });
+  expect(seenRequest).toEqual({ action: "create-session", id: seenRequest.id, name: "Review helper", model: CREATE_MODEL });
+  expect(res.details.requestedModel).toBe(CREATE_MODEL);
+  expect(res.details.actualModel).toBe(CREATE_MODEL);
+  expect(res.details.fallback).toBe(false);
   expect(seenRequest.id).toMatch(CREATE_UUID_RE);
   expect(res.details.ok).toBe(true);
   expect(res.details.created).toBe(true);
@@ -348,6 +362,7 @@ test("create_session waits for a delayed peer and delivers prompt as an aside to
       polls++;
       const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
       requestId = req.id;
+      writeModelReport(work, 2, req.id);
       const self = { pid: 20, project: work, title: "self", sessionId: "99999999-9999-4999-8999-999999999999", status: "idle" };
       if (polls < 3) return [self];
       return [self, { pid: 6101, project: work, title: "Clean task", sessionId: req.id, status: "idle" }];
@@ -355,7 +370,7 @@ test("create_session waits for a delayed peer and delivers prompt as an aside to
     send: async (path, content) => { calls.push([path, content]); return "Delivered."; },
   });
   const res = await fake.tools.get("create_session").execute(
-    "id", { prompt: "  Fix the failing test  " }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
+    "id", { prompt: "  Fix the failing test  ", model: CREATE_MODEL }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
   );
   expect(polls).toBeGreaterThanOrEqual(3);
   expect(res.details.ok).toBe(true);
@@ -364,17 +379,20 @@ test("create_session waits for a delayed peer and delivers prompt as an aside to
   expect(res.details.sessionId).toBe(requestId);
   expect(res.details.pid).toBe(6101);
   expect(res.details.path).toBe("agent://6101?progress");
+  expect(res.details.requestedModel).toBe(CREATE_MODEL);
+  expect(res.details.actualModel).toBe(CREATE_MODEL);
   expect(calls).toEqual([["agent://6101?progress", "Fix the failing test"]]);
-  expect(JSON.parse(readFileSync(channel + ".buddy", "utf8"))).toEqual({ action: "create-session", id: requestId });
+  expect(JSON.parse(readFileSync(channel + ".buddy", "utf8"))).toEqual({ action: "create-session", id: requestId, model: CREATE_MODEL });
   expect(res.content[0].text).toContain("prompt");
   expect(res.content[0].text).toContain(requestId);
+  expect(res.content[0].text).toContain(CREATE_MODEL);
 });
 
 test("create_session handles missing channel, peer timeout, and delivery failure/timeout after creation", async () => {
   // Missing channel: explicit failure and nothing written.
   const noChannel = fakePi();
   expect(installCreateSession(noChannel.pi, { env: { OMP_TABS_BUDDY: "1" }, channel: "", listPeers: async () => [] })).toBe(true);
-  const missing = await noChannel.tools.get("create_session").execute("x", { name: "N" }, undefined, undefined, {});
+  const missing = await noChannel.tools.get("create_session").execute("x", { name: "N", model: CREATE_MODEL }, undefined, undefined, {});
   expect(missing.details.ok).toBe(false);
   expect(missing.details.reason).toBe("channel-missing");
   expect(missing.details.sessionId).toBeUndefined();
@@ -388,7 +406,7 @@ test("create_session handles missing channel, peer timeout, and delivery failure
     env: { OMP_TABS_BUDDY: "1" }, channel: channel1, sessionDir: work1, selfPid: 1,
     createPollMs: 10, createTimeoutMs: 30, listPeers: async () => [],
   });
-  const timedOut = await timers.tools.get("create_session").execute("x", {}, undefined, undefined, {});
+  const timedOut = await timers.tools.get("create_session").execute("x", { model: CREATE_MODEL }, undefined, undefined, {});
   expect(timedOut.details.ok).toBe(false);
   expect(timedOut.details.reason).toBe("create-timeout");
   expect(timedOut.details.created).toBe(false);
@@ -407,11 +425,12 @@ test("create_session handles missing channel, peer timeout, and delivery failure
     listPeers: async () => {
       const req = JSON.parse(readFileSync(channel2 + ".buddy", "utf8"));
       requestId2 = req.id;
+      writeModelReport(work2, 2, req.id);
       return [{ pid: 7001, project: work2, title: "Task", sessionId: req.id, status: "idle" }];
     },
     send: async () => { throw Error("socket lost"); },
   });
-  const failed = await failing.tools.get("create_session").execute("x", { prompt: "Do the task" }, undefined, undefined, {});
+  const failed = await failing.tools.get("create_session").execute("x", { prompt: "Do the task", model: CREATE_MODEL }, undefined, undefined, {});
   expect(failed.details.ok).toBe(false);
   expect(failed.details.created).toBe(true);
   expect(failed.details.sessionId).toBe(requestId2);
@@ -434,11 +453,12 @@ test("create_session handles missing channel, peer timeout, and delivery failure
     listPeers: async () => {
       const req = JSON.parse(readFileSync(channel3 + ".buddy", "utf8"));
       requestId3 = req.id;
+      writeModelReport(work3, 2, req.id);
       return [{ pid: 7101, project: work3, title: "Hang", sessionId: req.id, status: "idle" }];
     },
     send: () => new Promise(() => {}),
   });
-  const deliveryTimeout = await hanging.tools.get("create_session").execute("x", { prompt: "Hang" }, undefined, undefined, {});
+  const deliveryTimeout = await hanging.tools.get("create_session").execute("x", { prompt: "Hang", model: CREATE_MODEL }, undefined, undefined, {});
   expect(deliveryTimeout.details.ok).toBe(false);
   expect(deliveryTimeout.details.created).toBe(true);
   expect(deliveryTimeout.details.reason).toBe("delivery-timeout");
@@ -527,11 +547,12 @@ test("create_session trusts a live launcher roster entry when peers stay empty",
         folder: "omp-tabs",
         tabs: [{ number: 4, id: req.id, pid: 4242, name: "新任务", title: "", serial: 5 }],
       }));
+      writeModelReport(work, 5, req.id);
       return [];
     },
   });
   const noPrompt = await fake.tools.get("create_session").execute(
-    "id", { name: "新任务" }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
+    "id", { name: "新任务", model: CREATE_MODEL }, undefined, undefined, { sessionManager: { getSessionDir: () => work } },
   );
   expect(noPrompt.details.ok).toBe(true);
   expect(noPrompt.details.created).toBe(true);
@@ -567,11 +588,12 @@ test("create_session trusts a live launcher roster entry when peers stay empty",
         folder: "omp-tabs",
         tabs: [{ number: 6, id: req.id, pid: 5252, name: "构建修复", title: "", serial: 7 }],
       }));
+      writeModelReport(work2, 7, req.id);
       return [];
     },
   });
   const failed = await fake2.tools.get("create_session").execute(
-    "id", { prompt: "修复构建" }, undefined, undefined, { sessionManager: { getSessionDir: () => work2 } },
+    "id", { prompt: "修复构建", model: CREATE_MODEL }, undefined, undefined, { sessionManager: { getSessionDir: () => work2 } },
   );
   expect(failed.details.ok).toBe(false);
   expect(failed.details.created).toBe(true);
@@ -1005,6 +1027,7 @@ test("create_session never reports created:false when native peer reads fail but
         folder: "omp-tabs",
         tabs: [{ number: 4, id: newId, pid: 6666, name: "新任务", buddy: false, serial: 9 }],
       }));
+      writeModelReport(work, 9, newId);
     }
     return { isError: true, content: [{ type: "text", text: "agent://peers isError" }] };
   };
@@ -1032,7 +1055,7 @@ test("create_session never reports created:false when native peer reads fail but
     createTimeoutMs: 400,
   });
   const execCtx = { sessionManager: { getSessionId: () => A, getSessionDir: () => work } };
-  const res = await fake.tools.get("create_session").execute("cr1", { name: "新任务" }, undefined, undefined, execCtx);
+  const res = await fake.tools.get("create_session").execute("cr1", { name: "新任务", model: CREATE_MODEL }, undefined, undefined, execCtx);
   expect(newId).toBe(res.details.sessionId);
   expect(res.details.created).toBe(true);
   expect(res.details.ok).toBe(true);
@@ -1066,4 +1089,195 @@ test("wake branch re-checks fresh roster by resolved sid before writing .open", 
   expect(res.reason).toBe("mesh-unreachable");
   expect(wakes).toBe(0);
   expect(existsSync(channel + ".open")).toBe(false);
+});
+
+test("strict model selectors accept exact provider/model-id and reject malformed values", () => {
+  expect(strictModelSelector(" local-fixture/worker ")).toBe("local-fixture/worker");
+  expect(strictModelSelector("openrouter/z-ai/glm@cerebras")).toBe("openrouter/z-ai/glm@cerebras");
+  for (const bad of ["", "   ", "worker", "provider/", "/model", "local-fixture/*", "-local-fixture/worker", "local fixture/worker", "local-fixture/worker extra", "local-fixture/worker@", "local-fixture/worker@a@b", "local-fixture/@pin", "a@b/model"]) {
+    expect(strictModelSelector(bad)).toBe("");
+  }
+});
+
+test("create_session rejects missing or malformed models before requesting a tab", async () => {
+  const work = dir();
+  const channel = join(work, "1.close");
+  const fake = fakePi();
+  let polls = 0, sends = 0;
+  installCreateSession(fake.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel, sessionDir: work, selfPid: 1,
+    listPeers: async () => { polls++; return []; },
+    send: async () => { sends++; return "unexpected"; },
+  });
+  const tool = fake.tools.get("create_session");
+  const cases = [
+    [{ name: "No model" }, "model-required", "未创建标签"],
+    [{ model: "   " }, "model-required", "model 必填"],
+    [{ model: "worker" }, "model-invalid", "provider/model-id"],
+    [{ model: "local-fixture/*" }, "model-invalid", "provider/model-id"],
+    [{ model: "-local-fixture/worker" }, "model-invalid", "provider/model-id"],
+    [{ model: "local-fixture/worker extra" }, "model-invalid", "provider/model-id"],
+    [{ model: "local-fixture/" }, "model-invalid", "provider/model-id"],
+  ];
+  for (const [params, reason, needle] of cases) {
+    const res = await tool.execute("bad", params, undefined, undefined, { sessionManager: { getSessionDir: () => work } });
+    expect(res.details.ok).toBe(false);
+    expect(res.details.created).toBe(false);
+    expect(res.details.reason).toBe(reason);
+    expect(res.details.sessionId).toBeUndefined();
+    expect(res.content[0].text).toContain(needle);
+    expect(existsSync(channel + ".buddy")).toBe(false);
+  }
+  expect(polls).toBe(0);
+  expect(sends).toBe(0);
+});
+
+test("model report evaluation fails closed on mismatch, fallback, unavailability and missing status", () => {
+  const sessionId = A;
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker", fallback: false }, "local-fixture/worker")).toMatchObject({
+    ok: true, actualModel: "local-fixture/worker", fallback: false,
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/other", fallback: false }, "local-fixture/worker")).toMatchObject({
+    ok: false, reason: "model-mismatch", actualModel: "local-fixture/other",
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker", fallback: true, from: "a/b", to: "local-fixture/worker", reason: "rate limit" }, "local-fixture/worker")).toMatchObject({
+    ok: false, reason: "model-fallback", actualModel: "local-fixture/worker", fallback: true,
+    fallbackFrom: "a/b", fallbackTo: "local-fixture/worker", fallbackReason: "rate limit",
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "", fallback: false }, "local-fixture/worker")).toMatchObject({
+    ok: false, reason: "model-unavailable", actualModel: "",
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker" }, "local-fixture/worker")).toMatchObject({
+    ok: false, reason: "model-unconfirmed",
+  });
+  expect(evaluateModelReport(undefined, "local-fixture/worker")).toMatchObject({
+    ok: false, reason: "model-unconfirmed",
+  });
+  expect(evaluateModelReport({ v: 1, sessionId, model: "local-fixture/worker", fallback: false }, "worker").ok).toBe(false);
+});
+
+test("create_session never delivers when the new session model is mismatched, fallback, unknown or unconfirmed", async () => {
+  const cases = [
+    {
+      name: "mismatch",
+      report: { model: "local-fixture/other", fallback: false },
+      reason: "model-mismatch",
+      needles: ["不一致", "\"local-fixture/other\"", "未投递初始任务", "请勿再次调用 create_session"],
+    },
+    {
+      name: "fallback",
+      report: { model: "local-fixture/worker", fallback: true, from: "local-fixture/buddy", to: "local-fixture/worker", reason: "rate limit" },
+      reason: "model-fallback",
+      needles: ["回退", "local-fixture/buddy", "rate limit", "未投递初始任务", "请勿再次调用 create_session"],
+    },
+    {
+      name: "unknown",
+      report: { model: "", fallback: false },
+      reason: "model-unavailable",
+      needles: ["没有可用模型", "未投递初始任务", "请勿再次调用 create_session"],
+    },
+    {
+      name: "unconfirmed",
+      report: null,
+      reason: "model-unconfirmed",
+      needles: ["无法确认", "未投递初始任务", "请勿再次调用 create_session"],
+    },
+  ];
+  for (const tc of cases) {
+    const work = dir();
+    const channel = join(work, "1.close");
+    const fake = fakePi();
+    let sends = 0, requestId = "";
+    installCreateSession(fake.pi, {
+      env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+      channel, sessionDir: work, selfPid: 1,
+      createPollMs: 10, createTimeoutMs: 80,
+      listPeers: async () => {
+        if (!existsSync(channel + ".buddy")) return [];
+        const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+        requestId = req.id;
+        writeFileSync(join(work, "roster.json"), JSON.stringify({
+          v: 1, tabs: [{ number: 3, id: req.id, name: "Worker", title: "", pid: 8101, buddy: false, dormant: false, serial: 4 }],
+        }));
+        if (tc.report) writeFileSync(join(work, "4.close.model"), JSON.stringify({ v: 1, sessionId: req.id, ...tc.report }));
+        return [{ pid: 8101, project: work, title: "Worker", sessionId: req.id, status: "idle" }];
+      },
+      send: async () => { sends++; return "unexpected"; },
+    });
+    const res = await fake.tools.get("create_session").execute(
+      "id", { name: "Worker", model: CREATE_MODEL, prompt: "Do not deliver on bad model" }, undefined, undefined,
+      { sessionManager: { getSessionDir: () => work } },
+    );
+    expect(res.details.ok).toBe(false);
+    expect(res.details.created).toBe(true);
+    expect(res.details.reason).toBe(tc.reason);
+    expect(res.details.promptDelivered).toBe(false);
+    expect(res.details.sessionId).toBe(requestId);
+    expect(res.details.requestedModel).toBe(CREATE_MODEL);
+    expect(sends).toBe(0);
+    const text = res.content[0].text;
+    expect(text).toContain("标签已创建");
+    for (const needle of tc.needles) expect(text).toContain(needle);
+    // The model request must never have been sent.
+    expect(text).not.toContain("投递了初始任务");
+  }
+});
+
+test("create_session ignores a report for another session and succeeds exactly once after verification", async () => {
+  // A report with a different sessionId is ignored, so the call fails closed.
+  const work = dir();
+  const channel = join(work, "1.close");
+  const stale = fakePi();
+  let staleSends = 0;
+  installCreateSession(stale.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel, sessionDir: work, selfPid: 1, createPollMs: 10, createTimeoutMs: 50,
+    listPeers: async () => {
+      if (!existsSync(channel + ".buddy")) return [];
+      const req = JSON.parse(readFileSync(channel + ".buddy", "utf8"));
+      writeFileSync(join(work, "4.close.model"), JSON.stringify({ v: 1, sessionId: B, model: CREATE_MODEL, fallback: false }));
+      return [{ pid: 9001, project: work, title: "Worker", sessionId: req.id, status: "idle" }];
+    },
+    send: async () => { staleSends++; return "unexpected"; },
+  });
+  const refused = await stale.tools.get("create_session").execute(
+    "id", { model: CREATE_MODEL, prompt: "No stale report" }, undefined, undefined, {},
+  );
+  expect(refused.details.created).toBe(true);
+  expect(refused.details.reason).toBe("model-unconfirmed");
+  expect(staleSends).toBe(0);
+
+  // Once the matching report confirms the exact model, delivery runs once.
+  const work2 = dir();
+  const channel2 = join(work2, "1.close");
+  const ok = fakePi();
+  let sends = 0, delivered = "";
+  installCreateSession(ok.pi, {
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "zh" },
+    channel: channel2, sessionDir: work2, selfPid: 1, createPollMs: 10, createTimeoutMs: 100,
+    listPeers: async () => {
+      if (!existsSync(channel2 + ".buddy")) return [];
+      const req = JSON.parse(readFileSync(channel2 + ".buddy", "utf8"));
+      writeFileSync(join(work2, "roster.json"), JSON.stringify({
+        v: 1, tabs: [{ number: 3, id: req.id, name: "Worker", title: "", pid: 9201, buddy: false, dormant: false, serial: 5 }],
+      }));
+      writeModelReport(work2, 5, req.id);
+      return [{ pid: 9201, project: work2, title: "Worker", sessionId: req.id, status: "idle" }];
+    },
+    send: async (_path, content) => { sends++; delivered = content; return "Delivered."; },
+  });
+  const res = await ok.tools.get("create_session").execute(
+    "id", { name: "Worker", model: CREATE_MODEL, prompt: "Deliver once" }, undefined, undefined, {},
+  );
+  expect(res.details.ok).toBe(true);
+  expect(res.details.created).toBe(true);
+  expect(res.details.promptDelivered).toBe(true);
+  expect(res.details.requestedModel).toBe(CREATE_MODEL);
+  expect(res.details.actualModel).toBe(CREATE_MODEL);
+  expect(res.details.fallback).toBe(false);
+  expect(sends).toBe(1);
+  expect(delivered).toBe("Deliver once");
+  expect(res.content[0].text).toContain(`指定模型 "${CREATE_MODEL}"`);
+  expect(res.content[0].text).toContain(`实际模型 "${CREATE_MODEL}"`);
 });

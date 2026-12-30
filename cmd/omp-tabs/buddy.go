@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -659,6 +660,30 @@ type buddyRequest struct {
 	Name        string `json:"name,omitempty"`
 	Proactivity string `json:"proactivity,omitempty"`
 	ID          string `json:"id,omitempty"`
+	Model       string `json:"model,omitempty"`
+}
+
+// validCreateSessionModel requires an exact provider/model-id selector. It
+// mirrors the extension-side validation so an invalid or missing model never
+// reaches tab creation, while leaving actual model resolution to OMP.
+func validCreateSessionModel(model string) bool {
+	if model == "" || len(model) > 200 || model != strings.TrimSpace(model) || strings.HasPrefix(model, "-") {
+		return false
+	}
+	for _, r := range model {
+		if r == '*' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	slash := strings.IndexByte(model, '/')
+	if slash <= 0 || slash == len(model)-1 || strings.Contains(model[:slash], "@") {
+		return false
+	}
+	rest := model[slash+1:]
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 && (at == 0 || at == len(rest)-1 || strings.Contains(rest[:at], "@")) {
+		return false
+	}
+	return true
 }
 
 // handleBuddyRequest consumes channel + ".buddy" written by the extension.
@@ -691,7 +716,16 @@ func (a *app) handleBuddyRequest(data []byte) {
 			a.alert(local("无法创建会话：无效的会话 ID", "Could not create session: invalid session ID"))
 			return
 		}
-		if err := a.openTabInBackground(id); err != nil {
+		model := strings.TrimSpace(req.Model)
+		if model == "" {
+			a.alert(local("无法创建会话：缺少精确的 provider/model-id 模型选择器（model 必填），未创建标签", "Could not create session: an exact provider/model-id model selector is required (model is required); no tab was created"))
+			return
+		}
+		if !validCreateSessionModel(model) {
+			a.alert(fmt.Sprintf(local("无法创建会话：模型 %q 不是精确的 provider/model-id 格式，未创建标签", "Could not create session: model %q is not an exact provider/model-id selector; no tab was created"), model))
+			return
+		}
+		if err := a.openTabInBackground(id, model); err != nil {
 			a.alert(err.Error())
 			return
 		}

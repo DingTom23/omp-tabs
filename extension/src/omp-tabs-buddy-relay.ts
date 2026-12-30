@@ -3,13 +3,14 @@
 // `?progress` asides, wrap explicit steer requests in <advisory>, and stop
 // hard on rate limits or the recipient's WakeBudget refusal.
 import { randomUUID } from "node:crypto";
-import { renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { folderKey, folderOf, parseScopedTarget, pidOf, readRoutes, readWindowRoster, resolveRouteTarget } from "./omp-tabs-mesh.ts";
 import { readSubsessionStates } from "./omp-tabs-tree.ts";
 import { contentText, getLastNativePeersError, readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
 import { resolveSessionTarget } from "./omp-tabs-buddy-search.ts";
+import { splitModelSelector } from "./omp-tabs-subsessions.ts";
 
 export const ADVISORY_GUIDANCE = "weigh, don't blindly obey";
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -769,10 +770,75 @@ export function installSessionRelay(pi, options = {}) {
   return true;
 }
 
-function publishCreateSession(channel, sessionId, name) {
+/** Exact provider/model-id selector, optionally pinned with @upstream. */
+export function strictModelSelector(selector) {
+  const text = String(selector ?? "").trim();
+  if (!text || text.length > 200 || text.startsWith("-") || /[\s\x00-\x1f\x7f*]/.test(text)) return "";
+  const parsed = splitModelSelector(text);
+  if (!parsed || !parsed.provider || !parsed.id) return "";
+  if (parsed.pin) {
+    if (text.indexOf("@") !== text.lastIndexOf("@") || parsed.pin.includes("@")) return "";
+  } else if (text.includes("@")) {
+    return "";
+  }
+  return text;
+}
+
+/**
+ * Checks a model report published by the new tab's host extension. Any
+ * mismatch, fallback, missing model, or unknown fallback flag fails closed.
+ */
+export function evaluateModelReport(report, requestedModel) {
+  const requested = strictModelSelector(requestedModel);
+  if (!report || report.v !== 1 || typeof report.sessionId !== "string" || !report.sessionId ||
+      typeof report.model !== "string" || typeof report.fallback !== "boolean") {
+    return { ok: false, reason: "model-unconfirmed", actualModel: "", fallback: false };
+  }
+  const actual = report.model.trim();
+  if (!actual) return { ok: false, reason: "model-unavailable", actualModel: "", fallback: report.fallback };
+  const details = {
+    actualModel: actual,
+    fallback: report.fallback,
+    ...(typeof report.from === "string" && report.from ? { fallbackFrom: report.from } : {}),
+    ...(typeof report.to === "string" && report.to ? { fallbackTo: report.to } : {}),
+    ...(typeof report.reason === "string" && report.reason ? { fallbackReason: report.reason } : {}),
+  };
+  if (report.fallback) return { ok: false, reason: "model-fallback", ...details };
+  if (!requested || actual !== requested) {
+    return { ok: false, reason: "model-mismatch", ...details, requestedModel: requested };
+  }
+  return { ok: true, actualModel: actual, fallback: false, ...details };
+}
+
+function readModelReport(controlDir, sessionId, tab) {
+  if (!controlDir) return undefined;
+  const match = (path) => {
+    try {
+      const report = JSON.parse(readFileSync(path, "utf8"));
+      return report && report.v === 1 && String(report.sessionId || "") === sessionId ? report : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const serial = Number(tab?.serial) || 0;
+  if (serial > 0) {
+    const direct = match(join(controlDir, `${serial}.close.model`));
+    if (direct) return direct;
+  }
+  try {
+    for (const name of readdirSync(controlDir)) {
+      if (!name.endsWith(".model") || (serial > 0 && name === `${serial}.close.model`)) continue;
+      const report = match(join(controlDir, name));
+      if (report) return report;
+    }
+  } catch {}
+  return undefined;
+}
+
+function publishCreateSession(channel, sessionId, name, model) {
   const file = channel + ".buddy";
   const tmp = file + ".tmp";
-  const payload = { action: "create-session", id: sessionId, ...(name ? { name } : {}) };
+  const payload = { action: "create-session", id: sessionId, ...(name ? { name } : {}), model };
   try {
     writeFileSync(tmp, JSON.stringify(payload));
     renameSync(tmp, file);
@@ -800,10 +866,11 @@ export function installCreateSession(pi, options = {}) {
     label: "Create session",
     loadMode: "essential",
     description:
-      "Create a brand-new ordinary coding session tab in the current project, running in the background without stealing focus. The new tab has its own clean context, normal model/role and full tool set — it has none of this conversation's history. When passing prompt, make it self-contained with background, goal, constraints and acceptance criteria. Use message_session to assign work to or follow up with existing sessions; if creation succeeds but prompt delivery fails or times out, use message_session with the returned sessionId instead of calling create_session again.",
+      "Create a brand-new ordinary coding session tab in the current project, running in the background without stealing focus. The new tab has its own clean context, normal role and full tool set — it has none of this conversation's history. `model` is required and must be an exact provider/model-id selector; the new tab starts on that model and never inherits Buddy's model. Prefer a low-cost model for ordinary coding work. You may check recent successful ordinary Worker sessions for model ideas, but past usage never authorizes an expensive model, and do not assume one provider. When passing prompt, make it self-contained with background, goal, constraints and acceptance criteria. The tool verifies the new session's actual model and fallback state before delivering prompt. Use message_session to follow up with existing sessions; if creation succeeds but prompt delivery fails or times out, use message_session with the returned sessionId instead of calling create_session again.",
     parameters: T.Object({
       name: opt(T.String({ description: "Optional custom tab name for the new session." })),
       prompt: opt(T.String({ description: "Optional self-contained task to deliver immediately after the new session starts." })),
+      model: T.String({ description: "Required exact provider/model-id selector for the new session. Choose a low-cost model for ordinary work; never omit it or inherit Buddy's model." }),
     }),
     async execute(_callId, params, signal, _onUpdate, execCtx) {
       const c = execCtx ?? ctx ?? options.getContext?.();
@@ -811,23 +878,37 @@ export function installCreateSession(pi, options = {}) {
         content: [{ type: "text", text: message }],
         details: { ok: false, reason, ...extra, message },
       });
+      const rawModel = typeof params?.model === "string" ? params.model.trim() : "";
+      if (!rawModel) {
+        return fail("model-required", tr(
+          "Cannot create a session: `model` is required as an exact provider/model-id selector. No tab was created.",
+          "无法创建会话：必须提供精确的 provider/model-id 模型选择器（model 必填），未创建标签。",
+        ), { created: false });
+      }
+      const requestedModel = strictModelSelector(rawModel);
+      if (!requestedModel) {
+        return fail("model-invalid", tr(
+          `Cannot create a session: model "${rawModel}" is not an exact provider/model-id selector. No tab was created.`,
+          `无法创建会话：模型 "${rawModel}" 不是精确的 provider/model-id 格式，未创建标签。`,
+        ), { created: false, requestedModel: rawModel });
+      }
       const channel = String(options.channel ?? env.OMP_TABS_CHANNEL ?? "");
       if (!channel) {
         return fail("channel-missing", tr(
           "Cannot create a session: the omp-tabs launcher channel is unavailable. No tab was requested.",
           "无法创建会话：omp-tabs 启动器通道不可用，未请求新标签。",
-        ));
+        ), { created: false });
       }
       const rawName = typeof params?.name === "string" ? params.name : "";
       const name = rawName.trim() ? rawName : "";
       const displayHint = name.trim();
       const prompt = typeof params?.prompt === "string" ? params.prompt.trim() : "";
       const sessionId = randomUUID();
-      if (!publishCreateSession(channel, sessionId, name)) {
+      if (!publishCreateSession(channel, sessionId, name, requestedModel)) {
         return fail("publish-failed", tr(
           "Could not reach the omp-tabs window to request a new session. No tab was created.",
           "无法联系 omp-tabs 窗口来请求新会话，未创建标签。",
-        ), { sessionId });
+        ), { sessionId, created: false });
       }
 
       const sessionDir = c?.sessionManager?.getSessionDir?.() || options.sessionDir || "";
@@ -846,69 +927,92 @@ export function installCreateSession(pi, options = {}) {
           return [];
         }
       };
+      let peer, createdTab, report, check;
       const readCreatedTab = () => {
-        const roster = readWindowRoster(controlDir);
+        const roster = readWindowRoster(controlDir) ?? options.roster;
         const tab = roster?.tabs?.find((t) => String(t?.id || "").trim() === sessionId && !t.buddy);
         return tab && !tab.dormant ? tab : undefined;
+      };
+      const readReport = () => readModelReport(controlDir, sessionId, createdTab);
+      const failModel = (result) => {
+        const pid = Number(createdTab?.pid ?? peer?.pid) || 0;
+        const tabName = String(createdTab?.name || displayHint || createdTab?.title || peer?.title || `session ${sessionId.slice(0, 8)}`).trim();
+        const tabNumber = Number(createdTab?.number) || 0;
+        const labelEn = tabNumber > 0 ? `background tab #${tabNumber} "${tabName}"` : `background tab "${tabName}"`;
+        const actual = result.actualModel || "";
+        const fallbackFrom = result.fallbackFrom || "";
+        const fallbackTo = result.fallbackTo || "";
+        const fallbackReason = result.fallbackReason || "";
+        const fallbackDetail = fallbackFrom || fallbackTo
+          ? tr(` (${fallbackFrom || "?"} -> ${fallbackTo || actual || "?"}${fallbackReason ? `: ${fallbackReason}` : ""})`,
+              `（${fallbackFrom || "?"} → ${fallbackTo || actual || "?"}${fallbackReason ? `：${fallbackReason}` : ""}）`)
+          : "";
+        const tabZh = tabNumber ? `标签 #${tabNumber}「${tabName}」` : `名称「${tabName}」`;
+        let message;
+        if (result.reason === "model-fallback") {
+          message = tr(
+            `The ${labelEn} was created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}), but model verification failed: the new session is on a fallback model${fallbackDetail}; specified "${requestedModel}", actual "${actual || "unknown"}". The initial prompt was NOT delivered. Do not call create_session again or send work to this tab blindly; inspect it manually.`,
+            `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}，${tabZh}），但模型核验失败：新会话正在使用回退模型${fallbackDetail}（指定模型 "${requestedModel}"，实际模型 "${actual || "未知"}"）；未投递初始任务。请勿再次调用 create_session，也不要向该标签盲目投递任务；请手动检查该标签。`,
+          );
+        } else if (result.reason === "model-mismatch") {
+          message = tr(
+            `The ${labelEn} was created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}), but model verification failed: specified "${requestedModel}", actual "${actual || "unknown"}". The initial prompt was NOT delivered. Do not call create_session again or send work to this tab blindly; inspect it manually.`,
+            `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}，${tabZh}），但模型核验失败：指定模型 "${requestedModel}"，新会话实际模型为 "${actual || "未知"}"，二者不一致；未投递初始任务。请勿再次调用 create_session，也不要向该标签盲目投递任务；请手动检查该标签。`,
+          );
+        } else if (result.reason === "model-unavailable") {
+          message = tr(
+            `The ${labelEn} was created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}), but OMP reported no active model for it (requested "${requestedModel}"). The initial prompt was NOT delivered. Do not call create_session again or send work to this tab blindly; inspect it manually.`,
+            `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}，${tabZh}），但 OMP 报告该新会话没有可用模型（指定模型 "${requestedModel}"），模型核验失败；未投递初始任务。请勿再次调用 create_session，也不要向该标签盲目投递任务；请手动检查该标签。`,
+          );
+        } else {
+          message = tr(
+            `The ${labelEn} was created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}), but its actual model and fallback state could not be confirmed (requested "${requestedModel}"${actual ? `, reported "${actual}"` : ""}). The initial prompt was NOT delivered. Do not call create_session again or send work to this tab blindly; inspect it manually.`,
+            `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}，${tabZh}），但无法确认新会话的实际模型与回退状态（指定模型 "${requestedModel}"${actual ? `，报告模型 "${actual}"` : ""}），模型核验失败；未投递初始任务。请勿再次调用 create_session，也不要向该标签盲目投递任务；请手动检查该标签。`,
+          );
+        }
+        return {
+          content: [{ type: "text", text: message }],
+          details: {
+            ok: false,
+            created: true,
+            sessionId,
+            ...(pid ? { pid } : {}),
+            name: tabName,
+            ...(tabNumber ? { tabNumber } : {}),
+            requestedModel,
+            actualModel: actual,
+            fallback: result.fallback === true,
+            ...(fallbackFrom ? { fallbackFrom } : {}),
+            ...(fallbackTo ? { fallbackTo } : {}),
+            ...(fallbackReason ? { fallbackReason } : {}),
+            reason: result.reason,
+            promptDelivered: false,
+            message,
+          },
+        };
       };
       const pollMs = Math.max(10, Number(options.createPollMs) || DEFAULT_CREATE_POLL_MS);
       const timeoutMs = Math.max(pollMs, Number(options.createTimeoutMs) || DEFAULT_CREATE_TIMEOUT_MS);
       const deadline = Date.now() + timeoutMs;
-      let peer, createdTab;
       while (!signal?.aborted) {
         const fresh = await pollPeers();
         peer = fresh.find((p) =>
           p && String(p.sessionId || "").trim() === sessionId &&
           Number(p.pid) > 0 && Number(p.pid) !== Number(selfPid));
-        if (peer) {
-          createdTab = readCreatedTab();
-          break;
-        }
         createdTab = readCreatedTab();
-        if (createdTab && !prompt) break;
+        report = readReport();
+        if (report) {
+          check = evaluateModelReport(report, requestedModel);
+          if (!check.ok) break;
+          if (peer && (prompt || createdTab)) break;
+          if (!prompt && (createdTab || peer)) break;
+        }
         if (Date.now() >= deadline) break;
         await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), signal);
       }
-      if (!peer) {
-        if (createdTab) {
-          const pid = Number(createdTab.pid) || 0;
-          const tabName = String(createdTab.name || displayHint || createdTab.title || `session ${sessionId.slice(0, 8)}`).trim();
-          const tabNumber = Number(createdTab.number) || 0;
-          const tabLabel = en
-            ? (tabNumber > 0 ? `a background tab #${tabNumber} "${tabName}"` : `a background tab "${tabName}"`)
-            : (tabNumber > 0 ? `后台标签 #${tabNumber}「${tabName}」` : `后台标签「${tabName}」`);
-          const createdDetails = {
-            created: true,
-            sessionId,
-            pid,
-            name: tabName,
-            ...(tabNumber ? { tabNumber } : {}),
-          };
-          if (!prompt) {
-            const message = tr(
-              `Created ${tabLabel} in the background (sessionId ${sessionId}, pid ${pid}). Its AgentMesh peer is not visible yet; use message_session (target ${sessionId}) once it is online to send a task.`,
-              `已创建${tabLabel}（sessionId ${sessionId}，pid ${pid}）。其 AgentMesh peer 暂未上线；稍后可用 message_session（目标 ${sessionId}）发送任务。`,
-            );
-            return {
-              content: [{ type: "text", text: message }],
-              details: { ok: true, ...createdDetails, message },
-            };
-          }
-          const message = tr(
-            `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${pid}), but delivering the initial prompt failed (mesh-unreachable): the new tab is running, yet its AgentMesh peer did not become reachable before the timeout. Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
-            `标签已创建（sessionId ${sessionId}，pid ${pid}${tabNumber ? `，标签 #${tabNumber}「${tabName}」` : `，名称「${tabName}」`}），但初始任务投递失败（AgentMesh 不可达）：新标签已在窗口中运行，但在超时前未能连接到其 AgentMesh peer。请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
-          );
-          return {
-            content: [{ type: "text", text: message }],
-            details: {
-              ok: false,
-              ...createdDetails,
-              reason: "delivery-failed",
-              deliveryReason: "mesh-unreachable",
-              message,
-            },
-          };
-        }
+      if (check && !check.ok) return failModel(check);
+      if (!report) {
+        if (createdTab || peer) return failModel({ reason: "model-unconfirmed", actualModel: "", fallback: false });
         const label = displayHint
           ? (en ? ` named "${displayHint}"` : `「${displayHint}」`)
           : "";
@@ -918,8 +1022,8 @@ export function installCreateSession(pi, options = {}) {
             ? `it did not join AgentMesh within ${Math.round(timeoutMs / 1000)}s`
             : `在 ${Math.round(timeoutMs / 1000)}s 内未接入 AgentMesh`);
         const message = tr(
-          `Requested a new background tab${label} (sessionId ${sessionId}), but ${why}. Do not retry blindly with create_session; check the tab list or use message_session with sessionId ${sessionId} once it is live.`,
-          `已请求在后台新建标签${label}（sessionId ${sessionId}），但${why}。不要盲目重试 create_session；请检查标签栏，或在它上线后使用 message_session（目标 ${sessionId}）。`,
+          `Requested a new background tab${label} (sessionId ${sessionId}), but ${why}. No initial task was delivered. Do not retry blindly with create_session; check the tab list or use message_session with sessionId ${sessionId} once it is live.`,
+          `已请求在后台新建标签${label}（sessionId ${sessionId}），但${why}，未投递初始任务。不要盲目重试 create_session；请检查标签栏，或在它上线后使用 message_session（目标 ${sessionId}）。`,
         );
         return fail(signal?.aborted ? "aborted" : "create-timeout", message, {
           sessionId,
@@ -927,7 +1031,55 @@ export function installCreateSession(pi, options = {}) {
           ...(displayHint ? { name: displayHint } : {}),
         });
       }
+      check = check ?? evaluateModelReport(report, requestedModel);
+      if (!check.ok) return failModel(check);
+      if (!peer) {
+        const pid = Number(createdTab?.pid) || 0;
+        const tabName = String(createdTab?.name || displayHint || createdTab?.title || `session ${sessionId.slice(0, 8)}`).trim();
+        const tabNumber = Number(createdTab?.number) || 0;
+        const tabLabel = en
+          ? (tabNumber > 0 ? `a background tab #${tabNumber} "${tabName}"` : `a background tab "${tabName}"`)
+          : (tabNumber > 0 ? `后台标签 #${tabNumber}「${tabName}」` : `后台标签「${tabName}」`);
+        const createdDetails = {
+          created: true,
+          sessionId,
+          ...(pid ? { pid } : {}),
+          name: tabName,
+          ...(tabNumber ? { tabNumber } : {}),
+          requestedModel,
+          actualModel: check.actualModel,
+          fallback: false,
+        };
+        if (!prompt) {
+          const message = tr(
+            `Created ${tabLabel} in the background (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback). Its AgentMesh peer is not visible yet; use message_session (target ${sessionId}) once it is online to send a task.`,
+            `已创建${tabLabel}（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退）。其 AgentMesh peer 暂未上线；稍后可用 message_session（目标 ${sessionId}）发送任务。`,
+          );
+          return {
+            content: [{ type: "text", text: message }],
+            details: { ok: true, ...createdDetails, message },
+          };
+        }
+        const message = tr(
+          `The ${tabLabel} was already created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}; specified model "${requestedModel}", actual model "${check.actualModel}", no fallback), but delivering the initial prompt failed (mesh-unreachable): the new tab is running, yet its AgentMesh peer did not become reachable before the timeout. Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
+          `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}${tabNumber ? `，标签 #${tabNumber}「${tabName}」` : `，名称「${tabName}」`}；指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"，未回退），但初始任务投递失败（AgentMesh 不可达）：新标签已在窗口中运行，但在超时前未能连接到其 AgentMesh peer。请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
+        );
+        return {
+          content: [{ type: "text", text: message }],
+          details: {
+            ok: false,
+            ...createdDetails,
+            reason: "delivery-failed",
+            deliveryReason: "mesh-unreachable",
+            message,
+          },
+        };
+      }
 
+      const latest = readReport() ?? report;
+      const finalCheck = evaluateModelReport(latest, requestedModel);
+      if (!finalCheck.ok) return failModel(finalCheck);
+      check = finalCheck;
       const roster = options.roster ?? readWindowRoster(controlDir);
       const built = buildTargets([peer], sessionDir, [], roster);
       const target = built.find((t) => t.kind === "peer" && t.sessionId === sessionId && Number(t.pid) === Number(peer.pid)) ?? {
@@ -947,12 +1099,15 @@ export function installCreateSession(pi, options = {}) {
         pid: target.pid,
         name: displayName,
         ...(tabNumber ? { tabNumber } : {}),
+        requestedModel,
+        actualModel: check.actualModel,
+        fallback: false,
       };
 
       if (!prompt) {
         const message = tr(
-          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}). It has no history from this conversation; send it a task with message_session (target ${sessionId} or "${displayName}").`,
-          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}）。新会话没有当前对话历史；可用 message_session（目标 ${sessionId} 或「${displayName}」）给它发任务。`,
+          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback). It has no history from this conversation; send it a task with message_session (target ${sessionId} or "${displayName}").`,
+          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退）。新会话没有当前对话历史；可用 message_session（目标 ${sessionId} 或「${displayName}」）给它发任务。`,
         );
         return {
           content: [{ type: "text", text: message }],
@@ -1010,8 +1165,8 @@ export function installCreateSession(pi, options = {}) {
       if (delivery?.ok) {
         const path = delivery.path || `agent://${target.pid}?progress`;
         const message = tr(
-          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}) and delivered the initial prompt via aside (${path}).`,
-          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}），并通过 aside（${path}）投递了初始任务。`,
+          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback), and delivered the initial prompt via aside (${path}).`,
+          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退），并通过 aside（${path}）投递了初始任务。`,
         );
         return {
           content: [{ type: "text", text: message }],
@@ -1032,8 +1187,8 @@ export function installCreateSession(pi, options = {}) {
         : "delivery-failed";
       const detailText = delivery?.message || delivery?.reason || "unknown error";
       const message = tr(
-        `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${target.pid}), but delivering the initial prompt failed (${reason}): ${detailText} Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
-        `标签已创建（sessionId ${sessionId}，pid ${target.pid}），但初始任务投递失败（${reason}）：${detailText} 请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
+        `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${target.pid}; specified model "${requestedModel}", actual model "${check.actualModel}", no fallback), but delivering the initial prompt failed (${reason}): ${detailText} Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
+        `标签已创建（sessionId ${sessionId}，pid ${target.pid}；指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"，未回退），但初始任务投递失败（${reason}）：${detailText} 请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
       );
       return {
         content: [{ type: "text", text: message }],

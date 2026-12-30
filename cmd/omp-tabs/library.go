@@ -182,14 +182,16 @@ func (a *app) openRole(it *libraryItem) error {
 }
 
 // launchExtras are the arguments and environment that give a new tab its
-// role. The role is recorded in the conversation, so a restored tab or a
-// conversation opened from history needs neither again.
+// launch-time model and role. Both are recorded/consumed on the first start,
+// so a restored tab or a conversation opened from history needs neither
+// again. A launch model applies to ordinary no-role tabs too; an empty role
+// never suppresses the explicit --model argument.
 func (t *tab) launchExtras() (args, env []string) {
-	if t.launchRole == "" {
-		return nil, nil
-	}
 	if t.launchModel != "" {
 		args = []string{"--model", t.launchModel}
 	}
-	return args, []string{"OMP_TABS_ROLE=" + t.id + "\t" + t.launchRole}
+	if t.launchRole != "" {
+		env = []string{"OMP_TABS_ROLE=" + t.id + "\t" + t.launchRole}
+	}
+	return args, env
 }

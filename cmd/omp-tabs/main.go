@@ -247,8 +247,10 @@ func (a *app) openTab(id string) error {
 }
 
 // openTabInBackground wakes a dormant tab or opens a saved historical session
-// without stealing focus from the active tab. Used by Buddy's message_session.
-func (a *app) openTabInBackground(id string) error {
+// without stealing focus from the active tab. Used by Buddy's message_session
+// and create_session; a non-empty model is passed to OMP only for a brand-new
+// session's first start.
+func (a *app) openTabInBackground(id, model string) error {
 	if !sessionUUID.MatchString(id) {
 		return errors.New("invalid session ID")
 	}
@@ -274,7 +276,7 @@ func (a *app) openTabInBackground(id string) error {
 	if a.storage != nil && a.storage.ownedElsewhere(id) {
 		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
 	}
-	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}}
+	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}, launchModel: model}
 	if err := a.startTab(t); err != nil {
 		return err
 	}

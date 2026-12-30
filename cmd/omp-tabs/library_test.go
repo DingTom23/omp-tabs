@@ -95,7 +95,13 @@ func TestUseLibrary(t *testing.T) {
 		t.Fatalf("args %q env %q", args, env)
 	}
 	if args, env := (&tab{id: "id"}).launchExtras(); args != nil || env != nil {
-		t.Fatal("a plain tab has no role")
+		t.Fatal("a plain tab has no role or model")
+	}
+	// An ordinary no-role tab still passes its explicit --model; the role env
+	// is omitted instead of suppressing the model flag.
+	pm := &tab{id: "id", launchModel: "local-fixture/worker"}
+	if args, env := pm.launchExtras(); !reflect.DeepEqual(args, []string{"--model", "local-fixture/worker"}) || env != nil {
+		t.Fatalf("plain model launch args %q env %q", args, env)
 	}
 }
 

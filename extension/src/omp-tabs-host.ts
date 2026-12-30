@@ -5,7 +5,7 @@ import { installAdmin } from "./omp-tabs-admin.ts";
 import { installBuddy } from "./omp-tabs-buddy.ts";
 import { readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { installSessionRelay } from "./omp-tabs-buddy-relay.ts";
-import { createPartyFormatter } from "./omp-tabs-mesh.ts";
+import { createPartyFormatter, writeJsonAtomic } from "./omp-tabs-mesh.ts";
 import { installProjectMemory } from "./omp-tabs-memory.ts";
 import { installProjectMcp } from "./omp-tabs-mcp.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
@@ -13,7 +13,7 @@ import { installLibrary } from "./omp-tabs-library.ts";
 import { installWatch } from "./omp-tabs-views.ts";
 import { appearance } from "./omp-tabs-look.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
-import { installSubsessions } from "./omp-tabs-subsessions.ts";
+import { canonicalModel, installSubsessions } from "./omp-tabs-subsessions.ts";
 import { installIrc } from "./omp-tabs-irc.ts";
 import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
 import { installVoice } from "./omp-tabs-voice.ts";
@@ -623,6 +623,71 @@ export function installShellGuidance(pi, admin = process.env.OMP_TABS_ADMIN === 
   return text;
 }
 
+function branchFallbackInfo(ctx) {
+  const branch = ctx?.sessionManager?.getBranch?.();
+  if (!Array.isArray(branch)) return null;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (!entry || entry.type !== "model_change") continue;
+    const fallback = entry.fallback && typeof entry.fallback === "object" ? entry.fallback : undefined;
+    if (entry.resolvedModelIsFallback !== true && !fallback) return null;
+    return {
+      from: typeof fallback?.from === "string" ? fallback.from : "",
+      to: typeof fallback?.to === "string" ? fallback.to : typeof entry.model === "string" ? entry.model : "",
+      reason: typeof fallback?.reason === "string" ? fallback.reason : "",
+    };
+  }
+  return null;
+}
+
+export function modelReportDoc(ctx, fallbackInfo) {
+  const info = fallbackInfo === undefined ? branchFallbackInfo(ctx) : fallbackInfo;
+  const model = canonicalModel(ctx?.model);
+  const sessionId = String(ctx?.sessionManager?.getSessionId?.() ?? "");
+  return {
+    v: 1,
+    sessionId,
+    model: model || "",
+    fallback: Boolean(info),
+    ...(info?.from ? { from: String(info.from) } : {}),
+    ...(info?.to ? { to: String(info.to) } : {}),
+    ...(info?.reason ? { reason: String(info.reason) } : {}),
+  };
+}
+
+// Publishes <channel>.model for callers that must confirm the exact active
+// model and fallback state of a tab before sending it work. The report is
+// overwritten atomically on session start and every model change; an unknown
+// model still leaves a report with an empty model so the caller can fail
+// closed instead of waiting forever or assuming the requested model loaded.
+export function installModelReport(pi, channel, options = {}) {
+  if (!channel || !pi?.on) return undefined;
+  const accept = typeof options.accept === "function" ? options.accept : (ctx) => ctx?.mode === "tui" && ctx?.agent?.kind === "main";
+  const publish = (ctx, fallbackInfo) => {
+    if (!accept(ctx)) return;
+    const doc = modelReportDoc(ctx, fallbackInfo === undefined ? branchFallbackInfo(ctx) : fallbackInfo);
+    if (!doc.sessionId) return;
+    try {
+      writeJsonAtomic(channel + ".model", doc);
+    } catch {
+      /* the launcher or caller may be gone */
+    }
+  };
+  const on = (name, fn) => pi.on?.(name, (ev, ctx) => fn(ev ?? {}, ctx));
+  on("session_start", (_ev, ctx) => publish(ctx, branchFallbackInfo(ctx)));
+  on("session_switch", (_ev, ctx) => publish(ctx, branchFallbackInfo(ctx)));
+  on("model_changed", (_ev, ctx) => publish(ctx, branchFallbackInfo(ctx)));
+  on("retry_fallback_applied", (ev, ctx) => {
+    const info = {
+      from: typeof ev?.from === "string" ? ev.from : "",
+      to: typeof ev?.to === "string" ? ev.to : (ctx?.model ? canonicalModel(ctx.model) : ""),
+      reason: typeof ev?.reason === "string" ? ev.reason : "",
+    };
+    publish(ctx, info);
+  });
+  return { publish };
+}
+
 export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
@@ -700,6 +765,7 @@ export default function tabHost(pi) {
       },
     },
   );
+  installModelReport(pi, channel);
   const irc = installIrc(pi, {
     resolveName: (id) => subsessions?.resolveName?.(id),
     formatParty,

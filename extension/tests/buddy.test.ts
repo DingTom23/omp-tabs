@@ -235,6 +235,10 @@ test("the Buddy process gets a concise identity prompt, normal sessions do not",
   expect(BUDDY_PROMPT).toContain("message_session");
   expect(BUDDY_PROMPT).toContain("create_session");
   expect(BUDDY_PROMPT).toContain("self-contained");
+  expect(BUDDY_PROMPT).toContain("provider/model-id");
+  expect(BUDDY_PROMPT).toContain("low-cost model");
+  expect(BUDDY_PROMPT).toContain("ordinary Worker sessions");
+  expect(BUDDY_PROMPT).toContain("never authorizes an expensive model");
   expect(BUDDY_ONBOARDING_TEXT).toContain("Do NOT give a self-introduction");
   expect(BUDDY_ONBOARDING_TEXT).toContain("empty, non-git, or scratch directory");
   // Already injected and unchanged: never duplicate on later turns.
@@ -525,6 +529,7 @@ test("create_session and message_session share the relay guard in a Buddy sessio
           sessionId: "aaaaaaaa-1111-4111-8111-111111111111", status: "idle",
         };
         if (!req || req.action !== "create-session") return [base];
+        writeFileSync(h.channel + ".model", JSON.stringify({ v: 1, sessionId: req.id, model: "local-fixture/worker", fallback: false }));
         return [base, { pid: 8101, project: h.ctx.cwd, title: "Fresh work", sessionId: req.id, status: "idle" }];
       },
       send: async (path, content) => { calls.push([path, content]); return "Delivered."; },
@@ -534,7 +539,7 @@ test("create_session and message_session share the relay guard in a Buddy sessio
   const messageTool = h.tools.get("message_session");
   expect(createTool).toBeTruthy();
   expect(messageTool).toBeTruthy();
-  const created = await createTool.execute("c1", { prompt: "Build it" }, undefined, undefined, h.ctx);
+  const created = await createTool.execute("c1", { prompt: "Build it", model: "local-fixture/worker" }, undefined, undefined, h.ctx);
   expect(created.details.ok).toBe(true);
   expect(created.details.promptDelivered).toBe(true);
   expect(created.details.pid).toBe(8101);
