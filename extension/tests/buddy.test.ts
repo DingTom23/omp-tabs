@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   BUDDY_ACTIVE_TOOLS, BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_ESSENTIAL_TOOLS, BUDDY_MEMORY_MARKER,
   BUDDY_ONBOARDING_MARKER, BUDDY_ONBOARDING_TEXT, BUDDY_PROMPT, BUDDY_PROMPT_MARKER, applyBuddySystemPrompt,
@@ -527,8 +527,10 @@ test("create_session and message_session share the relay guard in a Buddy sessio
       createPollMs: 10,
       createTimeoutMs: 200,
       listPeers: async () => {
-        const reqPath = h.channel + ".buddy";
-        const req = existsSync(reqPath) ? JSON.parse(readFileSync(reqPath, "utf8")) : null;
+        const work = dirname(h.channel);
+        const prefix = basename(h.channel) + ".buddy.";
+        const reqName = readdirSync(work).find((name) => name.startsWith(prefix) && !name.endsWith(".tmp"));
+        const req = reqName ? JSON.parse(readFileSync(join(work, reqName), "utf8")) : null;
         const base = {
           pid: 8100, project: h.ctx.cwd, title: "Base",
           sessionId: "aaaaaaaa-1111-4111-8111-111111111111", status: "idle",

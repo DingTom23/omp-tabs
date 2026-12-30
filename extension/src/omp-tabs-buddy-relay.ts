@@ -845,7 +845,11 @@ function readModelReport(controlDir, sessionId, tab) {
 }
 
 function publishCreateSession(channel, sessionId, name, model, reasoningEffort = "") {
-  const file = channel + ".buddy";
+  if (!channel || !SESSION_UUID_RE.test(String(sessionId ?? ""))) return false;
+  // Each create_session call owns a distinct atomic request file. The shared
+  // .buddy channel still carries pause/resume/rename/delete commands, and
+  // concurrent creations must not overwrite each other or those commands.
+  const file = channel + ".buddy." + sessionId;
   const tmp = file + ".tmp";
   const payload = {
     action: "create-session", id: sessionId, ...(name ? { name } : {}), model,
