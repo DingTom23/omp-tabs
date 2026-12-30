@@ -54,16 +54,16 @@ func TestWorkingStatusWithSteeringQueue(t *testing.T) {
 	rows = append(rows, "", "  ⎋ Choosing a research \x1b[93mdirection\x1b[m", "", "composer", "input")
 	before := slices.Clone(rows)
 	s := packStatus(rows, 96)
-	if s.removed != 9 || ansi.Strip(rows[1]) != " ✳ Thinking · Choosing a research direction" || !strings.Contains(rows[1], "\x1b[93m") {
+	if s.removed != 9 || !strings.Contains(ansi.Strip(rows[6]), "Thinking · Choosing a research direction") || !strings.Contains(rows[6], "\x1b[93m") {
 		t.Fatalf("progress %q, layout %+v", rows, s)
 	}
-	if !slices.Equal(rows[2:7], queue) || rows[8] != "composer" || rows[9] != "input" {
+	if !slices.Equal(rows[1:6], queue) || rows[7] != "" || rows[8] != "composer" || rows[9] != "input" {
 		t.Fatal("changed queue or input", rows)
 	}
-	// Every retained line must still route clicks and map the cursor to
-	// the row OMP drew. Only the progress row itself is restyled.
-	for y, want := range []int{0, 1, start, start + 1, start + 2, start + 3, start + 4, 16, 17, 18} {
-		if s.sourceY(y) != want || s.visibleY(want) != y || (y != 1 && rows[y] != before[want]) {
+	// The queue stays above the joined status row, exactly as it sits above
+	// the dock's working row when no thinking pulse is present.
+	for y, want := range []int{0, start, start + 1, start + 2, start + 3, start + 4, 15, 16, 17, 18} {
+		if s.sourceY(y) != want || s.visibleY(want) != y || (y != 6 && rows[y] != before[want]) {
 			t.Fatalf("row %d should map to %d: %+v", y, want, s)
 		}
 	}
@@ -81,7 +81,7 @@ func TestMultipleQueueGroupsAndWorkingHint(t *testing.T) {
 		rows := append([]string{"✻ Thinking", ""}, queue...)
 		rows = append(rows, "  Esc Working…", "draft")
 		s := packStatus(rows, 56)
-		if s.removed != 2 || ansi.Strip(rows[0]) != "✻ Thinking" || !slices.Equal(rows[1:len(queue)+1], queue) || rows[len(queue)+1] != "draft" {
+		if s.removed != 2 || !slices.Equal(rows[:len(queue)], queue) || ansi.Strip(rows[len(queue)]) != "✻ Thinking" || rows[len(queue)+1] != "draft" {
 			t.Fatal(rows, s)
 		}
 	}
@@ -153,10 +153,10 @@ func TestThinkingJoinsAcrossExpansionNotice(t *testing.T) {
 			"",
 		}
 		s := packStatus(lines, 112)
-		if s.removed != 3 || ansi.Strip(lines[2]) != " ✶ Thinking · ≈60 tokens · 6s · Reviewing fixture files" {
+		if s.removed != 3 || ansi.Strip(lines[3]) != " ✶ Thinking · ≈60 tokens · 6s · Reviewing fixture files" {
 			t.Fatalf("notice %q: status %q layout %+v", notice, lines, s)
 		}
-		if lines[3] != notice || lines[4] != "╭── composer" || s.sourceY(3) != 4 || s.visibleY(4) != 3 {
+		if lines[2] != notice || lines[4] != "╭── composer" || s.sourceY(2) != 4 || s.sourceY(3) != 6 || s.visibleY(4) != 2 || s.visibleY(7) != 4 {
 			t.Fatalf("notice %q: rows or mapping %q %+v", notice, lines, s)
 		}
 	}

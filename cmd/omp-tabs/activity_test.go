@@ -14,7 +14,7 @@ func TestLiveMeterWithQueue(t *testing.T) {
 	for _, meter := range []string{"≈1,283 tokens · 9s", "42 tokens · 1m04s · 8s 无新数据", "≈11 tokens · 27s · idle 11s", "等待响应 5s", "Waiting 18s", "12s", "≈11 tokens"} {
 		rows := []string{" ✻ Thinking · \x1b[96m" + meter + "\x1b[m", "", " Steering · 1", "   1. draft", "   └ Alt+↑ to edit", "", "  ⎋ Reading the \x1b[93mfile\x1b[m", "prompt"}
 		layout := packStatus(rows, 90)
-		if ansi.Strip(rows[0]) != " ✻ Thinking · "+meter+" · Reading the file" || rows[1] != " Steering · 1" || rows[4] != "prompt" || layout.sourceY(4) != 7 {
+		if rows[0] != " Steering · 1" || ansi.Strip(rows[3]) != " ✻ Thinking · "+meter+" · Reading the file" || rows[4] != "prompt" || layout.sourceY(3) != 6 || layout.sourceY(4) != 7 {
 			t.Fatalf("bad layout %#v %q", layout, rows)
 		}
 	}
