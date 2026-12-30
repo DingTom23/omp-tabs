@@ -10,7 +10,7 @@ import { readSubsessionStates } from "./omp-tabs-tree.ts";
 import { contentText, getLastNativePeersError, readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
 import { resolveSessionTarget } from "./omp-tabs-buddy-search.ts";
-import { splitModelSelector } from "./omp-tabs-subsessions.ts";
+import { EFFORT_NAMES, splitModelSelector } from "./omp-tabs-subsessions.ts";
 
 export const ADVISORY_GUIDANCE = "weigh, don't blindly obey";
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -787,18 +787,23 @@ export function strictModelSelector(selector) {
 /**
  * Checks a model report published by the new tab's host extension. Any
  * mismatch, fallback, missing model, or unknown fallback flag fails closed.
+ * When an effort was requested, the reported thinking level must be present
+ * and equal to it; otherwise effort verification fails closed as well.
  */
-export function evaluateModelReport(report, requestedModel) {
+export function evaluateModelReport(report, requestedModel, requestedEffort = "") {
   const requested = strictModelSelector(requestedModel);
+  const effort = String(requestedEffort ?? "").trim().toLowerCase();
   if (!report || report.v !== 1 || typeof report.sessionId !== "string" || !report.sessionId ||
       typeof report.model !== "string" || typeof report.fallback !== "boolean") {
-    return { ok: false, reason: "model-unconfirmed", actualModel: "", fallback: false };
+    return { ok: false, reason: "model-unconfirmed", actualModel: "", fallback: false, thinkingLevel: "" };
   }
   const actual = report.model.trim();
-  if (!actual) return { ok: false, reason: "model-unavailable", actualModel: "", fallback: report.fallback };
+  if (!actual) return { ok: false, reason: "model-unavailable", actualModel: "", fallback: report.fallback, thinkingLevel: "" };
+  const thinkingLevel = typeof report.thinkingLevel === "string" ? report.thinkingLevel.trim() : "";
   const details = {
     actualModel: actual,
     fallback: report.fallback,
+    thinkingLevel,
     ...(typeof report.from === "string" && report.from ? { fallbackFrom: report.from } : {}),
     ...(typeof report.to === "string" && report.to ? { fallbackTo: report.to } : {}),
     ...(typeof report.reason === "string" && report.reason ? { fallbackReason: report.reason } : {}),
@@ -807,7 +812,11 @@ export function evaluateModelReport(report, requestedModel) {
   if (!requested || actual !== requested) {
     return { ok: false, reason: "model-mismatch", ...details, requestedModel: requested };
   }
-  return { ok: true, actualModel: actual, fallback: false, ...details };
+  if (effort) {
+    if (!thinkingLevel) return { ok: false, reason: "effort-unconfirmed", ...details };
+    if (thinkingLevel !== effort) return { ok: false, reason: "effort-mismatch", ...details };
+  }
+  return { ok: true, ...details, fallback: false };
 }
 
 function readModelReport(controlDir, sessionId, tab) {
@@ -835,10 +844,13 @@ function readModelReport(controlDir, sessionId, tab) {
   return undefined;
 }
 
-function publishCreateSession(channel, sessionId, name, model) {
+function publishCreateSession(channel, sessionId, name, model, reasoningEffort = "") {
   const file = channel + ".buddy";
   const tmp = file + ".tmp";
-  const payload = { action: "create-session", id: sessionId, ...(name ? { name } : {}), model };
+  const payload = {
+    action: "create-session", id: sessionId, ...(name ? { name } : {}), model,
+    ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+  };
   try {
     writeFileSync(tmp, JSON.stringify(payload));
     renameSync(tmp, file);
@@ -866,11 +878,12 @@ export function installCreateSession(pi, options = {}) {
     label: "Create session",
     loadMode: "essential",
     description:
-      "Create a brand-new ordinary coding session tab in the current project, running in the background without stealing focus. The new tab has its own clean context, normal role and full tool set — it has none of this conversation's history. `model` is required and must be an exact provider/model-id selector; the new tab starts on that model and never inherits Buddy's model. Prefer a low-cost model for ordinary coding work. You may check recent successful ordinary Worker sessions for model ideas, but past usage never authorizes an expensive model, and do not assume one provider. When passing prompt, make it self-contained with background, goal, constraints and acceptance criteria. The tool verifies the new session's actual model and fallback state before delivering prompt. Use message_session to follow up with existing sessions; if creation succeeds but prompt delivery fails or times out, use message_session with the returned sessionId instead of calling create_session again.",
+      "Create a brand-new ordinary coding session tab in the current project, running in the background without stealing focus. The new tab has its own clean context, normal role and full tool set — it has none of this conversation's history. `model` is required and must be an exact provider/model-id selector; the new tab starts on that model and never inherits Buddy's model. Optional `reasoning_effort` sets the new tab's thinking level (auto, off, minimal, low, medium, high, xhigh, max or persistent); omit it for OMP's default, and pass it when the user asks for a specific effort such as max. Prefer a low-cost model for ordinary coding work. You may check recent successful ordinary Worker sessions for model ideas, but past usage never authorizes an expensive model, and do not assume one provider. When passing prompt, make it self-contained with background, goal, constraints and acceptance criteria. The tool verifies the new session's actual model and fallback state, plus the actual thinking level when reasoning_effort is set, before delivering prompt. Use message_session to follow up with existing sessions; if creation succeeds but prompt delivery fails or times out, use message_session with the returned sessionId instead of calling create_session again.",
     parameters: T.Object({
       name: opt(T.String({ description: "Optional custom tab name for the new session." })),
       prompt: opt(T.String({ description: "Optional self-contained task to deliver immediately after the new session starts." })),
       model: T.String({ description: "Required exact provider/model-id selector for the new session. Choose a low-cost model for ordinary work; never omit it or inherit Buddy's model." }),
+      reasoning_effort: opt(T.String({ description: "Optional thinking level: auto, off, minimal, low, medium, high, xhigh, max or persistent. Omit for OMP's default thinking level; when set, the new session's actual thinking level is verified before delivering prompt." })),
     }),
     async execute(_callId, params, signal, _onUpdate, execCtx) {
       const c = execCtx ?? ctx ?? options.getContext?.();
@@ -892,6 +905,16 @@ export function installCreateSession(pi, options = {}) {
           `无法创建会话：模型 "${rawModel}" 不是精确的 provider/model-id 格式，未创建标签。`,
         ), { created: false, requestedModel: rawModel });
       }
+      const rawEffort = params?.reasoning_effort === undefined || params?.reasoning_effort === null
+        ? ""
+        : String(params.reasoning_effort).trim().toLowerCase();
+      if (rawEffort && !EFFORT_NAMES.includes(rawEffort)) {
+        return fail("effort-invalid", tr(
+          `Cannot create a session: reasoning_effort "${String(params.reasoning_effort)}" is invalid. Use one of: ${EFFORT_NAMES.join(", ")}. No tab was created.`,
+          `无法创建会话：思考强度 reasoning_effort "${String(params.reasoning_effort)}" 无效。可选值：${EFFORT_NAMES.join(", ")}，未创建标签。`,
+        ), { created: false, requestedModel, requestedEffort: String(params.reasoning_effort) });
+      }
+      const requestedEffort = rawEffort;
       const channel = String(options.channel ?? env.OMP_TABS_CHANNEL ?? "");
       if (!channel) {
         return fail("channel-missing", tr(
@@ -904,7 +927,7 @@ export function installCreateSession(pi, options = {}) {
       const displayHint = name.trim();
       const prompt = typeof params?.prompt === "string" ? params.prompt.trim() : "";
       const sessionId = randomUUID();
-      if (!publishCreateSession(channel, sessionId, name, requestedModel)) {
+      if (!publishCreateSession(channel, sessionId, name, requestedModel, requestedEffort)) {
         return fail("publish-failed", tr(
           "Could not reach the omp-tabs window to request a new session. No tab was created.",
           "无法联系 omp-tabs 窗口来请求新会话，未创建标签。",
@@ -948,8 +971,19 @@ export function installCreateSession(pi, options = {}) {
               `（${fallbackFrom || "?"} → ${fallbackTo || actual || "?"}${fallbackReason ? `：${fallbackReason}` : ""}）`)
           : "";
         const tabZh = tabNumber ? `标签 #${tabNumber}「${tabName}」` : `名称「${tabName}」`;
+        const actualThinking = result.thinkingLevel || "";
         let message;
-        if (result.reason === "model-fallback") {
+        if (result.reason === "effort-mismatch") {
+          message = tr(
+            `The ${labelEn} was created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}), but effort verification failed: requested reasoning effort "${requestedEffort}", actual thinking level "${actualThinking || "unknown"}". The initial prompt was NOT delivered. Do not call create_session again or send work to this tab blindly; inspect it manually.`,
+            `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}，${tabZh}），但思考强度核验失败：指定思考强度 "${requestedEffort}"，新会话实际思考强度为 "${actualThinking || "未知"}"，二者不一致；未投递初始任务。请勿再次调用 create_session，也不要向该标签盲目投递任务；请手动检查该标签。`,
+          );
+        } else if (result.reason === "effort-unconfirmed") {
+          message = tr(
+            `The ${labelEn} was created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}), but its actual thinking level could not be confirmed for requested reasoning effort "${requestedEffort}"${actualThinking ? ` (reported "${actualThinking}")` : ""}. The initial prompt was NOT delivered. Do not call create_session again or send work to this tab blindly; inspect it manually.`,
+            `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}，${tabZh}），但无法确认新会话的实际思考强度（指定思考强度 "${requestedEffort}"${actualThinking ? `，报告强度 "${actualThinking}"` : ""}），思考强度核验失败；未投递初始任务。请勿再次调用 create_session，也不要向该标签盲目投递任务；请手动检查该标签。`,
+          );
+        } else if (result.reason === "model-fallback") {
           message = tr(
             `The ${labelEn} was created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}), but model verification failed: the new session is on a fallback model${fallbackDetail}; specified "${requestedModel}", actual "${actual || "unknown"}". The initial prompt was NOT delivered. Do not call create_session again or send work to this tab blindly; inspect it manually.`,
             `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}，${tabZh}），但模型核验失败：新会话正在使用回退模型${fallbackDetail}（指定模型 "${requestedModel}"，实际模型 "${actual || "未知"}"）；未投递初始任务。请勿再次调用 create_session，也不要向该标签盲目投递任务；请手动检查该标签。`,
@@ -982,6 +1016,7 @@ export function installCreateSession(pi, options = {}) {
             requestedModel,
             actualModel: actual,
             fallback: result.fallback === true,
+            ...(requestedEffort ? { reasoningEffort: requestedEffort, thinkingLevel: actualThinking } : {}),
             ...(fallbackFrom ? { fallbackFrom } : {}),
             ...(fallbackTo ? { fallbackTo } : {}),
             ...(fallbackReason ? { fallbackReason } : {}),
@@ -991,6 +1026,10 @@ export function installCreateSession(pi, options = {}) {
           },
         };
       };
+      const effortClause = (result) => requestedEffort
+        ? tr(`; requested reasoning effort "${requestedEffort}", actual thinking level "${result.thinkingLevel || ""}"`,
+            `；指定思考强度 "${requestedEffort}"，实际思考强度 "${result.thinkingLevel || ""}"`)
+        : "";
       const pollMs = Math.max(10, Number(options.createPollMs) || DEFAULT_CREATE_POLL_MS);
       const timeoutMs = Math.max(pollMs, Number(options.createTimeoutMs) || DEFAULT_CREATE_TIMEOUT_MS);
       const deadline = Date.now() + timeoutMs;
@@ -1002,7 +1041,7 @@ export function installCreateSession(pi, options = {}) {
         createdTab = readCreatedTab();
         report = readReport();
         if (report) {
-          check = evaluateModelReport(report, requestedModel);
+          check = evaluateModelReport(report, requestedModel, requestedEffort);
           if (!check.ok) break;
           if (peer && (prompt || createdTab)) break;
           if (!prompt && (createdTab || peer)) break;
@@ -1031,7 +1070,7 @@ export function installCreateSession(pi, options = {}) {
           ...(displayHint ? { name: displayHint } : {}),
         });
       }
-      check = check ?? evaluateModelReport(report, requestedModel);
+      check = check ?? evaluateModelReport(report, requestedModel, requestedEffort);
       if (!check.ok) return failModel(check);
       if (!peer) {
         const pid = Number(createdTab?.pid) || 0;
@@ -1049,11 +1088,12 @@ export function installCreateSession(pi, options = {}) {
           requestedModel,
           actualModel: check.actualModel,
           fallback: false,
+          ...(requestedEffort ? { reasoningEffort: requestedEffort, thinkingLevel: check.thinkingLevel || "" } : {}),
         };
         if (!prompt) {
           const message = tr(
-            `Created ${tabLabel} in the background (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback). Its AgentMesh peer is not visible yet; use message_session (target ${sessionId}) once it is online to send a task.`,
-            `已创建${tabLabel}（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退）。其 AgentMesh peer 暂未上线；稍后可用 message_session（目标 ${sessionId}）发送任务。`,
+            `Created ${tabLabel} in the background (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback)${effortClause(check)}. Its AgentMesh peer is not visible yet; use message_session (target ${sessionId}) once it is online to send a task.`,
+            `已创建${tabLabel}（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退${effortClause(check)}）。其 AgentMesh peer 暂未上线；稍后可用 message_session（目标 ${sessionId}）发送任务。`,
           );
           return {
             content: [{ type: "text", text: message }],
@@ -1061,8 +1101,8 @@ export function installCreateSession(pi, options = {}) {
           };
         }
         const message = tr(
-          `The ${tabLabel} was already created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}; specified model "${requestedModel}", actual model "${check.actualModel}", no fallback), but delivering the initial prompt failed (mesh-unreachable): the new tab is running, yet its AgentMesh peer did not become reachable before the timeout. Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
-          `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}${tabNumber ? `，标签 #${tabNumber}「${tabName}」` : `，名称「${tabName}」`}；指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"，未回退），但初始任务投递失败（AgentMesh 不可达）：新标签已在窗口中运行，但在超时前未能连接到其 AgentMesh peer。请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
+          `The ${tabLabel} was already created (sessionId ${sessionId}${pid ? `, pid ${pid}` : ""}; specified model "${requestedModel}", actual model "${check.actualModel}", no fallback${effortClause(check)}), but delivering the initial prompt failed (mesh-unreachable): the new tab is running, yet its AgentMesh peer did not become reachable before the timeout. Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
+          `标签已创建（sessionId ${sessionId}${pid ? `，pid ${pid}` : ""}${tabNumber ? `，标签 #${tabNumber}「${tabName}」` : `，名称「${tabName}」`}；指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"，未回退${effortClause(check)}），但初始任务投递失败（AgentMesh 不可达）：新标签已在窗口中运行，但在超时前未能连接到其 AgentMesh peer。请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
         );
         return {
           content: [{ type: "text", text: message }],
@@ -1077,7 +1117,7 @@ export function installCreateSession(pi, options = {}) {
       }
 
       const latest = readReport() ?? report;
-      const finalCheck = evaluateModelReport(latest, requestedModel);
+      const finalCheck = evaluateModelReport(latest, requestedModel, requestedEffort);
       if (!finalCheck.ok) return failModel(finalCheck);
       check = finalCheck;
       const roster = options.roster ?? readWindowRoster(controlDir);
@@ -1102,12 +1142,13 @@ export function installCreateSession(pi, options = {}) {
         requestedModel,
         actualModel: check.actualModel,
         fallback: false,
+        ...(requestedEffort ? { reasoningEffort: requestedEffort, thinkingLevel: check.thinkingLevel || "" } : {}),
       };
 
       if (!prompt) {
         const message = tr(
-          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback). It has no history from this conversation; send it a task with message_session (target ${sessionId} or "${displayName}").`,
-          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退）。新会话没有当前对话历史；可用 message_session（目标 ${sessionId} 或「${displayName}」）给它发任务。`,
+          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback)${effortClause(check)}. It has no history from this conversation; send it a task with message_session (target ${sessionId} or "${displayName}").`,
+          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退${effortClause(check)}）。新会话没有当前对话历史；可用 message_session（目标 ${sessionId} 或「${displayName}」）给它发任务。`,
         );
         return {
           content: [{ type: "text", text: message }],
@@ -1165,8 +1206,8 @@ export function installCreateSession(pi, options = {}) {
       if (delivery?.ok) {
         const path = delivery.path || `agent://${target.pid}?progress`;
         const message = tr(
-          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback), and delivered the initial prompt via aside (${path}).`,
-          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退），并通过 aside（${path}）投递了初始任务。`,
+          `Created a ${tabLabel} in the background (sessionId ${sessionId}, pid ${target.pid}); specified model "${requestedModel}", actual model "${check.actualModel}" (no fallback${effortClause(check)}), and delivered the initial prompt via aside (${path}).`,
+          `已创建${tabLabel}（sessionId ${sessionId}，pid ${target.pid}），指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"（未回退${effortClause(check)}），并通过 aside（${path}）投递了初始任务。`,
         );
         return {
           content: [{ type: "text", text: message }],
@@ -1187,8 +1228,8 @@ export function installCreateSession(pi, options = {}) {
         : "delivery-failed";
       const detailText = delivery?.message || delivery?.reason || "unknown error";
       const message = tr(
-        `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${target.pid}; specified model "${requestedModel}", actual model "${check.actualModel}", no fallback), but delivering the initial prompt failed (${reason}): ${detailText} Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
-        `标签已创建（sessionId ${sessionId}，pid ${target.pid}；指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"，未回退），但初始任务投递失败（${reason}）：${detailText} 请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
+        `The ${tabLabel} was already created (sessionId ${sessionId}, pid ${target.pid}; specified model "${requestedModel}", actual model "${check.actualModel}", no fallback${effortClause(check)}), but delivering the initial prompt failed (${reason}): ${detailText} Do not call create_session again. Retry delivery with message_session (target ${sessionId}).`,
+        `标签已创建（sessionId ${sessionId}，pid ${target.pid}；指定模型 "${requestedModel}"，实际模型 "${check.actualModel}"，未回退${effortClause(check)}），但初始任务投递失败（${reason}）：${detailText} 请勿再次调用 create_session；改用 message_session（目标 ${sessionId}）重试投递。`,
       );
       return {
         content: [{ type: "text", text: message }],

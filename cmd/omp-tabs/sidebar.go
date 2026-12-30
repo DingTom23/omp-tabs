@@ -227,7 +227,7 @@ func (a *app) pollPanel() {
 			}
 			var err error
 			if req.Background {
-				err = a.openTabInBackground(req.ID, "")
+				err = a.openTabInBackground(req.ID, "", "")
 			} else {
 				err = a.openTab(req.ID)
 			}

@@ -103,6 +103,12 @@ func TestUseLibrary(t *testing.T) {
 	if args, env := pm.launchExtras(); !reflect.DeepEqual(args, []string{"--model", "local-fixture/worker"}) || env != nil {
 		t.Fatalf("plain model launch args %q env %q", args, env)
 	}
+	// An explicit thinking effort is passed as --thinking after --model for
+	// roleless tabs too, without changing the role environment.
+	pe := &tab{id: "id", launchModel: "local-fixture/worker", launchEffort: "max"}
+	if args, env := pe.launchExtras(); !reflect.DeepEqual(args, []string{"--model", "local-fixture/worker", "--thinking", "max"}) || env != nil {
+		t.Fatalf("plain model+effort launch args %q env %q", args, env)
+	}
 }
 
 // ←/→ walk all sessions, open tabs and the library, and the chips fill the row.

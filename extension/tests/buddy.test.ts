@@ -243,6 +243,7 @@ test("the Buddy process gets a concise identity prompt, normal sessions do not",
   expect(BUDDY_PROMPT).toContain("do not delegate for the sake of delegating");
   expect(BUDDY_PROMPT).toContain("product defaults");
   expect(BUDDY_PROMPT).toContain("Never deliver 'edit your local personal config");
+  expect(BUDDY_PROMPT).toContain("reasoning_effort");
   expect(BUDDY_ONBOARDING_TEXT).toContain("Do NOT give a self-introduction");
   expect(BUDDY_ONBOARDING_TEXT).toContain("empty, non-git, or scratch directory");
   // Already injected and unchanged: never duplicate on later turns.
