@@ -3,7 +3,7 @@ import { appearance } from "../src/omp-tabs-look.ts";
 import { EOL } from "node:os";
 import { commandSteps, compactionStatusLabel, duplicateTodoWarning, installFolds, isAgentMessage, isNativeWrite, redundantCompactionStatus, requestNoted } from "../src/omp-tabs-folds.ts";
 
-function setup(lang = "zh", session = {}, tools = [], copyText?) {
+function setup(lang = "zh", session = {}, tools = [], copyText?, attach?) {
   const events = new Map();
   const refreshed = [];
   let draw;
@@ -16,7 +16,8 @@ function setup(lang = "zh", session = {}, tools = [], copyText?) {
       },
     },
     lang,
-    copyText
+    copyText,
+    attach
   );
   const ctx = {
     mode: "tui",
@@ -25,9 +26,10 @@ function setup(lang = "zh", session = {}, tools = [], copyText?) {
     ui: { refreshTranscript: (ids) => refreshed.push(...ids) },
   };
   const fire = (name, ev = {}) => events.get(name)(ev, ctx);
-  fire("session_start");
+  const started = fire("session_start");
   return {
     fire,
+    started,
     toggle,
     draw,
     refreshed,
@@ -1791,6 +1793,139 @@ test("Whitespace differences do not make the detail repeat a short command", () 
     expect(text).toContain("hi");
     fire("session_shutdown");
   }
+});
+
+test("read groups, edit calls and derived file-change blocks never surface beside the fold", async () => {
+  const { fire, show, started } = setup("zh", {}, [], undefined, async () => ({ labels: true, dispose() {} }));
+  await started;
+  fire("agent_start");
+  fire("message_end", {
+    message: {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "g1", name: "grep", arguments: { pattern: "x", path: "a" } }],
+    },
+  });
+  // A streaming read the extension has not seen yet keeps our running look,
+  // never OMP's native read row.
+  const draft = show("read", "r1", { args: { path: "a.ts:1-5" }, isPartial: true });
+  expect(draft).not.toBe("compact");
+  expect(draft.compact.label[0].look).toBeTruthy();
+  // OMP can ask for the read group (or a file-change block) with its result
+  // before the call's events reach us: hide it instead of drawing it natively.
+  const result = { content: [{ type: "text", text: "x" }] };
+  expect(show("read", "r1", { args: { path: "a.ts:1-5" }, result, isPartial: false })).toBe("hidden");
+  expect(show("edit", "e9", { args: { path: "b.ts" }, result })).toBe("hidden");
+  // A bash call still running can emit derived file-change blocks before its
+  // result reaches placeFileCards: they stay hidden as well.
+  fire("tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "echo" } });
+  expect(show("edit", "b1:change:0", { args: { path: "b.ts" }, result })).toBe("hidden");
+  expect(show("changes", "b1:changes", { args: { path: "b.ts" }, result })).toBe("hidden");
+  // Once the read is known and is not the first item of its group it stays
+  // hidden; the fold group's own rows already list it.
+  fire("message_end", {
+    message: {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "a.ts:1-5" } }],
+    },
+  });
+  fire("tool_execution_start", { toolCallId: "r1", toolName: "read", args: { path: "a.ts:1-5" } });
+  fire("tool_execution_end", { toolCallId: "r1", result });
+  expect(show("read", "r1", { args: { path: "a.ts:1-5" }, result, isPartial: false })).toBe("hidden");
+  fire("session_shutdown");
+});
+
+test("a read that owns its fold group paints the fold look, not a native read row", async () => {
+  const { fire, show, started } = setup("zh", {}, [], undefined, async () => ({ labels: true, dispose() {} }));
+  await started;
+  fire("agent_start");
+  fire("message_end", {
+    message: {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "r2", name: "read", arguments: { path: "a.ts:1-5" } }],
+    },
+  });
+  const result = { content: [{ type: "text", text: "x" }] };
+  const view = show("read", "r2", { args: { path: "a.ts:1-5" }, result, isPartial: false });
+  expect(view.compact.label[0].look).toBeTruthy();
+  const text = view.compact.label[0].look.rows.map((row) => row.spans.map((s) => s.t).join("")).join("\n");
+  expect(text).toContain("a.ts:1-5");
+  fire("session_shutdown");
+});
+
+test("a reloaded presenter hides unknown blocks until session_start rebuilds the calls", () => {
+  let draw;
+  const events = new Map();
+  installFolds(
+    {
+      on: (name, fn) => events.set(name, fn),
+      getAllTools: () => [],
+      registerTranscriptPresenter: (fn) => {
+        draw = fn;
+      },
+    },
+    "en"
+  );
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => [] },
+    ui: { refreshTranscript: () => {} },
+  };
+  const result = { content: [{ type: "text", text: "x" }] };
+  // Registered but not loaded yet: never let the native read row flash.
+  expect(draw({ type: "toolCall", id: "r1", toolName: "read", args: { path: "a.ts:1-5" }, result, isPartial: false })).toBe("hidden");
+  events.get("session_start")({}, ctx);
+  expect(draw({ type: "toolCall", id: "r1", toolName: "read", args: { path: "a.ts:1-5" }, result, isPartial: false })).toBe("compact");
+  events.get("session_shutdown")();
+});
+
+test("without look painters an unknown call keeps the native compact fallback", () => {
+  const { fire, show } = setup("en");
+  fire("agent_start");
+  expect(show("read", "r9", { args: { path: "a.ts:1-5" }, result: { content: [{ type: "text", text: "x" }] }, isPartial: false })).toBe("compact");
+  fire("session_shutdown");
+});
+
+test("rebuilding a session refreshes folded call ids so stale native rows are re-evaluated", () => {
+  const events = new Map();
+  let draw;
+  const refreshed = [];
+  installFolds(
+    {
+      on: (name, fn) => events.set(name, fn),
+      getAllTools: () => [],
+      registerTranscriptPresenter: (fn) => {
+        draw = fn;
+      },
+    },
+    "en"
+  );
+  const branch = [
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "a.ts:1-5" } }],
+      },
+    },
+    {
+      type: "message",
+      message: { role: "toolResult", toolCallId: "r1", toolName: "read", content: [{ type: "text", text: "x" }] },
+    },
+  ];
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => branch },
+    ui: { refreshTranscript: (ids) => refreshed.push(...ids) },
+  };
+  const fire = (name, ev = {}) => events.get(name)(ev, ctx);
+  fire("session_start");
+  refreshed.length = 0;
+  fire("session_switch");
+  expect(refreshed).toContain("r1");
+  expect(draw({ type: "toolCall", id: "r1", toolName: "read", args: { path: "a.ts:1-5" } })).toBeTruthy();
+  fire("session_shutdown");
 });
 
 test("A wrapped command head never exceeds its cap", () => {
