@@ -319,13 +319,6 @@ func (a *app) openFind() {
 		a.togglePanel()
 	}
 	a.closeSettings()
-	if a.voice.origin == t {
-		if a.voiceActive() {
-			a.voiceCancel()
-		} else if a.voiceErrorShown() {
-			a.voiceDismissError()
-		}
-	}
 	a.deselect()
 	a.foldDown = nil
 	a.side.focus = false

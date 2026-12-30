@@ -31,7 +31,7 @@ func (a *app) touchAttention(t *tab) {
 }
 
 // pendingKind classifies the pending attention state carried by a label.
-// Close hints and voice capture are transient controls, not pending results.
+// Close hints are transient controls, not pending results.
 func pendingKind(l label) int {
 	if l.buddy {
 		if l.buddyPaused {

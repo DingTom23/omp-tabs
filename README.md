@@ -87,10 +87,9 @@ The launcher checks an absolute `OMP_TABS_OMP` override, a sibling OMP executabl
 | Input | Action |
 | --- | --- |
 | **+** or **Alt+T** | Open a session in the directory where the launcher started |
-| **Alt+Shift+S**, **Settings** in the sidebar or **/tabs settings** | Adjust wheel speed, detail size, sidebar width, motion, chimes, shortcuts, local voice input and project MCP servers. Changes save automatically |
+| **Alt+Shift+S**, **Settings** in the sidebar or **/tabs settings** | Adjust wheel speed, detail size, sidebar width, motion, chimes, shortcuts and project MCP servers. Changes save automatically |
 | **/pmcp** | Open **Settings → Project MCP** to check/uncheck MCP servers for this project (persisted as `disabledExtensions: [mcp:<name>]` in `.omp/config.yml`). Also supports `list`, `off <name...>`, `on <name...>`, `only <name...>` and `reset`. Available in both ordinary and Project Buddy tabs; `/workflow` and `/session` remain ordinary-tab only |
 | **/workflow** | List or run Claude-style workflow scripts saved under `.omp/workflows/`, `.claude/workflows/`, `~/.omp/workflows/` or `~/.claude/workflows/`. Supports `list`, `<name> [args]` and `help` |
-| **Alt+X** (voice shortcut) | Local voice input when enabled under Settings → Voice: short press toggles, hold to talk, **Esc** cancels. Off by default |
 | **Ctrl+Q** | Jump to background tabs that need attention first — waiting approval, failed, new message, then done, newest first — and return to the original tab at the end. With nothing pending, cycle recent tabs. With a single tab, show the project sidebar |
 | **Alt+Shift+R** | Reopen the most recently closed tab in this window (up to 20), restoring its position, pin and custom name. If the session is still open here it switches to it; a session owned by another window or one that fails to start stays on the stack |
 | **Alt+P** | Open the global fuzzy quick switcher. It lists pending events, open tabs, active subsessions, recently closed tabs and history in that order. Type to filter by title, custom name, number or status keywords; ↑↓ / Home / End / PgUp / PgDn move, Enter opens, Alt+Enter previews read-only, Esc closes. While open it owns every key |
@@ -161,7 +160,7 @@ return await pipeline(
 - `model` accepts an exact OMP `provider/model` selector or Claude's `haiku` tier (mapped to the bundled `sonic` agent); `sonnet`/`opus` use OMP's default subagent configuration. OMP eval does not accept role aliases such as `@smol` here.
 - Workflow scripts are local trusted JavaScript with Bun and filesystem access. The `workflow` tool is an `exec`-tier tool (subject to OMP approval), and `/workflow` is explicit user invocation. Static imports are hoisted; there is no checkpoint/resume cache yet.
 
-Tabs share seven semantic states across the bar, overflow counters and sidebar, with the most urgent one winning: **◉** working (blue) · **!** waiting for approval or input (amber) · **◆** failed in the background (red) · **✉** unread background message (purple) · **●** finished in the background (green) · **○** restored but not started yet (dim) · **·** idle (dim). **♪** marks the tab capturing voice input. Dragging a selection holds the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
+Tabs share seven semantic states across the bar, overflow counters and sidebar, with the most urgent one winning: **◉** working (blue) · **!** waiting for approval or input (amber) · **◆** failed in the background (red) · **✉** unread background message (purple) · **●** finished in the background (green) · **○** restored but not started yet (dim) · **·** idle (dim). Dragging a selection holds the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
 
 ## Subsessions
 
@@ -191,21 +190,6 @@ The sidebar shows a progressive session tree. Subsession children (including mul
 
 - `/session move` opens the destination picker. `/session move root` moves the current session to the top level; `/session move up` raises it one level; `/session move <id or title>` reparents it under any session that is not its descendant. The sidebar's **M** picker does the same. Only `tree.json` overrides change; OMP JSONL files are never rewritten, and cycles are rejected.
 - `/session promote [subId] [root|up|<target>]` graduates a managed subsession. If it is running a turn, OMP Tabs refuses and asks you to wait or stop it first (never killing a writing JSONL). Otherwise it marks `promoted: true` in `tree.json` (default top level), disposes the RPC wrapper, detaches it from the parent tab's close/auto-report lifecycle, and opens the same child session id as a full interactive top-level tab with all context and history preserved. The sidebar's **P** shortcut promotes the selected subsession to the top level.
-
-## Voice input
-
-Voice input is **off by default**. Enable it under **Settings → Voice**. Capture runs inside the source tab's OMP extension and sends audio to OMP's local speech worker through a private `SttClient` that is released when the recording or download ends, so the worker can idle out normally. Recognition stays on this machine; there is no cloud fallback. OMP's own dictation settings and keybindings are untouched.
-
-- **Alt+X** (configurable in the Voice tab, conflicts rejected) starts capture on press. On Windows, where key releases are reported, releasing before about 350 ms leaves toggle recording running, while holding longer switches to hold-to-talk and ends on release. You can select tap-only or hold-only too. Terminals without key-release events fall back to tap-to-toggle. **Esc** cancels and leaves the draft untouched.
-- A compact bar above the composer shows **Listening / Transcribing**, elapsed time, a waveform, the confirmed text in normal color and the unconfirmed preview dimmed. In the parent view this is an OMP widget; in a subsession view the launcher draws it. Turn **Live preview** off to hide text while keeping the waveform.
-- The destination is fixed when recording starts: the parent composer or the open subsession's draft. Switching tabs or views never reroutes text; the origin tab shows **♪**. Closing that tab, switching its conversation, or removing the target subsession cancels the capture. One capture runs per window, and typing into the bound input is paused until it settles.
-- Finished text is inserted at the cursor in the parent composer, or appended to the bound subsession draft with a separating space only between Latin words. It is **never sent automatically** by default. If **Auto-send** is enabled, it submits only when the target view is still in front; background targets just keep the draft.
-- **Dictionary** entries replace fixed phrases after recognition, not through an LLM and without acoustic hotword bias: matching is ASCII case-insensitive, whitespace-normalized, longest phrase first, in one pass. Edit rules in the Voice tab.
-- **Local model** choices are multilingual Whisper Base (~60 MB), Small (~190 MB) and Large V3 Turbo (~727 MiB). Nothing downloads automatically: press **Download model** to see progress and cancel. Model status shows the cache path and actual disk usage; the inference device follows OMP's local model settings (CPU by default, with CPU fallback).
-- **Cache location** opens with Enter. Press Ctrl+U to clear, enter an absolute path to a new directory, and press Enter to save. Save an empty path to restore the default. OMP Tabs copies the selected model and links the new directory into the cache shared by OMP and tabs in this profile. Original files are retained. An existing default directory gets the suffix `.omp-tabs-original`.
-- **Microphone test** records for about five seconds and shows the dictionary-applied result next to the raw recognition without touching any composer or sending anything.
-
-Voice input requires an OMP build that exports `@oh-my-pi/pi-coding-agent/stt` and `AudioCapture` (verified with OMP 19.8.14). Otherwise it reports that local speech input is unavailable. Configuration lives under `voice:` in [settings](docs/configuration.md).
 
 ## Picking up where you left off
 
@@ -280,7 +264,7 @@ Without OMP Tabs, OMP offers `SYSTEM_TEMPLATE.md` to replace its whole template 
 ## Preferences
 
 - Shortcuts, terminal forwarding and the Administrator mode live in `~/.omp/agent/omp-tabs.yml`. See [settings](docs/configuration.md) for every option and its default.
-- Bare Enter from a multiline or voice IME commit no longer splits a message: `keys.imeEnter` defaults to `smart`, keeping line breaks in the composer until one physical Enter submits the whole draft. Choose `strict` or `off` as needed (`strict` may turn the first immediate Enter after speech into a line break, requiring one more press). See [IME Enter guard](docs/configuration.md#ime-enter-guard).
+- Bare Enter from a multiline or IME commit no longer splits a message: `keys.imeEnter` defaults to `smart`, keeping line breaks in the composer until one physical Enter submits the whole draft. Choose `strict` or `off` as needed (`strict` may turn the first immediate Enter after IME text into a line break, requiring one more press). See [IME Enter guard](docs/configuration.md#ime-enter-guard).
 - The main session shows elapsed time and output tokens for this turn, including streamed reasoning, text and tool arguments across requests. Prompts, history, tool results and other agents are excluded. **≈** marks local estimates. While a request streams, the higher of the local estimate and the provider's count is shown. Its final provider usage takes precedence once it completes. Counts reset on a new turn, compaction or retry.
 - While waiting for the first output, only elapsed time is shown. After output starts, eight seconds of silence adds an idle indicator, except during tool execution. While reading scrollback, new output or a tool status change shows a jump button. Animations and elapsed time alone do not trigger it.
 

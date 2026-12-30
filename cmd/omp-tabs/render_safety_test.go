@@ -114,7 +114,7 @@ func TestRelayTitleClearsWhenActiveTabUntitled(t *testing.T) {
 }
 
 func TestEnsureBarHitsIncludesSidebarToggle(t *testing.T) {
-	a, _, _ := newVoiceApp(t, "")
+	a, _, _ := newTestApp(t)
 	a.total = 90
 	a.w = 90
 	a.tabs[0].number = 1

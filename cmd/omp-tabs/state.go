@@ -44,9 +44,6 @@ func (a *app) tabLabel(t *tab) label {
 			l.customName = a.buddyDisplayName()
 		}
 	}
-	if a.voiceMarkFor(t) {
-		l.voice = true
-	}
 	subWorking, subWaiting := tabSubsState(t)
 	if subWorking {
 		l.working = true

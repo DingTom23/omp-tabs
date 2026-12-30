@@ -89,16 +89,12 @@ type settingsPage struct {
 	group, index, top int
 	capture           bool
 	message           string
-	testID            string
-	dict              *voiceDictEditor
-	cacheEditor       *voiceCacheEditor
 	mcpItems          []mcpServerItem
 	mcpErr            string
 }
 
 func (a *app) closeSettings() {
 	if a.page != nil {
-		a.voiceCloseOverlays()
 		a.page = nil
 		a.dirty = true
 	}
@@ -112,15 +108,6 @@ func (a *app) toggleSettings() {
 	}
 	if a.activePrompt() != nil || a.pasting {
 		return
-	}
-	// Settings covers the active tab. A capture owned by another tab keeps
-	// running and stays bound there.
-	if a.voice.origin == a.active {
-		if a.voiceActive() {
-			a.voiceCancel()
-		} else if a.voiceErrorShown() {
-			a.voiceDismissError()
-		}
 	}
 	if a.side.open && a.side.width == a.total {
 		a.togglePanel()
@@ -143,7 +130,7 @@ type preference struct {
 	low, high                         int
 	unit, special                     string
 	action                            int
-	kind                              string // "", "keys", "keycap", "action", "check" or "info"
+	kind                              string // "", "keys", "check" or "info"
 	checked                           bool
 }
 
@@ -191,8 +178,6 @@ func (a *app) preferences() []preference {
 		}
 		choice("sound", "chimes", local("提示音", "Chimes"), hint, onOff(!s.sound.off), "off", "on")
 		number("sound", "after", local("提示音等待时间", "Chime delay"), local("短于此时间的对话回合静音。0 秒表示不限时长。", "Mute turns shorter than this. Zero allows turns of any length."), s.sound.after, 0, 600, local(" 秒", " s"), "")
-	case settingsVoiceGroup:
-		rows = a.voicePreferences(onOff)
 	case settingsMcpGroup:
 		rows = a.mcpPreferences()
 	case settingsShortcutGroup:
@@ -240,24 +225,6 @@ func (r preference) display() string {
 	if r.name == "page" && r.value == "full" {
 		return local("整页", "Full page")
 	}
-	if r.section == "voice" {
-		switch r.name {
-		case "trigger":
-			return map[string]string{
-				"both": local("短按切换 + 长按说话", "Short press toggles + hold to talk"),
-				"tap":  local("仅短按切换", "Short press toggles"),
-				"hold": local("仅按住说话", "Hold to talk"),
-			}[r.value]
-		case "model":
-			return voiceModelLabel(r.value)
-		case "language":
-			return map[string]string{
-				"zh":   local("中文", "Chinese"),
-				"auto": local("自动检测", "Auto detect"),
-				"en":   local("英文", "English"),
-			}[r.value]
-		}
-	}
 	return map[string]string{
 		"on": local("开启", "On"), "off": local("关闭", "Off"), "auto": local("自动", "Auto"), "half": local("半页", "Half page"), "collapsed": local("折叠", "Collapsed"), "subtle": local("轻微", "Subtle"), "full": local("完整", "Full"),
 		"compact": local("紧凑", "Compact"), "normal": local("标准", "Normal"), "wide": local("宽松", "Wide"),
@@ -298,19 +265,12 @@ func (a *app) changePreference(r preference, value string) {
 	}
 	a.reloadSettings(fileStamp(a.settingsFile))
 	p.message = ""
-	if r.section == "voice" && r.name == "model" {
-		a.voiceRequestStatus()
-	}
 }
 
 func (a *app) bindPreference(r preference, c chord) {
 	p := a.page
 	if _, err := parseChord(c.String()); err != nil {
 		p.message = clean(err.Error())
-		return
-	}
-	if a.settings.voice.Enabled && c == a.settings.voice.chord() {
-		p.message = fmt.Sprintf(local("%s 是语音输入快捷键，先在语音页修改它", "%s is the voice input shortcut. Change it on the Voice tab first."), c)
 		return
 	}
 	if action, ok := a.shortcuts().actions[c]; ok && action != r.action {
@@ -330,15 +290,6 @@ func (a *app) settingsKey(k press) bool {
 	p := a.page
 	if p == nil {
 		return false
-	}
-	if p.cacheEditor != nil {
-		return a.voiceCacheKey(k)
-	}
-	if p.dict != nil {
-		return a.voiceDictKey(k)
-	}
-	if p.testID != "" {
-		return a.voiceTestKey(k)
 	}
 	c, action, bound := a.shortcuts().lookup(k.seq)
 	if a.pasting || c.key == 0 {
@@ -365,11 +316,7 @@ func (a *app) settingsKey(k press) bool {
 		// No edits while the values are hidden.
 		return true
 	case p.capture:
-		if r.kind == "keycap" {
-			a.bindVoiceKey(c)
-		} else {
-			a.bindPreference(r, c)
-		}
+		a.bindPreference(r, c)
 	case c.key == keyTab && c.mods&^shiftMod == 0:
 		step := 1
 		if c.mods == shiftMod {
@@ -377,9 +324,6 @@ func (a *app) settingsKey(k press) bool {
 		}
 		group := (p.group + step + len(settingsGroups)) % len(settingsGroups)
 		*p = settingsPage{group: group}
-		if group == settingsVoiceGroup {
-			a.voiceRequestStatus()
-		}
 		if group == settingsMcpGroup {
 			a.refreshProjectMcp()
 		}
@@ -396,7 +340,7 @@ func (a *app) settingsKey(k press) bool {
 	case c.key == keyBackspace:
 		if p.group == settingsMcpGroup {
 			a.resetProjectMcp()
-		} else if r.kind == "" || r.kind == "keycap" || r.kind == "keys" {
+		} else if r.kind == "" || r.kind == "keys" {
 			a.changePreference(r, "")
 		}
 	case r.kind == "keys":
@@ -405,14 +349,6 @@ func (a *app) settingsKey(k press) bool {
 		}
 		if c.key == keyDelete {
 			a.changePreference(r, "[]")
-		}
-	case r.kind == "keycap":
-		if c.key == keyEnter || c.key == keySpace {
-			p.capture = true
-		}
-	case r.kind == "action":
-		if c.key == keyEnter || c.key == keySpace {
-			a.voiceAction(r.name)
 		}
 	case r.kind == "check":
 		if c.key == keyEnter || c.key == keySpace || c.key == keyLeft || c.key == keyRight {
@@ -425,7 +361,9 @@ func (a *app) settingsKey(k press) bool {
 	return true
 }
 
-var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("语音输入", "Voice"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP")}
+const settingsShortcutGroup = 2
+
+var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP")}
 
 func (a *app) settingsLayout() (left, width, top, height int) {
 	width = min(78, a.w)
@@ -442,15 +380,6 @@ func (a *app) settingsRows() []string {
 	p := a.page
 	if p == nil {
 		return nil
-	}
-	if p.cacheEditor != nil {
-		return a.voiceCacheRows()
-	}
-	if p.dict != nil {
-		return a.voiceDictRows()
-	}
-	if p.testID != "" {
-		return a.voiceTestRows()
 	}
 	lines := make([]string, a.h)
 	left, w, top, h := a.settingsLayout()
@@ -491,16 +420,10 @@ func (a *app) settingsRows() []string {
 		value := r.display()
 		valueStyle := fg
 		switch r.kind {
-		case "keys", "keycap":
+		case "keys":
 			if i == p.index && p.capture {
-				if r.kind == "keycap" {
-					value = local("按下语音快捷键…", "Press voice shortcut…")
-				} else {
-					value = local("按下新快捷键…", "Press shortcut…")
-				}
+				value = local("按下新快捷键…", "Press shortcut…")
 			}
-		case "action":
-			valueStyle = accent
 		case "check":
 			box := muted + "☐ "
 			labelStyle := muted
@@ -525,11 +448,7 @@ func (a *app) settingsRows() []string {
 	bottom := min(top+len(rows)+1, a.h-3)
 	help := rows[p.index].help
 	if p.capture {
-		if rows[p.index].kind == "keycap" {
-			help = local("按下语音快捷键（需 Alt、Ctrl 或 Super），Esc 取消。", "Press a voice shortcut with Alt, Ctrl or Super. Esc cancels.")
-		} else {
-			help = local("按下新快捷键，Esc 取消。", "Press a shortcut or Esc to cancel.")
-		}
+		help = local("按下新快捷键，Esc 取消。", "Press a shortcut or Esc to cancel.")
 	}
 	if p.message != "" {
 		put(bottom, "\x1b[33m "+clean(p.message))
@@ -540,9 +459,6 @@ func (a *app) settingsRows() []string {
 	if p.group == settingsShortcutGroup {
 		keys = local(" Tab 分组   ↑↓ 选择   Enter 改键   Backspace 恢复默认", " Tab Group   ↑↓ Select   Enter Bind   Backspace Reset")
 	}
-	if p.group == settingsVoiceGroup {
-		keys = local(" Tab 分组   ↑↓ 选择   ←→ 调整   Enter 操作", " Tab Group   ↑↓ Select   ←→ Change   Enter Open")
-	}
 	if p.group == settingsMcpGroup {
 		keys = local(" Tab 分组   ↑↓ 选择   Space/Enter 开关   Backspace 全部启用", " Tab Group   ↑↓ Select   Space/Enter Toggle   Backspace Enable all")
 	}
@@ -550,9 +466,6 @@ func (a *app) settingsRows() []string {
 		keys = local(" Tab 分组  ↑↓ 选择  ←→ 调整", " Tab Group  ↑↓ Move  ←→ Edit")
 		if p.group == settingsShortcutGroup {
 			keys = local(" Tab 分组  Enter 改键  Del 清空", " Tab Group  Enter Bind  Del Clear")
-		}
-		if p.group == settingsVoiceGroup {
-			keys = local(" Tab 分组  ↑↓ 选择  Enter 操作", " Tab Group  ↑↓ Select  Enter Open")
 		}
 		if p.group == settingsMcpGroup {
 			keys = local(" Tab 分组  Space 开关  Backspace 全开", " Tab Group  Space Toggle  Backspace All")
@@ -584,9 +497,6 @@ func (a *app) settingsMouse(m pointer) bool {
 	if w < 32 || a.h < 6 {
 		return true
 	}
-	if p.dict != nil || p.testID != "" || p.cacheEditor != nil {
-		return true
-	}
 	if p.capture {
 		return true
 	}
@@ -606,21 +516,14 @@ func (a *app) settingsMouse(m pointer) bool {
 	case y == 1:
 		group := max(0, min(len(settingsGroups)-1, x*len(settingsGroups)/w))
 		*p = settingsPage{group: group}
-		if group == settingsVoiceGroup {
-			a.voiceRequestStatus()
-		}
 		if group == settingsMcpGroup {
 			a.refreshProjectMcp()
 		}
 	case y >= top && y < top+h && p.top+y-top < len(rows):
 		p.index = p.top + y - top
 		r := rows[p.index]
-		if r.kind == "keys" || r.kind == "keycap" {
+		if r.kind == "keys" {
 			p.capture = true
-			break
-		}
-		if r.kind == "action" {
-			a.voiceAction(r.name)
 			break
 		}
 		if r.kind == "check" {

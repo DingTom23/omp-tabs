@@ -182,28 +182,27 @@ func TestStateBeaconTruncatedLogPlainFallbackAndPoll(t *testing.T) {
 
 func TestSevenStateSharedAcrossBarSidebarAndOverflow(t *testing.T) {
 	tabs := []*tab{
-		{id: newID(), label: label{number: 1, name: "rec", voice: true}},
-		{id: newID(), label: label{number: 2, name: "wait", stateWaiting: true}},
-		{id: newID(), label: label{number: 3, name: "fail", stateError: true}},
-		{id: newID(), label: label{number: 4, name: "msg", stateMessage: true}},
-		{id: newID(), label: label{number: 5, name: "work", working: true}},
-		{id: newID(), label: label{number: 6, name: "done", unread: true}},
-		{id: newID(), dormant: true, label: label{number: 7, name: "sleep"}},
-		{id: newID(), label: label{number: 8, name: "idle"}},
+		{id: newID(), label: label{number: 1, name: "wait", stateWaiting: true}},
+		{id: newID(), label: label{number: 2, name: "fail", stateError: true}},
+		{id: newID(), label: label{number: 3, name: "msg", stateMessage: true}},
+		{id: newID(), label: label{number: 4, name: "work", working: true}},
+		{id: newID(), label: label{number: 5, name: "done", unread: true}},
+		{id: newID(), dormant: true, label: label{number: 6, name: "sleep"}},
+		{id: newID(), label: label{number: 7, name: "idle"}},
 	}
-	a := &app{tabs: tabs, active: tabs[7], current: 7}
+	a := &app{tabs: tabs, active: tabs[6], current: 6}
 	labels := make([]label, len(tabs))
 	for i, tab := range tabs {
 		labels[i] = a.tabLabel(tab)
 	}
-	line, _, _ := bar(labels, 7, 240, 0)
+	line, _, _ := bar(labels, 6, 240, 0)
 	if ansi.StringWidth(line) != 240 {
 		t.Fatalf("seven-state bar width = %d", ansi.StringWidth(line))
 	}
 	plain := ansi.Strip(line)
 	for _, want := range []string{
-		" 1 ♪ rec", " 2 ! wait", " 3 ◆ fail", " 4 ✉ msg",
-		" 5 ◉ work", " 6 ● done", " 7 ○ sleep", " 8 · idle",
+		" 1 ! wait", " 2 ◆ fail", " 3 ✉ msg",
+		" 4 ◉ work", " 5 ● done", " 6 ○ sleep", " 7 · idle",
 	} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("missing %q in bar %q", want, plain)

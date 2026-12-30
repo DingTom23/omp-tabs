@@ -120,41 +120,8 @@ type settings struct {
 	admin      string // admin.mode: "off", "ask" or "bypass"
 	scrolling  scrolling
 	sound      soundSettings
-	voice      voiceSettings
 	sidebar    int    // columns, or 0 for a quarter of the window
 	imeEnter   string // keys.imeEnter: "off", "smart" or "strict"
-}
-
-// voiceSettings never leaves the machine: recognition uses OMP's local worker
-// and the dictionary is a deterministic text replacement after recognition.
-type voiceSettings struct {
-	Enabled    bool
-	Key        string
-	Trigger    string // both, tap or hold
-	Model      string
-	Language   string // zh, auto or en
-	Preview    bool
-	AutoSend   bool
-	Dictionary []voiceRule
-}
-
-type voiceRule struct {
-	From string `json:"from"`
-	To   string `json:"to"`
-}
-
-var voiceModels = []string{"whisper-large-v3-turbo", "whisper-small", "whisper-base"}
-
-func (v voiceSettings) chord() chord {
-	c, err := parseChord(v.Key)
-	if err != nil {
-		c, _ = parseChord("Alt+X")
-	}
-	return c
-}
-
-func normalizeVoicePhrase(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }
 
 // How far the view moves. Zero means the default.
@@ -222,9 +189,7 @@ func parseSettings(data []byte) (settings, []error) {
 	var result settings
 	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, TabBarHeight: 1, TabWidth: "normal"}
 	result.sound.after = 5
-	result.voice = voiceSettings{Key: "Alt+X", Trigger: "both", Model: "whisper-large-v3-turbo", Language: "zh", Preview: true}
 	result.imeEnter = "smart"
-	var voiceKeyNode *yaml.Node
 	jump := altMod
 
 	section := func(n *yaml.Node, each func(name, value *yaml.Node)) {
@@ -256,6 +221,11 @@ func parseSettings(data []byte) (settings, []error) {
 				return
 			}
 			jump = mods
+			return
+		}
+		// Older files may still carry the retired voice shortcut. Ignore it
+		// like the voice section below so an upgrade never breaks startup.
+		if strings.EqualFold(name.Value, "voice") {
 			return
 		}
 		if strings.EqualFold(name.Value, "imeEnter") {
@@ -434,126 +404,6 @@ func parseSettings(data []byte) (settings, []error) {
 		}
 		fail(value, fmt.Errorf(local("appearance.%s 的值无效", "invalid value for appearance.%s"), name.Value))
 	}
-	voice := func(name, value *yaml.Node) {
-		setting := strings.ToLower(strings.TrimSpace(name.Value))
-		word := func() (string, bool) {
-			if value.Kind != yaml.ScalarNode {
-				fail(value, fmt.Errorf(local("voice.%s 的值无效", "invalid value for voice.%s"), name.Value))
-				return "", false
-			}
-			return strings.ToLower(strings.TrimSpace(value.Value)), true
-		}
-		onOff := func(target *bool) {
-			switch v, ok := word(); v {
-			case "on", "true":
-				if ok {
-					*target = true
-					return
-				}
-			case "off", "false", "":
-				if ok {
-					*target = false
-					return
-				}
-			}
-			fail(value, fmt.Errorf(local("voice.%s 只能是 on 或 off", "voice.%s is on or off"), name.Value))
-		}
-		switch setting {
-		case "enabled":
-			onOff(&result.voice.Enabled)
-		case "preview":
-			onOff(&result.voice.Preview)
-		case "autosend":
-			onOff(&result.voice.AutoSend)
-		case "key":
-			if value.Kind != yaml.ScalarNode {
-				fail(value, errors.New(local("voice.key 必须是单个快捷键", "voice.key must be a shortcut")))
-				return
-			}
-			c, err := parseChord(value.Value)
-			if err != nil {
-				fail(value, err)
-				return
-			}
-			if c.mods&(altMod|ctrlMod|superMod) == 0 {
-				fail(value, errors.New(local("voice.key 需要 Alt、Ctrl 或 Super 组合键", "voice.key needs Alt, Ctrl or Super")))
-				return
-			}
-			result.voice.Key = c.String()
-			voiceKeyNode = value
-		case "trigger":
-			v, ok := word()
-			if !ok {
-				return
-			}
-			switch v {
-			case "", "both":
-				result.voice.Trigger = "both"
-			case "tap", "hold":
-				result.voice.Trigger = v
-			default:
-				fail(value, errors.New(local("voice.trigger 只能是 both、tap 或 hold", "voice.trigger is both, tap or hold")))
-			}
-		case "model":
-			v, ok := word()
-			if !ok {
-				return
-			}
-			if !slices.Contains(voiceModels, v) {
-				fail(value, errors.New(local("voice.model 不是受支持的本地模型", "voice.model is not a supported local model")))
-				return
-			}
-			result.voice.Model = v
-		case "language":
-			v, ok := word()
-			if !ok {
-				return
-			}
-			switch v {
-			case "", "zh", "auto", "en":
-				result.voice.Language = cmp.Or(v, "zh")
-			default:
-				fail(value, errors.New(local("voice.language 只能是 zh、auto 或 en", "voice.language is zh, auto or en")))
-			}
-		case "dictionary":
-			if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
-				return
-			}
-			if value.Kind != yaml.MappingNode {
-				fail(value, errors.New(local("voice.dictionary 应当是「识别文本: 替换」映射", "voice.dictionary must map phrases to replacements")))
-				return
-			}
-			var rules []voiceRule
-			for i := 0; i+1 < len(value.Content); i += 2 {
-				k, v := value.Content[i], value.Content[i+1]
-				from := normalizeVoicePhrase(k.Value)
-				if from == "" {
-					fail(k, errors.New(local("词典原文不能为空", "dictionary source cannot be empty")))
-					continue
-				}
-				if v.Kind != yaml.ScalarNode {
-					fail(v, errors.New(local("词典替换文本必须是字符串", "dictionary replacement must be a string")))
-					continue
-				}
-				to := strings.TrimSpace(v.Value)
-				replaced := false
-				for j := range rules {
-					if strings.EqualFold(rules[j].From, from) {
-						rules[j].To = to
-						replaced = true
-						break
-					}
-				}
-				if !replaced {
-					rules = append(rules, voiceRule{From: from, To: to})
-				}
-			}
-			result.voice.Dictionary = rules
-		default:
-			unknown(name)
-		}
-	}
-
 	var adminSection, adminMode bool
 	admin := func(name, value *yaml.Node) {
 		if !strings.EqualFold(name.Value, "mode") {
@@ -600,7 +450,8 @@ func parseSettings(data []byte) (settings, []error) {
 			case "sound":
 				section(value, sound)
 			case "voice":
-				section(value, voice)
+				// Voice input was removed. Keep reading files that still
+				// contain its old section so they never fail validation.
 			case "admin":
 				if adminSection {
 					fail(name, errors.New(local("admin 重复", "duplicate admin section")))
@@ -644,18 +495,6 @@ func parseSettings(data []byte) (settings, []error) {
 	// Keep valid shortcuts, but never take privileged settings from a broken file.
 	if len(problems) > 0 {
 		result.admin = ""
-	}
-	if result.voice.Enabled {
-		if c, err := parseChord(result.voice.Key); err == nil {
-			if _, taken := m.actions[c]; taken {
-				node := voiceKeyNode
-				if node == nil {
-					node = &yaml.Node{Line: 1}
-				}
-				fail(node, fmt.Errorf(local("语音快捷键 %s 与已绑定快捷键冲突", "voice key %s conflicts with a bound shortcut"), c))
-				result.voice.Enabled = false
-			}
-		}
 	}
 	result.keys = m
 	return result, problems

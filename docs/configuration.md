@@ -6,8 +6,6 @@ Press **Alt+Shift+S**, click **Settings** at the bottom of the sidebar or type `
 
 Under Shortcuts, press **Enter** or click a row, then press the new shortcut. This replaces the first binding and keeps the others. **Del** clears all bindings for that action. **Esc** cancels capture. The launcher checks for conflicts with its other bindings.
 
-Under Voice, use **←→** to change choices and **Enter** to rebind the voice shortcut or activate Download model, the dictionary editor or Microphone test. The dictionary editor uses **n** to add, **Enter** to edit, **Del** to remove and **Esc** to go back; edits save immediately.
-
 Under Project MCP (or via `/pmcp`, available in both ordinary and Project Buddy tabs; `/workflow` and `/session` remain ordinary-tab only), toggle discovered MCP servers with **Space**, **Enter**, **←→** or click. Unchecked servers are saved as `mcp:<name>` entries under `disabledExtensions` in `<project>/.omp/config.yml` (blacklist only, preserving comments and non-`mcp:` items). Disabling hides tools immediately in running tabs; re-enabling a server that was not loaded at startup takes effect after a new tab or `/reload`. **Backspace** clears the project MCP blacklist. `/pmcp` also accepts `list`, `off <name...>`, `on <name...>`, `only <name...>` and `reset`.
 
 Changes save automatically to the user file below. If it doesn't exist, the defaults apply until you make your first change.
@@ -59,16 +57,6 @@ sound:
   chimes: on
   after: 5
 
-voice:
-  enabled: off
-  key: Alt+X
-  trigger: both
-  model: whisper-large-v3-turbo
-  language: zh
-  preview: on
-  autoSend: off
-  dictionary: {}
-
 appearance:
   motion: subtle
   liveGroup: auto
@@ -103,42 +91,18 @@ admin:
 
 ## IME Enter guard
 
-`keys.imeEnter` protects the main composer from multiline or voice input methods that commit text with a trailing bare Enter (`\r` or `\r\n`). It has three values: `off`, `smart` (default) and `strict`. An invalid value is reported like any other setting error. Change it in **Settings → Shortcuts → IME Enter guard** or under `keys:` in `omp-tabs.yml`; changes save immediately, hot-reload in this window and are picked up by other windows in about a second.
+`keys.imeEnter` protects the main composer from multiline or IME input methods that commit text with a trailing bare Enter (`\r` or `\r\n`). It has three values: `off`, `smart` (default) and `strict`. An invalid value is reported like any other setting error. Change it in **Settings → Shortcuts → IME Enter guard** or under `keys:` in `omp-tabs.yml`; changes save immediately, hot-reload in this window and are picked up by other windows in about a second.
 
 - `off` keeps the old behavior: a bare Enter from the text stream submits immediately.
 - `smart` (default) has zero delay and never intercepts a physical Enter. With Windows key records, any `\r` or `\r\n` arriving in relayed/composed text is an inline line break and never submits; physical Enter key records keep going straight through. Without key records (plain VT input), when a single input block contains printable text together with `\r`, the block's `\r`/`\r\n` become inline line breaks; a block containing only a bare `\r` still submits immediately. A `\r\n` pair is normalized to one line break, even when the two halves arrive in separate reads.
 - A line-break segment sent to a tab with bracketed paste mode (`mode 2004`) is wrapped in `\x1b[200~` … `\x1b[201~`; inside the paste an inline line break is spelled as one `\r` (OMP drops LF inside a paste block) and ESC bytes are removed so text cannot close the paste early or inject escapes. If the target has not enabled mode 2004, the line break is degraded to an ordinary space to keep the text on one unsent line, because the tested OMP 19.8.16 still submits on a bare LF (`0x0A`) in the composer.
-- `strict` adds two heuristics on top of `smart`: a physical-style Enter key record arriving later in the same input read block directly after relayed text (with no other non-text function key between), and a lone bare `\r` arriving within 80 ms after a non-ASCII text input burst (for example Chinese IME speech). An intercepted Enter is always inserted as a newline or placed in the paste block and is never replayed as a submit; the window/rule resets afterwards. Ordinary ASCII typing followed by physical Enter is not intercepted. In strict mode, pressing Enter immediately after finishing non-ASCII input may only insert a line break; press Enter once more to submit.
-- The guard applies only to the ordinary main composer. Rename, quick switcher, search, tab menu, settings, approval/password dialogs, sidebar keyboard focus and subsession draft input behave exactly as with `off`. Full-screen AltScreen pages are conservatively left untouched, as is programmatic launcher input such as paste markers or voice auto-insert.
+- `strict` adds two heuristics on top of `smart`: a physical-style Enter key record arriving later in the same input read block directly after relayed text (with no other non-text function key between), and a lone bare `\r` arriving within 80 ms after a non-ASCII text input burst (for example Chinese IME composition). An intercepted Enter is always inserted as a newline or placed in the paste block and is never replayed as a submit; the window/rule resets afterwards. Ordinary ASCII typing followed by physical Enter is not intercepted. In strict mode, pressing Enter immediately after finishing non-ASCII input may only insert a line break; press Enter once more to submit.
+- The guard applies only to the ordinary main composer. Rename, quick switcher, search, tab menu, settings, approval/password dialogs, sidebar keyboard focus and subsession draft input behave exactly as with `off`. Full-screen AltScreen pages are conservatively left untouched, as is programmatic launcher input such as paste markers.
 
 ```yaml
 keys:
   imeEnter: strict   # off | smart (default) | strict
 ```
-
-## Voice input
-
-Voice input stays local: capture runs in the source tab's OMP extension and uses OMP's local speech worker, with no cloud fallback. It never edits OMP's own `stt`, `modelRoles.dictation` or `keybindings.yml`; the tab extension's private client is released after each recording or download so the shared worker can idle out. Requires an OMP version exporting `@oh-my-pi/pi-coding-agent/stt` and `AudioCapture` (tested with OMP 19.8.14).
-
-- `voice.enabled` defaults to `off`. Off leaves the key alone and never opens the microphone.
-- `voice.key` defaults to `Alt+X` and must include Alt, Ctrl or Super. A key already bound by a shortcut (or a shortcut key already used here) is rejected as a conflict; with voice disabled a shortcut may use that key, but enabling voice then fails validation until one is changed.
-- `voice.trigger` is `both` (default), `tap` or `hold`. With `both`, releasing before about 350 ms toggles recording and holding longer ends on release. Hold requires key-release events (Windows console records); terminals without them fall back to tap-to-toggle.
-- `voice.model` is `whisper-large-v3-turbo` (default, ~727 MiB, 99 languages), `whisper-small` (~190 MB) or `whisper-base` (~60 MB). Models never download automatically. The Voice tab shows cache status, path, actual disk usage, download progress and cancel; the inference device follows OMP's local model settings and can fall back to CPU.
-- `voice.language` is `zh` (default), `auto` or `en`. Supplying the language is usually more stable on short phrases than auto detection.
-- `voice.preview` (`on` by default) shows the waveform, confirmed text and dimmed volatile preview above the composer while recording.
-- `voice.autoSend` defaults to `off`. Finished text is inserted into the parent composer or the bound subsession draft, never sent automatically unless enabled. Even when on, it submits only if the target view is still in front; otherwise the draft is kept. The target is fixed when recording starts, so switching tabs or views never reroutes text.
-- `voice.dictionary` maps recognized phrases to fixed replacements. It is deterministic post-recognition text replacement, not an LLM rewrite, and OMP's STT protocol has no acoustic hotword bias. Matching is ASCII case-insensitive, collapses runs of whitespace, prefers the longest source phrase, and runs in one pass without re-replacing results. A replacement of `""` removes the phrase. YAML mapping order is preserved by the editor.
-
-```yaml
-voice:
-  enabled: on
-  dictionary:
-    OMP 塔布斯: omp-tabs
-    M C P: MCP
-    Git Hub: GitHub
-```
-
-**Esc** cancels an active capture or dismisses an error without touching the draft. The **Microphone test** in the Voice tab records for about five seconds and displays the raw and dictionary-processed results without writing to any composer. Errors use stable states such as `model_missing`, `mic_unavailable`, `mic_denied`, `worker_unavailable`, `no_speech`, `session_changed`, `unsupported_host` and `decode_failed`.
 
 ## Motion and command groups
 
@@ -199,7 +163,7 @@ The top bar adapts to the available width. In the default `normal` width mode re
 
 `appearance.tabBarHeight` switches between one, two and three bar rows. One row keeps the active fill, bold text and underline. Two rows put the tab strip above a thin rule with a bold blue indicator under the active tab (amber for a close confirmation). Three rows add an active-fill padding row above the strip without taking extra horizontal space. On short windows the bar falls back to one row.
 
-The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet (dim) and **·** idle (dim, brightened on the active tab for contrast). **♪** marks the tab capturing voice input. Close confirmations temporarily replace the tab title in amber.
+The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet (dim) and **·** idle (dim, brightened on the active tab for contrast). Close confirmations temporarily replace the tab title in amber.
 
 ### Tabs: reopen, pin, rename and reorder
 

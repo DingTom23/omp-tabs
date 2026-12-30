@@ -445,7 +445,7 @@ func TestProjectTabs(t *testing.T) {
 			}
 			pos := start + i
 			after := h[pos+len(needle):]
-			for _, icon := range []string{"·", "◉", "!", "●", "○", "♪", "◆", "✉"} {
+			for _, icon := range []string{"·", "◉", "!", "●", "○", "◆", "✉"} {
 				if strings.HasPrefix(after, icon) {
 					click(ansi.StringWidth(h[:pos]) + 2)
 					return

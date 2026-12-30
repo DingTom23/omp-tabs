@@ -708,8 +708,9 @@ func TestCardFocusDefaultsRoundTripAndUnique(t *testing.T) {
 	if len(s.keys.actions) != total {
 		t.Fatalf("bound chord count %d, want %d", len(s.keys.actions), total)
 	}
-	// Hardcoded local chords outside keyActions stay free too (subsession Alt+J, voice Alt+X).
-	for _, hc := range []chord{{'j', altMod}, s.voice.chord()} {
+	// Hardcoded local chords outside keyActions stay free too (subsession Alt+J),
+	// and Alt+X is released after voice input was removed.
+	for _, hc := range []chord{{'j', altMod}, {'x', altMod}} {
 		if _, taken := s.keys.actions[hc]; taken {
 			t.Fatalf("default keys collide with local %s", hc)
 		}

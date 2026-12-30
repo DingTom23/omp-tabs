@@ -896,11 +896,13 @@ func TestFindShortcutConfigConflictsAndSettings(t *testing.T) {
 	if _, issues := parseSettings([]byte("keys:\n  find: Alt+G\n  newTab: Alt+G\n")); len(issues) == 0 {
 		t.Fatal("duplicate shortcuts accepted")
 	}
-	if _, issues := parseSettings([]byte("voice:\n  enabled: on\n  key: Alt+F\n")); len(issues) == 0 {
-		t.Fatal("voice shortcut stole find's Alt+F default")
+	legacy, issues := parseSettings([]byte("voice:\n  enabled: on\n  key: Alt+F\n"))
+	if len(issues) != 0 || legacy.keys.labels[findAction] != "Alt+F" {
+		t.Fatalf("legacy voice section affected find defaults: %v %q", issues, legacy.keys.labels[findAction])
 	}
-	if _, issues := parseSettings([]byte("voice:\n  enabled: on\n  key: Ctrl+Shift+F\n")); len(issues) == 0 {
-		t.Fatal("voice shortcut stole find's Ctrl+Shift+F fallback")
+	legacy, issues = parseSettings([]byte("keys:\n  voice: Ctrl+Shift+F\n"))
+	if len(issues) != 0 || legacy.keys.labels[findAction] != "Alt+F" || len(legacy.keys.names(findAction)) != 2 {
+		t.Fatalf("legacy keys.voice affected find defaults: %v %q", issues, legacy.keys.names(findAction))
 	}
 
 	// The settings page records, checks conflicts and restores the default.
@@ -916,7 +918,7 @@ func TestFindShortcutConfigConflictsAndSettings(t *testing.T) {
 		keys.keys = a.keys
 		keys.feed(a, []byte(seq))
 	}
-	press("\t\t\t") // Shortcuts group
+	press("\t\t") // Shortcuts group
 	if a.page.group != settingsShortcutGroup {
 		t.Fatalf("settings group %d", a.page.group)
 	}

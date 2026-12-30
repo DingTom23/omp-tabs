@@ -1221,10 +1221,9 @@ func (a *app) subsessionRows(t *tab) []string {
 
 	header := []subLine{h1, h2}
 	body := subBlockLines(st, sub, w, en, now, motion)
-	voice := a.voiceBarLines(t, w, now)
 	prompt := subPromptLines(st, sub, w, en)
 	composer := a.subComposerLines(t, sub, w)
-	bodyH := h - len(header) - len(voice) - len(prompt) - len(composer)
+	bodyH := h - len(header) - len(prompt) - len(composer)
 	if bodyH < 1 && len(composer) > 1 {
 		// Drop the separator and hint first: the input line stays usable.
 		if len(composer) >= 3 {
@@ -1232,21 +1231,16 @@ func (a *app) subsessionRows(t *tab) []string {
 		} else {
 			composer = composer[:1]
 		}
-		bodyH = h - len(header) - len(voice) - len(prompt) - len(composer)
+		bodyH = h - len(header) - len(prompt) - len(composer)
 	}
 	if sub.Prompt != nil {
 		if bodyH < 0 {
 			prompt = nil
 			composer = []subLine{{raw: local("放大窗口查看请求 · Esc 拒绝", "Resize to review · Esc declines")}}
-			bodyH = h - len(header) - len(voice) - len(composer)
+			bodyH = h - len(header) - len(composer)
 		} else {
 			st.visibleRequest = sub.Prompt.ID
 		}
-	}
-	if bodyH < 0 {
-		// Keep the voice bar while there is room; drop optional chrome first.
-		voice = nil
-		bodyH = h - len(header) - len(prompt) - len(composer)
 	}
 	if bodyH < 0 {
 		prompt = nil
@@ -1290,10 +1284,6 @@ func (a *app) subsessionRows(t *tab) []string {
 		}
 	}
 	y += bodyH
-	for _, line := range voice {
-		place(y, line)
-		y++
-	}
 	for _, line := range prompt {
 		place(y, line)
 		y++
