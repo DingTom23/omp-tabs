@@ -1891,6 +1891,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     owner,
     look, // the painters, once they are attached
     paintRevision, // reactive signal OMP's painter cache re-reads on toggle
+    replayRevision, // bumps presenter canaries so OMP replays retired history
     front, // the newest group: open by itself until something follows it
     busy = false, // a run is under way
     replied, // timestamp of the last reply that ended
@@ -2008,6 +2009,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
             try {
               item.wake?.();
             } catch {}
+            schedulePaintedReplay(item);
             continue;
           }
           ids.push(item.id);
@@ -2023,6 +2025,24 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         item.wake?.();
       } catch {}
     }
+  }
+  // OMP keeps retired transcript blocks in terminal scrollback and never
+  // re-reads their cached rows. A revision bump repaints a live card, but a
+  // retired card is only repainted when a presenter-backed retired block
+  // changes and OMP replays the transcript. If the card did not paint after
+  // the wake, it is retired, so bump the revision its presenter canaries read.
+  function schedulePaintedReplay(item) {
+    if (!replayRevision) return;
+    const paints = item.paints ?? 0;
+    clearTimeout(item.repaintCheck);
+    item.repaintCheck = setTimeout(() => {
+      item.repaintCheck = undefined;
+      if ((item.paints ?? 0) !== paints) return;
+      try {
+        replayRevision.bump();
+      } catch {}
+    }, 90);
+    item.repaintCheck.unref?.();
   }
   // One card per `#N` group: the same notices map, noticeSerial and toggle
   // actions serve both presenter-backed notices and painter-backed native
@@ -2046,6 +2066,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   function paintPainted(entry, cx, native) {
     if (nativeExpanded || !look?.labels || !cx || !(cx.width > 0)) return native ?? { rows: [] };
     const item = paintedItem(entry);
+    item.paints = (item.paints ?? 0) + 1;
     const ref = item.group.seq;
     const rows = [];
     if (item.open) paintDetails(rows, item, ref, en, "", 0, 1);
@@ -2121,9 +2142,14 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         // Lazy attach-time load keeps non-TUI runs and unit tests free of an eager pi-tui import.
         const reactive = options.reactive ?? (await import("@oh-my-pi/pi-tui"));
         const revision = reactive.signal(0);
+        const replay = reactive.signal(0);
         paintRevision = {
           read: () => revision(),
           bump: () => { revision.set(revision.peek() + 1); },
+        };
+        replayRevision = {
+          read: () => replay(),
+          bump: () => { replay.set(replay.peek() + 1); },
         };
       } catch {
         /* older hosts fall back to the clock tick */
@@ -2637,13 +2663,22 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     return key;
   }
 
+  // OMP's transcript presenter cache compares these presentations by JSON.
+  // Reading the replay revision subscribes the block; storing it on a label
+  // span (ignored by every renderer) changes the JSON without changing rows,
+  // so a retired block makes OMP replay the transcript after a card toggle.
+  function revisioned(label) {
+    if (replayRevision && Array.isArray(label) && label[0] && typeof label[0] === "object")
+      label[0].rev = replayRevision.read();
+    return label;
+  }
   // OMP's read-group block paints a native `• Read path` row when one of its
   // entries changes from a compact label to `hidden` while its column slot is
   // still mounted. An empty look paints no rows through every transition.
   function blankRead() {
     const label = [span("", "muted")];
     label[0].look = { rows: [] };
-    return { compact: { label } };
+    return { compact: { label: revisioned(label) } };
   }
 
   pi.registerTranscriptPresenter((block) => {
@@ -2691,6 +2726,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       const rows = [];
       if (item.open) paintDetails(rows, item, ref, en, look?.labels ? "" : "  ", look?.labels ? 0 : 2, 1);
       if (look?.labels) label[0].look = noticeLook(item, ref, rows);
+      revisioned(label);
       return { compact: item.open ? { label, rows } : { label } };
     }
     if (block.type !== "toolCall") return;
@@ -2726,7 +2762,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       else if (sessionVerbs.has(draft.name)) draft.terminal = terminals.lookup(args.id);
       const label = [span(clean(block.toolName) + (isTerminal(draft.name) || draft.extension ? "" : "  " + draft.what), muted)];
       label[0].look = { live: true, rows: [{ dot: "run", spans: lookSpans(draft, true) }] };
-      return { compact: { label } };
+      return { compact: { label: revisioned(label) } };
     }
     drafts.delete(block.id);
     if (block.result && !block.isPartial && (!item.done || !item.result)) {
@@ -2738,6 +2774,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (item.open) paintDetails(rows, item, ref, en, "  ", 2, 1);
       const label = itemRow(item, ref);
       if (look?.labels) label[0].look = groupLook(g, en);
+      revisioned(label);
       return { compact: item.open ? { label, rows } : { label } };
     }
     if (g.items[0] !== item) return block.toolName === "read" ? blankRead() : "hidden";
@@ -2768,6 +2805,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (counts.size === 1) label.push(span(category(item), muted));
     else label.push(span([...counts].map(([k, n]) => k + " " + n).join(" · "), muted));
     if (look?.labels) label[0].look = groupLook(g, en);
+    revisioned(label);
     if (!g.open) return { compact: { label } };
     const rows = [];
     for (const [index, entry] of g.items.entries()) {

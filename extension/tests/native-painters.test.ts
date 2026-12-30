@@ -346,21 +346,21 @@ test("wrapPainter takes over IRC, compaction, branch and handoff cards and chain
   expect(irc.getEntries()).toHaveLength(0);
 });
 
-test("painted cards subscribe to a reactive revision so cached rows repaint on toggle", async () => {
-  let reads = 0;
-  let bumps = 0;
+test("painted cards repaint live and trigger replay when retired", async () => {
+  const signals = [];
   const reactive = {
     signal(initial) {
-      let current = initial;
+      const state = { reads: 0, bumps: 0, value: initial };
       const read = () => {
-        reads++;
-        return current;
+        state.reads++;
+        return state.value;
       };
-      read.peek = () => current;
+      read.peek = () => state.value;
       read.set = (next) => {
-        current = next;
-        bumps++;
+        state.value = next;
+        state.bumps++;
       };
+      signals.push(state);
       return read;
     },
   };
@@ -400,10 +400,13 @@ test("painted cards subscribe to a reactive revision so cached rows repaint on t
     images: {},
   };
   const handlers = new Map();
+  let draw;
   const pi = {
     on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
     registerCommand: () => {},
-    registerTranscriptPresenter: () => {},
+    registerTranscriptPresenter: (fn) => {
+      draw = fn;
+    },
     getAllTools: () => [],
   };
   const ctx = {
@@ -434,22 +437,47 @@ test("painted cards subscribe to a reactive revision so cached rows repaint on t
   const painted = () => (fakePaint.painterFor(node)(node, cx).rows ?? []).map((row) => Bun.stripANSI(row).trimEnd());
   let out = painted();
   expect(out[0]).toMatch(/#N\d+ ▸$/);
-  expect(reads).toBe(1);
-  expect(bumps).toBe(0);
+  const [paint, replay] = signals;
+  expect(paint.reads).toBe(1);
+  expect(paint.bumps).toBe(0);
+
+  const canary = { type: "event", id: "canary-1", event: { type: "ttsr_triggered", rules: [{ name: "Rule A", description: "desc" }] } };
+  const firstCard = draw(canary);
+  const firstJson = JSON.stringify(firstCard);
+  expect(firstCard.compact.label[0].rev).toBe(0);
+  expect(replay.reads).toBe(1);
+  expect(replay.bumps).toBe(0);
 
   const ref = out[0].match(/#(N\d+) ▸$/)[1];
   vi.useFakeTimers();
   try {
     toggle(ref);
     vi.advanceTimersByTime(20);
+    expect(paint.bumps).toBe(1);
+    out = painted();
+    expect(paint.reads).toBe(2);
+    expect(out[0]).toMatch(new RegExp(`#${ref} ▾$`));
+    expect(out.join("\n")).toContain("Summary earlier work");
+    // A live card repaints itself; its replay check must not fire.
+    vi.advanceTimersByTime(90);
+    expect(replay.bumps).toBe(0);
+
+    // A retired card never repaints after the wake: bump the presenter
+    // revision so a retired canary makes OMP replay the transcript.
+    toggle(ref);
+    vi.advanceTimersByTime(20);
+    expect(paint.bumps).toBe(2);
+    vi.advanceTimersByTime(90);
+    expect(replay.bumps).toBe(1);
+    const refreshedCard = draw(canary);
+    expect(JSON.stringify(refreshedCard)).not.toBe(firstJson);
+    expect(refreshedCard.compact.label[0].rev).toBe(1);
+    expect(replay.reads).toBe(2);
+    out = painted();
+    expect(out[0]).toMatch(new RegExp(`#${ref} ▸$`));
   } finally {
     vi.useRealTimers();
   }
-  expect(bumps).toBe(1);
-  out = painted();
-  expect(reads).toBe(2);
-  expect(out[0]).toMatch(new RegExp(`#${ref} ▾$`));
-  expect(out.join("\n")).toContain("Summary earlier work");
   // The wake no longer depends on OMP's clock tick for static cards.
   expect(nowCalls).toEqual([]);
 });
