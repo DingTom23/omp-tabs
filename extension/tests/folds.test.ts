@@ -1813,7 +1813,12 @@ test("read groups, edit calls and derived file-change blocks never surface besid
   // OMP can ask for the read group (or a file-change block) with its result
   // before the call's events reach us: hide it instead of drawing it natively.
   const result = { content: [{ type: "text", text: "x" }] };
-  expect(show("read", "r1", { args: { path: "a.ts:1-5" }, result, isPartial: false })).toBe("hidden");
+  const blank = (view) => {
+    expect(view).not.toBe("hidden");
+    expect(view).not.toBe("compact");
+    expect(view.compact.label[0].look.rows).toEqual([]);
+  };
+  blank(show("read", "r1", { args: { path: "a.ts:1-5" }, result, isPartial: false }));
   expect(show("edit", "e9", { args: { path: "b.ts" }, result })).toBe("hidden");
   // A bash call still running can emit derived file-change blocks before its
   // result reaches placeFileCards: they stay hidden as well.
@@ -1830,7 +1835,35 @@ test("read groups, edit calls and derived file-change blocks never surface besid
   });
   fire("tool_execution_start", { toolCallId: "r1", toolName: "read", args: { path: "a.ts:1-5" } });
   fire("tool_execution_end", { toolCallId: "r1", result });
-  expect(show("read", "r1", { args: { path: "a.ts:1-5" }, result, isPartial: false })).toBe("hidden");
+  blank(show("read", "r1", { args: { path: "a.ts:1-5" }, result, isPartial: false }));
+  fire("session_shutdown");
+});
+
+test("a streaming read never switches to OMP's hidden presentation", async () => {
+  const { fire, show, started } = setup("zh", {}, [], undefined, async () => ({ labels: true, dispose() {} }));
+  await started;
+  fire("agent_start");
+  fire("tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "echo" } });
+  // The read streams as our draft look...
+  const draft = show("read", "r1", { args: { path: "a.ts:1-5" }, isPartial: true });
+  expect(draft.compact.label[0].look.live).toBe(true);
+  // ...then joins the fold group as a non-first item. OMP's read-group block
+  // paints a native `• Read path` row when an entry moves from a compact label
+  // to `hidden`, so the row must stay a zero-row compact presentation instead.
+  fire("message_end", {
+    message: {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "b1", name: "bash", arguments: { command: "echo" } },
+        { type: "toolCall", id: "r1", name: "read", arguments: { path: "a.ts:1-5" } },
+      ],
+    },
+  });
+  const result = { content: [{ type: "text", text: "x" }] };
+  fire("tool_execution_end", { toolCallId: "r1", result });
+  const view = show("read", "r1", { args: { path: "a.ts:1-5" }, result, isPartial: false });
+  expect(view).not.toBe("hidden");
+  expect(view.compact.label[0].look.rows).toEqual([]);
   fire("session_shutdown");
 });
 
@@ -1873,7 +1906,10 @@ test("a reloaded presenter hides unknown blocks until session_start rebuilds the
   };
   const result = { content: [{ type: "text", text: "x" }] };
   // Registered but not loaded yet: never let the native read row flash.
-  expect(draw({ type: "toolCall", id: "r1", toolName: "read", args: { path: "a.ts:1-5" }, result, isPartial: false })).toBe("hidden");
+  const read = draw({ type: "toolCall", id: "r1", toolName: "read", args: { path: "a.ts:1-5" }, result, isPartial: false });
+  expect(read).not.toBe("compact");
+  expect(read.compact.label[0].look.rows).toEqual([]);
+  expect(draw({ type: "toolCall", id: "b1", toolName: "bash", args: { command: "echo" }, result, isPartial: false })).toBe("hidden");
   events.get("session_start")({}, ctx);
   expect(draw({ type: "toolCall", id: "r1", toolName: "read", args: { path: "a.ts:1-5" }, result, isPartial: false })).toBe("compact");
   events.get("session_shutdown")();
