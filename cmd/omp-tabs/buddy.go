@@ -29,17 +29,19 @@ const (
 )
 
 type buddyConfig struct {
-	Version     int    `json:"version"` // 1
-	Enabled     bool   `json:"enabled"`
-	SessionID   string `json:"sessionId"` // fixed UUID, resumes the same OMP conversation
-	Name        string `json:"name"`      // default "Buddy"
-	Model       string `json:"model,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	Proactivity string `json:"proactivity"` // quiet | balanced | active
-	Paused      bool   `json:"paused"`
-	Role        string `json:"role,omitempty"`
-	Onboarded   bool   `json:"onboarded"`
-	CreatedAt   int64  `json:"createdAt"`
+	Version     int      `json:"version"` // 1
+	Enabled     bool     `json:"enabled"`
+	SessionID   string   `json:"sessionId"` // fixed UUID, resumes the same OMP conversation
+	Name        string   `json:"name"`      // default "Buddy"
+	Model       string   `json:"model,omitempty"`
+	Effort      string   `json:"effort,omitempty"`
+	Proactivity string   `json:"proactivity"` // quiet | balanced | active
+	Paused      bool     `json:"paused"`
+	Role        string   `json:"role,omitempty"`
+	Onboarded   bool     `json:"onboarded"`
+	MCPAll      bool     `json:"mcpAll,omitempty"`
+	MCPServers  []string `json:"mcpServers,omitempty"`
+	CreatedAt   int64    `json:"createdAt"`
 }
 
 func buddyStateDirFor(sessionDir string) string {
@@ -95,12 +97,38 @@ func buddyProactivityLabel(s string) string {
 	}
 }
 
+func normalizeBuddyMCPServers(list []string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(list))
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
+}
+
 func normalizeBuddyConfig(c buddyConfig) buddyConfig {
 	if c.Version != 1 {
 		c.Version = 1
 	}
 	c.Name = normalizeBuddyName(c.Name)
 	c.Proactivity = normalizeBuddyProactivity(c.Proactivity)
+	if c.MCPAll {
+		c.MCPServers = nil
+	} else {
+		c.MCPServers = normalizeBuddyMCPServers(c.MCPServers)
+	}
 	if c.CreatedAt <= 0 {
 		c.CreatedAt = time.Now().Unix()
 	}
@@ -652,16 +680,78 @@ func (a *app) deleteBuddy(purge bool) {
 	}
 }
 
+func (a *app) notifyBuddyMCP() {
+	t := a.buddyTab()
+	if t == nil || t.dormant || t.channel == "" {
+		return
+	}
+	servers := a.buddy.MCPServers
+	if servers == nil {
+		servers = []string{}
+	}
+	data, err := json.Marshal(struct {
+		MCPAll     bool     `json:"mcpAll"`
+		MCPServers []string `json:"mcpServers"`
+	}{
+		MCPAll:     a.buddy.MCPAll,
+		MCPServers: servers,
+	})
+	if err != nil {
+		return
+	}
+	path := t.channel + ".buddy-mcp"
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+func (a *app) updateBuddyMCP(mcpAll bool, servers []string) {
+	root := a.buddySessionRoot()
+	if root == "" {
+		return
+	}
+	if !a.buddyLoaded {
+		if disk, ok := loadBuddyConfig(root); ok {
+			a.buddy = disk
+		} else {
+			a.buddy = defaultBuddyConfig()
+		}
+		a.buddyLoaded = true
+	}
+	a.preserveBuddyOnboarded(root)
+	a.buddy.MCPAll = mcpAll
+	if mcpAll {
+		a.buddy.MCPServers = nil
+	} else {
+		a.buddy.MCPServers = normalizeBuddyMCPServers(servers)
+	}
+	a.buddy = normalizeBuddyConfig(a.buddy)
+	disk, ok := loadBuddyConfig(root)
+	if !ok || disk.MCPAll != a.buddy.MCPAll || !slices.Equal(disk.MCPServers, a.buddy.MCPServers) ||
+		disk.Enabled != a.buddy.Enabled || disk.Name != a.buddy.Name ||
+		disk.Proactivity != a.buddy.Proactivity || disk.Paused != a.buddy.Paused ||
+		disk.Onboarded != a.buddy.Onboarded || disk.SessionID != a.buddy.SessionID {
+		if err := saveBuddyConfig(root, a.buddy); err != nil {
+			a.alert(local("无法保存 Buddy 设置：", "Could not save Buddy settings: ") + err.Error())
+			return
+		}
+	}
+	a.notifyBuddyMCP()
+}
+
 type buddyRequest struct {
-	V               int    `json:"v,omitempty"`
-	Action          string `json:"action"`
-	Purge           bool   `json:"purge,omitempty"`
-	SessionDir      string `json:"sessionDir,omitempty"`
-	Name            string `json:"name,omitempty"`
-	Proactivity     string `json:"proactivity,omitempty"`
-	ID              string `json:"id,omitempty"`
-	Model           string `json:"model,omitempty"`
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	V               int      `json:"v,omitempty"`
+	Action          string   `json:"action"`
+	Purge           bool     `json:"purge,omitempty"`
+	SessionDir      string   `json:"sessionDir,omitempty"`
+	Name            string   `json:"name,omitempty"`
+	Proactivity     string   `json:"proactivity,omitempty"`
+	ID              string   `json:"id,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	MCPAll          bool     `json:"mcpAll,omitempty"`
+	MCPServers      []string `json:"mcpServers,omitempty"`
 }
 
 var createSessionEfforts = map[string]bool{
@@ -782,6 +872,8 @@ func (a *app) handleBuddyRequest(data []byte) {
 				a.flashNotice(local("主动程度：", "Proactivity: ")+buddyProactivityLabel(a.buddy.Proactivity), accent)
 			}
 		}
+	case "mcp":
+		a.updateBuddyMCP(req.MCPAll, req.MCPServers)
 	case "reset":
 		a.resetBuddy()
 	case "delete", "remove", "soft-delete":

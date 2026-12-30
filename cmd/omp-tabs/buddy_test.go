@@ -1665,3 +1665,78 @@ func TestOpenTabInBackground(t *testing.T) {
 		t.Fatal("expected invalid UUID error")
 	}
 }
+
+func TestBuddyMCPAllowlistPersistenceAndSync(t *testing.T) {
+	buddyTestLocale(t)
+	a, buddy, _, _, sessionDir, _ := newBuddyTestApp(t)
+	buddy.channel = filepath.Join(t.TempDir(), "buddy.close")
+
+	// Default config has no MCP servers allowed.
+	loaded, ok := loadBuddyConfig(sessionDir)
+	if !ok || loaded.MCPAll || len(loaded.MCPServers) != 0 {
+		t.Fatalf("default buddy mcp = %+v ok=%v", loaded, ok)
+	}
+
+	// Extension packet enables explicit allowlist, normalizes/sorts it, persists
+	// buddy.json, and writes .buddy-mcp for the live Buddy tab.
+	a.handleBuddyRequest([]byte(fmt.Sprintf(
+		`{"v":1,"action":"mcp","sessionDir":%q,"mcpAll":false,"mcpServers":[" rea ","cairn","cairn",""]}`,
+		sessionDir,
+	)))
+	loaded, ok = loadBuddyConfig(sessionDir)
+	if !ok || loaded.MCPAll || !slices.Equal(loaded.MCPServers, []string{"cairn", "rea"}) {
+		t.Fatalf("saved allowlist = %+v ok=%v", loaded, ok)
+	}
+	syncBytes, err := os.ReadFile(buddy.channel + ".buddy-mcp")
+	if err != nil {
+		t.Fatalf("missing .buddy-mcp sync file: %v", err)
+	}
+	var syncMsg struct {
+		MCPAll     bool     `json:"mcpAll"`
+		MCPServers []string `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(syncBytes, &syncMsg); err != nil {
+		t.Fatal(err)
+	}
+	if syncMsg.MCPAll || !slices.Equal(syncMsg.MCPServers, []string{"cairn", "rea"}) {
+		t.Fatalf(".buddy-mcp payload = %+v", syncMsg)
+	}
+
+	// Reset and soft-delete/re-enable preserve the Buddy MCP allowlist.
+	a.resetBuddy()
+	loaded, ok = loadBuddyConfig(sessionDir)
+	if !ok || !slices.Equal(loaded.MCPServers, []string{"cairn", "rea"}) {
+		t.Fatalf("resetBuddy lost mcpServers: %+v", loaded)
+	}
+	if _, err := softDeleteBuddy(sessionDir); err != nil {
+		t.Fatal(err)
+	}
+	reenabled, _, err := enableBuddy(sessionDir, 1800000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(reenabled.MCPServers, []string{"cairn", "rea"}) {
+		t.Fatalf("re-enable lost mcpServers: %+v", reenabled)
+	}
+
+	// Switching to mcpAll clears redundant server list and updates .buddy-mcp.
+	a.buddy = reenabled
+	a.handleBuddyRequest([]byte(fmt.Sprintf(
+		`{"v":1,"action":"mcp","sessionDir":%q,"mcpAll":true,"mcpServers":["cairn"]}`,
+		sessionDir,
+	)))
+	loaded, ok = loadBuddyConfig(sessionDir)
+	if !ok || !loaded.MCPAll || len(loaded.MCPServers) != 0 {
+		t.Fatalf("mcpAll config = %+v ok=%v", loaded, ok)
+	}
+	syncBytes, err = os.ReadFile(buddy.channel + ".buddy-mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(syncBytes, &syncMsg); err != nil {
+		t.Fatal(err)
+	}
+	if !syncMsg.MCPAll || len(syncMsg.MCPServers) != 0 {
+		t.Fatalf(".buddy-mcp all payload = %+v", syncMsg)
+	}
+}

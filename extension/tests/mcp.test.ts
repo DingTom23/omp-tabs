@@ -368,39 +368,51 @@ test("computeMcpToolSync hides disabled tools and restores previously hidden loa
   expect(s3.hiddenByPmcp.size).toBe(0);
 });
 
-test("Buddy tabHost installs /pmcp, publishes .mcp-state and syncs only active MCP tools", async () => {
+test("Buddy tabHost installs /pmcp, publishes .mcp-state and syncs only Buddy-allowed MCP tools", async () => {
   const allTools = [
     { name: "project_overview" },
     { name: "read" },
     { name: "mcp__browse_go", mcpServerName: "browse" },
     { name: "mcp__rea_scan", mcpServerName: "rea" },
   ];
-  const t = startTabHost({ buddy: true, activeTools: ["project_overview", "read"], allTools });
+  const t = startTabHost({ buddy: true, activeTools: ["project_overview", "read", "mcp__browse_go", "mcp__rea_scan"], allTools });
   try {
     expect(t.commands.has("pmcp")).toBe(true);
     expect(t.commands.has("workflow")).toBe(false);
     expect(t.commands.has("session")).toBe(false);
     expect(t.tools.has("create_session")).toBe(true);
 
+    // By default Buddy blocks all MCP tools even if loaded.
     t.fire("session_start");
+    expect(await until(() => !t.activeTools().includes("mcp__rea_scan"))).toBe(true);
+    expect(t.activeTools()).not.toContain("mcp__browse_go");
     expect(existsSync(t.channel + ".mcp-state")).toBe(true);
     expect(JSON.parse(readFileSync(t.channel + ".mcp-state", "utf8"))).toEqual({
       loaded: ["browse", "rea"],
     });
 
-    // A Buddy session can be running an MCP tool in its active set. Disabling
-    // servers removes that tool but never adds the inactive browse tool.
-    t.setActive(["project_overview", "read", "mcp__rea_scan"]);
+    // Opting in "rea" via Buddy MCP sync activates only rea, never browse.
+    writeFileSync(t.channel + ".buddy-mcp", JSON.stringify({ mcpAll: false, mcpServers: ["rea"] }));
+    expect(await until(() => t.activeTools().includes("mcp__rea_scan"))).toBe(true);
+    expect(t.activeTools()).not.toContain("mcp__browse_go");
+
+    // Project /pmcp disabling hides rea immediately and never exposes browse.
     writeFileSync(t.channel + ".mcp", JSON.stringify({ disabled: ["rea", "browse"] }));
     expect(await until(() => !t.activeTools().includes("mcp__rea_scan"))).toBe(true);
-    expect(t.activeTools()).toEqual(["project_overview", "read"]);
     expect(t.activeTools()).not.toContain("mcp__browse_go");
     expect(existsSync(t.channel + ".mcp")).toBe(false);
 
-    // Re-enabling restores only the tool pmcp itself hid, not inactive ones.
+    // Re-enabling in /pmcp restores rea (still allowed in Buddy), never browse.
     writeFileSync(t.channel + ".mcp", JSON.stringify({ disabled: [] }));
     expect(await until(() => t.activeTools().includes("mcp__rea_scan"))).toBe(true);
-    expect(t.activeTools()).toEqual(["project_overview", "read", "mcp__rea_scan"]);
+    expect(t.activeTools()).not.toContain("mcp__browse_go");
+
+    // Removing rea from Buddy allowlist hides it, and a later /pmcp sync never brings it back.
+    writeFileSync(t.channel + ".buddy-mcp", JSON.stringify({ mcpAll: false, mcpServers: [] }));
+    expect(await until(() => !t.activeTools().includes("mcp__rea_scan"))).toBe(true);
+    writeFileSync(t.channel + ".mcp", JSON.stringify({ disabled: [] }));
+    await Bun.sleep(60);
+    expect(t.activeTools()).not.toContain("mcp__rea_scan");
     expect(t.activeTools()).not.toContain("mcp__browse_go");
     expect(JSON.parse(readFileSync(t.channel + ".mcp-state", "utf8"))).toEqual({
       loaded: ["browse", "rea"],
