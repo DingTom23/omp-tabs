@@ -127,7 +127,7 @@ Run **`/buddy`** inside any tab to open a project-scoped companion tab (`◇ Bud
 
 Tab numbers `#N` in the tab bar, sidebar and snapshot are a live display convenience that renumbers when a tab closes. Buddy and tools use stable session identities instead: the `sessionId` (or the short id shown in `project_overview`) plus the session name/title. Durable memory, reports and follow-ups should cite those stable ids; `message_session` still accepts `#N` for quick current-window addressing and can wake a closed saved session by `sessionId`.
 
-Commands: `/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`.
+Commands: `/buddy [open|memory|settings|mcp [list|on <name...>|off <name...>|only <name...>|all|none]|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`. Buddy keeps `bash`, `eval`, `edit`, `write` and `task` disabled, and starts with no MCP tools by default; use `/buddy mcp on <name...>` (or **Buddy MCP** under `/buddy settings`) to opt in specific direct MCP servers per project (for example `cairn`) while still respecting the project `/pmcp` blacklist.
 
 Ordinary coding tabs get a separate, lightweight **Project Memory** at `<sessionDir>/memory/MEMORY.md` (plus topic `.md` files in `<sessionDir>/memory/`). It auto-loads the first 200 lines or 25 KB (after stripping YAML frontmatter and HTML comments) once at session start and freezes that block for the session to protect prompt cache. Oversized writes/edits to `MEMORY.md` receive a gentle reminder to split details into topic files. Buddy reads `MEMORY.md` read-only and keeps its own five ledgers isolated.
 

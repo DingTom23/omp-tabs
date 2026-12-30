@@ -869,7 +869,13 @@ export function saveProjectDisabledMcps(cwd, disabledNames) {
   }
 }
 
-export function computeMcpToolSync(allTools, activeTools, disabledNames, hiddenByPmcp = new Set()) {
+export function computeMcpToolSync(
+  allTools,
+  activeTools,
+  disabledNames,
+  hiddenByPmcp = new Set(),
+  isToolAllowed,
+) {
   const disabledSet = new Set((disabledNames ?? []).filter(Boolean));
   const toolByName = new Map();
   for (const tool of allTools ?? []) {
@@ -900,6 +906,9 @@ export function computeMcpToolSync(allTools, activeTools, disabledNames, hiddenB
     const srv = tool.mcpServerName;
     if (typeof srv === "string" && disabledSet.has(srv)) {
       nextHidden.add(name);
+      continue;
+    }
+    if (typeof isToolAllowed === "function" && !isToolAllowed(tool)) {
       continue;
     }
     keptSet.add(name);
@@ -980,7 +989,7 @@ function usageText(env = process.env) {
   ].join("\n");
 }
 
-export function installProjectMcp(pi, channel) {
+export function installProjectMcp(pi, channel, options = {}) {
   let hiddenByPmcp = new Set();
   let lastPublishedLoaded = "";
 
@@ -1000,10 +1009,16 @@ export function installProjectMcp(pi, channel) {
   const applyDisabledList = async (disabledNames) => {
     const allTools = pi.getAllTools?.() ?? [];
     const activeTools = pi.getActiveTools?.() ?? [];
-    const sync = computeMcpToolSync(allTools, activeTools, disabledNames, hiddenByPmcp);
+    const isAllowed = typeof options.isToolAllowed === "function"
+      ? (tool) => options.isToolAllowed(tool, disabledNames)
+      : undefined;
+    const sync = computeMcpToolSync(allTools, activeTools, disabledNames, hiddenByPmcp, isAllowed);
     hiddenByPmcp = sync.hiddenByPmcp;
     if (sync.changed) {
       await Promise.resolve(pi.setActiveTools?.(sync.nextActive)).catch(() => {});
+    }
+    if (typeof options.onSync === "function") {
+      await Promise.resolve(options.onSync(disabledNames)).catch(() => {});
     }
   };
 

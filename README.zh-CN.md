@@ -127,7 +127,7 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 
 顶栏、侧边栏和快照里的标签编号 `#N` 只是当前显示位置，关闭标签后会重新连续编号。Buddy 与工具改用稳定的会话身份：`sessionId`（或 `project_overview` 中显示的短 ID）加会话名称/标题；长期记忆、汇报和后续跟进应引用这些稳定标识。`message_session` 仍接受 `#N` 作为当前窗口的快捷定位，也能用 `sessionId` 唤醒已关闭的历史会话。
 
-常用命令：`/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。
+常用命令：`/buddy [open|memory|settings|mcp [list|on <name...>|off <name...>|only <name...>|all|none]|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。Buddy 默认继续禁用 `bash`、`eval`、`edit`、`write`、`task` 且不加载任何 MCP；若某项目需要 Buddy 直接调用指定直出 MCP（例如 `cairn`），可用 `/buddy mcp on <名称...>`（或在 `/buddy settings` → **Buddy MCP** 中勾选）按项目白名单放行，同时仍受项目 `/pmcp` 黑名单约束。
 
 普通编程标签配有独立轻量的 **项目记忆（`MEMORY.md`）**，位于 `<sessionDir>/memory/MEMORY.md`（主题文件同目录）。会话启动时按 Claude Code 口径（去除 YAML frontmatter 和 HTML 注释后）只读取前 **200 行或 25 KB**（先到为准），并在本会话内冻结该块以保护 Prompt Cache；若 `write`/`edit` 使 `MEMORY.md` 超出限制，会收到拆分为主题文件的轻量提示。Buddy 可只读查阅 `MEMORY.md`，但与自身的五本账本物理隔离。
 

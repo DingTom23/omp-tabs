@@ -5,8 +5,9 @@ import { basename, dirname, join } from "node:path";
 import {
   BUDDY_ACTIVE_TOOLS, BUDDY_CONTEXT_MARKER, BUDDY_CONTEXT_MAX_CHARS, BUDDY_ESSENTIAL_TOOLS, BUDDY_MEMORY_MARKER,
   BUDDY_ONBOARDING_MARKER, BUDDY_ONBOARDING_TEXT, BUDDY_PROMPT, BUDDY_PROMPT_MARKER, applyBuddySystemPrompt,
-  buddyConfigPath, buddyStatusSummary, buildBuddyContext, installBuddy, markBuddyOnboarded,
-  parseBuddyAction, parseBuddyCommand, readBuddyConfig, readBuddyOnboarded,
+  buddyConfigPath, buddyStatusSummary, buildBuddyContext, installBuddy, isBuddyMcpServerAllowed, markBuddyOnboarded,
+  normalizeBuddyMcpServers, parseBuddyAction, parseBuddyCommand, readBuddyConfig, readBuddyMcpConfig,
+  readBuddyOnboarded, saveBuddyMcpConfig,
 } from "../src/omp-tabs-buddy.ts";
 import { createRelayGuard } from "../src/omp-tabs-buddy-relay.ts";
 import { appendMemoryEntry, readMemoryEntries } from "../src/omp-tabs-buddy-memory.ts";
@@ -31,7 +32,7 @@ const T = {
   Literal: (v) => ({ kind: "literal", v }),
 };
 
-function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-555555555555", env = {}, kind = "main", mode = "tui", options = {}, sessionName: initialName = "", activeTools: initialActiveTools } = {}) {
+function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-555555555555", env = {}, kind = "main", mode = "tui", options = {}, sessionName: initialName = "", activeTools: initialActiveTools, allTools: initialAllTools, cwd: initialCwd } = {}) {
   const handlers = new Map();
   const commands = new Map();
   const tools = new Map();
@@ -39,6 +40,7 @@ function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-5555555
   const customViews = [];
   let sessionName = initialName;
   let activeTools = initialActiveTools ?? [...BUDDY_ACTIVE_TOOLS, "bash", "edit", "write", "task", "mcp__rea_scan"];
+  const allTools = initialAllTools ?? activeTools.map((name) => ({ name }));
   const pi = {
     typebox: { Type: T },
     on: (name, fn) => {
@@ -49,16 +51,16 @@ function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-5555555
     registerTool: (tool) => tools.set(tool.name, tool),
     getSessionName: () => sessionName,
     setSessionName: (name) => { sessionName = String(name ?? ""); },
-    getAllTools: () => activeTools.map((name) => ({ name })),
+    getAllTools: () => allTools,
     getActiveTools: () => [...activeTools],
     setActiveTools: async (next) => { activeTools = [...next]; },
   };
   const channel = join(dir(), "tab.close");
-  installBuddy(pi, channel, env, options);
+  const handle = installBuddy(pi, channel, env, options);
   const ctx = {
     mode,
     agent: { kind },
-    cwd: dir(),
+    cwd: initialCwd ?? dir(),
     sessionManager: {
       getSessionId: () => sessionId,
       getSessionDir: () => sessionDir,
@@ -86,7 +88,7 @@ function host({ sessionDir = dir(), sessionId = "11111111-2222-3333-4444-5555555
     return last;
   };
   return {
-    channel, commands, tools, notices, customViews, ctx, run, fire,
+    channel, commands, tools, notices, customViews, ctx, run, fire, handle,
     sessionName: () => sessionName,
     activeTools: () => [...activeTools],
   };
@@ -126,8 +128,8 @@ test("buddy command rejects unknown arguments and ignores subagents or non-tui s
   await h.run("nonsense");
   expect(existsSync(h.channel + ".buddy")).toBe(false);
   expect(h.notices.map((n) => n.text)).toEqual([
-    "/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]",
-    "/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]",
+    "/buddy [open|memory|settings|mcp|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]",
+    "/buddy [open|memory|settings|mcp|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]",
   ]);
   expect(h.notices.every((n) => n.level === "warning")).toBe(true);
   h.notices.length = 0;
@@ -163,6 +165,16 @@ test("parseBuddyAction accepts only the documented subcommands", () => {
     action: "jump", target: "11111111-2222-3333-4444-555555555555", turn: 12,
   });
   expect(parseBuddyCommand("jump not-a-uuid")).toBeUndefined();
+  expect(parseBuddyAction("mcp")).toBe("mcp");
+  expect(parseBuddyCommand("mcp")).toEqual({ action: "mcp", op: "list", names: [] });
+  expect(parseBuddyCommand("mcp status")).toEqual({ action: "mcp", op: "list", names: [] });
+  expect(parseBuddyCommand("mcp on cairn rea")).toEqual({ action: "mcp", op: "on", names: ["cairn", "rea"] });
+  expect(parseBuddyCommand("mcp off cairn")).toEqual({ action: "mcp", op: "off", names: ["cairn"] });
+  expect(parseBuddyCommand("mcp only cairn")).toEqual({ action: "mcp", op: "only", names: ["cairn"] });
+  expect(parseBuddyCommand("mcp all")).toEqual({ action: "mcp", op: "all", names: [] });
+  expect(parseBuddyCommand("mcp none")).toEqual({ action: "mcp", op: "none", names: [] });
+  expect(parseBuddyCommand("mcp reset")).toEqual({ action: "mcp", op: "none", names: [] });
+  expect(parseBuddyCommand("mcp bogus")).toEqual({ action: "mcp", op: "unknown", rawOp: "bogus", names: [] });
 });
 
 test("status reports name, proactivity, pause state and storage path without touching control files", async () => {
@@ -574,4 +586,173 @@ test("proactive internal wakes never inject first-run onboarding", () => {
   const real = h.fire("before_agent_start", { systemPrompt: ["base"], prompt: "帮我看看这个项目" });
   const realDynamic = real.systemPrompt.find((block) => String(block).includes(BUDDY_CONTEXT_MARKER));
   expect(realDynamic).toContain(BUDDY_ONBOARDING_MARKER);
+});
+
+test("Buddy MCP allowlist opts in direct MCP servers while keeping bash/eval and /pmcp-disabled servers blocked", async () => {
+  const sessionDir = dir();
+  const cwd = dir();
+  const agentDir = dir();
+  mkdirSync(join(sessionDir, ".omp-tabs-buddy"), { recursive: true });
+  writeFileSync(
+    buddyConfigPath(sessionDir),
+    JSON.stringify({
+      version: 1,
+      enabled: true,
+      sessionId: "11111111-2222-3333-4444-555555555555",
+      name: "Buddy",
+      proactivity: "balanced",
+      paused: false,
+      onboarded: true,
+      createdAt: 1,
+    }),
+  );
+  writeFileSync(
+    join(agentDir, "mcp.json"),
+    JSON.stringify({
+      mcpServers: {
+        cairn: { command: "cairn" },
+        browse: { command: "browse" },
+        unloaded: { command: "unloaded" },
+      },
+    }),
+  );
+  const allTools = [
+    ...BUDDY_ACTIVE_TOOLS.map((name) => ({ name })),
+    { name: "bash", mcpServerName: "cairn" },
+    { name: "eval", mcpServerName: "cairn" },
+    { name: "edit" },
+    { name: "write" },
+    { name: "mcp__cairn_list", mcpServerName: "cairn" },
+    { name: "mcp__cairn_record", mcpServerName: "cairn" },
+    { name: "mcp__browse_execute", mcpServerName: "browse" },
+  ];
+  const h = host({
+    sessionDir,
+    cwd,
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en", PI_CODING_AGENT_DIR: agentDir },
+    activeTools: allTools.map((t) => t.name),
+    allTools,
+  });
+
+  // Default: zero MCP tools and no bash/eval/edit/write.
+  await h.fire("session_start", {}, h.ctx);
+  expect(h.activeTools()).toEqual([...BUDDY_ACTIVE_TOOLS]);
+  expect(buddyStatusSummary(sessionDir, true)).toContain("mcp: none");
+  expect(buddyStatusSummary(sessionDir, false)).toContain("MCP：未启用");
+
+  // /buddy mcp on cairn persists to buddy.json, publishes launcher packet,
+  // and immediately exposes only cairn direct MCP tools (never bash/eval/browse).
+  await h.run("mcp on cairn");
+  expect(readBuddyMcpConfig(sessionDir)).toEqual({ mcpAll: false, mcpServers: ["cairn"] });
+  expect(JSON.parse(readFileSync(h.channel + ".buddy", "utf8"))).toEqual({
+    v: 1, action: "mcp", sessionDir, mcpAll: false, mcpServers: ["cairn"],
+  });
+  expect(h.activeTools()).toContain("mcp__cairn_list");
+  expect(h.activeTools()).toContain("mcp__cairn_record");
+  expect(h.activeTools()).not.toContain("mcp__browse_execute");
+  expect(h.activeTools()).not.toContain("bash");
+  expect(h.activeTools()).not.toContain("eval");
+  expect(buddyStatusSummary(sessionDir, true)).toContain("mcp: cairn");
+
+  // Existing Buddy config fields stay intact.
+  const rawDisk = JSON.parse(readFileSync(buddyConfigPath(sessionDir), "utf8"));
+  expect(rawDisk.onboarded).toBe(true);
+  expect(rawDisk.enabled).toBe(true);
+  expect(rawDisk.mcpServers).toEqual(["cairn"]);
+
+  // Project /pmcp blacklist overrides Buddy's allowlist.
+  mkdirSync(join(cwd, ".omp"), { recursive: true });
+  writeFileSync(join(cwd, ".omp", "config.yml"), "disabledExtensions:\n  - mcp:cairn\n");
+  await h.fire("before_agent_start", {}, h.ctx);
+  expect(h.activeTools()).not.toContain("mcp__cairn_list");
+  expect(h.activeTools()).not.toContain("mcp__cairn_record");
+
+  // /buddy mcp list reflects project-disabled status clearly.
+  await h.run("mcp list");
+  expect(h.notices.at(-1).text).toContain("cairn");
+  expect(h.notices.at(-1).text).toContain("disabled by /pmcp");
+
+  // Clearing project blacklist restores cairn on next sync.
+  rmSync(join(cwd, ".omp", "config.yml"));
+  await h.fire("before_agent_start", {}, h.ctx);
+  expect(h.activeTools()).toContain("mcp__cairn_list");
+
+  // /buddy mcp all allows all project-enabled direct MCPs; /buddy mcp off browse
+  // converts to an explicit allowlist without browse.
+  await h.run("mcp all");
+  expect(readBuddyMcpConfig(sessionDir)).toEqual({ mcpAll: true, mcpServers: [] });
+  expect(h.activeTools()).toContain("mcp__cairn_list");
+  expect(h.activeTools()).toContain("mcp__browse_execute");
+  expect(buddyStatusSummary(sessionDir, true)).toContain("mcp: all");
+
+  await h.run("mcp off browse");
+  expect(readBuddyMcpConfig(sessionDir)).toEqual({ mcpAll: false, mcpServers: ["cairn", "unloaded"] });
+  expect(h.activeTools()).toContain("mcp__cairn_list");
+  expect(h.activeTools()).not.toContain("mcp__browse_execute");
+
+  // /buddy mcp on unloaded warns that reload/reopen is needed to connect.
+  await h.run("mcp only unloaded");
+  expect(h.notices.at(-1).text).toContain("/reload");
+  expect(h.activeTools()).not.toContain("mcp__cairn_list");
+
+  // /buddy mcp none restores default zero-MCP tool set.
+  await h.run("mcp none");
+  expect(readBuddyMcpConfig(sessionDir)).toEqual({ mcpAll: false, mcpServers: [] });
+  expect(h.activeTools()).toEqual([...BUDDY_ACTIVE_TOOLS]);
+
+  // .buddy-mcp sync file pushed by launcher updates live Buddy tools immediately.
+  saveBuddyMcpConfig(sessionDir, { mcpAll: false, mcpServers: ["cairn"] });
+  writeFileSync(h.channel + ".buddy-mcp", JSON.stringify({ mcpAll: false, mcpServers: ["cairn"] }));
+  h.handle.poll();
+  await Bun.sleep(10);
+  expect(existsSync(h.channel + ".buddy-mcp")).toBe(false);
+  expect(h.activeTools()).toContain("mcp__cairn_list");
+  expect(h.activeTools()).not.toContain("mcp__browse_execute");
+
+  // Helper unit checks.
+  expect(normalizeBuddyMcpServers([" rea ", "cairn", "cairn", ""])).toEqual(["cairn", "rea"]);
+  expect(isBuddyMcpServerAllowed("cairn", { mcpAll: false, mcpServers: ["cairn"] }, [])).toBe(true);
+  expect(isBuddyMcpServerAllowed("cairn", { mcpAll: false, mcpServers: ["cairn"] }, ["cairn"])).toBe(false);
+  expect(isBuddyMcpServerAllowed("browse", { mcpAll: true, mcpServers: [] }, [])).toBe(true);
+});
+
+test("/buddy settings exposes Buddy MCP picker overlay and toggles servers cleanly", async () => {
+  const sessionDir = dir();
+  const cwd = dir();
+  const agentDir = dir();
+  mkdirSync(join(sessionDir, ".omp-tabs-buddy"), { recursive: true });
+  writeFileSync(
+    buddyConfigPath(sessionDir),
+    JSON.stringify({
+      version: 1, enabled: true, sessionId: "11111111-2222-3333-4444-555555555555",
+      name: "Buddy", proactivity: "balanced", paused: false, createdAt: 1,
+    }),
+  );
+  writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { cairn: { command: "cairn" } } }));
+  const h = host({
+    sessionDir, cwd,
+    env: { OMP_TABS_BUDDY: "1", OMP_TABS_LANG: "en", PI_CODING_AGENT_DIR: agentDir },
+    activeTools: [...BUDDY_ACTIVE_TOOLS],
+    allTools: [...BUDDY_ACTIVE_TOOLS.map((name) => ({ name })), { name: "mcp__cairn_list", mcpServerName: "cairn" }],
+  });
+
+  await h.run("settings");
+  const settingsView = h.customViews.at(-1);
+  expect(settingsView.render(80).join("\n")).toContain("Buddy MCP");
+  // Move down twice to Buddy MCP (index 2) and press Enter to open picker.
+  await settingsView.handleInput("\x1b[B");
+  await settingsView.handleInput("\x1b[B");
+  await settingsView.handleInput("\r");
+  expect(h.customViews).toHaveLength(2);
+  const mcpView = h.customViews.at(-1);
+  expect(mcpView.render(80).join("\n")).toContain("cairn");
+  // Move down to cairn (row 1) and toggle it on.
+  await mcpView.handleInput("\x1b[B");
+  await mcpView.handleInput(" ");
+  expect(readBuddyMcpConfig(sessionDir)).toEqual({ mcpAll: false, mcpServers: ["cairn"] });
+  expect(h.activeTools()).toContain("mcp__cairn_list");
+  // Press 'c' to clear back to none.
+  await mcpView.handleInput("c");
+  expect(readBuddyMcpConfig(sessionDir)).toEqual({ mcpAll: false, mcpServers: [] });
+  expect(h.activeTools()).not.toContain("mcp__cairn_list");
 });

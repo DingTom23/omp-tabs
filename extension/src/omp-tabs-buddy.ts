@@ -2,7 +2,7 @@
 // This extension bridge exposes `/buddy`, publishes control requests, and in
 // the Buddy process only wires the Phase 2 observation, search, memory and
 // relay tools plus zero-model context snapshots and first-run onboarding.
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { installBuddyCompaction } from "./omp-tabs-buddy-compact.ts";
 import { installBuddyObserve, buildProjectSnapshot, collectProjectObservation } from "./omp-tabs-buddy-observe.ts";
@@ -13,6 +13,12 @@ import {
 import { installBuddyProactive, isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
 import { createRelayGuard, installBuddyRelay, installCreateSession, publishOpenSession } from "./omp-tabs-buddy-relay.ts";
 import { installBuddySearch } from "./omp-tabs-buddy-search.ts";
+import {
+  discoverProjectMcpServers,
+  ompAgentDir,
+  parseProjectDisabledMcps,
+  projectConfigPath,
+} from "./omp-tabs-mcp.ts";
 import { reader } from "./omp-tabs-views.ts";
 
 export { BUDDY_MEMORY_MARKER, BUDDY_MEMORY_MAX_CHARS };
@@ -28,6 +34,10 @@ export const BUDDY_SNAPSHOT_TOKENS = 300;
 export const BUDDY_ESSENTIAL_TOOLS = ["project_overview", "search_sessions", "read_session", "project_memory", "message_session", "create_session", "buddy_stay_silent", "buddy_decisions"];
 export const BUDDY_ACTIVE_TOOLS = [...BUDDY_ESSENTIAL_TOOLS, "read", "read_file", "grep", "glob", "ls"];
 const BUDDY_ACTIVE_TOOL_SET = new Set(BUDDY_ACTIVE_TOOLS);
+const BUDDY_FORBIDDEN_TOOLS = new Set([
+  "bash", "eval", "edit", "write", "task", "admin_run", "subsession", "workflow",
+  "shell_open", "shell_send", "shell_read", "shell_query", "shell_watch", "shell_close",
+]);
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROACTIVITIES = ["quiet", "balanced", "active"];
 
@@ -116,6 +126,34 @@ export function parseBuddyCommand(args) {
       if (turnRaw && !/^\d+$/.test(turnRaw)) return undefined;
       return { action: "jump", target: id, ...(turnRaw ? { turn: Number(turnRaw) } : {}) };
     }
+    case "mcp": {
+      const parts = restText ? restText.split(/\s+/).filter(Boolean) : [];
+      if (parts.length === 0) return { action: "mcp", op: "list", names: [] };
+      const sub = parts[0].toLowerCase();
+      const names = parts.slice(1);
+      if (sub === "list" || sub === "status") {
+        return names.length === 0 ? { action: "mcp", op: "list", names: [] } : { action: "mcp", op: "help", names: [] };
+      }
+      if (sub === "help" || sub === "-h" || sub === "--help") {
+        return { action: "mcp", op: "help", names: [] };
+      }
+      if (sub === "all") {
+        return names.length === 0 ? { action: "mcp", op: "all", names: [] } : { action: "mcp", op: "help", names: [] };
+      }
+      if (sub === "none" || sub === "reset" || sub === "clear") {
+        return names.length === 0 ? { action: "mcp", op: "none", names: [] } : { action: "mcp", op: "help", names: [] };
+      }
+      if (sub === "on" || sub === "add" || sub === "allow" || sub === "enable") {
+        return { action: "mcp", op: "on", names };
+      }
+      if (sub === "off" || sub === "remove" || sub === "deny" || sub === "disable") {
+        return { action: "mcp", op: "off", names };
+      }
+      if (sub === "only") {
+        return { action: "mcp", op: "only", names };
+      }
+      return { action: "mcp", op: "unknown", rawOp: parts[0], names: [] };
+    }
     default:
       return undefined;
   }
@@ -140,6 +178,93 @@ export function readBuddyConfig(sessionDir) {
   } catch {
     return fallback;
   }
+}
+
+export function normalizeBuddyMcpServers(list) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (typeof raw !== "string") continue;
+    const name = raw.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out.sort();
+}
+
+export function readBuddyMcpConfig(sessionDir) {
+  const fallback = { mcpAll: false, mcpServers: [] };
+  if (!sessionDir) return fallback;
+  try {
+    const data = readFileSync(buddyConfigPath(sessionDir), "utf8");
+    if (data.length > 1024 * 1024) return fallback;
+    const raw = JSON.parse(data);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.version !== 1) return fallback;
+    const mcpAll = raw.mcpAll === true;
+    const mcpServers = mcpAll ? [] : normalizeBuddyMcpServers(raw.mcpServers);
+    return { mcpAll, mcpServers };
+  } catch {
+    return fallback;
+  }
+}
+
+// Persist Buddy's MCP allowlist into buddy.json atomically without disturbing
+// other config fields managed by the launcher.
+export function saveBuddyMcpConfig(sessionDir, { mcpAll = false, mcpServers = [] } = {}) {
+  if (!sessionDir) return false;
+  const file = buddyConfigPath(sessionDir);
+  const nextAll = Boolean(mcpAll);
+  const nextServers = nextAll ? [] : normalizeBuddyMcpServers(mcpServers);
+  let raw = null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.version === 1) {
+      raw = parsed;
+    }
+  } catch {
+    // Missing or unreadable file: create a minimal disabled v1 config so
+    // enableBuddy preserves the MCP preference when Buddy is opened later.
+  }
+  if (!raw) {
+    raw = {
+      version: 1,
+      enabled: false,
+      name: "Buddy",
+      proactivity: "balanced",
+      paused: false,
+      createdAt: Math.floor(Date.now() / 1000),
+    };
+  }
+  if (nextAll) {
+    raw.mcpAll = true;
+    delete raw.mcpServers;
+  } else {
+    delete raw.mcpAll;
+    if (nextServers.length > 0) raw.mcpServers = nextServers;
+    else delete raw.mcpServers;
+  }
+  const data = JSON.stringify(raw, null, 2) + "\n";
+  const tmp = file + `.tmp-${process.pid}-${Date.now().toString(36)}`;
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  try {
+    writeFileSync(tmp, data, { mode: 0o600 });
+    renameSync(tmp, file);
+    return true;
+  } catch {
+    try { writeFileSync(file, data, { mode: 0o600 }); return true; } catch {}
+    try { unlinkSync(tmp); } catch {}
+    return false;
+  }
+}
+
+export function isBuddyMcpServerAllowed(serverName, mcpConfig, disabledServers = []) {
+  if (typeof serverName !== "string" || !serverName) return false;
+  const disabledSet = disabledServers instanceof Set ? disabledServers : new Set((disabledServers ?? []).filter(Boolean));
+  if (disabledSet.has(serverName)) return false;
+  if (mcpConfig?.mcpAll === true) return true;
+  const allowed = Array.isArray(mcpConfig?.mcpServers) ? mcpConfig.mcpServers : [];
+  return allowed.includes(serverName);
 }
 
 export function readBuddyOnboarded(sessionDir) {
@@ -180,20 +305,29 @@ export function markBuddyOnboarded(sessionDir) {
 
 const plain = (value) => String(value ?? "").replace(/[\p{Cc}\p{Cf}]+/gu, " ").replace(/\s+/gu, " ").trim();
 
+function formatBuddyMcpLabel(mcpCfg, en = true) {
+  if (mcpCfg?.mcpAll) return en ? "all" : "全部项目已启用";
+  const list = Array.isArray(mcpCfg?.mcpServers) ? mcpCfg.mcpServers : [];
+  if (list.length === 0) return en ? "none" : "未启用";
+  if (list.length <= 2) return list.map(plain).join(", ");
+  return en ? `${list.length} servers` : `${list.length} 项`;
+}
+
 export function buddyStatusSummary(sessionDir, en = true) {
   const cfg = readBuddyConfig(sessionDir);
+  const mcpCfg = readBuddyMcpConfig(sessionDir);
   const name = plain(cfg.name) || "Buddy";
   const dir = sessionDir ? join(sessionDir, BUDDY_STATE_DIR) : BUDDY_STATE_DIR;
   if (en) {
     return [
       `Buddy: ${name}`, `proactivity: ${cfg.proactivity}`, `paused: ${cfg.paused ? "yes" : "no"}`,
-      `enabled: ${cfg.enabled ? "yes" : "no"}`, `storage: ${dir}`,
+      `enabled: ${cfg.enabled ? "yes" : "no"}`, `mcp: ${formatBuddyMcpLabel(mcpCfg, true)}`, `storage: ${dir}`,
     ].join(" · ");
   }
   const label = { quiet: "安静", balanced: "适中", active: "积极" }[cfg.proactivity] || "适中";
   return [
     `Buddy：${name}`, `主动程度：${label}（${cfg.proactivity}）`, `已暂停：${cfg.paused ? "是" : "否"}`,
-    `已启用：${cfg.enabled ? "是" : "否"}`, `存储：${dir}`,
+    `已启用：${cfg.enabled ? "是" : "否"}`, `MCP：${formatBuddyMcpLabel(mcpCfg, false)}`, `存储：${dir}`,
   ].join(" · ");
 }
 
@@ -271,12 +405,198 @@ export function buildBuddyMemoryContext(sessionDir, options = {}) {
   }
 }
 
-function openSettingsOverlay(ctx, { channel, sessionDir, en, openMemory }) {
+function buddyMcpUsageText(en = true) {
+  return (en ? [
+    "Usage:",
+    "  /buddy mcp                 Show Buddy MCP allowlist status",
+    "  /buddy mcp on <name...>    Allow MCP server(s) in Buddy for this project",
+    "  /buddy mcp off <name...>   Remove MCP server(s) from Buddy allowlist",
+    "  /buddy mcp only <name...>  Allow only the listed MCP server(s) in Buddy",
+    "  /buddy mcp all             Allow all project-enabled direct MCP servers",
+    "  /buddy mcp none            Disable all MCP tools in Buddy (default)",
+  ] : [
+    "用法：",
+    "  /buddy mcp                 查看当前项目 Buddy 的 MCP 放行状态",
+    "  /buddy mcp on <name...>    允许 Buddy 在本项目中调用指定 MCP",
+    "  /buddy mcp off <name...>   从 Buddy 放行名单中移除指定 MCP",
+    "  /buddy mcp only <name...>  仅允许 Buddy 调用指定 MCP",
+    "  /buddy mcp all             允许 Buddy 调用本项目所有已启用的直出 MCP",
+    "  /buddy mcp none            恢复默认：Buddy 不加载任何 MCP 工具",
+  ]).join("\n");
+}
+
+function formatBuddyMcpStatusLines(items, mcpCfg, en = true) {
+  const modeLine = en
+    ? `Buddy MCP: ${formatBuddyMcpLabel(mcpCfg, true)}`
+    : `Buddy MCP：${formatBuddyMcpLabel(mcpCfg, false)}`;
+  const byName = new Map(items.map((it) => [it.name, it]));
+  for (const extra of mcpCfg?.mcpServers ?? []) {
+    if (!byName.has(extra)) {
+      byName.set(extra, {
+        name: extra,
+        source: "unknown",
+        globalDisabled: false,
+        projectDisabled: false,
+        projectJsonDisabled: false,
+        loaded: false,
+      });
+    }
+  }
+  const merged = [...byName.values()].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.name.localeCompare(b.name));
+  if (merged.length === 0) {
+    return `${modeLine}\n${en ? "No MCP servers found." : "未发现 MCP 服务器。"}`;
+  }
+  const allowedSet = new Set(mcpCfg?.mcpServers ?? []);
+  const lines = [modeLine];
+  for (const item of merged) {
+    const allowedInBuddy = Boolean(mcpCfg?.mcpAll) || allowedSet.has(item.name);
+    const projectBlocked = item.globalDisabled || item.projectDisabled || item.projectJsonDisabled;
+    const active = allowedInBuddy && !projectBlocked;
+    const box = active ? "☑" : "☐";
+    let status;
+    if (allowedInBuddy && item.globalDisabled && !item.projectDisabled) {
+      status = en ? "allowed in Buddy · disabled globally" : "Buddy 已放行 · 全局已禁用";
+    } else if (allowedInBuddy && item.projectDisabled) {
+      status = en ? "allowed in Buddy · disabled by /pmcp" : "Buddy 已放行 · 本项目已禁用";
+    } else if (allowedInBuddy && item.projectJsonDisabled) {
+      status = en ? "allowed in Buddy · disabled in mcp.json" : "Buddy 已放行 · 项目配置已禁用";
+    } else if (allowedInBuddy && !item.loaded) {
+      status = en ? "allowed in Buddy · reload" : "Buddy 已放行 · 需重载";
+    } else if (allowedInBuddy) {
+      status = en ? "allowed in Buddy" : "Buddy 已放行";
+    } else if (item.globalDisabled && !item.projectDisabled) {
+      status = en ? "disabled globally" : "全局已禁用";
+    } else if (item.projectDisabled) {
+      status = en ? "disabled in project" : "本项目已禁用";
+    } else if (item.projectJsonDisabled) {
+      status = en ? "disabled in mcp.json" : "项目配置已禁用";
+    } else {
+      status = en ? "workers only" : "仅普通标签";
+    }
+    lines.push(`${box} ${plain(item.name)}  (${status})`);
+  }
+  return lines.join("\n");
+}
+
+function openBuddyMcpOverlay(ctx, { sessionDir, cwd, env, en, loaded, onUpdate }) {
+  const initial = readBuddyMcpConfig(sessionDir);
+  const discovered = discoverProjectMcpServers(cwd, ompAgentDir(env), loaded);
+  const byName = new Map(discovered.map((it) => [it.name, it]));
+  for (const extra of initial.mcpServers) {
+    if (!byName.has(extra)) {
+      byName.set(extra, {
+        name: extra,
+        source: "unknown",
+        globalDisabled: false,
+        projectDisabled: false,
+        projectJsonDisabled: false,
+        loaded: false,
+      });
+    }
+  }
+  const items = [...byName.values()].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.name.localeCompare(b.name));
+  const state = {
+    mcpAll: initial.mcpAll,
+    servers: new Set(initial.mcpServers),
+    index: 0,
+  };
+  const totalRows = 1 + items.length;
+  const commit = async () => {
+    const next = {
+      mcpAll: state.mcpAll,
+      mcpServers: state.mcpAll ? [] : normalizeBuddyMcpServers([...state.servers]),
+    };
+    await onUpdate(next);
+  };
+  return ctx.ui.custom((ui, theme, _kb, done) => {
+    const redraw = () => ui.requestRender();
+    const toggleCurrent = async () => {
+      if (state.index === 0) {
+        state.mcpAll = !state.mcpAll;
+        if (state.mcpAll) state.servers.clear();
+      } else {
+        const item = items[state.index - 1];
+        if (!item) return;
+        if (state.mcpAll) {
+          // Switching from "all" by unchecking one server keeps the remaining
+          // project-enabled servers in an explicit allowlist.
+          state.mcpAll = false;
+          state.servers = new Set(
+            items
+              .filter((it) => it.name !== item.name && !it.globalDisabled && !it.projectDisabled && !it.projectJsonDisabled)
+              .map((it) => it.name),
+          );
+        } else if (state.servers.has(item.name)) {
+          state.servers.delete(item.name);
+        } else {
+          state.servers.add(item.name);
+        }
+      }
+      await commit();
+      redraw();
+    };
+    return {
+      render(width) {
+        const w = Math.max(24, width);
+        const rows = [
+          en ? "  Buddy MCP allowlist (direct MCP tools only; bash/eval stay blocked)" : "  Buddy MCP 放行名单（仅直出 MCP 工具；bash/eval 保持禁用）",
+          "",
+          `${state.index === 0 ? "› " : "  "}${state.mcpAll ? "☑" : "☐"} ${en ? "Allow all project-enabled MCP" : "允许全部本项目已启用 MCP"}`,
+        ];
+        if (items.length === 0) {
+          rows.push(en ? "    (No MCP servers discovered)" : "    （未发现 MCP 服务器）");
+        } else {
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            const selected = state.index === i + 1;
+            const allowed = state.mcpAll || state.servers.has(it.name);
+            const blocked = it.globalDisabled || it.projectDisabled || it.projectJsonDisabled;
+            const box = allowed && !blocked ? "☑" : allowed ? "▣" : "☐";
+            let note = "";
+            if (it.globalDisabled && !it.projectDisabled) note = en ? " (disabled globally)" : "（全局已禁用）";
+            else if (it.projectDisabled) note = en ? " (disabled by /pmcp)" : "（本项目已禁用）";
+            else if (it.projectJsonDisabled) note = en ? " (disabled in mcp.json)" : "（项目配置已禁用）";
+            else if (allowed && !it.loaded) note = en ? " (reload)" : "（需重载）";
+            rows.push(`${selected ? "› " : "  "}${box} ${plain(it.name)}${note}`);
+          }
+        }
+        rows.push("", en ? "  ↑↓ Select   Space/Enter Toggle   c Clear   Esc Back" : "  ↑↓ 选择   Space/回车 切换   c 清空   Esc 返回");
+        return rows.map((line, idx) => {
+          const text = line.length > w ? line.slice(0, w - 1) + "…" : line;
+          const isSelected = idx === state.index + 2 && (state.index === 0 || items.length > 0);
+          const color = idx === 0 ? "accent" : idx === rows.length - 1 ? "dim" : isSelected ? "accent" : "text";
+          return theme.fg(color, text);
+        });
+      },
+      async handleInput(key) {
+        if (/^(?:\x1b|\x1b\[27(?:;1)?u|q|\x03)$/.test(key)) return done();
+        if (key === "\x1b[A" || key === "\x1bOA" || key === "k") {
+          state.index = (state.index + totalRows - 1) % totalRows;
+          redraw();
+        } else if (key === "\x1b[B" || key === "\x1bOB" || key === "j") {
+          state.index = (state.index + 1) % totalRows;
+          redraw();
+        } else if (key === "\r" || key === "\n" || key === " " || key === "\x1b[C" || key === "\x1bOC" || key === "\x1b[D" || key === "\x1bOD") {
+          await toggleCurrent();
+        } else if (key === "c" || key === "C" || key === "\x7f" || key === "\b") {
+          state.mcpAll = false;
+          state.servers.clear();
+          await commit();
+          redraw();
+        }
+      },
+    };
+  }, { overlay: true, fullscreen: true });
+}
+
+function openSettingsOverlay(ctx, { channel, sessionDir, en, openMemory, openMcp }) {
   const cfg = readBuddyConfig(sessionDir);
+  const mcpCfg = readBuddyMcpConfig(sessionDir);
   const state = {
     name: plain(cfg.name) || "Buddy",
     proactivity: PROACTIVITIES.includes(cfg.proactivity) ? cfg.proactivity : "balanced",
     paused: cfg.paused === true,
+    mcpLabel: formatBuddyMcpLabel(mcpCfg, en),
     index: 0,
   };
   const labelPro = (p) => en ? p : ({ quiet: "安静", balanced: "适中", active: "积极" }[p] || "适中");
@@ -297,7 +617,10 @@ function openSettingsOverlay(ctx, { channel, sessionDir, en, openMemory }) {
     const activate = async (dir = 1) => {
       if (state.index === 0) cycleProactivity(dir);
       else if (state.index === 1) togglePaused();
-      else {
+      else if (state.index === 2) {
+        done();
+        await openMcp();
+      } else {
         done();
         await openMemory();
       }
@@ -311,7 +634,8 @@ function openSettingsOverlay(ctx, { channel, sessionDir, en, openMemory }) {
           "",
           `${state.index === 0 ? "› " : "  "}${en ? "Proactivity" : "主动程度"}   ‹ ${labelPro(state.proactivity)} ›`,
           `${state.index === 1 ? "› " : "  "}${en ? "Outreach" : "主动联系"}      ‹ ${state.paused ? (en ? "paused" : "已暂停") : (en ? "active" : "启用中")} ›`,
-          `${state.index === 2 ? "› " : "  "}${en ? "View memory ledgers" : "查看记忆账本"}`,
+          `${state.index === 2 ? "› " : "  "}${en ? "Buddy MCP" : "Buddy MCP"}     ‹ ${state.mcpLabel} ›`,
+          `${state.index === 3 ? "› " : "  "}${en ? "View memory ledgers" : "查看记忆账本"}`,
           "",
           en ? "  ↑↓ Select   ←→/Enter Change   m Memory   Esc Close" : "  ↑↓ 选择   ←→/回车 修改   m 记忆   Esc 关闭",
         ];
@@ -323,8 +647,8 @@ function openSettingsOverlay(ctx, { channel, sessionDir, en, openMemory }) {
       },
       async handleInput(key) {
         if (/^(?:\x1b|\x1b\[27(?:;1)?u|q|\x03)$/.test(key)) return done();
-        if (key === "\x1b[A" || key === "\x1bOA" || key === "k") { state.index = (state.index + 2) % 3; redraw(); }
-        else if (key === "\x1b[B" || key === "\x1bOB" || key === "j") { state.index = (state.index + 1) % 3; redraw(); }
+        if (key === "\x1b[A" || key === "\x1bOA" || key === "k") { state.index = (state.index + 3) % 4; redraw(); }
+        else if (key === "\x1b[B" || key === "\x1bOB" || key === "j") { state.index = (state.index + 1) % 4; redraw(); }
         else if (key === "\x1b[D" || key === "\x1bOD") await activate(-1);
         else if (key === "\x1b[C" || key === "\x1bOC" || key === "\r" || key === "\n" || key === " ") await activate(1);
         else if (key === "m" || key === "M") { done(); await openMemory(); }
@@ -342,16 +666,75 @@ function sessionDirOf(ctx, env) {
 
 export function installBuddy(pi, channel, env = process.env, options = {}) {
   const en = env.OMP_TABS_LANG !== "zh";
-  const usage = "/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]";
+  const usage = "/buddy [open|memory|settings|mcp|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]";
   let latestCtx = null, onboardingInjected = false;
+  let liveMcpCfg = null;
+  let lastBroadcastDisabled = null;
   const flushRef = { save: null };
-  const nextBuddyTools = () => {
+  const cwdOf = (ctx) => ctx?.sessionManager?.getCwd?.() || ctx?.cwd || options.cwd || "";
+  const loadedMcpServers = () => {
+    const seen = new Set();
+    for (const tool of pi.getAllTools?.() ?? []) {
+      if (typeof tool?.mcpServerName === "string" && tool.mcpServerName) {
+        seen.add(tool.mcpServerName);
+      }
+    }
+    return [...seen].sort();
+  };
+  const currentMcpConfig = (ctx) => {
+    const dir = sessionDirOf(ctx ?? latestCtx, env);
+    if (dir && existsSync(buddyConfigPath(dir))) {
+      return readBuddyMcpConfig(dir);
+    }
+    return liveMcpCfg ?? { mcpAll: false, mcpServers: [] };
+  };
+  const currentDisabledSet = (ctx, overrideDisabled) => {
+    if (Array.isArray(overrideDisabled)) {
+      lastBroadcastDisabled = new Set(overrideDisabled.filter((x) => typeof x === "string" && x));
+      return lastBroadcastDisabled;
+    }
+    const cwd = cwdOf(ctx ?? latestCtx);
+    if (cwd) {
+      const cfgFile = projectConfigPath(cwd);
+      if (cfgFile && existsSync(cfgFile)) {
+        try {
+          return new Set(parseProjectDisabledMcps(readFileSync(cfgFile, "utf8")));
+        } catch {
+          // Fall back to last broadcast or empty set on unreadable YAML.
+        }
+      }
+    }
+    return lastBroadcastDisabled ?? new Set();
+  };
+  const isMcpToolAllowed = (tool, ctx = latestCtx, overrideDisabled) => {
+    if (!tool?.name || BUDDY_FORBIDDEN_TOOLS.has(tool.name)) return false;
+    if (typeof tool.mcpServerName !== "string" || !tool.mcpServerName) return false;
+    const mcpCfg = currentMcpConfig(ctx);
+    const disabledSet = currentDisabledSet(ctx, overrideDisabled);
+    return isBuddyMcpServerAllowed(tool.mcpServerName, mcpCfg, disabledSet);
+  };
+  const nextBuddyTools = (ctx = latestCtx, overrideDisabled) => {
     const active = pi.getActiveTools?.();
     if (!Array.isArray(active)) return undefined;
+    const allTools = pi.getAllTools?.() ?? [];
+    const toolByName = new Map();
+    for (const tool of allTools) {
+      if (tool?.name) toolByName.set(tool.name, tool);
+    }
+    const mcpCfg = currentMcpConfig(ctx);
+    const disabledSet = currentDisabledSet(ctx, overrideDisabled);
+    const allowTool = (tool) => Boolean(
+      tool?.name &&
+      !BUDDY_FORBIDDEN_TOOLS.has(tool.name) &&
+      typeof tool.mcpServerName === "string" &&
+      tool.mcpServerName &&
+      isBuddyMcpServerAllowed(tool.mcpServerName, mcpCfg, disabledSet),
+    );
     const next = [];
     const seen = new Set();
     for (const name of active) {
-      if (BUDDY_ACTIVE_TOOL_SET.has(name) && !seen.has(name)) {
+      if (seen.has(name)) continue;
+      if (BUDDY_ACTIVE_TOOL_SET.has(name) || allowTool(toolByName.get(name))) {
         seen.add(name);
         next.push(name);
       }
@@ -362,6 +745,15 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
       if (!seen.has(name)) {
         seen.add(name);
         next.push(name);
+      }
+    }
+    // Include loaded direct MCP tools allowed by Buddy's project allowlist
+    // and not disabled by /pmcp, so toggling /buddy mcp takes effect immediately.
+    for (const tool of allTools) {
+      if (!tool?.name || seen.has(tool.name)) continue;
+      if (allowTool(tool)) {
+        seen.add(tool.name);
+        next.push(tool.name);
       }
     }
     if (next.length === active.length && next.every((name, i) => name === active[i])) return undefined;
@@ -378,15 +770,20 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
       return undefined;
     }
   };
+  const syncBuddyTools = (ctx = latestCtx, overrideDisabled) => {
+    if (env.OMP_TABS_BUDDY !== "1") return undefined;
+    let next;
+    try { next = nextBuddyTools(ctx, overrideDisabled); } catch { return undefined; }
+    return next ? applyNextTools(next) : undefined;
+  };
   const prepareBuddySession = (ctx) => {
     if (env.OMP_TABS_BUDDY !== "1") return undefined;
+    liveMcpCfg = null;
     try {
       const current = pi.getSessionName?.() ?? ctx?.sessionManager?.getSessionName?.() ?? "";
       if (!String(current).trim()) pi.setSessionName?.(BUDDY_SESSION_NAME);
     } catch {}
-    let next;
-    try { next = nextBuddyTools(); } catch { return undefined; }
-    return next ? applyNextTools(next) : undefined;
+    return syncBuddyTools(ctx);
   };
   pi.on?.("session_start", (_ev, ctx) => { latestCtx = ctx; return prepareBuddySession(ctx); });
   pi.on?.("session_switch", (_ev, ctx) => { latestCtx = ctx; return prepareBuddySession(ctx); });
@@ -394,13 +791,23 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
     if (env.OMP_TABS_BUDDY !== "1") return;
     const c = ctx ?? latestCtx;
     if (c?.agent && c.agent.kind !== "main") return;
-    try {
-      const next = nextBuddyTools();
-      return next ? applyNextTools(next) : undefined;
-    } catch {
-      return undefined;
-    }
+    return syncBuddyTools(c);
   });
+
+  const commitBuddyMcp = async (ctx, nextCfg) => {
+    const sessionDir = sessionDirOf(ctx ?? latestCtx, env);
+    const normalized = {
+      mcpAll: Boolean(nextCfg?.mcpAll),
+      mcpServers: nextCfg?.mcpAll ? [] : normalizeBuddyMcpServers(nextCfg?.mcpServers),
+    };
+    if (sessionDir) saveBuddyMcpConfig(sessionDir, normalized);
+    liveMcpCfg = normalized;
+    publishBuddy(channel, "mcp", sessionDir, normalized);
+    if (env.OMP_TABS_BUDDY === "1") {
+      await syncBuddyTools(ctx ?? latestCtx);
+    }
+    return normalized;
+  };
 
   const openMemoryViewer = async (ctx) => {
     const sessionDir = sessionDirOf(ctx, env);
@@ -419,6 +826,138 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
       pages,
       hint: () => (en ? "← →  Switch file    Esc  Close" : "← →  切换文件    Esc  关闭"),
     });
+  };
+
+  const openMcpPicker = async (ctx) => {
+    const sessionDir = sessionDirOf(ctx, env);
+    if (!sessionDir) {
+      ctx?.ui?.notify?.(en ? "No active session directory for Buddy MCP settings." : "当前没有可用的 Buddy 会话目录。", "warning");
+      return;
+    }
+    if (typeof ctx?.ui?.custom !== "function") return;
+    const cwd = cwdOf(ctx) || process.cwd();
+    await openBuddyMcpOverlay(ctx, {
+      sessionDir, cwd, env, en,
+      loaded: loadedMcpServers(),
+      onUpdate: (nextCfg) => commitBuddyMcp(ctx, nextCfg),
+    });
+  };
+
+  const handleBuddyMcpCommand = async (cmd, ctx) => {
+    const sessionDir = sessionDirOf(ctx, env);
+    const cwd = cwdOf(ctx) || process.cwd();
+    const loaded = loadedMcpServers();
+    const loadedSet = new Set(loaded);
+    const notify = (msg, level = "info") => ctx?.ui?.notify?.(msg, level);
+    const show = (list) => list.map(plain).join(", ");
+    const discovered = discoverProjectMcpServers(cwd, ompAgentDir(env), loaded);
+    const byName = new Map(discovered.map((it) => [it.name, it]));
+    const current = currentMcpConfig(ctx);
+
+    if (cmd.op === "help") {
+      notify(buddyMcpUsageText(en));
+      return;
+    }
+    if (cmd.op === "unknown") {
+      notify((en ? "Unknown subcommand: " : "未知子命令：") + plain(cmd.rawOp) + "\n" + buddyMcpUsageText(en), "warning");
+      return;
+    }
+    if (cmd.op === "list") {
+      notify(formatBuddyMcpStatusLines(discovered, current, en));
+      return;
+    }
+
+    const reportApplied = (lead, targetNames) => {
+      const checkNames = targetNames ?? [];
+      const blocked = checkNames.filter((n) => {
+        const it = byName.get(n);
+        return Boolean(it && (it.globalDisabled || it.projectDisabled || it.projectJsonDisabled));
+      });
+      const activeNames = checkNames.filter((n) => !blocked.includes(n));
+      const needReload = env.OMP_TABS_BUDDY === "1"
+        ? activeNames.filter((n) => !loadedSet.has(n))
+        : [];
+      const parts = [lead];
+      if (needReload.length > 0) {
+        parts.push(
+          (en ? "run /reload or reopen Buddy to connect: " : "运行 /reload 或重新打开 Buddy 后连接：") +
+          show(needReload),
+        );
+      }
+      if (blocked.length > 0) {
+        parts.push(
+          (en ? "still disabled by project/global config (/pmcp on to enable): " : "仍被项目或全局配置禁用（可用 /pmcp on 启用）：") +
+          show(blocked),
+        );
+      }
+      notify(parts.join(en ? "; " : "；"));
+    };
+
+    if (cmd.op === "all") {
+      await commitBuddyMcp(ctx, { mcpAll: true, mcpServers: [] });
+      const enabledNames = discovered
+        .filter((it) => !it.globalDisabled && !it.projectDisabled && !it.projectJsonDisabled)
+        .map((it) => it.name);
+      reportApplied(
+        en ? "Buddy MCP: allowing all project-enabled direct MCP servers" : "Buddy MCP：已允许本项目全部已启用的直出 MCP",
+        enabledNames,
+      );
+      return;
+    }
+
+    if (cmd.op === "none") {
+      await commitBuddyMcp(ctx, { mcpAll: false, mcpServers: [] });
+      notify(en ? "Buddy MCP: disabled all MCP tools (default)" : "Buddy MCP：已恢复默认（不加载任何 MCP 工具）");
+      return;
+    }
+
+    if (cmd.op === "on") {
+      const names = normalizeBuddyMcpServers(cmd.names);
+      if (names.length === 0) {
+        notify(en ? "Specify MCP name(s): /buddy mcp on <name...>" : "请指定要放行的 MCP 名称：/buddy mcp on <name...>", "warning");
+        return;
+      }
+      if (current.mcpAll) {
+        reportApplied(
+          (en ? "Buddy MCP is already set to all project-enabled servers: " : "Buddy MCP 当前已允许全部项目已启用服务器：") + show(names),
+          names,
+        );
+        return;
+      }
+      const next = normalizeBuddyMcpServers([...current.mcpServers, ...names]);
+      await commitBuddyMcp(ctx, { mcpAll: false, mcpServers: next });
+      reportApplied((en ? "Allowed in Buddy: " : "已在 Buddy 放行：") + show(names), names);
+      return;
+    }
+
+    if (cmd.op === "off") {
+      const names = normalizeBuddyMcpServers(cmd.names);
+      if (names.length === 0) {
+        notify(en ? "Specify MCP name(s): /buddy mcp off <name...>" : "请指定要移除的 MCP 名称：/buddy mcp off <name...>", "warning");
+        return;
+      }
+      const removeSet = new Set(names);
+      const base = current.mcpAll
+        ? discovered
+            .filter((it) => !it.globalDisabled && !it.projectDisabled && !it.projectJsonDisabled)
+            .map((it) => it.name)
+        : current.mcpServers;
+      const next = normalizeBuddyMcpServers(base.filter((n) => !removeSet.has(n)));
+      await commitBuddyMcp(ctx, { mcpAll: false, mcpServers: next });
+      notify((en ? "Removed from Buddy MCP: " : "已从 Buddy 放行名单移除：") + show(names));
+      return;
+    }
+
+    if (cmd.op === "only") {
+      const names = normalizeBuddyMcpServers(cmd.names);
+      if (names.length === 0) {
+        notify(en ? "Specify MCP name(s): /buddy mcp only <name...>" : "请指定仅保留的 MCP 名称：/buddy mcp only <name...>", "warning");
+        return;
+      }
+      await commitBuddyMcp(ctx, { mcpAll: false, mcpServers: names });
+      reportApplied((en ? "Buddy MCP keeping only: " : "Buddy MCP 仅放行：") + show(names), names);
+      return;
+    }
   };
 
   pi.registerCommand?.("buddy", {
@@ -441,7 +980,12 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
         await openSettingsOverlay(ctx, {
           channel, sessionDir, en,
           openMemory: () => openMemoryViewer(ctx),
+          openMcp: () => openMcpPicker(ctx),
         });
+        return;
+      }
+      if (cmd.action === "mcp") {
+        await handleBuddyMcpCommand(cmd, ctx);
         return;
       }
       if (cmd.action === "jump") {
@@ -559,4 +1103,31 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
     if (next.length === ev.systemPrompt.length && next.every((block, i) => block === ev.systemPrompt[i])) return;
     return { systemPrompt: next };
   });
+
+  return {
+    poll() {
+      if (env.OMP_TABS_BUDDY !== "1" || !channel) return;
+      const reqPath = channel + ".buddy-mcp";
+      if (!existsSync(reqPath)) return;
+      try {
+        const readPath = reqPath + ".read";
+        renameSync(reqPath, readPath);
+        const raw = readFileSync(readPath, "utf8");
+        unlinkSync(readPath);
+        const parsed = JSON.parse(raw);
+        const mcpAll = parsed?.mcpAll === true;
+        const mcpServers = mcpAll ? [] : normalizeBuddyMcpServers(parsed?.mcpServers);
+        liveMcpCfg = { mcpAll, mcpServers };
+        void syncBuddyTools(latestCtx);
+      } catch {
+        // Channel disappeared during poll.
+      }
+    },
+    syncMcp(disabledNames) {
+      return syncBuddyTools(latestCtx, disabledNames);
+    },
+    isMcpToolAllowed(tool, disabledNames) {
+      return isMcpToolAllowed(tool, latestCtx, disabledNames);
+    },
+  };
 }

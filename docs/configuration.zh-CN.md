@@ -6,7 +6,7 @@
 
 在快捷键分组中按 **Enter** 或点击一行，再按新快捷键，可以替换第一个绑定。其他绑定保留。**Del** 清空这一项，**Esc** 取消录入。与启动器已有按键冲突时会提示重选。
 
-项目 MCP 分组（或输入 `/pmcp`，普通标签与 Project Buddy 标签均可用；`/workflow`、`/session` 仅在普通标签可用）用方框勾选/取消勾选当前项目可用的 MCP 服务器（按 **Space**、**Enter**、**←→** 或鼠标点击）。仅将禁用的项作为 `mcp:<name>` 写入项目 `.omp/config.yml` 的 `disabledExtensions` 黑名单，保留已有注释和其他非 `mcp:` 条目。禁用会立即隐藏当前会话中的工具；重新启用未在启动时加载的 MCP 需新开标签页或运行 `/reload`。按 **Backspace** 清空本项目 MCP 黑名单。`/pmcp` 也支持 `list`、`off <name...>`、`on <name...>`、`only <name...>` 和 `reset`。
+项目 MCP 分组（或输入 `/pmcp`，普通标签与 Project Buddy 标签均可用；`/workflow`、`/session` 仅在普通标签可用）用方框勾选/取消勾选当前项目可用的 MCP 服务器（按 **Space**、**Enter**、**←→** 或鼠标点击）。仅将禁用的项作为 `mcp:<name>` 写入项目 `.omp/config.yml` 的 `disabledExtensions` 黑名单，保留已有注释和其他非 `mcp:` 条目。禁用会立即隐藏当前会话中的工具；重新启用未在启动时加载的 MCP 需新开标签页或运行 `/reload`。按 **Backspace** 清空本项目 MCP 黑名单。`/pmcp` 也支持 `list`、`off <name...>`、`on <name...>`、`only <name...>` 和 `reset`。Project Buddy 默认不启用任何 MCP 工具；若需在当前项目里允许 Buddy 调用指定直出 MCP，可用 `/buddy mcp on <名称...>`（或在 `/buddy settings` → **Buddy MCP** 中勾选，保存于 `buddy.json`），同时继续禁用 `bash`/`eval` 并受项目 `/pmcp` 黑名单约束。
 
 改动自动保存到下面的用户配置文件。没有这个文件时使用默认值，第一次改动时创建。
 

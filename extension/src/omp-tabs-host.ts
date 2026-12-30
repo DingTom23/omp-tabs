@@ -759,7 +759,7 @@ export default function tabHost(pi) {
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
   const buddyGate = { suppressCompletion: false };
-  installBuddy(pi, channel, process.env, { proactiveGate: buddyGate, onPeers: updatePeers });
+  const buddyHandle = installBuddy(pi, channel, process.env, { proactiveGate: buddyGate, onPeers: updatePeers });
   if (process.env.OMP_TABS_BUDDY !== "1") {
     installSessionRelay(pi, { role: "main", channel, env: process.env, onPeers: updatePeers });
   }
@@ -812,7 +812,10 @@ export default function tabHost(pi) {
     irc,
     onMessage: () => state.message(),
   });
-  const projectMcp = installProjectMcp(pi, channel);
+  const projectMcp = installProjectMcp(pi, channel, buddy ? {
+    isToolAllowed: (tool, disabled) => buddyHandle?.isMcpToolAllowed?.(tool, disabled) ?? false,
+    onSync: (disabled) => buddyHandle?.syncMcp?.(disabled),
+  } : undefined);
   if (!buddy) installWorkflow(pi, { env: process.env });
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
@@ -838,6 +841,7 @@ export default function tabHost(pi) {
       workspace?.();
       library();
       subsessions?.poll();
+      buddyHandle?.poll?.();
       projectMcp.poll();
       state.sync();
       const look = channel + ".look";
