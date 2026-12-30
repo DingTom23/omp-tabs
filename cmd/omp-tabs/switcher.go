@@ -69,13 +69,6 @@ func (a *app) openSwitcher() {
 	if a.side.open && a.side.width == a.total {
 		a.togglePanel()
 	}
-	if a.voice.origin == a.active {
-		if a.voiceActive() {
-			a.voiceCancel()
-		} else if a.voiceErrorShown() {
-			a.voiceDismissError()
-		}
-	}
 	a.deselect()
 	a.foldDown = nil
 	a.side.focus = false
@@ -189,9 +182,6 @@ func switchLabelWords(l label) string {
 	}
 	if l.dormant {
 		parts = append(parts, "dormant sleeping 休眠 未启动")
-	}
-	if l.voice {
-		parts = append(parts, "voice 语音")
 	}
 	if mark, _, _ := statusOf(l); mark == "·" {
 		parts = append(parts, "idle 空闲")

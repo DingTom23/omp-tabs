@@ -281,14 +281,18 @@ func TestProjectMcpNamesSanitizedInSettings(t *testing.T) {
 	}
 }
 
-func TestBindPreferenceAllowsVoiceKeyWhenVoiceDisabled(t *testing.T) {
+func TestAltXFreeAndBindableInSettings(t *testing.T) {
 	root := t.TempDir()
 	a := foldViewport(t, 80)
 	a.total, a.h = 80, 20
 	a.settingsFile = filepath.Join(root, "omp-tabs.yml")
 	a.settings, _ = parseSettings(nil)
-	if a.settings.voice.Enabled {
-		t.Fatal("voice should be disabled by default")
+	c, err := parseChord("Alt+X")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, bound := a.settings.keys.actions[c]; bound {
+		t.Fatalf("Alt+X should be unbound by default: %+v", a.settings.keys.actions[c])
 	}
 	a.page = &settingsPage{group: settingsShortcutGroup}
 	var row preference
@@ -302,16 +306,12 @@ func TestBindPreferenceAllowsVoiceKeyWhenVoiceDisabled(t *testing.T) {
 	if !found {
 		t.Fatal("addTab shortcut row not found")
 	}
-	c, err := parseChord("Alt+X")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c != a.settings.voice.chord() {
-		t.Fatalf("test expects Alt+X to be the default voice chord, got %v", a.settings.voice.chord())
-	}
 	a.bindPreference(row, c)
-	if strings.Contains(a.page.message, "语音") || strings.Contains(a.page.message, "voice") {
-		t.Fatalf("binding rejected while voice is disabled: %q", a.page.message)
+	if a.page.message != "" {
+		t.Fatalf("binding Alt+X was rejected: %q", a.page.message)
+	}
+	if a.settings.keys.labels[addTab] != "Alt+X" {
+		t.Fatalf("Alt+X was not bound to addTab: %q", a.settings.keys.labels[addTab])
 	}
 	data, err := os.ReadFile(a.settingsFile)
 	if err != nil {

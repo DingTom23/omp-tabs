@@ -18,7 +18,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const settingsMcpGroup = 4
+const settingsMcpGroup = 3
 
 type mcpServerItem struct {
 	Name                string
@@ -405,13 +405,6 @@ func (a *app) openSettingsGroup(group int) {
 		if a.activePrompt() != nil || a.pasting {
 			return
 		}
-		if a.voice.origin == a.active {
-			if a.voiceActive() {
-				a.voiceCancel()
-			} else if a.voiceErrorShown() {
-				a.voiceDismissError()
-			}
-		}
 		if a.side.open && a.side.width == a.total {
 			a.togglePanel()
 		}
@@ -426,12 +419,8 @@ func (a *app) openSettingsGroup(group int) {
 		a.settingsCheck = time.Time{}
 		a.pollSettings(time.Now())
 	} else {
-		a.voiceCloseOverlays()
 		a.page = &settingsPage{group: group}
 		a.dirty = true
-	}
-	if group == settingsVoiceGroup {
-		a.voiceRequestStatus()
 	}
 	if group == settingsMcpGroup {
 		a.refreshProjectMcp()

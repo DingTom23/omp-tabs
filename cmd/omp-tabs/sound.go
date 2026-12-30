@@ -78,7 +78,7 @@ func (t *tab) removeChannel() {
 	if dir := filepath.Dir(t.channel); dir != "" && dir != "." {
 		if entries, err := os.ReadDir(dir); err == nil {
 			base := filepath.Base(t.channel)
-			for _, prefix := range []string{base + ".subcmd.", base + ".vcmd."} {
+			for _, prefix := range []string{base + ".subcmd."} {
 				for _, entry := range entries {
 					if strings.HasPrefix(entry.Name(), prefix) {
 						_ = os.Remove(filepath.Join(dir, entry.Name()))
@@ -94,7 +94,7 @@ func (t *tab) removeChannel() {
 	_ = os.Remove(t.channel + ".fold.read")
 	_ = os.Remove(t.channel + ".cards")
 	_ = os.Remove(t.channel + ".cards.tmp")
-	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list", ".watch", ".activity", ".state", ".state.tmp", ".catalog", ".library", ".library.tmp", ".insert", ".insert.read", ".role", ".role.tmp", ".subs", ".subs.tmp", ".voice", ".voice.tmp"} {
+	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list", ".watch", ".activity", ".state", ".state.tmp", ".catalog", ".library", ".library.tmp", ".insert", ".insert.read", ".role", ".role.tmp", ".subs", ".subs.tmp"} {
 		_ = os.Remove(t.channel + suffix)
 	}
 }

@@ -16,7 +16,6 @@ import { installProgress } from "./omp-tabs-progress.ts";
 import { canonicalModel, installSubsessions } from "./omp-tabs-subsessions.ts";
 import { installIrc } from "./omp-tabs-irc.ts";
 import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
-import { installVoice } from "./omp-tabs-voice.ts";
 import { installWorkflow } from "./omp-tabs-workflow.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
@@ -781,7 +780,6 @@ export default function tabHost(pi) {
     irc,
     onMessage: () => state.message(),
   });
-  const voice = installVoice(pi, channel);
   const projectMcp = installProjectMcp(pi, channel);
   if (!buddy) installWorkflow(pi, { env: process.env });
   const foldPath = channel + ".fold";
@@ -808,7 +806,6 @@ export default function tabHost(pi) {
       workspace?.();
       library();
       subsessions?.poll();
-      voice.poll();
       projectMcp.poll();
       state.sync();
       const look = channel + ".look";

@@ -59,32 +59,6 @@ func TestSwitcherEnterTracksSessionAfterReorder(t *testing.T) {
 	}
 }
 
-func TestTabModalBlocksDictationSubmit(t *testing.T) {
-	for _, modal := range []string{"rename", "menu"} {
-		t.Run(modal, func(t *testing.T) {
-			a, front, _ := newVoiceApp(t, "  autoSend: on\n")
-			a.typeIn([]byte("\x1bx"))
-			done := voiceCaptureFor(a.voice.id, "parent", "done")
-			done.FinalText, done.Inserted = "test", true
-			if modal == "rename" {
-				a.action(renameTabAction)
-			} else {
-				a.openTabMenu(0, 2)
-			}
-			if a.rename == nil && a.menu == nil {
-				t.Fatal("no modal")
-			}
-			writeVoiceSnap(t, front, voiceSnapshot{Capture: &done})
-			a.pollVoices()
-			select {
-			case b := <-front.out:
-				t.Errorf("sent %q during modal", b)
-			default:
-			}
-		})
-	}
-}
-
 func paintToFile(t *testing.T, a *app) {
 	t.Helper()
 	old := os.Stdout
@@ -99,7 +73,7 @@ func paintToFile(t *testing.T, a *app) {
 }
 
 func TestTabNoticeBlocksHiddenClose(t *testing.T) {
-	a, front, _ := newVoiceApp(t, "")
+	a, front, _ := newTestApp(t)
 	a.total = a.w
 	front.name = "a"
 	pin := opsTestTab("p", 1)
@@ -131,7 +105,7 @@ func TestTabNoticeBlocksHiddenClose(t *testing.T) {
 }
 
 func TestTabBulkCloseDoesNotConfirm(t *testing.T) {
-	a, front, dir := newVoiceApp(t, "")
+	a, front, dir := newTestApp(t)
 	b := opsTestTab("busy", 2)
 	b.channel = filepath.Join(dir, "busy")
 	a.tabs = append(a.tabs, b)
@@ -166,7 +140,7 @@ func TestSwitcherPasteIsLiteral(t *testing.T) {
 }
 
 func TestTabDoubleClickAfterCloseTargetMoves(t *testing.T) {
-	a, _, _ := newVoiceApp(t, "")
+	a, _, _ := newTestApp(t)
 	a.total = 90
 	a.w = 90
 	a.tabs[0].number = 1
@@ -201,7 +175,7 @@ func TestTabDoubleClickAfterCloseTargetMoves(t *testing.T) {
 }
 
 func TestTabMenuPasteCannotClose(t *testing.T) {
-	a, front, _ := newVoiceApp(t, "")
+	a, front, _ := newTestApp(t)
 	a.openTabMenu(0, 2)
 	var p parser
 	p.feed(a, []byte("\x1b[A"))
@@ -232,7 +206,7 @@ func TestSwitcherSelectionDisappearsBeforeEnter(t *testing.T) {
 }
 
 func TestRenamePastedControlsAreNotCommands(t *testing.T) {
-	a, front, _ := newVoiceApp(t, "")
+	a, front, _ := newTestApp(t)
 	a.startRename(front)
 	var p parser
 	p.feed(a, []byte("\x1b[200~标题"))

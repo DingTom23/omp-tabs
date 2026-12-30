@@ -49,7 +49,6 @@ type label struct {
 	customName            string // user-assigned alias shown instead of the auto title
 	busy, waiting, unread bool
 	asking                bool // an administrator request waits for the user
-	voice                 bool // this tab owns the active voice capture
 	pinned                bool // pinned tabs stay compact, on the left, without ×
 	dormant               bool // restored session not started yet
 	working               bool // extension beacon reports a live turn/tool/subsession
@@ -165,8 +164,6 @@ func statusOf(t label) (mark, color string, rank int) {
 	switch {
 	case t.closeHint != "":
 		return "!", stateAmber, 2
-	case t.voice:
-		return "♪", stateBlue, 1
 	case t.waiting || t.asking || t.stateWaiting:
 		return "!", stateAmber, 2
 	case t.stateError:

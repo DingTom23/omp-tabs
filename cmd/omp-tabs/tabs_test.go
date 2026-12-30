@@ -372,8 +372,6 @@ func TestStatusPriorityAndAlwaysVisibleNumbers(t *testing.T) {
 		mark, col string
 		rank      int
 	}{
-		{label{voice: true, waiting: true, busy: true, unread: true, dormant: true}, "♪", stateBlue, 1},
-		{label{voice: true, closeHint: "closing"}, "!", stateAmber, 2},
 		{label{waiting: true, busy: true}, "!", stateAmber, 2},
 		{label{asking: true, unread: true}, "!", stateAmber, 2},
 		{label{closeHint: "closing", busy: true}, "!", stateAmber, 2},
@@ -391,14 +389,13 @@ func TestStatusPriorityAndAlwaysVisibleNumbers(t *testing.T) {
 	tabs := []label{
 		{number: 1, name: "登录鉴权"},
 		{number: 2, name: "重构缓存", busy: true},
-		{number: 3, name: "", voice: true},
-		{number: 4, name: "审批请求", waiting: true},
-		{number: 5, name: "文档更新", unread: true},
-		{number: 6, name: "休眠会话", dormant: true},
+		{number: 3, name: "审批请求", waiting: true},
+		{number: 4, name: "文档更新", unread: true},
+		{number: 5, name: "休眠会话", dormant: true},
 	}
 	line, _, _ := bar(tabs, 1, 120, 0)
 	plain := ansi.Strip(line)
-	for _, want := range []string{" 1 · 登录鉴权", " 2 ◉ 重构缓存", " 3 ♪ New session", " 4 ! 审批请求", " 5 ● 文档更新", " 6 ○ 休眠会话"} {
+	for _, want := range []string{" 1 · 登录鉴权", " 2 ◉ 重构缓存", " 3 ! 审批请求", " 4 ● 文档更新", " 5 ○ 休眠会话"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("missing %q in %q", want, plain)
 		}
@@ -418,9 +415,9 @@ func TestStatusPriorityAndAlwaysVisibleNumbers(t *testing.T) {
 		}
 	}
 	// Unnamed tabs still show their 1-based number alongside the status.
-	unnamed, _, _ := bar([]label{{voice: true}}, 0, 40, 0)
-	if up := ansi.Strip(unnamed); !strings.Contains(up, "♪") || !strings.Contains(up, " 1 ♪ ") {
-		t.Fatalf("unnamed voice tab number missing: %q", up)
+	unnamed, _, _ := bar([]label{{waiting: true}}, 0, 40, 0)
+	if up := ansi.Strip(unnamed); !strings.Contains(up, "!") || !strings.Contains(up, " 1 ! ") {
+		t.Fatalf("unnamed waiting tab number missing: %q", up)
 	}
 }
 
@@ -532,11 +529,13 @@ func TestOverflowButtonsAndColours(t *testing.T) {
 	if !strings.Contains(colored, stateAmber+marker) {
 		t.Fatalf("right overflow not amber for waiting tab: %q", colored)
 	}
-	tabs[9].voice = true // voice outranks waiting
-	if got := overflowStyle(tabs[w0.start+len(w0.widths):], 0, len(tabs)); got != stateBlue {
-		t.Fatalf("voice should outrank waiting: %q", got)
+	tabs[8].waiting, tabs[9].unread = false, true
+	tabs[8].unread = true
+	tabs[9].stateError = true
+	if got := overflowStyle(tabs[w0.start+len(w0.widths):], 0, len(tabs)); got != stateRed {
+		t.Fatalf("error should outrank unread: %q", got)
 	}
-	tabs[9].voice, tabs[8].waiting, tabs[9].unread = false, false, false
+	tabs[8].unread, tabs[9].stateError, tabs[9].unread = false, false, false
 	if got := overflowStyle(tabs[w0.start+len(w0.widths):], 0, len(tabs)); got != stateDim {
 		t.Fatalf("idle hidden colour = %q", got)
 	}

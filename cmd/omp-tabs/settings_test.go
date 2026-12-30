@@ -12,7 +12,7 @@ import (
 )
 
 func TestSettingsBatchedTabs(t *testing.T) {
-	a, _, _ := newVoiceApp(t, "")
+	a, _, _ := newTestApp(t)
 	a.total = a.w
 	keys := parser{keys: a.keys}
 	keys.feed(a, []byte("\x1bS\x1b[200~\t\t\x1b[201~"))
@@ -20,7 +20,7 @@ func TestSettingsBatchedTabs(t *testing.T) {
 		t.Fatal("pasted tabs changed the settings page")
 	}
 	keys.feed(a, []byte("\t\t"))
-	if a.page.group != settingsVoiceGroup {
+	if a.page.group != settingsShortcutGroup {
 		t.Fatalf("two tabs in one read landed in group %d", a.page.group)
 	}
 }

@@ -9,7 +9,7 @@ $previous = $env:OMP_TABS_TEST_OMP, $env:OMP_TABS_TEST_EXE, $env:OMP_TABS_TEST_C
 try {
     $lab = Join-Path $root 'dist/integration'
     $null = New-Item -Path $lab -ItemType Directory -Force
-    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts', 'omp-tabs-admin.ts', 'omp-tabs-library.ts', 'omp-tabs-look.ts', 'omp-tabs-views.ts', 'omp-tabs-terminals.ts', 'omp-tabs-subsessions.ts', 'omp-tabs-child.ts', 'omp-tabs-voice.ts', 'omp-tabs-irc.ts', 'omp-tabs-tree.ts', 'omp-tabs-mesh.ts', 'omp-tabs-buddy.ts', 'omp-tabs-buddy-observe.ts', 'omp-tabs-buddy-search.ts', 'omp-tabs-buddy-memory.ts', 'omp-tabs-buddy-relay.ts', 'omp-tabs-buddy-proactive.ts', 'omp-tabs-buddy-compact.ts', 'omp-tabs-memory.ts', 'omp-tabs-mcp.ts', 'omp-tabs-workflow.ts') {
+    foreach ($asset in 'omp-tabs-host.ts', 'omp-tabs-writes.ts', 'omp-tabs-progress.ts', 'omp-tabs-admin.ts', 'omp-tabs-library.ts', 'omp-tabs-look.ts', 'omp-tabs-views.ts', 'omp-tabs-terminals.ts', 'omp-tabs-subsessions.ts', 'omp-tabs-child.ts', 'omp-tabs-irc.ts', 'omp-tabs-tree.ts', 'omp-tabs-mesh.ts', 'omp-tabs-buddy.ts', 'omp-tabs-buddy-observe.ts', 'omp-tabs-buddy-search.ts', 'omp-tabs-buddy-memory.ts', 'omp-tabs-buddy-relay.ts', 'omp-tabs-buddy-proactive.ts', 'omp-tabs-buddy-compact.ts', 'omp-tabs-memory.ts', 'omp-tabs-mcp.ts', 'omp-tabs-workflow.ts') {
         Copy-Item -LiteralPath (Join-Path 'extension/src' $asset) -Destination $lab -Force
     }
     Copy-Item -LiteralPath 'extension/omp-tabs.yml' -Destination $lab -Force
@@ -31,8 +31,6 @@ try {
     $env:OMP_TABS_TEST_OMP = $exe
     go test @opts -count=1 -timeout 360s -run '^TestSubsession' ./cmd/omp-tabs
     if ($LASTEXITCODE -ne 0) { throw 'Subsession integration failed' }
-    go test @opts -count=1 -timeout 180s -run '^TestVoice' ./cmd/omp-tabs
-    if ($LASTEXITCODE -ne 0) { throw 'Voice integration failed' }
 } finally {
     $env:OMP_TABS_TEST_OMP, $env:OMP_TABS_TEST_EXE, $env:OMP_TABS_TEST_CHIMES, $env:OMP_TABS_TEST_FOLDS = $previous
     Pop-Location

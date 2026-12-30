@@ -49,7 +49,6 @@ type tab struct {
 	foldTail                string    // tail bytes of writes so a split ED3 is still seen
 	dock                    dockLayout
 	subs                    subsState
-	voice                   voiceTabState
 	mcpLoaded               []string
 	stateRaw                string
 	stateSeq                uint64
@@ -105,8 +104,6 @@ type app struct {
 	controlDir                string
 	serial                    int
 	subSerial                 int
-	voiceSerial               int
-	voice                     voiceRuntime
 	closeDown                 *tab
 	foldDown                  *tab
 	foldID                    string
@@ -359,7 +356,6 @@ func (a *app) startTab(t *tab) error {
 	t.cards, t.frameCards, t.cardFocus, t.detailFocus, t.foldView = nil, nil, "", "", nil
 	t.foldProgress, t.foldReplay, t.foldTail = time.Time{}, time.Time{}, ""
 	t.cancelReadingReplay()
-	t.voice = voiceTabState{}
 	t.stateRaw, t.stateSeq = "", 0
 	t.attentionSeq = 0
 	t.working, t.stateWaiting = false, false
@@ -677,9 +673,6 @@ func (a *app) typeKey(k press) {
 	if a.findKey(k) {
 		return
 	}
-	if a.voiceKey(k) {
-		return
-	}
 	if a.subKey(k) {
 		return
 	}
@@ -937,9 +930,6 @@ func normalizeIMEText(seq []byte) ([]byte, bool) {
 // A release goes only where its press went. OMP needs it to end
 // push-to-talk. Releases never move the view or clear a selection.
 func (a *app) keyUp(vk int, record []byte) {
-	if a.voiceKeyUp(vk) {
-		return
-	}
 	if t := a.held[vk]; t != nil {
 		delete(a.held, vk)
 		t.send(record)
@@ -1240,7 +1230,6 @@ func (a *app) exited(t *tab, err error) {
 		a.remove(t, err)
 		return
 	}
-	a.voiceDropTab(t)
 	if a.find != nil && a.find.tab == t {
 		a.closeFind()
 	}
@@ -1307,7 +1296,6 @@ func (a *app) remove(t *tab, err error) {
 		a.dirty, a.barDirty = true, true
 	}
 	a.rememberClosed(t, idx)
-	a.voiceDropTab(t)
 	if a.find != nil && a.find.tab == t {
 		a.closeFind()
 	}
@@ -1658,7 +1646,7 @@ var launcherAssets = []string{
 	"omp-tabs.yml", "omp-tabs-host.ts", "omp-tabs-folds.ts", "omp-tabs-writes.ts",
 	"omp-tabs-progress.ts", "omp-tabs-admin.ts", "omp-tabs-library.ts", "omp-tabs-look.ts",
 	"omp-tabs-views.ts", "omp-tabs-terminals.ts", "omp-tabs-subsessions.ts", "omp-tabs-child.ts",
-	"omp-tabs-voice.ts", "omp-tabs-irc.ts", "omp-tabs-tree.ts", "omp-tabs-mesh.ts",
+	"omp-tabs-irc.ts", "omp-tabs-tree.ts", "omp-tabs-mesh.ts",
 	"omp-tabs-buddy.ts", "omp-tabs-buddy-observe.ts", "omp-tabs-buddy-search.ts",
 	"omp-tabs-buddy-memory.ts", "omp-tabs-buddy-relay.ts", "omp-tabs-buddy-proactive.ts",
 	"omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts", "omp-tabs-mcp.ts", "omp-tabs-workflow.ts",
@@ -1800,7 +1788,6 @@ func run() error {
 			keys.imeEnter = a.settings.imeEnter
 			keys.flush(a)
 			a.selectionTick(now)
-			a.voiceTick(now)
 			if now.Sub(last) > 120*time.Millisecond {
 				a.resize()
 				a.checkClose(now)

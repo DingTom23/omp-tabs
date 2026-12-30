@@ -126,7 +126,6 @@ func (a *app) handleX(p pointer) bool {
 }
 
 func (a *app) cleanup() {
-	a.voiceReset()
 	shutdownTabs(a.tabs)
 	// Delete only control files created for this instance.
 	for _, t := range a.tabs {
