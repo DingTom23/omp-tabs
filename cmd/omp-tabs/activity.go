@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
@@ -45,7 +44,24 @@ func (a *app) backToBottom() {
 type activityBar struct {
 	tab, pressed *tab
 	left, right  int
+	hovered      bool
 	underneath   string
+}
+
+func (a *app) updateActivityHover(p pointer) {
+	b := &a.activity
+	hit := b.tab != nil && b.tab == a.active && b.tab.fresh && b.tab.scroll > 0 && p.y == a.h+a.barRows() && p.x >= b.left && p.x < b.right
+	if b.hovered != hit {
+		b.hovered = hit
+		a.dirty = true
+	}
+}
+
+func (a *app) clearActivityHover() {
+	if a.activity.hovered {
+		a.activity.hovered = false
+		a.dirty = true
+	}
 }
 
 // Use one temporary row in the main pane. The row underneath remains
@@ -54,6 +70,7 @@ func (a *app) activityRow(raw string) string {
 	bar, t := &a.activity, a.active
 	bar.tab = nil
 	if t == nil || !t.fresh || t.scroll <= 0 || a.sel.visible() || t.vt.IsAltScreen() {
+		bar.hovered = false
 		return raw
 	}
 	label := local(" 有新动态 · ↓ 回到底部 · Esc ", " New activity · ↓ Back to bottom · Esc ")
@@ -69,7 +86,12 @@ func (a *app) activityRow(raw string) string {
 	bar.underneath = raw
 	bar.left = 1 + (a.w-size)/2
 	bar.right = bar.left + size
-	return strings.Repeat(" ", bar.left-1) + panelBG + accent + label + reset
+	style := panelBG + accent
+	if bar.hovered {
+		style = selectedBG + pale + "\x1b[1m"
+	}
+	pill := style + label + reset
+	return compositeOverlayRow(raw, pill, bar.left-1, size, a.w, false)
 }
 
 func (a *app) activityMouse(p pointer) bool {

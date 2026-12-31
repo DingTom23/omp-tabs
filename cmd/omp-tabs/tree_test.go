@@ -96,7 +96,7 @@ func TestTreeModelMultiLevelCycleAndOrphan(t *testing.T) {
 	}
 	// Indentation and fold arrows show in the rendered sidebar.
 	plain := ansi.Strip(strings.Join(a.side.frames, "\n"))
-	if !strings.Contains(plain, "∨") {
+	if !strings.Contains(plain, "▾") {
 		t.Fatalf("missing tree arrows:\n%s", plain)
 	}
 	row := a.side.rows[rowIndexByID(a, C)]

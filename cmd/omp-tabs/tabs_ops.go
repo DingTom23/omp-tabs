@@ -408,11 +408,11 @@ func (a *app) renameBar(width int) string {
 	draft := string(runes)
 	used := ansi.StringWidth(prefix) + ansi.StringWidth(draft) + 1 + ansi.StringWidth(tail)
 	pad := max(0, width-used)
-	line := highlight + accent + "\x1b[1m" + prefix + reset + highlight + pale + draft + reset + highlight + accent + "▌" + reset
+	line := highlight + accent + "\x1b[1m" + prefix + reset + highlight + pale + draft + reset + highlight + accent + "▌" + reset + highlight + strings.Repeat(" ", pad)
 	if tail != "" {
-		line += strings.Repeat(" ", pad) + highlight + muted + tail + reset
+		line += muted + tail + reset
 	} else {
-		line += strings.Repeat(" ", pad)
+		line += reset
 	}
 	return line
 }

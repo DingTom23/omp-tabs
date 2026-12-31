@@ -671,8 +671,56 @@ func (a *app) switcherActivate(it switcherItem, preview bool) {
 	}
 }
 
+type switcherGeom struct {
+	compact  bool
+	boxLeft  int
+	boxTop   int
+	boxW     int
+	boxH     int
+	listTopY int
+	listCap  int
+}
+
+func (a *app) switcherGeometry(descLen int) switcherGeom {
+	boxW := min(72, a.w-4)
+	if a.w < 28 || a.h < 9 || boxW < 24 {
+		return switcherGeom{
+			compact:  true,
+			boxLeft:  0,
+			boxTop:   0,
+			boxW:     a.w,
+			boxH:     a.h,
+			listTopY: 1,
+			listCap:  max(0, a.h-1),
+		}
+	}
+	maxBox := a.h
+	if a.h >= 12 {
+		maxBox = a.h - 2
+	}
+	desiredList := max(1, descLen)
+	boxH := min(maxBox, 7+desiredList)
+	listCap := boxH - 7
+	if listCap < 1 {
+		listCap = 1
+		boxH = 8
+	}
+	leftMargin := (a.w - boxW) / 2
+	topMargin := (a.h - boxH) / 2
+	return switcherGeom{
+		compact:  false,
+		boxLeft:  leftMargin,
+		boxTop:   topMargin,
+		boxW:     boxW,
+		boxH:     boxH,
+		listTopY: topMargin + 4,
+		listCap:  listCap,
+	}
+}
+
 func (a *app) switcherMouse(p pointer) {
-	if a.switcher == nil || p.release {
+	s := a.switcher
+	if s == nil || p.release {
 		return
 	}
 	switch p.code {
@@ -680,6 +728,71 @@ func (a *app) switcherMouse(p pointer) {
 		a.switcherMove(-1)
 	case 65:
 		a.switcherMove(1)
+	case 0:
+		if a.onBar(p.y) {
+			return
+		}
+		all := a.allSwitcherItems()
+		items := all
+		if strings.TrimSpace(s.query) != "" {
+			items = filterSwitcherItems(all, s.query)
+		}
+		desc, _, _ := switcherDescriptors(items)
+		g := a.switcherGeometry(len(desc))
+		px := p.x - 1 - a.panelOffset()
+		py := a.paneY(p.y)
+		if !g.compact && (px < g.boxLeft || px >= g.boxLeft+g.boxW || py < g.boxTop || py >= g.boxTop+g.boxH) {
+			a.closeSwitcher()
+			return
+		}
+		rowIdx := py - g.listTopY
+		if rowIdx < 0 || rowIdx >= g.listCap {
+			return
+		}
+		if !g.compact && (px <= g.boxLeft || px >= g.boxLeft+g.boxW-1) {
+			return
+		}
+		descIdx := s.top + rowIdx
+		if descIdx < 0 || descIdx >= len(desc) || desc[descIdx].header {
+			return
+		}
+		itemIdx := desc[descIdx].item
+		if itemIdx >= 0 && itemIdx < len(items) {
+			s.selectIndex(items, itemIdx)
+			a.switcherActivate(items[itemIdx], false)
+		}
+	}
+}
+
+func (a *app) switcherHover(p pointer) {
+	s := a.switcher
+	if s == nil || a.onBar(p.y) {
+		return
+	}
+	all := a.allSwitcherItems()
+	items := all
+	if strings.TrimSpace(s.query) != "" {
+		items = filterSwitcherItems(all, s.query)
+	}
+	desc, _, _ := switcherDescriptors(items)
+	g := a.switcherGeometry(len(desc))
+	px := p.x - 1 - a.panelOffset()
+	py := a.paneY(p.y)
+	rowIdx := py - g.listTopY
+	if rowIdx < 0 || rowIdx >= g.listCap {
+		return
+	}
+	if !g.compact && (px <= g.boxLeft || px >= g.boxLeft+g.boxW-1) {
+		return
+	}
+	descIdx := s.top + rowIdx
+	if descIdx < 0 || descIdx >= len(desc) || desc[descIdx].header {
+		return
+	}
+	itemIdx := desc[descIdx].item
+	if itemIdx >= 0 && itemIdx < len(items) && itemIdx != s.cursor {
+		s.selectIndex(items, itemIdx)
+		a.dirty = true
 	}
 }
 
@@ -736,7 +849,82 @@ func switcherHeaderLine(section, count, width int) string {
 	return panelBG + accent + "\x1b[1m" + fillLine(cut(text, width), width) + reset
 }
 
-func switcherItemLine(it switcherItem, width int, selected bool) string {
+// fuzzyMatchPositions returns a rune-level mask marking characters in text
+// that participate in fuzzy subsequence matches for query tokens.
+func fuzzyMatchPositions(text, query string) []bool {
+	tokens := strings.Fields(strings.ToLower(query))
+	if len(tokens) == 0 || text == "" {
+		return nil
+	}
+	tr := []rune(text)
+	lr := []rune(strings.ToLower(text))
+	if len(lr) != len(tr) {
+		// Rare Unicode case-expansion fallback: match against lowered slice length safely.
+		return nil
+	}
+	mask := make([]bool, len(tr))
+	matchedAny := false
+	for _, tok := range tokens {
+		nr := []rune(tok)
+		if len(nr) == 0 {
+			continue
+		}
+		hits := make([]int, 0, len(nr))
+		j := 0
+		for i, r := range lr {
+			if r == nr[j] {
+				hits = append(hits, i)
+				j++
+				if j == len(nr) {
+					break
+				}
+			}
+		}
+		if j == len(nr) {
+			for _, idx := range hits {
+				mask[idx] = true
+			}
+			matchedAny = true
+		}
+	}
+	if !matchedAny {
+		return nil
+	}
+	return mask
+}
+
+func paintMatchedRunes(text, query, baseStyle, matchStyle string) string {
+	mask := fuzzyMatchPositions(text, query)
+	if mask == nil {
+		return baseStyle + text + reset
+	}
+	tr := []rune(text)
+	var b strings.Builder
+	cur := mask[0]
+	start := 0
+	for i := 1; i < len(tr); i++ {
+		if mask[i] != cur {
+			if cur {
+				b.WriteString(matchStyle)
+			} else {
+				b.WriteString(baseStyle)
+			}
+			b.WriteString(string(tr[start:i]))
+			cur = mask[i]
+			start = i
+		}
+	}
+	if cur {
+		b.WriteString(matchStyle)
+	} else {
+		b.WriteString(baseStyle)
+	}
+	b.WriteString(string(tr[start:]))
+	b.WriteString(reset)
+	return b.String()
+}
+
+func switcherItemLine(it switcherItem, query string, width int, selected bool) string {
 	if width <= 0 {
 		return ""
 	}
@@ -744,6 +932,7 @@ func switcherItemLine(it switcherItem, width int, selected bool) string {
 	if selected {
 		bgStyle, fg, mark = selectedBG, pale+"\x1b[1m", "› "
 	}
+	matchStyle := bgStyle + accent + "\x1b[1m"
 	title := clean(it.title)
 	if title == "" {
 		title = local("未命名", "Untitled")
@@ -775,7 +964,7 @@ func switcherItemLine(it switcherItem, width int, selected bool) string {
 	titleText := cut(title, titleAvail)
 	used := leftW + ansi.StringWidth(titleText) + gap + ansi.StringWidth(detailText)
 	pad := max(0, width-used)
-	line := bgStyle + " " + mark + it.color + icon + reset + bgStyle + " " + fg + titleText + reset
+	line := bgStyle + " " + mark + it.color + icon + reset + bgStyle + " " + paintMatchedRunes(titleText, query, bgStyle+fg, matchStyle)
 	if gap > 0 || detailText != "" {
 		line += bgStyle + strings.Repeat(" ", gap) + muted + detailText + reset
 	}
@@ -841,7 +1030,7 @@ func switcherFooterLine(width int) string {
 	return panelBG + muted + fillLine(cut(hint, width), width) + reset
 }
 
-func (a *app) switcherOverlay() []string {
+func (a *app) switcherBox() *overlayBox {
 	s := a.switcher
 	if s == nil || a.w <= 0 || a.h <= 0 {
 		return nil
@@ -853,21 +1042,19 @@ func (a *app) switcherOverlay() []string {
 	}
 	s.reconcile(items)
 	desc, itemVisual, counts := switcherDescriptors(items)
-	rows := make([]string, a.h)
+	g := a.switcherGeometry(len(desc))
 
-	boxW := min(72, a.w-4)
-	if a.w < 28 || a.h < 9 || boxW < 24 {
-		// Compact full-width list for narrow or short windows.
-		listCap := max(0, a.h-1)
-		if listCap > 0 {
+	if g.compact {
+		rows := make([]string, a.h)
+		if g.listCap > 0 {
 			if len(desc) == 0 {
 				s.top = 0
 			} else {
-				s.top = switcherVisibleTop(s.top, listCap, s.cursor, itemVisual, len(desc))
+				s.top = switcherVisibleTop(s.top, g.listCap, s.cursor, itemVisual, len(desc))
 			}
 		}
 		rows[0] = switcherSearchLine(s.query, a.w, true)
-		for i := 0; i < listCap; i++ {
+		for i := 0; i < g.listCap; i++ {
 			y := i + 1
 			if len(desc) == 0 {
 				if i == 0 {
@@ -886,71 +1073,73 @@ func (a *app) switcherOverlay() []string {
 			if d.header {
 				rows[y] = switcherHeaderLine(d.section, counts[d.section], a.w)
 			} else {
-				rows[y] = switcherItemLine(items[d.item], a.w, d.item == s.cursor)
+				rows[y] = switcherItemLine(items[d.item], s.query, a.w, d.item == s.cursor)
 			}
 		}
-		return rows
+		return &overlayBox{top: 0, left: 0, width: a.w, rows: rows, dimBackdrop: false}
 	}
 
-	inner := boxW - 2
-	maxBox := a.h
-	if a.h >= 12 {
-		maxBox = a.h - 2
-	}
-	desiredList := max(1, len(desc))
-	boxH := min(maxBox, 7+desiredList)
-	listCap := boxH - 7
-	if listCap < 1 {
-		listCap = 1
-		boxH = 8
-	}
+	inner := g.boxW - 2
 	if len(desc) == 0 {
 		s.top = 0
 	} else {
-		s.top = switcherVisibleTop(s.top, listCap, s.cursor, itemVisual, len(desc))
+		s.top = switcherVisibleTop(s.top, g.listCap, s.cursor, itemVisual, len(desc))
 	}
+	thumbStart, thumbEnd, hasThumb := scrollThumb(s.top, g.listCap, len(desc))
 	blankInner := panelBG + strings.Repeat(" ", inner) + reset
 	borderTop := panelBG + muted + "╭" + strings.Repeat("─", inner) + "╮" + reset
 	borderBottom := panelBG + muted + "╰" + strings.Repeat("─", inner) + "╯" + reset
 	separator := panelBG + muted + "├" + strings.Repeat("─", inner) + "┤" + reset
-	wrap := func(content string) string {
-		return panelBG + muted + "│" + reset + content + panelBG + muted + "│" + reset
+	wrap := func(content string, thumb bool) string {
+		rightBorder := panelBG + muted + "│" + reset
+		if thumb {
+			rightBorder = panelBG + scrollThumbColor + "┃" + reset
+		}
+		return panelBG + muted + "│" + reset + content + rightBorder
 	}
-	box := make([]string, 0, boxH)
+	box := make([]string, 0, g.boxH)
 	box = append(box, borderTop)
-	box = append(box, wrap(switcherTitleLine(len(items), len(all), inner)))
-	box = append(box, wrap(switcherSearchLine(s.query, inner, false)))
+	box = append(box, wrap(switcherTitleLine(len(items), len(all), inner), false))
+	box = append(box, wrap(switcherSearchLine(s.query, inner, false), false))
 	box = append(box, separator)
-	for i := 0; i < listCap; i++ {
+	for i := 0; i < g.listCap; i++ {
+		thumb := hasThumb && i >= thumbStart && i < thumbEnd
 		if len(desc) == 0 {
 			if i == 0 {
-				box = append(box, wrap(panelBG+muted+fillLine(" "+local("没有匹配项", "No matches"), inner)+reset))
+				box = append(box, wrap(panelBG+muted+fillLine(" "+local("没有匹配项", "No matches"), inner)+reset, thumb))
 			} else {
-				box = append(box, wrap(blankInner))
+				box = append(box, wrap(blankInner, thumb))
 			}
 			continue
 		}
 		idx := s.top + i
 		if idx >= len(desc) {
-			box = append(box, wrap(blankInner))
+			box = append(box, wrap(blankInner, thumb))
 			continue
 		}
 		d := desc[idx]
 		if d.header {
-			box = append(box, wrap(switcherHeaderLine(d.section, counts[d.section], inner)))
+			box = append(box, wrap(switcherHeaderLine(d.section, counts[d.section], inner), thumb))
 		} else {
-			box = append(box, wrap(switcherItemLine(items[d.item], inner, d.item == s.cursor)))
+			box = append(box, wrap(switcherItemLine(items[d.item], s.query, inner, d.item == s.cursor), thumb))
 		}
 	}
 	box = append(box, separator)
-	box = append(box, wrap(switcherFooterLine(inner)))
+	box = append(box, wrap(switcherFooterLine(inner), false))
 	box = append(box, borderBottom)
+	return &overlayBox{top: g.boxTop, left: g.boxLeft, width: g.boxW, rows: box, dimBackdrop: true}
+}
 
-	leftMargin := (a.w - boxW) / 2
-	topMargin := (a.h - boxH) / 2
-	for i, line := range box {
-		if y := topMargin + i; y >= 0 && y < len(rows) {
-			rows[y] = strings.Repeat(" ", leftMargin) + line
+func (a *app) switcherOverlay() []string {
+	box := a.switcherBox()
+	if box == nil {
+		return nil
+	}
+	rows := make([]string, a.h)
+	pad := strings.Repeat(" ", box.left)
+	for i, line := range box.rows {
+		if y := box.top + i; y >= 0 && y < len(rows) {
+			rows[y] = pad + line
 		}
 	}
 	return rows

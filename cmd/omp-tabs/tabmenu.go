@@ -110,23 +110,18 @@ func (a *app) tabMenuLayout() (left, width int, items []string) {
 	return left, width, items
 }
 
-func (a *app) tabMenuOverlay() []string {
+func (a *app) tabMenuBox() *overlayBox {
 	if a.menu == nil || a.h <= 0 || a.w <= 0 {
 		return nil
 	}
-	rows := make([]string, a.h)
 	left, width, items := a.tabMenuLayout()
 	if width < 8 {
 		return nil
 	}
 	inner := width - 2
 	border := panelBG + muted
-	put := func(y int, line string) {
-		if y >= 0 && y < len(rows) {
-			rows[y] = strings.Repeat(" ", left) + line
-		}
-	}
-	put(0, border+"╭"+strings.Repeat("─", inner)+"╮"+reset)
+	box := make([]string, 0, len(items)+2)
+	box = append(box, border+"╭"+strings.Repeat("─", inner)+"╮"+reset)
 	labelW := max(0, inner-4)
 	for i, label := range items {
 		style, fg, mark := panelBG, pale, "  "
@@ -137,10 +132,43 @@ func (a *app) tabMenuOverlay() []string {
 		pad := max(0, labelW-ansi.StringWidth(text))
 		line := style + muted + "│" + reset + style + " " + fg + mark + text + reset + style +
 			strings.Repeat(" ", pad) + " " + muted + "│" + reset
-		put(1+i, line)
+		box = append(box, line)
 	}
-	put(1+len(items), border+"╰"+strings.Repeat("─", inner)+"╯"+reset)
+	box = append(box, border+"╰"+strings.Repeat("─", inner)+"╯"+reset)
+	if len(box) > a.h {
+		box = box[:a.h]
+	}
+	return &overlayBox{top: 0, left: left, width: width, rows: box}
+}
+
+func (a *app) tabMenuOverlay() []string {
+	box := a.tabMenuBox()
+	if box == nil {
+		return nil
+	}
+	rows := make([]string, a.h)
+	pad := strings.Repeat(" ", box.left)
+	for i, line := range box.rows {
+		if y := box.top + i; y >= 0 && y < len(rows) {
+			rows[y] = pad + line
+		}
+	}
 	return rows
+}
+
+func (a *app) menuHover(p pointer) {
+	m := a.menu
+	if m == nil || m.tab == nil || !slices.Contains(a.tabs, m.tab) {
+		return
+	}
+	left, width, items := a.tabMenuLayout()
+	x, y := p.x-1-a.panelOffset(), a.paneY(p.y)
+	if x >= left && x < left+width && y >= 1 && y <= len(items) {
+		if m.index != y-1 {
+			m.index = y - 1
+			a.dirty = true
+		}
+	}
 }
 
 func (a *app) menuMouse(p pointer) {

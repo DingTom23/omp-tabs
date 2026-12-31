@@ -94,21 +94,41 @@ func (a *app) findBar() string {
 	if total > 0 && f.current >= 0 {
 		pos = f.current + 1
 	}
-	b.WriteString(pale + fmt.Sprintf(" %d/%d ", pos, total) + reset + findBarBG)
+	countStyle := pale
+	if f.query != "" && f.err == "" && total == 0 {
+		countStyle = stateRed
+	}
+	b.WriteString(countStyle + fmt.Sprintf(" %d/%d ", pos, total) + reset + findBarBG)
 	if f.err != "" {
 		b.WriteString("\x1b[38;2;255;170;90m" + f.err + " " + reset + findBarBG)
 	}
 	b.WriteString(" ")
+	caseFrom := ansi.StringWidth(b.String())
 	if f.caseSensitive {
 		b.WriteString(accent + "\x1b[1mAa" + reset + findBarBG)
+	} else if f.hoverOpt == 1 {
+		b.WriteString(pale + "Aa" + reset + findBarBG)
 	} else {
 		b.WriteString(muted + "Aa" + reset + findBarBG)
 	}
+	caseTo := ansi.StringWidth(b.String())
 	b.WriteString(" ")
+	regexFrom := ansi.StringWidth(b.String())
 	if f.regex {
 		b.WriteString(accent + "\x1b[1m.*" + reset + findBarBG)
+	} else if f.hoverOpt == 2 {
+		b.WriteString(pale + ".*" + reset + findBarBG)
 	} else {
 		b.WriteString(muted + ".*" + reset + findBarBG)
+	}
+	regexTo := ansi.StringWidth(b.String())
+	f.caseFrom, f.caseTo = 0, 0
+	if caseFrom < w {
+		f.caseFrom, f.caseTo = caseFrom, min(caseTo, w)
+	}
+	f.regexFrom, f.regexTo = 0, 0
+	if regexFrom < w {
+		f.regexFrom, f.regexTo = regexFrom, min(regexTo, w)
 	}
 	head := b.String()
 	hint := local("  Enter ↓  Shift+Enter ↑  Alt+C 大小写  Alt+R 正则  Esc 关闭", "  Enter ↓  Shift+Enter ↑  Alt+C case  Alt+R regex  Esc close")

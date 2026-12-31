@@ -27,6 +27,11 @@ type findState struct {
 	err           string
 	stale         bool // tab content changed; rescan before painting or moving
 	delta         int  // 0 drops the bottom viewport row for the bar, 1 the top
+	caseFrom      int  // clickable "Aa" column span [from, to) in pane coordinates
+	caseTo        int
+	regexFrom     int // clickable ".*" column span [from, to) in pane coordinates
+	regexTo       int
+	hoverOpt      int // 0=none, 1=case, 2=regex
 	cache         scanCache
 }
 
@@ -346,6 +351,59 @@ func (a *app) closeFind() {
 	}
 	a.find = nil
 	a.dirty = true
+}
+
+func (a *app) findOptAt(p pointer) int {
+	f := a.find
+	if f == nil || a.paneY(p.y) != 0 {
+		return 0
+	}
+	col := p.x - 1 - a.panelOffset()
+	if f.caseTo > f.caseFrom && col >= f.caseFrom && col < f.caseTo {
+		return 1
+	}
+	if f.regexTo > f.regexFrom && col >= f.regexFrom && col < f.regexTo {
+		return 2
+	}
+	return 0
+}
+
+func (a *app) findHover(p pointer) {
+	f := a.find
+	if f == nil {
+		return
+	}
+	opt := a.findOptAt(p)
+	if f.hoverOpt != opt {
+		f.hoverOpt = opt
+		a.dirty = true
+	}
+}
+
+func (a *app) clearFindHover() {
+	if a.find != nil && a.find.hoverOpt != 0 {
+		a.find.hoverOpt = 0
+		a.dirty = true
+	}
+}
+
+func (a *app) findMouse(p pointer) bool {
+	f := a.find
+	if f == nil || p.release || p.code != 0 {
+		return false
+	}
+	switch a.findOptAt(p) {
+	case 1:
+		f.caseSensitive = !f.caseSensitive
+		a.findChanged()
+		return true
+	case 2:
+		f.regex = !f.regex
+		a.findChanged()
+		return true
+	default:
+		return false
+	}
 }
 
 // overlapRows returns the length of the longest suffix of oldRows that is

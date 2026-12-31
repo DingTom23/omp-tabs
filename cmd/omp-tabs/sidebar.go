@@ -20,6 +20,7 @@ const (
 	openSettings  = -10
 )
 const panelBG = "\x1b[48;2;28;28;31m"
+const sideHoverBG = "\x1b[48;2;36;39;46m"
 const selectedBG = "\x1b[48;2;49;53;62m"
 const panelEdge = "\x1b[38;2;72;79;92m" // faint vertical split border
 
@@ -68,6 +69,9 @@ type sidebar struct {
 	treeStamp                           string
 	collapsed                           map[string]bool
 	moving                              *movePick
+	hoverOn                             bool
+	hoverPaneRow                        int
+	hoverX                              int
 }
 type panelItem struct {
 	name, icon, color, id string
@@ -740,6 +744,26 @@ func (a *app) activeSidebarRow(row panelItem) bool {
 	return row.tab != nil && row.tab == a.active
 }
 
+func (a *app) panelHover(p pointer) {
+	s := &a.side
+	row := a.paneY(p.y)
+	if !s.open || row < 0 || row >= a.h || p.x < 1 || p.x > s.width {
+		a.clearPanelHover()
+		return
+	}
+	if !s.hoverOn || s.hoverPaneRow != row || s.hoverX != p.x {
+		s.hoverOn, s.hoverPaneRow, s.hoverX = true, row, p.x
+		a.barDirty = true
+	}
+}
+
+func (a *app) clearPanelHover() {
+	if a.side.hoverOn {
+		a.side.hoverOn = false
+		a.barDirty = true
+	}
+}
+
 func (a *app) paintPanel(out *strings.Builder) {
 	s := &a.side
 	w := s.width
@@ -767,6 +791,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 		s.frames = make([]string, a.h)
 	}
 	s.hits = make([]int, a.h)
+	thumbStart, thumbEnd, hasThumb := scrollThumb(s.top, height, len(s.rows))
 	for y := range a.h {
 		s.hits[y] = ignore
 		var line string
@@ -776,7 +801,17 @@ func (a *app) paintPanel(out *strings.Builder) {
 			if s.alpha {
 				order = "A"
 			}
-			line = highlight + pale + "\x1b[1m " + fillLine(cut(clean(a.folder), inner-11)+" ▾", inner-9) + reset + highlight + muted + " " + order + "  " + pale + " +  "
+			sortStyle := muted
+			addStyle := pale
+			if s.hoverOn && s.hoverPaneRow == 0 && s.hoverX <= inner {
+				switch {
+				case s.hoverX > inner-4:
+					addStyle = accent + "\x1b[1m"
+				case s.hoverX > inner-8:
+					sortStyle = accent + "\x1b[1m"
+				}
+			}
+			line = highlight + pale + "\x1b[1m " + fillLine(cut(clean(a.folder), inner-11)+" ▾", inner-9) + reset + highlight + sortStyle + " " + order + "  " + reset + highlight + addStyle + " +  "
 		case y == 1:
 			line = a.panelCounts()
 		case y == a.h-1 && a.h >= 4:
@@ -800,7 +835,11 @@ func (a *app) paintPanel(out *strings.Builder) {
 				}
 			}
 			button := local("设置 ", "Settings ")
-			line = panelBG + muted + fillLine(" "+hint, inner-ansi.StringWidth(button)-1) + " " + pale + button
+			btnStyle := pale
+			if s.hoverOn && s.hoverPaneRow == y && s.hoverX > inner-ansi.StringWidth(button) && s.hoverX <= inner {
+				btnStyle = accent + "\x1b[1m"
+			}
+			line = panelBG + muted + fillLine(" "+hint, inner-ansi.StringWidth(button)-1) + " " + btnStyle + button
 			s.hits[y] = panelRefresh
 		default:
 			i := s.top + y - 2
@@ -814,7 +853,19 @@ func (a *app) paintPanel(out *strings.Builder) {
 				break
 			}
 			if row.section {
-				line = panelBG + muted + fillLine(" ─ "+row.name+" ", inner)
+				head := " ─ " + row.name + " "
+				headW := ansi.StringWidth(head)
+				if headW >= inner {
+					line = panelBG + muted + fillLine(head, inner)
+				} else {
+					tail := ""
+					if rest := inner - headW - 1; rest > 0 {
+						tail = strings.Repeat("─", rest) + " "
+					} else {
+						tail = " "
+					}
+					line = panelBG + muted + head + tail
+				}
 				break
 			}
 			if row.divider {
@@ -823,12 +874,17 @@ func (a *app) paintPanel(out *strings.Builder) {
 			}
 			s.hits[y] = i
 			style, fg := panelBG, "\x1b[38;2;210;211;216m"
-			if a.activeSidebarRow(row) {
+			activeRow := a.activeSidebarRow(row)
+			focusedRow := s.focus && i == s.cursor
+			if activeRow {
 				style = selectedBG
 				fg = pale + "\x1b[1m"
 			}
-			if s.focus && i == s.cursor {
+			if focusedRow {
 				style = "\x1b[48;2;45;65;85m"
+				fg = pale
+			} else if !activeRow && s.hoverOn && s.hoverPaneRow == y && s.hoverX <= inner {
+				style = sideHoverBG
 				fg = pale
 			}
 			if row.buddy {
@@ -864,7 +920,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 				if row.collapsed {
 					arrow = "▸"
 				} else {
-					arrow = "∨"
+					arrow = "▾"
 				}
 			}
 			prefix := " " + strings.Repeat(" ", 2*d) + arrow + " " + row.icon + " "
@@ -880,7 +936,11 @@ func (a *app) paintPanel(out *strings.Builder) {
 			line = style + row.color + prefix + fg + fillLine(row.name, avail) + reset + style + muted + badge + " "
 		}
 		if border {
-			line = padVisible(line, inner) + panelBG + panelEdge + "│" + reset
+			edge := panelBG + panelEdge + "│" + reset
+			if hasThumb && y >= 2 && y < 2+height && y-2 >= thumbStart && y-2 < thumbEnd {
+				edge = panelBG + scrollThumbColor + "┃" + reset
+			}
+			line = padVisible(line, inner) + edge
 		}
 		if line != s.frames[y] {
 			fmt.Fprintf(out, "\x1b[%d;1H%s%s%s", a.screenY(y), reset, line, reset)

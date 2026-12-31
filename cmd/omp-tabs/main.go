@@ -149,8 +149,11 @@ type app struct {
 	events                    chan event
 	chimes                    chan string
 	dirty, barDirty, clickBar bool
+	barHover                  int
+	barHoverSet               bool
 	dragSource                *tab
 	dragMoved                 bool
+	dragTarget                int
 	notice                    string
 	until                     time.Time
 	flash                     string
@@ -1051,12 +1054,49 @@ func (a *app) pasteMode(on bool) {
 		}
 	}
 }
+func (a *app) setBarHover(act int) {
+	if act == ignore {
+		if a.barHoverSet {
+			a.barHoverSet = false
+			a.barHover = ignore
+			a.barDirty = true
+		}
+		return
+	}
+	if !a.barHoverSet || a.barHover != act {
+		a.barHoverSet = true
+		a.barHover = act
+		a.barDirty = true
+	}
+}
+
+func (a *app) setDragTarget(dst int) {
+	if a.dragTarget != dst {
+		a.dragTarget = dst
+		a.barDirty = true
+	}
+}
+
+func (a *app) clearAllHovers() {
+	a.setBarHover(ignore)
+	a.clearPanelHover()
+	a.clearFindHover()
+	a.clearActivityHover()
+	if a.active != nil {
+		a.setCardHover(a.active, "")
+	}
+}
+
 func (a *app) focus(on bool) {
-	if !on && a.sel != nil {
-		a.sel.dragging = false
-		a.foldDown = nil
-		if !a.sel.showing() {
-			a.deselect()
+	if !on {
+		a.clearAllHovers()
+		a.setDragTarget(-1)
+		if a.sel != nil {
+			a.sel.dragging = false
+			a.foldDown = nil
+			if !a.sel.showing() {
+				a.deselect()
+			}
 		}
 	}
 	if a.active != nil && a.active.modes[1004] {
@@ -1073,6 +1113,64 @@ func (a *app) pointer(p pointer) {
 		a.active.scrollEsc = time.Time{}
 	}
 	if hover {
+		if a.switcher != nil {
+			a.setBarHover(ignore)
+			a.clearPanelHover()
+			a.clearFindHover()
+			a.clearActivityHover()
+			if a.active != nil {
+				a.setCardHover(a.active, "")
+			}
+			a.switcherHover(p)
+			return
+		}
+		if a.menu != nil {
+			a.setBarHover(ignore)
+			a.clearPanelHover()
+			a.clearFindHover()
+			a.clearActivityHover()
+			if a.active != nil {
+				a.setCardHover(a.active, "")
+			}
+			a.menuHover(p)
+			return
+		}
+		if a.rename != nil {
+			a.clearAllHovers()
+			return
+		}
+		if a.onBar(p.y) {
+			a.clearPanelHover()
+			a.clearFindHover()
+			a.clearActivityHover()
+			if a.active != nil {
+				a.setCardHover(a.active, "")
+			}
+			a.ensureBarHits()
+			a.setBarHover(tabAt(a.hits, p.x-1))
+			return
+		}
+		a.setBarHover(ignore)
+		if a.side.open && p.x <= a.side.width {
+			a.clearFindHover()
+			a.clearActivityHover()
+			if a.active != nil {
+				a.setCardHover(a.active, "")
+			}
+			a.panelHover(p)
+			return
+		}
+		a.clearPanelHover()
+		if a.find != nil {
+			a.clearActivityHover()
+			if a.active != nil {
+				a.setCardHover(a.active, "")
+			}
+			a.findHover(p)
+			return
+		}
+		a.clearFindHover()
+		a.updateActivityHover(p)
 		a.updateCardHover(p)
 		if t := a.active; t != nil && t.modes[1003] && a.cardFocusable(t) && !a.onBar(p.y) && p.x > a.panelOffset() {
 			if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 || t.scroll > 0 {
@@ -1097,10 +1195,13 @@ func (a *app) pointer(p pointer) {
 		a.menuMouse(p)
 		return
 	}
-	// While searching, the pane ignores the pointer except for the tab bar,
-	// an in-progress tab press or drag, and the wheel, which scrolls the
-	// content without disturbing the focused match.
+	// While searching, the pane ignores the pointer except for the find bar
+	// toggles, the tab bar, an in-progress tab press or drag, and the wheel,
+	// which scrolls the content without disturbing the focused match.
 	if a.find != nil && !a.clickBar && !a.onBar(p.y) {
+		if a.findMouse(p) {
+			return
+		}
 		if p.release || (p.code != 64 && p.code != 65) {
 			return
 		}
@@ -1153,6 +1254,7 @@ func (a *app) pointer(p pointer) {
 		a.clickBar = false
 		a.dragSource = nil
 		a.dragMoved = false
+		a.setDragTarget(-1)
 		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
 			a.openTabMenu(i, p.x)
 		}
@@ -1161,6 +1263,15 @@ func (a *app) pointer(p pointer) {
 	if a.onBar(p.y) && p.code == 32 && a.dragSource != nil {
 		a.barClick = nil
 		a.dragMoved = true
+		dst := a.tabIndexAtHit(p.x - 1)
+		from := slices.Index(a.tabs, a.dragSource)
+		if dst >= 0 && dst < len(a.tabs) && from >= 0 && dst != from &&
+			!a.tabs[from].buddy && !a.tabs[dst].buddy &&
+			a.tabs[dst].pinned == a.tabs[from].pinned {
+			a.setDragTarget(dst)
+		} else {
+			a.setDragTarget(-1)
+		}
 		return
 	}
 	if p.release && a.clickBar {
@@ -1176,6 +1287,7 @@ func (a *app) pointer(p pointer) {
 		a.dragSource = nil
 		a.clickBar = false
 		a.dragMoved = false
+		a.setDragTarget(-1)
 		return
 	}
 	if a.onBar(p.y) {
@@ -1184,6 +1296,7 @@ func (a *app) pointer(p pointer) {
 			id := tabAt(a.hits, p.x-1)
 			a.dragSource = nil
 			a.dragMoved = false
+			a.setDragTarget(-1)
 			if id >= 0 && id < len(a.tabs) {
 				a.barClickX = p.x
 				// A second click on Buddy returns to the previous tab instead of
@@ -1212,10 +1325,15 @@ func (a *app) pointer(p pointer) {
 	}
 	if a.clickBar {
 		if p.code >= 32 && p.code < 64 {
+			if a.dragSource != nil {
+				a.setDragTarget(-1)
+			}
 			return
 		}
 		a.clickBar = false
 		a.dragSource = nil
+		a.dragMoved = false
+		a.setDragTarget(-1)
 	}
 	t := a.active
 	if t.modes[1003] || (!hover && (t.modes[1000] || t.modes[1002])) {
@@ -1406,6 +1524,10 @@ func (a *app) resize() {
 }
 func (a *app) fit(w, h int) {
 	a.deselect()
+	a.clearAllHovers()
+	a.dragSource = nil
+	a.dragMoved = false
+	a.dragTarget = -1
 	a.activity = activityBar{}
 	a.total = w
 	a.side.width = panelWidth(a.side.open, w, a.settings.sidebar)
@@ -1665,11 +1787,11 @@ func (a *app) paint() {
 		}
 		overlay := a.promptOverlay()
 		page := a.settingsRows()
-		var swRows, menuRows []string
+		var swBox, menuBox *overlayBox
 		if a.switcher != nil {
-			swRows = a.switcherOverlay()
+			swBox = a.switcherBox()
 		} else if a.menu != nil {
-			menuRows = a.tabMenuOverlay()
+			menuBox = a.tabMenuBox()
 		}
 		var subRows []string
 		if subview && page == nil {
@@ -1746,11 +1868,11 @@ func (a *app) paint() {
 			if findOn && y == 0 {
 				line = a.findBar()
 			}
-			if swRows != nil && y < len(swRows) && swRows[y] != "" {
-				line = swRows[y]
+			if swBox != nil {
+				line = swBox.apply(y, line, a.w)
 			}
-			if menuRows != nil && y < len(menuRows) && menuRows[y] != "" {
-				line = menuRows[y]
+			if menuBox != nil {
+				line = menuBox.apply(y, line, a.w)
 			}
 			if a.frames[y] != line {
 				if offset == 0 {

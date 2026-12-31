@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -331,11 +332,15 @@ func tabBody(t label, i int, active bool, width int, showClose bool) (string, in
 }
 
 func tabBodyRow(t label, i int, active bool, width int, showClose bool, multi bool) (string, int) {
+	return tabBodyRowStyled(t, i, active, width, showClose, multi, false, false, false, false)
+}
+
+func tabBodyRowStyled(t label, i int, active bool, width int, showClose bool, multi bool, hovered bool, dimmed bool, dropLeft bool, dropRight bool) (string, int) {
 	if width <= 0 {
 		return "", 0
 	}
 	if t.buddy {
-		return buddyBody(t, active, width, multi)
+		return buddyBodyStyled(t, active, width, multi, hovered)
 	}
 	suffix := 0
 	if showClose {
@@ -357,13 +362,28 @@ func tabBodyRow(t label, i int, active bool, width int, showClose bool, multi bo
 		activeText = activePlain
 	}
 	prefixStyle, titleStyle := barText, barText
+	if hovered && !active {
+		prefixStyle, titleStyle = pale, pale
+	}
 	if active {
 		prefixStyle, titleStyle = activeText, activeText
+	}
+	if dimmed {
+		if active {
+			prefixStyle, titleStyle = activeBar+stateDim, activeBar+stateDim
+			if !multi {
+				prefixStyle += "\x1b[4m"
+				titleStyle += "\x1b[4m"
+			}
+		} else {
+			prefixStyle, titleStyle = stateDim, stateDim
+		}
+		color = stateDim
 	}
 	if hint {
 		prefixStyle, titleStyle = hintStyle, hintStyle
 	}
-	if active && rank == 8 && mark == "·" {
+	if active && !dimmed && rank == 8 && mark == "·" {
 		// The idle dot needs a little more contrast on the active fill.
 		color = muted
 	}
@@ -378,16 +398,44 @@ func tabBodyRow(t label, i int, active bool, width int, showClose bool, multi bo
 		iconStyle = highlight + color + "\x1b[1m"
 	}
 	var b strings.Builder
+	dropStyle := accent + "\x1b[1m"
+	if active {
+		dropStyle = activeBar + accent + "\x1b[1m"
+	}
+	writeNum := func(text string) {
+		if dropLeft && strings.HasPrefix(text, " ") {
+			b.WriteString(seg(dropStyle, "┃"))
+			if len(text) > 1 {
+				b.WriteString(seg(prefixStyle, text[1:]))
+			}
+			return
+		}
+		b.WriteString(seg(prefixStyle, text))
+	}
 	if coreW > bodyW {
 		// Defensive fallback: never let a status or number leak past the tab.
 		plain := cut(" "+strconv.Itoa(num)+mark, bodyW)
-		b.WriteString(seg(prefixStyle, plain))
+		if dropLeft && len(plain) > 0 {
+			b.WriteString(seg(dropStyle, "┃"))
+			if rest := cutWidth(plain, bodyW, ""); len(rest) > 0 {
+				if tail := ansi.Cut(rest, 1, bodyW); tail != "" {
+					b.WriteString(seg(prefixStyle, tail))
+				}
+			}
+		} else {
+			b.WriteString(seg(prefixStyle, plain))
+		}
 		if pad := bodyW - ansi.StringWidth(plain); pad > 0 {
-			b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+			if dropRight && pad >= 1 {
+				b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad-1)))
+				b.WriteString(seg(dropStyle, "┃"))
+			} else {
+				b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+			}
 		}
 		return b.String(), bodyW
 	}
-	b.WriteString(seg(prefixStyle, numText))
+	writeNum(numText)
 	b.WriteString(seg(iconStyle, mark))
 	b.WriteString(seg(prefixStyle, " "))
 	avail := bodyW - coreW
@@ -406,7 +454,12 @@ func tabBodyRow(t label, i int, active bool, width int, showClose bool, multi bo
 		b.WriteString(seg(titleStyle, title))
 	}
 	if pad := titleArea - tw; pad > 0 {
-		b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+		if dropRight && !showClose && pad >= 1 {
+			b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad-1)))
+			b.WriteString(seg(dropStyle, "┃"))
+		} else {
+			b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
+		}
 	}
 	return b.String(), bodyW
 }
@@ -415,6 +468,10 @@ func tabBodyRow(t label, i int, active bool, width int, showClose bool, multi bo
 // " ◇ <Name>", reserving two cells for the dim " │" that barStrip paints
 // separately with an ignore hit. It never carries a number or a close button.
 func buddyBody(t label, active bool, width int, multi bool) (string, int) {
+	return buddyBodyStyled(t, active, width, multi, false)
+}
+
+func buddyBodyStyled(t label, active bool, width int, multi bool, hovered bool) (string, int) {
 	if width <= 0 {
 		return "", 0
 	}
@@ -425,6 +482,9 @@ func buddyBody(t label, active bool, width int, multi bool) (string, int) {
 		activeText = activePlain
 	}
 	prefixStyle, titleStyle := barText, barText
+	if hovered && !active {
+		prefixStyle, titleStyle = pale, pale
+	}
 	if active {
 		prefixStyle, titleStyle = activeText, activeText
 	}
@@ -475,6 +535,10 @@ func buddyBody(t label, active bool, width int, multi bool) (string, int) {
 // Every bar height shares this renderer; multi-row frames add separator rows
 // around it and drop the active underline in favour of the rule below.
 func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (string, []hit, int) {
+	return barStripStyled(tabs, cur, cols, previous, mode, multi, barView{})
+}
+
+func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bool, v barView) (string, []hit, int) {
 	if cols < 1 || len(tabs) == 0 {
 		return "", nil, 0
 	}
@@ -517,7 +581,14 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 	}
 
 	if !window.compact && window.start > 0 {
-		write(overflowPrev, overflowStyle(tabs, 0, window.start), fmt.Sprintf("‹%d ", window.start))
+		style := overflowStyle(tabs, 0, window.start)
+		if v.hoverValid && v.hoverAction == overflowPrev {
+			if style == muted || style == stateDim {
+				style = pale
+			}
+			style += "\x1b[1m"
+		}
+		write(overflowPrev, style, fmt.Sprintf("‹%d ", window.start))
 	}
 
 	if window.compact {
@@ -525,7 +596,8 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 		t := tabs[i]
 		cw := window.widths[0]
 		if t.buddy {
-			body, bodyW := buddyBody(t, true, cw, multi)
+			hovered := v.hoverValid && v.hoverAction == i
+			body, bodyW := buddyBodyStyled(t, true, cw, multi, hovered)
 			writeBody(i, body, bodyW)
 			if bodyW < cw {
 				write(ignore, stateDim, " │")
@@ -588,6 +660,12 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 				writeBody(i, tb.String(), bodyW)
 				if showClose {
 					closeStyle := activeText
+					if v.hoverValid && v.hoverAction == closeBase-i {
+						closeStyle = activeBar + stateRed + "\x1b[1m"
+						if !multi {
+							closeStyle += "\x1b[4m"
+						}
+					}
 					if hint {
 						closeStyle = hintStyle
 					}
@@ -600,11 +678,25 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 			}
 		}
 	} else {
+		dropGap := func(j int) bool {
+			if !v.dragging || v.dragTo < 0 || v.dragTo == v.dragFrom {
+				return false
+			}
+			curIdx := window.start + j
+			nextIdx := curIdx + 1
+			return (v.dragTo == curIdx && v.dragTo > v.dragFrom) || (v.dragTo == nextIdx && v.dragTo < v.dragFrom)
+		}
 		for j, w := range window.widths {
 			i := window.start + j
 			t := tabs[i]
 			showClose := j < len(window.close) && window.close[j]
-			body, bodyW := tabBodyRow(t, i, i == cur, w, showClose, multi)
+			hovered := v.hoverValid && (v.hoverAction == i || v.hoverAction == closeBase-i)
+			dimmed := v.dragging && i == v.dragFrom
+			hasPrevGap := window.gap && j > 0 && !tabs[i-1].buddy
+			hasNextGap := window.gap && j < len(window.widths)-1 && !t.buddy
+			dropLeft := v.dragging && v.dragTo == i && v.dragTo < v.dragFrom && !hasPrevGap
+			dropRight := v.dragging && v.dragTo == i && v.dragTo > v.dragFrom && !hasNextGap && !showClose
+			body, bodyW := tabBodyRowStyled(t, i, i == cur, w, showClose, multi, hovered, dimmed, dropLeft, dropRight)
 			writeBody(i, body, bodyW)
 			if t.buddy && bodyW < w {
 				write(ignore, stateDim, " │")
@@ -614,15 +706,44 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 				if i == cur {
 					closeStyle = activeText
 				}
+				if dimmed {
+					if i == cur {
+						closeStyle = activeBar + stateDim
+						if !multi {
+							closeStyle += "\x1b[4m"
+						}
+					} else {
+						closeStyle = stateDim
+					}
+				} else if v.hoverValid && v.hoverAction == closeBase-i {
+					if i == cur {
+						closeStyle = activeBar + stateRed + "\x1b[1m"
+						if !multi {
+							closeStyle += "\x1b[4m"
+						}
+					} else {
+						closeStyle = stateRed + "\x1b[1m"
+					}
+				}
 				if t.closeHint != "" {
 					closeStyle = hintStyle
 				}
-				write(closeBase-i, closeStyle, " × ")
+				closeLabel := " × "
+				if v.dragging && v.dragTo == i && v.dragTo > v.dragFrom && !hasNextGap {
+					write(closeBase-i, closeStyle, " ×")
+					write(closeBase-i, accent+"\x1b[1m", "┃")
+				} else {
+					write(closeBase-i, closeStyle, closeLabel)
+				}
 			}
-			if window.gap && j < len(window.widths)-1 && !t.buddy {
+			if hasNextGap {
 				// One cell of bar background between adjacent tabs; clicks
 				// pass through to nothing rather than a neighbouring tab.
-				write(ignore, "", " ")
+				if dropGap(j) {
+					write(ignore, accent+"\x1b[1m", "┃")
+				} else {
+					write(ignore, "", " ")
+				}
 			}
 		}
 	}
@@ -634,19 +755,33 @@ func barStrip(tabs []label, cur, cols, previous int, mode string, multi bool) (s
 		}
 		avail := cols - used - rightW
 		if avail >= 3 {
-			write(addTab, pale, " + ")
+			addStyle := pale
+			if v.hoverValid && v.hoverAction == addTab {
+				addStyle = accent + "\x1b[1m"
+			}
+			write(addTab, addStyle, " + ")
 		}
 		if window.after > 0 {
 			if pad := cols - used - rightW; pad > 0 {
 				write(ignore, "", strings.Repeat(" ", pad))
 			}
 			style := overflowStyle(tabs, window.start+len(window.widths), len(tabs))
+			if v.hoverValid && v.hoverAction == overflowNext {
+				if style == muted || style == stateDim {
+					style = pale
+				}
+				style += "\x1b[1m"
+			}
 			write(overflowNext, style, fmt.Sprintf(" %d›", window.after))
 		} else if pad := cols - used; pad > 0 {
 			write(ignore, "", strings.Repeat(" ", pad))
 		}
 	} else if cols >= 4 {
-		write(addTab, pale, " + ")
+		addStyle := pale
+		if v.hoverValid && v.hoverAction == addTab {
+			addStyle = accent + "\x1b[1m"
+		}
+		write(addTab, addStyle, " + ")
 		if pad := cols - used; pad > 0 {
 			write(ignore, "", strings.Repeat(" ", pad))
 		}
@@ -686,6 +821,11 @@ type barView struct {
 	ruleFrom     int
 	ruleTo       int
 	ruleGlow     float64
+	hoverAction  int
+	hoverValid   bool
+	dragging     bool
+	dragFrom     int
+	dragTo       int
 }
 
 // activeColumns returns the column span of the active tab (body plus close
@@ -798,7 +938,7 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 			bw = 1
 		}
 	}
-	line, hits, first := barStrip(tabs, cur, bw, previous, mode, rows > 1)
+	line, hits, first := barStripStyled(tabs, cur, bw, previous, mode, rows > 1, v)
 	if v.rename != "" {
 		line = v.rename
 		hits = nil
@@ -895,6 +1035,22 @@ func (a *app) barFrame(labels []label) ([]string, []hit, int) {
 		v.buttonStyle = muted
 		if a.side.open {
 			v.buttonStyle = highlight + accent
+			if a.barHoverSet && a.barHover == toggleSidebar {
+				v.buttonStyle = highlight + pale
+			}
+		} else if a.barHoverSet && a.barHover == toggleSidebar {
+			v.buttonStyle = pale
+		}
+	}
+	if a.barHoverSet {
+		v.hoverValid = true
+		v.hoverAction = a.barHover
+	}
+	if a.dragSource != nil && a.dragMoved && a.dragTarget >= 0 {
+		if from := slices.Index(a.tabs, a.dragSource); from >= 0 && a.dragTarget != from {
+			v.dragging = true
+			v.dragFrom = from
+			v.dragTo = a.dragTarget
 		}
 	}
 	if a.rename != nil {
