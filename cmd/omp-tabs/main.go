@@ -1992,7 +1992,7 @@ func (a *app) paint() {
 	writeSyncFrame(os.Stdout, out.String())
 }
 
-const version = "1.14.1"
+const version = "1.15.0"
 
 const (
 	maxEventDrainCount = 32
