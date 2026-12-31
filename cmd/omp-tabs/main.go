@@ -303,6 +303,28 @@ func (a *app) openTabInBackground(id, model, effort string) error {
 	return nil
 }
 
+func (a *app) tabConfigFile() string {
+	mode := a.settings.queueMode()
+	if (mode == "all" || mode == "one-at-a-time") && a.controlDir != "" {
+		if base, err := os.ReadFile(a.config); err == nil {
+			out := string(base)
+			if out != "" && !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			out += "steeringMode: " + mode + "\nfollowUpMode: " + mode + "\n"
+			path := filepath.Join(a.controlDir, "omp-overlay-"+mode+".yml")
+			tmp := path + ".tmp"
+			if err := os.WriteFile(tmp, []byte(out), 0600); err == nil {
+				if err := os.Rename(tmp, path); err == nil {
+					return path
+				}
+				_ = os.Remove(tmp)
+			}
+		}
+	}
+	return a.config
+}
+
 func (a *app) startTab(t *tab) error {
 	claim, err := a.storage.claim(t.id)
 	if err != nil {
@@ -326,7 +348,7 @@ func (a *app) startTab(t *tab) error {
 	a.serial++
 	channel := filepath.Join(a.controlDir, fmt.Sprintf("%d.close", a.serial))
 	roleArgs, roleEnv := t.launchExtras()
-	cmd := p.Command(a.exe, append([]string{"--session-id=" + t.id, "--config", a.config, "--extension", filepath.Join(filepath.Dir(a.config), "omp-tabs-host.ts")}, roleArgs...)...)
+	cmd := p.Command(a.exe, append([]string{"--session-id=" + t.id, "--config", a.tabConfigFile(), "--extension", filepath.Join(filepath.Dir(a.config), "omp-tabs-host.ts")}, roleArgs...)...)
 	cmd.Dir = a.cwd
 	env := slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		name, _, _ := strings.Cut(pair, "=")

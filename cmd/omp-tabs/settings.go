@@ -82,7 +82,8 @@ func (s settings) sameLook(other settings) bool {
 		a.HighlightFailures == b.HighlightFailures &&
 		a.DetailRows == b.DetailRows &&
 		s.nativeHint() == other.nativeHint() &&
-		s.sound.after == other.sound.after
+		s.sound.after == other.sound.after &&
+		s.queueMode() == other.queueMode()
 }
 
 type settingsPage struct {
@@ -178,6 +179,10 @@ func (a *app) preferences() []preference {
 		}
 		choice("sound", "chimes", local("提示音", "Chimes"), hint, onOff(!s.sound.off), "off", "on")
 		number("sound", "after", local("提示音等待时间", "Chime delay"), local("短于此时间的对话回合静音。0 秒表示不限时长。", "Mute turns shorter than this. Zero allows turns of any length."), s.sound.after, 0, 600, local(" 秒", " s"), "")
+		choice("queue", "delivery", local("排队消息发送", "Queued messages"),
+			local("忙时连续回车排队的追问/纠偏消息：合并一次发送会在下个节点一次性全发给模型，逐条发送则一轮发一条。",
+				"How queued steering and follow-up messages are delivered when busy: all together at the next turn, or one at a time."),
+			s.queueMode(), "default", "all", "one-at-a-time")
 	case settingsMcpGroup:
 		rows = a.mcpPreferences()
 	case settingsShortcutGroup:
@@ -224,6 +229,13 @@ func (r preference) display() string {
 	}
 	if r.name == "page" && r.value == "full" {
 		return local("整页", "Full page")
+	}
+	if r.section == "queue" && r.name == "delivery" {
+		return map[string]string{
+			"default":       local("跟随 OMP", "Follow OMP"),
+			"all":           local("合并一次发送", "Send all at once"),
+			"one-at-a-time": local("逐条发送", "One at a time"),
+		}[r.value]
 	}
 	return map[string]string{
 		"on": local("开启", "On"), "off": local("关闭", "Off"), "auto": local("自动", "Auto"), "half": local("半页", "Half page"), "collapsed": local("折叠", "Collapsed"), "subtle": local("轻微", "Subtle"), "full": local("完整", "Full"),

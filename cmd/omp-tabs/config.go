@@ -120,9 +120,12 @@ type settings struct {
 	admin      string // admin.mode: "off", "ask" or "bypass"
 	scrolling  scrolling
 	sound      soundSettings
-	sidebar    int    // columns, or 0 for a quarter of the window
-	imeEnter   string // keys.imeEnter: "off", "smart" or "strict"
+	sidebar       int    // columns, or 0 for a quarter of the window
+	imeEnter      string // keys.imeEnter: "off", "smart" or "strict"
+	queueDelivery string // queue.delivery: "default", "all" or "one-at-a-time"
 }
+
+func (s settings) queueMode() string { return cmp.Or(s.queueDelivery, "default") }
 
 // How far the view moves. Zero means the default.
 type scrolling struct {
@@ -169,9 +172,10 @@ func (s settings) nativeHint() string {
 func (s settings) look() []byte {
 	data, _ := json.Marshal(struct {
 		appearanceSettings
-		ChimeAfter int    `json:"chimeAfter"`
-		NativeHint string `json:"nativeHint"`
-	}{s.appearance, s.sound.after, s.nativeHint()})
+		ChimeAfter    int    `json:"chimeAfter"`
+		NativeHint    string `json:"nativeHint"`
+		QueueDelivery string `json:"queueDelivery,omitempty"`
+	}{s.appearance, s.sound.after, s.nativeHint(), s.queueMode()})
 	return data
 }
 
@@ -190,6 +194,7 @@ func parseSettings(data []byte) (settings, []error) {
 	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, TabBarHeight: 1, TabWidth: "normal"}
 	result.sound.after = 5
 	result.imeEnter = "smart"
+	result.queueDelivery = "default"
 	jump := altMod
 
 	section := func(n *yaml.Node, each func(name, value *yaml.Node)) {
@@ -404,6 +409,24 @@ func parseSettings(data []byte) (settings, []error) {
 		}
 		fail(value, fmt.Errorf(local("appearance.%s 的值无效", "invalid value for appearance.%s"), name.Value))
 	}
+	queue := func(name, value *yaml.Node) {
+		if !strings.EqualFold(name.Value, "delivery") {
+			unknown(name)
+			return
+		}
+		if value.Kind != yaml.ScalarNode {
+			fail(value, errors.New(local("queue.delivery 只能是 default、all 或 one-at-a-time", "queue.delivery is default, all or one-at-a-time")))
+			return
+		}
+		switch v := strings.ToLower(strings.TrimSpace(value.Value)); v {
+		case "", "default":
+			result.queueDelivery = "default"
+		case "all", "one-at-a-time":
+			result.queueDelivery = v
+		default:
+			fail(value, errors.New(local("queue.delivery 只能是 default、all 或 one-at-a-time", "queue.delivery is default, all or one-at-a-time")))
+		}
+	}
 	var adminSection, adminMode bool
 	admin := func(name, value *yaml.Node) {
 		if !strings.EqualFold(name.Value, "mode") {
@@ -449,6 +472,8 @@ func parseSettings(data []byte) (settings, []error) {
 				section(value, scroll)
 			case "sound":
 				section(value, sound)
+			case "queue":
+				section(value, queue)
 			case "voice":
 				// Voice input was removed. Keep reading files that still
 				// contain its old section so they never fail validation.

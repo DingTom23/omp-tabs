@@ -719,9 +719,75 @@ export function installModelReport(pi, channel, options = {}) {
   return { publish };
 }
 
+export function normalizeQueueDelivery(value) {
+  const v = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return v === "all" || v === "one-at-a-time" ? v : "default";
+}
+
+export function createQueueDeliverySync(pi, initialMode = "default") {
+  let mode = normalizeQueueDelivery(initialMode);
+  const defaults = new WeakMap();
+  const resolveTarget = (ctx) => {
+    try {
+      const agentId = ctx?.agent?.id;
+      if (!agentId) return {};
+      const ref = pi?.pi?.AgentRegistry?.global?.()?.get?.(agentId);
+      if (!ref || typeof ref !== "object") return {};
+      return { session: ref.session, agent: ref.session?.agent ?? ref.agent };
+    } catch {
+      return {};
+    }
+  };
+  const applyTo = (ctx) => {
+    const { session, agent } = resolveTarget(ctx);
+    const key = agent ?? session;
+    if (!key || typeof key !== "object") return false;
+    const setSteering = (m) => {
+      if (typeof agent?.setSteeringMode === "function") agent.setSteeringMode(m);
+      else if (typeof session?.setSteeringMode === "function") session.setSteeringMode(m);
+    };
+    const setFollowUp = (m) => {
+      if (typeof agent?.setFollowUpMode === "function") agent.setFollowUpMode(m);
+      else if (typeof session?.setFollowUpMode === "function") session.setFollowUpMode(m);
+    };
+    if (mode === "default") {
+      const saved = defaults.get(key);
+      if (!saved) return false;
+      if (saved.steering === "all" || saved.steering === "one-at-a-time") setSteering(saved.steering);
+      if (saved.followUp === "all" || saved.followUp === "one-at-a-time") setFollowUp(saved.followUp);
+      return true;
+    }
+    if (!defaults.has(key)) {
+      defaults.set(key, {
+        steering: agent?.getSteeringMode?.() ?? session?.steeringMode ?? "",
+        followUp: agent?.getFollowUpMode?.() ?? session?.followUpMode ?? "",
+      });
+    }
+    setSteering(mode);
+    setFollowUp(mode);
+    return true;
+  };
+  return {
+    getMode: () => mode,
+    apply: (ctx) => applyTo(ctx),
+    update: (next, ctx) => {
+      mode = normalizeQueueDelivery(next);
+      return applyTo(ctx);
+    },
+  };
+}
+
 export default function tabHost(pi) {
   const channel = process.env.OMP_TABS_CHANNEL;
   if (!channel || process.env.OMP_TABS_ACTIVE !== "1") return;
+  let initialQueueDelivery = "default";
+  try {
+    const parsed = JSON.parse(process.env.OMP_TABS_APPEARANCE || "{}");
+    if (parsed && typeof parsed === "object") initialQueueDelivery = parsed.queueDelivery;
+  } catch {
+    /* ignore malformed startup appearance payload */
+  }
+  const queueSync = createQueueDeliverySync(pi, initialQueueDelivery);
   const progress = installProgress(pi, channel);
   if (process.platform === "win32" || process.platform === "linux")
     installAdmin(pi, { exe: process.env.OMP_TABS_EXE, mode: process.env.OMP_TABS_ADMIN ?? "off" });
@@ -834,6 +900,7 @@ export default function tabHost(pi) {
     if (ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
     active = ctx;
     confirmUntil = 0;
+    queueSync.apply(ctx);
     refreshPeers(ctx);
     if (timer) return;
     timer = setInterval(() => {
@@ -852,6 +919,7 @@ export default function tabHost(pi) {
           unlinkSync(look + ".read");
           const next = JSON.parse(data);
           for (const k of Object.keys(appearance)) if (typeof next[k] === typeof appearance[k]) appearance[k] = next[k];
+          if (typeof next.queueDelivery === "string") queueSync.update(next.queueDelivery, active);
           toggle?.restyle();
         } catch {
           // The window can disappear while we read.

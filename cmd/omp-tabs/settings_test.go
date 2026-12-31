@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -115,6 +116,7 @@ func TestSettingsLayoutAndMouse(t *testing.T) {
 		t.Fatal("missed category")
 	}
 	a.typeIn([]byte("\x1b[F"))
+	a.typeIn([]byte("\x1b[A"))
 	a.typeIn([]byte("\x1b[D"))
 	if a.settings.sound.after != 4 {
 		t.Fatal(a.settings.sound)
@@ -207,5 +209,82 @@ func TestDetailRailClicksAndWheel(t *testing.T) {
 	a.settings.scrolling.detail = -1
 	if a.scrollDetail(pointer{code: 65, x: 4, y: 5}) {
 		t.Fatal("disabled wheel stole a tick")
+	}
+}
+
+func TestQueueDeliverySettingOverlayAndUI(t *testing.T) {
+	// YAML parsing: default, all, one-at-a-time, and invalid rejection.
+	sDefault, errs := parseSettings([]byte(""))
+	if len(errs) != 0 || sDefault.queueMode() != "default" {
+		t.Fatalf("default parse = %q errs=%v", sDefault.queueMode(), errs)
+	}
+	sAll, errs := parseSettings([]byte("queue:\n  delivery: all\n"))
+	if len(errs) != 0 || sAll.queueMode() != "all" {
+		t.Fatalf("all parse = %q errs=%v", sAll.queueMode(), errs)
+	}
+	sOne, errs := parseSettings([]byte("queue:\n  delivery: one-at-a-time\n"))
+	if len(errs) != 0 || sOne.queueMode() != "one-at-a-time" {
+		t.Fatalf("one-at-a-time parse = %q errs=%v", sOne.queueMode(), errs)
+	}
+	if _, errs := parseSettings([]byte("queue:\n  delivery: bogus\n")); len(errs) == 0 {
+		t.Fatal("expected error for invalid queue.delivery")
+	}
+
+	// look() JSON and sameLook() detect queue.delivery changes.
+	if sDefault.sameLook(sAll) {
+		t.Fatal("sameLook ignored queue.delivery change")
+	}
+	if !strings.Contains(string(sAll.look()), `"queueDelivery":"all"`) {
+		t.Fatalf("look() missing queueDelivery: %s", sAll.look())
+	}
+
+	// tabConfigFile() leaves base config untouched for default and writes
+	// steeringMode/followUpMode overlay for all and one-at-a-time.
+	dir := t.TempDir()
+	ctrl := t.TempDir()
+	baseCfg := filepath.Join(dir, "omp-tabs.yml")
+	if err := os.WriteFile(baseCfg, []byte("tui:\n  screen: inline"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{config: baseCfg, controlDir: ctrl, settings: sDefault}
+	if got := a.tabConfigFile(); got != baseCfg {
+		t.Fatalf("default tabConfigFile = %q, want %q", got, baseCfg)
+	}
+	a.settings = sAll
+	overlay := a.tabConfigFile()
+	if overlay == baseCfg {
+		t.Fatal("expected generated overlay for queue.delivery=all")
+	}
+	b, err := os.ReadFile(overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSuffix := "tui:\n  screen: inline\nsteeringMode: all\nfollowUpMode: all\n"
+	if string(b) != wantSuffix {
+		t.Fatalf("overlay = %q, want %q", string(b), wantSuffix)
+	}
+
+	// Settings UI exposes queue.delivery in group 1 and saves changes.
+	oldLang := uiLanguage
+	uiLanguage = "zh"
+	t.Cleanup(func() { uiLanguage = oldLang })
+	a.settingsFile = filepath.Join(dir, "settings.yml")
+	a.settings = sDefault
+	a.page = &settingsPage{group: 1}
+	prefs := a.preferences()
+	idx := slices.IndexFunc(prefs, func(r preference) bool { return r.section == "queue" && r.name == "delivery" })
+	if idx < 0 {
+		t.Fatal("queue.delivery missing from settings group 1")
+	}
+	if prefs[idx].display() != "跟随 OMP" {
+		t.Fatalf("default display = %q", prefs[idx].display())
+	}
+	a.adjustPreference(prefs[idx], false)
+	if a.settings.queueMode() != "all" {
+		t.Fatalf("after adjustPreference, queueMode = %q, want all", a.settings.queueMode())
+	}
+	saved, err := os.ReadFile(a.settingsFile)
+	if err != nil || !strings.Contains(string(saved), "delivery: all") {
+		t.Fatalf("saved settings = %q err=%v", saved, err)
 	}
 }
