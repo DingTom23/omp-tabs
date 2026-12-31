@@ -383,6 +383,7 @@ func (a *app) learnBuddySessionDir(sessionDir string) {
 		}
 	}
 	a.maybeRestoreBuddy()
+	a.checkpoint()
 	a.writeRoster()
 	a.barDirty, a.dirty = true, true
 }

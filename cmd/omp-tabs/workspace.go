@@ -29,6 +29,10 @@ type checkpoint struct {
 	// window can detect cross-window ownership without storing Buddy as an
 	// ordinary tab.
 	Buddy string `json:"buddy,omitempty"`
+	// SessionDir caches the OMP session directory learned from the extension
+	// so the next launch can load buddy.json (and restore directly into Buddy
+	// when Buddy was last active) without first cold-starting an ordinary tab.
+	SessionDir string `json:"sessionDir,omitempty"`
 }
 type workspace struct {
 	file       string
@@ -106,11 +110,21 @@ func loadCheckpoint(file string) checkpoint {
 		}
 		saved.Names = names
 	}
-	if !seen[saved.Active] && len(valid) > 0 {
-		saved.Active = valid[0]
-	}
 	if !sessionUUID.MatchString(saved.Buddy) {
 		saved.Buddy = ""
+	}
+	activeIsBuddy := saved.Buddy != "" && saved.Active == saved.Buddy
+	if !seen[saved.Active] && !activeIsBuddy {
+		if len(valid) > 0 {
+			saved.Active = valid[0]
+		} else {
+			saved.Active = ""
+		}
+	}
+	if dir := strings.TrimSpace(saved.SessionDir); dir != "" && filepath.IsAbs(dir) {
+		saved.SessionDir = filepath.Clean(dir)
+	} else {
+		saved.SessionDir = ""
 	}
 	return saved
 }
@@ -254,12 +268,18 @@ func (a *app) saveLayout(active *tab) {
 		return
 	}
 	s := checkpoint{Version: 1, Sidebar: a.side.open, Tabs: []string{}}
+	if root := strings.TrimSpace(a.buddySessionRoot()); root != "" && filepath.IsAbs(root) {
+		s.SessionDir = filepath.Clean(root)
+	}
 	if a.buddyLoaded && a.buddy.Enabled && sessionUUID.MatchString(a.buddy.SessionID) {
 		// A dormant placeholder belongs to another live window; this window
 		// only claims Buddy ownership once it actually runs the process.
 		if t := a.buddyTab(); t == nil || !t.dormant {
 			s.Buddy = a.buddy.SessionID
 		}
+	}
+	if active != nil && active.buddy && !active.dormant && s.Buddy != "" && active.id == s.Buddy {
+		s.Active = s.Buddy
 	}
 	names := map[string]string{}
 	for _, t := range a.tabs {
@@ -318,11 +338,40 @@ func (a *app) restore(saved checkpoint) error {
 		return 1
 	})
 	a.renumberTabs()
-	if len(a.tabs) == 0 {
+	wantBuddyActive := saved.Buddy != "" && saved.Active == saved.Buddy
+	if wantBuddyActive && saved.SessionDir != "" {
+		if cfg, ok := loadBuddyConfig(saved.SessionDir); ok && cfg.Enabled && sessionUUID.MatchString(cfg.SessionID) {
+			a.buddySessionDir = saved.SessionDir
+			a.buddyDir = buddyStateDirFor(saved.SessionDir)
+			a.buddy = cfg
+			a.buddyLoaded = true
+			a.buddyBootstrapped = true
+			if a.storage != nil && a.storage.ownedElsewhere(cfg.SessionID) {
+				a.tabs = slices.Insert(a.tabs, 0, a.newBuddyTab(true))
+				a.renumberTabs()
+				a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
+			} else {
+				b := a.newBuddyTab(false)
+				if err := a.startTab(b); err == nil {
+					a.tabs = slices.Insert(a.tabs, 0, b)
+					a.renumberTabs()
+					a.selectTab(0)
+					return nil
+				} else if len(a.tabs) == 0 {
+					return err
+				} else {
+					a.alert(err.Error())
+				}
+			}
+		}
+	}
+	i := slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.buddy && t.id == saved.Active })
+	if i < 0 {
+		i = slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.buddy })
+	}
+	if i < 0 {
 		return a.spawn()
 	}
-	i := slices.IndexFunc(a.tabs, func(t *tab) bool { return t.id == saved.Active })
-	i = max(i, 0)
 	if err := a.startTab(a.tabs[i]); err != nil {
 		return err
 	}

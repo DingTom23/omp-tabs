@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1738,5 +1739,224 @@ func TestBuddyMCPAllowlistPersistenceAndSync(t *testing.T) {
 	}
 	if !syncMsg.MCPAll || len(syncMsg.MCPServers) != 0 {
 		t.Fatalf(".buddy-mcp all payload = %+v", syncMsg)
+	}
+}
+
+func TestBuddyActiveCheckpointAndDirectRestore(t *testing.T) {
+	buddyTestLocale(t)
+	a, buddy, one, two, sessionDir, cfg := newBuddyTestApp(t)
+	wsDir := t.TempDir()
+	ws := &workspace{file: filepath.Join(wsDir, "window-1.json")}
+	a.storage = ws
+
+	// saveLayout(buddy) persists Buddy as Active and caches SessionDir without
+	// leaking Buddy into Tabs or Names.
+	a.saveLayout(buddy)
+	saved := loadCheckpoint(ws.file)
+	if saved.Buddy != buddy.id || saved.Active != buddy.id || saved.SessionDir != filepath.Clean(sessionDir) {
+		t.Fatalf("buddy checkpoint = %+v, want Buddy=%s Active=%s SessionDir=%s", saved, buddy.id, buddy.id, filepath.Clean(sessionDir))
+	}
+	if !slices.Equal(saved.Tabs, []string{one.id, two.id}) {
+		t.Fatalf("ordinary tabs = %v", saved.Tabs)
+	}
+	if _, ok := saved.Names[buddy.id]; ok {
+		t.Fatal("Buddy leaked into checkpoint names")
+	}
+
+	// loadCheckpoint preserves Active == Buddy even when Tabs is empty, and
+	// ignores non-absolute SessionDir.
+	emptyTabsFile := filepath.Join(wsDir, "window-empty.json")
+	raw, _ := json.Marshal(checkpoint{
+		Version:    1,
+		Tabs:       []string{},
+		Active:     buddy.id,
+		Buddy:      buddy.id,
+		SessionDir: "relative/sessions",
+	})
+	if err := os.WriteFile(emptyTabsFile, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadedEmpty := loadCheckpoint(emptyTabsFile)
+	if loadedEmpty.Active != buddy.id || loadedEmpty.Buddy != buddy.id || loadedEmpty.SessionDir != "" {
+		t.Fatalf("empty-tabs checkpoint = %+v", loadedEmpty)
+	}
+
+	// Direct restore into Buddy starts ONLY Buddy while keeping ordinary tabs dormant.
+	newRestoreApp := func(file string) *app {
+		return &app{
+			storage:    &workspace{file: file},
+			exe:        os.Args[0],
+			controlDir: t.TempDir(),
+			config:     filepath.Join(t.TempDir(), "omp-tabs.yml"),
+			events:     make(chan event, 32),
+			w:          80, h: 24, total: 80,
+		}
+	}
+	r1 := newRestoreApp(filepath.Join(wsDir, "restore-1.json"))
+	if err := r1.restore(saved); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSpawnedTabs(r1)
+	if r1.serial != 1 || len(r1.tabs) != 3 {
+		t.Fatalf("restore started %d processes, tabs=%d", r1.serial, len(r1.tabs))
+	}
+	if r1.active != r1.tabs[0] || !r1.tabs[0].buddy || r1.tabs[0].dormant || r1.tabs[0].id != cfg.SessionID || !r1.buddyBootstrapped {
+		t.Fatalf("restore active Buddy = %+v bootstrapped=%v", r1.tabs[0], r1.buddyBootstrapped)
+	}
+	if !r1.tabs[1].dormant || r1.tabs[1].process != nil || !r1.tabs[2].dormant || r1.tabs[2].process != nil {
+		t.Fatalf("ordinary tabs were not kept dormant: %+v %+v", r1.tabs[1], r1.tabs[2])
+	}
+	// Subsequent learnBuddySessionDir is a no-op (no duplicate Buddy or extra process).
+	r1.learnBuddySessionDir(sessionDir)
+	if r1.serial != 1 || len(r1.tabs) != 3 {
+		t.Fatalf("learnBuddySessionDir spawned extra tab/process: serial=%d tabs=%d", r1.serial, len(r1.tabs))
+	}
+	persisted := loadCheckpoint(r1.storage.file)
+	if persisted.Active != cfg.SessionID || persisted.Buddy != cfg.SessionID || persisted.SessionDir != filepath.Clean(sessionDir) || !slices.Equal(persisted.Tabs, []string{one.id, two.id}) {
+		t.Fatalf("persisted after direct Buddy restore = %+v", persisted)
+	}
+
+	// Direct restore with empty ordinary Tabs starts only Buddy (no blank ordinary tab).
+	rEmpty := newRestoreApp(filepath.Join(wsDir, "restore-empty.json"))
+	if err := rEmpty.restore(checkpoint{
+		Version: 1, Tabs: []string{}, Active: cfg.SessionID, Buddy: cfg.SessionID, SessionDir: sessionDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSpawnedTabs(rEmpty)
+	if rEmpty.serial != 1 || len(rEmpty.tabs) != 1 || !rEmpty.tabs[0].buddy || rEmpty.active != rEmpty.tabs[0] {
+		t.Fatalf("empty-tabs direct restore: serial=%d tabs=%+v", rEmpty.serial, rEmpty.tabs)
+	}
+
+	// Fallback: Buddy owned by another locked window inserts dormant placeholder,
+	// starts & selects first ordinary tab, and does not claim Buddy ownership.
+	otherFile := filepath.Join(wsDir, "window-2.json")
+	otherLock, err := lockSlot(otherFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherLock.Close()
+	otherData, _ := json.Marshal(checkpoint{Version: 1, Tabs: []string{}, Buddy: cfg.SessionID})
+	if err := os.WriteFile(otherFile, otherData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	rOwned := newRestoreApp(filepath.Join(wsDir, "window-3.json"))
+	if err := rOwned.restore(saved); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSpawnedTabs(rOwned)
+	if len(rOwned.tabs) != 3 || !rOwned.tabs[0].buddy || !rOwned.tabs[0].dormant {
+		t.Fatalf("ownedElsewhere tabs = %+v", rOwned.tabs)
+	}
+	if rOwned.active != rOwned.tabs[1] || rOwned.tabs[1].id != one.id || rOwned.serial != 1 || !rOwned.tabs[2].dormant {
+		t.Fatalf("ownedElsewhere active/serial = active:%v serial:%d", rOwned.active.id, rOwned.serial)
+	}
+	if !strings.Contains(rOwned.notice, "另一个窗口") {
+		t.Fatalf("ownedElsewhere notice = %q", rOwned.notice)
+	}
+	if ownedSaved := loadCheckpoint(rOwned.storage.file); ownedSaved.Buddy != "" || ownedSaved.Active != one.id {
+		t.Fatalf("ownedElsewhere checkpoint = %+v", ownedSaved)
+	}
+	// Owned elsewhere with empty Tabs spawns a fresh ordinary tab.
+	rOwnedEmpty := newRestoreApp(filepath.Join(wsDir, "window-4.json"))
+	if err := rOwnedEmpty.restore(checkpoint{
+		Version: 1, Tabs: []string{}, Active: cfg.SessionID, Buddy: cfg.SessionID, SessionDir: sessionDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSpawnedTabs(rOwnedEmpty)
+	if len(rOwnedEmpty.tabs) != 2 || !rOwnedEmpty.tabs[0].buddy || !rOwnedEmpty.tabs[0].dormant || rOwnedEmpty.active == rOwnedEmpty.tabs[0] || rOwnedEmpty.active.buddy {
+		t.Fatalf("ownedElsewhere empty-tabs restore: tabs=%+v active=%+v", rOwnedEmpty.tabs, rOwnedEmpty.active)
+	}
+	otherLock.Close()
+
+	// Fallback: disabled Buddy in buddy.json falls back to first ordinary tab.
+	disabledDir := t.TempDir()
+	disabledCfg := cfg
+	disabledCfg.Enabled = false
+	if err := saveBuddyConfig(disabledDir, disabledCfg); err != nil {
+		t.Fatal(err)
+	}
+	rDisabled := newRestoreApp(filepath.Join(wsDir, "restore-disabled.json"))
+	if err := rDisabled.restore(checkpoint{
+		Version: 1, Tabs: []string{one.id, two.id}, Active: cfg.SessionID, Buddy: cfg.SessionID, SessionDir: disabledDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSpawnedTabs(rDisabled)
+	if len(rDisabled.tabs) != 2 || rDisabled.buddyTab() != nil || rDisabled.active.id != one.id {
+		t.Fatalf("disabled Buddy restore: tabs=%d active=%v", len(rDisabled.tabs), rDisabled.active.id)
+	}
+
+	// Fallback: missing SessionDir falls back to first ordinary tab.
+	rNoDir := newRestoreApp(filepath.Join(wsDir, "restore-nodir.json"))
+	if err := rNoDir.restore(checkpoint{
+		Version: 1, Tabs: []string{one.id, two.id}, Active: cfg.SessionID, Buddy: cfg.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSpawnedTabs(rNoDir)
+	if len(rNoDir.tabs) != 2 || rNoDir.buddyTab() != nil || rNoDir.active.id != one.id {
+		t.Fatalf("missing SessionDir restore: tabs=%d active=%v", len(rNoDir.tabs), rNoDir.active.id)
+	}
+
+	// Ordinary tab active: restores into tab #2 without setting buddyBootstrapped
+	// or pre-populating buddySessionDir, so learnBuddySessionDir can still restore Buddy.
+	rOrd := newRestoreApp(filepath.Join(wsDir, "restore-ord.json"))
+	if err := rOrd.restore(checkpoint{
+		Version: 1, Tabs: []string{one.id, two.id}, Active: two.id, Buddy: cfg.SessionID, SessionDir: sessionDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSpawnedTabs(rOrd)
+	if rOrd.active.id != two.id || rOrd.buddyBootstrapped || rOrd.buddySessionDir != "" {
+		t.Fatalf("ordinary restore: active=%v bootstrapped=%v sessionDir=%q", rOrd.active.id, rOrd.buddyBootstrapped, rOrd.buddySessionDir)
+	}
+
+	// learnBuddySessionDir persists SessionDir via checkpoint() when storage is attached.
+	rLearn := &app{
+		storage: &workspace{file: filepath.Join(wsDir, "learn.json")},
+		tabs:    []*tab{{id: one.id}},
+		active:  nil,
+	}
+	rLearn.active = rLearn.tabs[0]
+	rLearn.learnBuddySessionDir(disabledDir)
+	if learned := loadCheckpoint(rLearn.storage.file); learned.SessionDir != filepath.Clean(disabledDir) {
+		t.Fatalf("learnBuddySessionDir did not persist SessionDir: %+v", learned)
+	}
+
+	// Buddy crash while active switches to an ordinary tab and saves it as Active.
+	cDir := t.TempDir()
+	crashBuddy := &tab{id: cfg.SessionID, vt: cvt.NewEmulator(20, 5), channel: filepath.Join(cDir, "b.close"), label: label{buddy: true}}
+	crashOrd := &tab{id: one.id, vt: cvt.NewEmulator(20, 5), channel: filepath.Join(cDir, "1.close")}
+	cApp := &app{
+		storage: &workspace{file: filepath.Join(wsDir, "crash.json")},
+		exe:     filepath.Join(cDir, "missing-omp"),
+		controlDir: cDir, w: 20, h: 5,
+		buddySessionDir: sessionDir, buddyDir: buddyStateDirFor(sessionDir),
+		buddy: cfg, buddyLoaded: true, buddyBootstrapped: true,
+		tabs: []*tab{crashBuddy, crashOrd}, active: crashBuddy, current: 0,
+	}
+	cApp.exited(crashBuddy, errors.New("exit status 1"))
+	if cApp.active != crashOrd {
+		t.Fatalf("Buddy crash did not switch to ordinary tab: active=%v", cApp.active)
+	}
+	if crashSaved := loadCheckpoint(cApp.storage.file); crashSaved.Active != one.id || crashSaved.Buddy != "" {
+		t.Fatalf("Buddy crash checkpoint = %+v, want Active=%s Buddy=\"\"", crashSaved, one.id)
+	}
+
+	// Buddy crash with no other live tab clears Buddy/Active cleanly.
+	soloBuddy := &tab{id: cfg.SessionID, vt: cvt.NewEmulator(20, 5), channel: filepath.Join(cDir, "solo.close"), label: label{buddy: true}}
+	soloApp := &app{
+		storage: &workspace{file: filepath.Join(wsDir, "crash-solo.json")},
+		exe:     filepath.Join(cDir, "missing-omp"),
+		controlDir: cDir, w: 20, h: 5,
+		buddySessionDir: sessionDir, buddyDir: buddyStateDirFor(sessionDir),
+		buddy: cfg, buddyLoaded: true, buddyBootstrapped: true,
+		tabs: []*tab{soloBuddy}, active: soloBuddy, current: 0,
+	}
+	soloApp.exited(soloBuddy, errors.New("exit status 1"))
+	if soloSaved := loadCheckpoint(soloApp.storage.file); soloSaved.Active != "" || soloSaved.Buddy != "" {
+		t.Fatalf("solo Buddy crash checkpoint = %+v, want empty Active and Buddy", soloSaved)
 	}
 }
