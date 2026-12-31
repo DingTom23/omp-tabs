@@ -29,15 +29,15 @@ type event struct {
 	call  func() // work for the UI goroutine
 }
 type tab struct {
-	claim   *os.File
-	resume  *reservation
-	id      string
-	caption string
-	dormant bool
+	claim        *os.File
+	resume       *reservation
+	id           string
+	caption      string
+	dormant      bool
 	failed       bool   // its process ended on an error in this window; not restarted on its own
 	missingModel string // saved session model OMP could not restore on exit
 	closing      bool   // OMP acknowledged a close request
-	role    string // the role its conversation carries, as the extension reports it
+	role         string // the role its conversation carries, as the extension reports it
 	// A new tab's first start passes its role/model/effort to OMP.
 	launchRole, launchModel, launchEffort string
 	visited                               uint64
@@ -1629,6 +1629,7 @@ func (a *app) fit(w, h int) {
 		}
 	}
 }
+
 // DEC Mode 2026 (Synchronized Output): bracket each rendered frame so
 // terminals apply cursor hiding, row updates and cursor restoration atomically
 // without mid-frame tearing. Terminals without mode 2026 ignore the sequence.

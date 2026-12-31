@@ -151,15 +151,15 @@ type label struct {
 	name, closeHint       string
 	customName            string // user-assigned alias shown instead of the auto title
 	busy, waiting, unread bool
-	asking                bool // an administrator request waits for the user
-	pinned                bool // pinned tabs stay compact, on the left, without ×
-	dormant               bool // restored session not started yet
-	working               bool // extension beacon reports a live turn/tool/subsession
-	stateWaiting          bool // extension beacon reports a pending approval/input
-	stateError            bool // background turn failed, not viewed yet
-	stateMessage          bool // background message arrived, not viewed yet
-	buddy                 bool // project Buddy: leftmost, unnumbered, never closable
-	buddyPaused           bool // Buddy outreach paused (dim diamond)
+	asking                bool    // an administrator request waits for the user
+	pinned                bool    // pinned tabs stay compact, on the left, without ×
+	dormant               bool    // restored session not started yet
+	working               bool    // extension beacon reports a live turn/tool/subsession
+	stateWaiting          bool    // extension beacon reports a pending approval/input
+	stateError            bool    // background turn failed, not viewed yet
+	stateMessage          bool    // background message arrived, not viewed yet
+	buddy                 bool    // project Buddy: leftmost, unnumbered, never closable
+	buddyPaused           bool    // Buddy outreach paused (dim diamond)
 	pulse                 float64 // 0=static, 1..2=live breathing wave phase
 	flash                 float64 // 0=none, (0..1]=arrival flash intensity
 }

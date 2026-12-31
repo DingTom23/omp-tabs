@@ -1930,8 +1930,8 @@ func TestBuddyActiveCheckpointAndDirectRestore(t *testing.T) {
 	crashBuddy := &tab{id: cfg.SessionID, vt: cvt.NewEmulator(20, 5), channel: filepath.Join(cDir, "b.close"), label: label{buddy: true}}
 	crashOrd := &tab{id: one.id, vt: cvt.NewEmulator(20, 5), channel: filepath.Join(cDir, "1.close")}
 	cApp := &app{
-		storage: &workspace{file: filepath.Join(wsDir, "crash.json")},
-		exe:     filepath.Join(cDir, "missing-omp"),
+		storage:    &workspace{file: filepath.Join(wsDir, "crash.json")},
+		exe:        filepath.Join(cDir, "missing-omp"),
 		controlDir: cDir, w: 20, h: 5,
 		buddySessionDir: sessionDir, buddyDir: buddyStateDirFor(sessionDir),
 		buddy: cfg, buddyLoaded: true, buddyBootstrapped: true,
@@ -1948,8 +1948,8 @@ func TestBuddyActiveCheckpointAndDirectRestore(t *testing.T) {
 	// Buddy crash with no other live tab clears Buddy/Active cleanly.
 	soloBuddy := &tab{id: cfg.SessionID, vt: cvt.NewEmulator(20, 5), channel: filepath.Join(cDir, "solo.close"), label: label{buddy: true}}
 	soloApp := &app{
-		storage: &workspace{file: filepath.Join(wsDir, "crash-solo.json")},
-		exe:     filepath.Join(cDir, "missing-omp"),
+		storage:    &workspace{file: filepath.Join(wsDir, "crash-solo.json")},
+		exe:        filepath.Join(cDir, "missing-omp"),
 		controlDir: cDir, w: 20, h: 5,
 		buddySessionDir: sessionDir, buddyDir: buddyStateDirFor(sessionDir),
 		buddy: cfg, buddyLoaded: true, buddyBootstrapped: true,

@@ -114,12 +114,12 @@ type forwarding struct {
 }
 
 type settings struct {
-	appearance appearanceSettings
-	keys       *keymap
-	forward    forwarding
-	admin      string // admin.mode: "off", "ask" or "bypass"
-	scrolling  scrolling
-	sound      soundSettings
+	appearance    appearanceSettings
+	keys          *keymap
+	forward       forwarding
+	admin         string // admin.mode: "off", "ask" or "bypass"
+	scrolling     scrolling
+	sound         soundSettings
 	sidebar       int    // columns, or 0 for a quarter of the window
 	imeEnter      string // keys.imeEnter: "off", "smart" or "strict"
 	queueDelivery string // queue.delivery: "default", "all" or "one-at-a-time"
