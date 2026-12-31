@@ -18,9 +18,12 @@ const (
 	nextCard = -19
 )
 
-// cardFocusBG is a soft band behind the selected card's rows. It keeps every
-// foreground colour inside the row and only fills the pane width.
-const cardFocusBG = "\x1b[48;2;38;56;84m"
+// cardFocusBG is a whisper-subtle dark slate band behind keyboard-focused
+// card rows (Alt+F7/F8). Mouse hover uses a borderless foreground + left-bar
+// highlight (paintCardHover) with no full-width background block.
+const cardFocusBG = "\x1b[48;2;26;32;44m"
+const cardHoverText = "\x1b[38;2;232;238;246m"
+const cardHoverTail = accent + "\x1b[1m"
 
 // SGR sequence matcher used by reapplyCardFocusBG.
 var cardFocusSGR = regexp.MustCompile(`\x1b\[([0-9;]*)m`)
@@ -96,6 +99,54 @@ func (a *app) setCardFocus(t *tab, ref string) {
 	}
 	t.cardFocus = ref
 	a.dirty = true
+}
+
+// setCardHover records the mouse-hovered foldable card ref and repaints only
+// when the hovered card actually changes.
+func (a *app) setCardHover(t *tab, ref string) {
+	if t == nil || t.cardHover == ref {
+		return
+	}
+	t.cardHover = ref
+	a.dirty = true
+}
+
+func isHoverPointer(p pointer) bool {
+	return !p.release && (p.code&32) != 0 && (p.code&3) == 3
+}
+
+// updateCardHover resolves which foldable card sits under the mouse cursor
+// without forwarding hover noise or disturbing text selection/overlays.
+func (a *app) updateCardHover(p pointer) {
+	t := a.active
+	if t == nil {
+		return
+	}
+	if !a.cardFocusable(t) || a.sel.visible() || a.clickBar || a.onBar(p.y) || p.x <= a.panelOffset() {
+		a.setCardHover(t, "")
+		return
+	}
+	row := a.paneY(p.y)
+	if row < 0 || row >= len(a.frames) {
+		a.setCardHover(t, "")
+		return
+	}
+	plain := ansi.Strip(a.frames[row])
+	if ref := foldHeading(plain); ref != "" {
+		a.setCardHover(t, ref)
+		return
+	}
+	if m := detailFooter.FindStringSubmatch(plain); m != nil {
+		a.setCardHover(t, m[1])
+		return
+	}
+	if onRail(plain) {
+		if ref := a.frameCardRef(row); ref != "" {
+			a.setCardHover(t, ref)
+			return
+		}
+	}
+	a.setCardHover(t, "")
 }
 
 type foldHit struct {
@@ -237,13 +288,25 @@ func (a *app) scrollCardIntoView(t *tab, row int) {
 
 // cardFocusMask marks the content pane rows (0-based in the pane window)
 // that belong to the focused card: its heading row, plus the rail rows and
-// footer of an open detail. live is the rendered live screen and
-// visibleHistory is how many rows above the live screen the pane shows.
+// footer of an open detail.
 func (a *app) cardFocusMask(t *tab, live []string, visibleHistory int) map[int]bool {
-	if t == nil || t.vt == nil || t.cardFocus == "" || t.vt.IsAltScreen() || a.h <= 0 {
+	if t == nil {
 		return nil
 	}
-	ref := t.cardFocus
+	return a.cardRefMask(t, t.cardFocus, live, visibleHistory)
+}
+
+func (a *app) cardHoverMask(t *tab, live []string, visibleHistory int) map[int]bool {
+	if t == nil || t.cardHover == "" || t.cardHover == t.cardFocus {
+		return nil
+	}
+	return a.cardRefMask(t, t.cardHover, live, visibleHistory)
+}
+
+func (a *app) cardRefMask(t *tab, ref string, live []string, visibleHistory int) map[int]bool {
+	if t == nil || t.vt == nil || ref == "" || t.vt.IsAltScreen() || a.h <= 0 {
+		return nil
+	}
 	n := t.vt.ScrollbackLen()
 	rows := make([]string, a.h)
 	for p := range rows {
@@ -296,6 +359,49 @@ func paintCardFocus(line string, width int) string {
 	pad := max(0, width-w)
 	body := reapplyCardFocusBG(clipped)
 	return cardFocusBG + body + strings.Repeat(" ", pad) + reset
+}
+
+var cardHoverDimReplacer = strings.NewReplacer(
+	"\x1b[38;2;93;104;119m", cardHoverText,
+	"\x1b[38;2;139;153;171m", cardHoverText,
+	"\x1b[38;2;137;137;137m", cardHoverText,
+	"\x1b[38;2;105;113;124m", cardHoverText,
+)
+
+// paintCardHover highlights a mouse-hovered command group or card row without
+// painting a full-width background rectangle: col 0 gains a crisp accent rail
+// ("▎") when leading space is available, muted heading text lifts to bright
+// foreground while preserving semantic colours (red/green/amber/purple), and
+// the trailing "#ref ▸/▾" click handle lights up in bold accent blue.
+func paintCardHover(line string, width int) string {
+	if width <= 0 {
+		return line
+	}
+	clipped := ansi.Cut(line, 0, width)
+	plain := ansi.Strip(clipped)
+	leadSpace := strings.HasPrefix(plain, " ")
+	startCol := 0
+	prefix := ""
+	if leadSpace {
+		startCol = 1
+		prefix = accent + "▎\x1b[39m"
+	}
+	trimmed := strings.TrimRight(plain, " ")
+	if m := foldTail.FindStringSubmatchIndex(trimmed); m != nil && foldHeading(plain) != "" {
+		// m[2]..m[1] spans the "#ref ▸" / "#ref ▾" token (m[0] may include a leading space).
+		hashStart := strings.LastIndex(trimmed[:m[1]], "#")
+		if hashStart >= startCol {
+			headEndCol := ansi.StringWidth(trimmed[:hashStart])
+			tailText := trimmed[hashStart:m[1]]
+			head := cardHoverDimReplacer.Replace(ansi.Cut(clipped, startCol, headEndCol))
+			return prefix + head + cardHoverTail + tailText + "\x1b[22;39m" + reset
+		}
+	}
+	rest := ansi.Cut(clipped, startCol, width)
+	if foldHeading(plain) != "" {
+		rest = cardHoverDimReplacer.Replace(rest)
+	}
+	return prefix + rest + reset
 }
 
 // clickCardFocus syncs the selected card with a left press in the content
@@ -376,6 +482,7 @@ func (a *app) nativeDetails(t *tab, k press, remap bool) {
 // card must keep the selection. Resolve against the entire retained buffer
 // only when the user invokes the shortcut.
 func (a *app) toggleSelectedCard(t *tab) bool {
+	a.syncCardIndex(t)
 	if t.cards != nil && t.cards.Native {
 		return false
 	}

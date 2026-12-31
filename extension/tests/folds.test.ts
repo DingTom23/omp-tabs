@@ -454,20 +454,30 @@ const creation = (path, content = "saved\n") => ({
   inner: { resolvedPath: path },
 });
 
-test("a settled write ends the group before later commands", () => {
+test("ordinary settled writes and edits stay in the same group while changesOmitted starts a new group", () => {
   const { fire, call, show, toggle } = setup();
   const write = { type: "toolCall", id: "w", name: "write", arguments: { path: "report.md", content: "hello" } };
+  const edit = { type: "toolCall", id: "e", name: "edit", arguments: { path: "report.md" } };
   call("bash", "a");
   fire("tool_execution_start", { toolName: "write", toolCallId: "w", args: write.arguments });
   fire("tool_execution_end", { toolCallId: "w", result: { content: "saved" } });
   fire("message_end", { message: { role: "assistant", content: [run(["a"]).content[0], write] } });
   call("bash", "b");
+  fire("tool_execution_start", { toolName: "edit", toolCallId: "e", args: edit.arguments });
+  fire("tool_execution_end", { toolCallId: "e", result: { content: "failed" }, isError: true });
+  fire("message_end", { message: { role: "assistant", content: [run(["b"]).content[0], edit] } });
   call("bash", "c");
+  fire("message_end", { message: run(["c"]) });
+  fire("tool_execution_end", { toolCallId: "c", result: { details: { changesOmitted: true } } });
+  fire("message_end", { message: { role: "toolResult", toolCallId: "c", details: { changesOmitted: true } } });
+  call("bash", "d");
   toggle(1);
-  toggle(2);
   expect(bodyText(show("bash", "a"))).toContain("write  report.md");
-  expect(bodyText(show("bash", "a"))).not.toContain("echo b");
-  expect(bodyText(show("bash", "b"))).toContain("echo c");
+  expect(bodyText(show("bash", "a"))).toContain("echo b");
+  expect(bodyText(show("bash", "a"))).toContain("edit  report.md");
+  expect(bodyText(show("bash", "a"))).toContain("echo c");
+  expect(bodyText(show("bash", "a"))).not.toContain("echo d");
+  expect(labelText(show("bash", "d"))).toContain("#2.1");
   fire("session_shutdown");
 });
 
@@ -525,18 +535,24 @@ test("the same boundary is rebuilt from history and native batch cards do not ap
       role: "assistant",
       content: [{ type: "toolCall", name: "bash", id: "after", arguments: { command: "later" } }],
     },
+    { role: "toolResult", toolCallId: "after", details: { changesOmitted: true } },
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", name: "bash", id: "split", arguments: { command: "after-omitted" } }],
+    },
   ].map((message) => ({ type: "message", message }));
   const { show, fire, toggle } = setup("en", { getBranch: () => branch });
   expect(show("changes", "before:changes")).toBe("hidden");
   expect(show("changes", "other:changes")).toBeUndefined();
-  expect(labelText(show("bash", "before"))).toContain("11 actions");
-  expect(labelText(show("bash", "after"))).toContain("#2.1");
+  expect(labelText(show("bash", "before"))).toContain("12 actions");
+  expect(labelText(show("bash", "split"))).toContain("#2.1");
   toggle("1");
   toggle("1.2");
   const body = bodyText(show("bash", "before"));
   expect(body).toContain("item0.txt  Created  preview");
   expect(body).toContain("(truncated)");
-  expect(body).not.toContain("later");
+  expect(body).toContain("later");
+  expect(body).not.toContain("after-omitted");
   fire("session_shutdown");
 });
 
@@ -1069,11 +1085,12 @@ test("a switch asks again for rows that showed notices it forgets", async () => 
   fire("session_shutdown");
 });
 
-// Calls can start while their reply still streams. Its text and a file change
-// that settled before it must still separate them as the restored view does.
+// Calls can start while their reply still streams. Its text and a changesOmitted
+// block that settled before it must still separate them as the restored view does.
 test("calls started before their reply ended follow its boundaries, as restored", () => {
   const text = (value) => ({ type: "text", text: value });
   const write = { type: "toolCall", id: "w", name: "write", arguments: { path: "w.txt", content: "w" } };
+  const omitted = { type: "toolCall", id: "w", name: "bash", arguments: { command: "bulk-edit" } };
   const cases = [
     // Text between two calls that both started early.
     [
@@ -1087,9 +1104,15 @@ test("calls started before their reply ended follow its boundaries, as restored"
       ["b", "c"],
       ["▸ #1.1 ✓", "compact", "▸ 2 commands #2", "-"],
     ],
-    // A write that settled after the next reply's call started.
+    // An ordinary write that settled before the next reply stays in the same group.
     [
       [{ role: "assistant", content: [write] }, { ...ran("w"), toolName: "write" }, run(["b", "c"])],
+      ["b", "c"],
+      ["compact", "▸ 3 actions #1", "-", "-"],
+    ],
+    // A changesOmitted command that settled after the next reply's call started separates them.
+    [
+      [{ role: "assistant", content: [omitted] }, { ...ran("w"), details: { changesOmitted: true } }, run(["b", "c"])],
       ["b", "c"],
       ["compact", "▸ #1.1 ✓", "▸ 2 commands #2", "-"],
     ],
@@ -1099,9 +1122,17 @@ test("calls started before their reply ended follow its boundaries, as restored"
     for (const message of messages) {
       if (message === messages.at(-1)) for (const id of started) live.call("bash", id);
       if (message.role === "toolResult" && message.toolCallId === "w") {
-        live.fire("tool_execution_start", { toolCallId: "w", toolName: "write", args: write.arguments });
+        const isOmitted = Boolean(message.details?.changesOmitted);
+        live.fire("tool_execution_start", {
+          toolCallId: "w",
+          toolName: isOmitted ? "bash" : "write",
+          args: isOmitted ? omitted.arguments : write.arguments,
+        });
         live.call("bash", started[0]);
-        live.fire("tool_execution_end", { toolCallId: "w", result: { content: [text("saved")] } });
+        live.fire("tool_execution_end", {
+          toolCallId: "w",
+          result: isOmitted ? { content: [text("ok")], details: { changesOmitted: true } } : { content: [text("saved")] },
+        });
       }
       live.fire("message_end", { message });
     }

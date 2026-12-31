@@ -1627,7 +1627,11 @@ function noticeLook(item, ref, rows) {
   const ink = lookInk(item.card.ink);
   const dot = { error: "fail", success: "done", warning: "warn", accent: "info", notice: "notice" }[ink] ?? "quiet";
   const spans = [{ t: item.card.name, c: ink }, { t: "  " + clean(item.card.summary), c: "text", give: 2 }];
-  return { still: true, rows: [{ dot, spans, ref, open: item.open }, ...rows.map((r) => ({ native: true, spans: r }))] };
+  const at = item.arrivedAt;
+  return {
+    ...(at ? {} : { still: true }),
+    rows: [{ dot, ...(at ? { at } : {}), spans, ref, open: item.open }, ...rows.map((r) => ({ native: true, spans: r }))],
+  };
 }
 
 // OMP records bash/eval file effects on the parent result, not as toolCall
@@ -2086,7 +2090,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     let item = painted.get(entry.key);
     if (!item) {
       const group = { seq: "N" + ++noticeSerial, items: [], open: false };
-      item = { painted: true, key: entry.key, group, offset: 0, open: false, card: entry.card, name: entry.card.name };
+      item = { painted: true, key: entry.key, group, offset: 0, open: false, card: entry.card, name: entry.card.name, arrivedAt: loaded ? Date.now() : undefined };
       group.items.push(item);
       notices.set(group.seq, group);
       painted.set(entry.key, item);
@@ -2260,10 +2264,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     group.auto = group.current = false;
     refresh(group);
   }
-  // End a run at a settled file change. Calls already issued together keep
-  // their original slots even if they finish out of order.
+  // End a run only when OMP omits file-change cards and emits a native summary
+  // block below the command, so later commands stay below that native block.
+  // Ordinary write/edit calls and embedded derived file cards stay in the
+  // current group so edit-and-test loops fold into one row.
   function endsRun(tail) {
-    return !!tail?.done && (isFileWrite(tail) || tail.name === "edit" || !!tail.result?.details?.changesOmitted);
+    const owner = tail?.owner ?? tail;
+    return !!owner?.done && !!owner.result?.details?.changesOmitted;
   }
   function add(id, name, args, started = false) {
     if (!id || !supported(name, args)) {
@@ -2903,6 +2910,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   }
 
   pi.registerTranscriptPresenter((block) => {
+    const wasSeen = Boolean(block?.id && seenIds.has(block.id));
     if (block?.id) {
       // A visible custom notice sent without triggerTurn is delivered live
       // with detached message events, so no message_end reaches this
@@ -2910,7 +2918,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       // custom_message entry gives load(). Repaints of the same block keep
       // the run intact.
       const m = block.message;
-      if (!seenIds.has(block.id) && block.type === "message" && m?.display && (m.role === "custom" || m.role === "hookMessage"))
+      if (!wasSeen && block.type === "message" && m?.display && (m.role === "custom" || m.role === "hookMessage"))
         last = undefined;
       seenIds.add(block.id);
     }
@@ -2927,7 +2935,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         // Notices can arrive before their triggering command settles. They
         // must not renumber commands in the live or restored transcript.
         const group = { seq: "N" + ++noticeSerial, items: [], open: false };
-        item = { id: block.id, group, offset: 0, open: false };
+        item = { id: block.id, group, offset: 0, open: false, arrivedAt: loaded && !wasSeen ? Date.now() : undefined };
         group.items.push(item);
         notices.set(group.seq, group);
         records.set(key, item);

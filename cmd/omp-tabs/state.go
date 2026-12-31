@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // The extension publishes a small JSON document at channel + ".state":
@@ -50,6 +51,16 @@ func (a *app) tabLabel(t *tab) label {
 	}
 	if subWaiting {
 		l.stateWaiting = true
+	}
+	if !a.animNow.IsZero() && subMotionMode(a.settings.appearance.Motion) != "off" && !l.dormant && !(l.buddy && l.buddyPaused) {
+		if l.working || l.busy || l.waiting || l.asking || l.stateWaiting {
+			l.pulse = barBreathPhase(a.animNow)
+		}
+		if !t.flashAt.IsZero() && !a.animNow.Before(t.flashAt) {
+			if dt := a.animNow.Sub(t.flashAt); dt < barFlashDuration {
+				l.flash = 1 - float64(dt)/float64(barFlashDuration)
+			}
+		}
 	}
 	return l
 }
@@ -111,6 +122,7 @@ func (a *app) applyStateEvent(t *tab, state string) bool {
 			changed := false
 			if !t.unread {
 				t.unread = true
+				t.flashAt = time.Now()
 				changed = true
 			}
 			a.touchAttention(t)
@@ -121,6 +133,7 @@ func (a *app) applyStateEvent(t *tab, state string) bool {
 			changed := false
 			if !t.stateError {
 				t.stateError = true
+				t.flashAt = time.Now()
 				changed = true
 			}
 			a.touchAttention(t)
@@ -131,6 +144,7 @@ func (a *app) applyStateEvent(t *tab, state string) bool {
 			changed := false
 			if !t.stateMessage {
 				t.stateMessage = true
+				t.flashAt = time.Now()
 				changed = true
 			}
 			a.touchAttention(t)

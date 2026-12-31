@@ -325,6 +325,7 @@ func (a *app) detailAt(row int) (ref, footer string) {
 }
 
 func (a *app) sendFold(t *tab, id string) {
+	a.syncCardIndex(t)
 	ref, _, _ := strings.Cut(id, ":")
 	id = t.foldPacket(ref, id)
 	if id == "" {

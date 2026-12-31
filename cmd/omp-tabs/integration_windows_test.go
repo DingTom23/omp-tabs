@@ -839,17 +839,17 @@ func TestProjectTabs(t *testing.T) {
 		send("timeline-request\r")
 		checkTimeline := func() {
 			t.Helper()
-			has("echo AFTER-FILE")
 			// Rows still move until the reply ends. A click then can miss.
 			wait("finished timeline", func() bool {
-				return strings.Contains(view(), "#8 ▸") && strings.Contains(view(), "#9.1 ▸") && !strings.Contains(view(), "⎋")
+				return strings.Contains(view(), "#8 ▸") && !strings.Contains(view(), "⎋")
 			})
 			time.Sleep(200 * time.Millisecond)
 			toggle("#8 ▸")
 			has("写入 ")
 			has("TIMELINE-CONTENT > timeline.txt")
 			has("#8.2")
-			has("#9.1")
+			has("#8.3")
+			has("echo AFTER-FILE")
 			screenText := view()
 			parent := strings.Index(screenText, "TIMELINE-CONTENT > timeline.txt")
 			write := strings.Index(screenText, "#8.2")

@@ -5,12 +5,14 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,8 +43,10 @@ type tab struct {
 	channel                               string
 	detailFocus                           string
 	cardFocus                             string // selected fold card ref, for the local Ctrl+O
+	cardHover                             string // mouse-hovered fold card ref, borderless highlight
 	cards                                 *cardIndex
 	frameCards                            *cardIndex // card index that produced the rows in frames
+	flashAt                               time.Time  // arrival time of background unread/message/error flash
 	foldView                              *foldAnchor
 	foldProgress                          time.Time // last full-ring write that advanced history during a replay
 	foldReplay                            time.Time // last ED3 clear seen while a fold anchor is pinned
@@ -130,6 +134,17 @@ type app struct {
 	hits                      []hit
 	current, w, h, first      int
 	frames                    []string
+	barFrames                 []string
+	outBuf                    strings.Builder
+	cursorRow, cursorCol      int
+	cursorVis, cursorValid    bool
+	animNow                   time.Time
+	lastBarAnim               time.Time
+	barGlideFrom, barGlideTo  int
+	barGlideStart             time.Time
+	barGlideActive            bool
+	lastRuleFrom, lastRuleTo  int
+	lastRuleValid             bool
 	active                    *tab
 	events                    chan event
 	chimes                    chan string
@@ -353,7 +368,7 @@ func (a *app) startTab(t *tab) error {
 	t.started = time.Now()
 	t.dormant, t.failed = false, false
 	t.channel = channel
-	t.cards, t.frameCards, t.cardFocus, t.detailFocus, t.foldView = nil, nil, "", "", nil
+	t.cards, t.frameCards, t.cardFocus, t.cardHover, t.detailFocus, t.foldView = nil, nil, "", "", "", nil
 	t.foldProgress, t.foldReplay, t.foldTail = time.Time{}, time.Time{}, ""
 	t.cancelReadingReplay()
 	t.stateRaw, t.stateSeq = "", 0
@@ -365,6 +380,7 @@ func (a *app) startTab(t *tab) error {
 		Bell: func() {
 			if t != a.active {
 				t.unread = true
+				t.flashAt = time.Now()
 				a.touchAttention(t)
 				a.barDirty = true
 			}
@@ -393,6 +409,7 @@ func (a *app) retitle(t *tab, raw string) {
 		// reported anything, done/error/message come from it exclusively.
 		if !t.unread {
 			t.unread = true
+			t.flashAt = time.Now()
 			newlyUnread = true
 		}
 	}
@@ -450,6 +467,11 @@ func (a *app) selectTab(i int) {
 			a.buddyReturn = a.active
 		}
 	}
+	if a.barRows() > 1 && a.lastRuleValid && subMotionMode(a.settings.appearance.Motion) != "off" && a.active != a.tabs[i] {
+		a.barGlideFrom, a.barGlideTo = a.lastRuleFrom, a.lastRuleTo
+		a.barGlideStart = time.Now()
+		a.barGlideActive = true
+	}
 	a.active = a.tabs[i]
 	a.active.scrollEsc = time.Time{}
 	a.activity = activityBar{}
@@ -458,6 +480,8 @@ func (a *app) selectTab(i int) {
 	a.active.unread = false
 	a.active.stateError = false
 	a.active.stateMessage = false
+	a.active.flashAt = time.Time{}
+	a.active.cardHover = ""
 	// Consecutive switches can share a timestamp on Windows VMs.
 	// Count selections for ordering. Time only delimits a burst of Ctrl+Q.
 	a.visits++
@@ -469,6 +493,8 @@ func (a *app) selectTab(i int) {
 	}
 	a.syncPanelCursor()
 	a.frames = nil
+	a.barFrames = nil
+	a.cursorValid = false
 	a.dirty = true
 	a.barDirty = true
 	a.focus(true)
@@ -1042,8 +1068,23 @@ func (a *app) focus(on bool) {
 	}
 }
 func (a *app) pointer(p pointer) {
-	if a.active != nil && !p.release {
+	hover := isHoverPointer(p)
+	if a.active != nil && !p.release && !hover {
 		a.active.scrollEsc = time.Time{}
+	}
+	if hover {
+		a.updateCardHover(p)
+		if t := a.active; t != nil && t.modes[1003] && a.cardFocusable(t) && !a.onBar(p.y) && p.x > a.panelOffset() {
+			if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 || t.scroll > 0 {
+				row := t.dock.sourceY(a.paneY(p.y) - t.scroll - t.fill)
+				if row < 0 || row >= a.h {
+					return
+				}
+				p.y = a.screenY(row)
+			}
+			t.send(p.sequence(a.barRows()))
+		}
+		return
 	}
 	if a.rename != nil {
 		return
@@ -1177,7 +1218,7 @@ func (a *app) pointer(p pointer) {
 		a.dragSource = nil
 	}
 	t := a.active
-	if t.modes[1000] || t.modes[1002] || t.modes[1003] {
+	if t.modes[1003] || (!hover && (t.modes[1000] || t.modes[1002])) {
 		// Rows painted from history have no place on OMP's screen.
 		if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 || t.scroll > 0 {
 			row := t.dock.sourceY(a.paneY(p.y) - t.scroll - t.fill)
@@ -1189,8 +1230,10 @@ func (a *app) pointer(p pointer) {
 		t.send(p.sequence(a.barRows()))
 	} else if !t.vt.IsAltScreen() && !p.release {
 		if p.code == 64 {
+			a.setCardHover(t, "")
 			a.scrollBy(a.settings.scrolling.lines())
 		} else if p.code == 65 {
+			a.setCardHover(t, "")
 			a.scrollBy(-a.settings.scrolling.lines())
 		}
 	}
@@ -1241,6 +1284,7 @@ func (a *app) exited(t *tab, err error) {
 	parked.unread, parked.stateMessage = false, false
 	// A crash parks the session as a failed error tab instead of dropping it.
 	parked.stateError = true
+	parked.flashAt = time.Now()
 	if a.attentionAnchor == t {
 		a.attentionAnchor = parked
 	}
@@ -1374,6 +1418,10 @@ func (a *app) fit(w, h int) {
 	a.h = h
 	a.hits = nil
 	a.frames = nil
+	a.barFrames = nil
+	a.cursorValid = false
+	a.barGlideActive = false
+	a.lastRuleValid = false
 	a.dirty = true
 	a.barDirty = true
 	if a.find != nil {
@@ -1382,6 +1430,7 @@ func (a *app) fit(w, h int) {
 	for _, t := range a.tabs {
 		t.foldView = nil
 		t.frameCards = nil
+		t.cardHover = ""
 		t.foldProgress, t.foldReplay, t.foldTail = time.Time{}, time.Time{}, ""
 		t.dock = dockLayout{}
 		if !t.dormant && t.vt != nil {
@@ -1392,20 +1441,107 @@ func (a *app) fit(w, h int) {
 		}
 	}
 }
+// DEC Mode 2026 (Synchronized Output): bracket each rendered frame so
+// terminals apply cursor hiding, row updates and cursor restoration atomically
+// without mid-frame tearing. Terminals without mode 2026 ignore the sequence.
+const (
+	syncBegin       = "\x1b[?2026h"
+	syncEnd         = "\x1b[?2026l"
+	terminalExitSeq = syncEnd + "\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?25h\x1b[?1049l"
+)
+
+func formatSyncFrame(body string) string {
+	var b strings.Builder
+	b.Grow(len(syncBegin) + len("\x1b[?25l") + len(body) + len(syncEnd))
+	b.WriteString(syncBegin)
+	b.WriteString("\x1b[?25l")
+	b.WriteString(body)
+	b.WriteString(syncEnd)
+	return b.String()
+}
+
+func writeSyncFrame(w io.Writer, body string) {
+	_, _ = io.WriteString(w, formatSyncFrame(body))
+}
+
+func appendCSI2(b *strings.Builder, row, col int) {
+	var scratch [32]byte
+	buf := append(scratch[:0], '\x1b', '[')
+	buf = strconv.AppendInt(buf, int64(row), 10)
+	buf = append(buf, ';')
+	buf = strconv.AppendInt(buf, int64(col), 10)
+	buf = append(buf, 'H')
+	b.Write(buf)
+}
+
+func appendPaintedRow(b *strings.Builder, row, col int, fullClear bool, line string) {
+	appendCSI2(b, row, col)
+	if fullClear {
+		b.WriteString("\x1b[2K")
+	} else {
+		b.WriteString("\x1b[K")
+	}
+	b.WriteString(line)
+	b.WriteString(reset)
+}
+
+func (a *app) barAnimationCadence(now time.Time) time.Duration {
+	if subMotionMode(a.settings.appearance.Motion) == "off" {
+		a.barGlideActive = false
+		return 0
+	}
+	if a.barGlideActive {
+		return 20 * time.Millisecond
+	}
+	if (!a.copiedUntil.IsZero() && a.copiedUntil.Sub(now) > 0 && a.copiedUntil.Sub(now) < barFadeDuration) ||
+		(a.flash != "" && !a.flashUntil.IsZero() && a.flashUntil.Sub(now) > 0 && a.flashUntil.Sub(now) < barFadeDuration) {
+		return 45 * time.Millisecond
+	}
+	hasLive := false
+	for _, t := range a.tabs {
+		if t == nil || t.dormant {
+			continue
+		}
+		if !t.flashAt.IsZero() {
+			if now.Sub(t.flashAt) < barFlashDuration {
+				return 45 * time.Millisecond
+			}
+			t.flashAt = time.Time{}
+		}
+		if t.buddy && (t.buddyPaused || a.buddy.Paused) {
+			continue
+		}
+		subWorking, subWaiting := tabSubsState(t)
+		if t.working || t.busy || t.waiting || t.asking || t.stateWaiting || subWorking || subWaiting {
+			hasLive = true
+		}
+	}
+	if hasLive {
+		return 80 * time.Millisecond
+	}
+	return 0
+}
+
 func (a *app) paint() {
-	a.trackPrompt(time.Now())
-	if !a.copiedUntil.IsZero() && time.Now().After(a.copiedUntil) {
+	now := time.Now()
+	a.animNow = now
+	a.trackPrompt(now)
+	if !a.copiedUntil.IsZero() && now.After(a.copiedUntil) {
 		a.copiedUntil = time.Time{}
 		a.barDirty = true
 	}
-	if a.notice != "" && time.Now().After(a.until) {
+	if a.notice != "" && now.After(a.until) {
 		a.notice = ""
 		a.barDirty = true
 	}
-	if a.flash != "" && time.Now().After(a.flashUntil) {
+	if a.flash != "" && now.After(a.flashUntil) {
 		a.flash, a.flashStyle = "", ""
 		a.flashUntil = time.Time{}
 		a.barDirty = true
+	}
+	if cadence := a.barAnimationCadence(now); cadence > 0 && now.Sub(a.lastBarAnim) >= cadence {
+		a.barDirty = true
+		a.lastBarAnim = now
 	}
 	subview := a.active != nil && a.subviewActive(a.active)
 	if subview {
@@ -1417,7 +1553,7 @@ func (a *app) paint() {
 		} else if live {
 			interval = 200 * time.Millisecond
 		}
-		if time.Since(a.active.subs.lastPaint) >= interval {
+		if now.Sub(a.active.subs.lastPaint) >= interval {
 			a.dirty = true
 		}
 	}
@@ -1430,7 +1566,7 @@ func (a *app) paint() {
 	}
 	var lines []string
 	if a.dirty && !subview {
-		if t.reading != nil && t.rebuilding(time.Now()) && a.frames != nil {
+		if t.reading != nil && t.rebuilding(now) && a.frames != nil {
 			return
 		}
 		a.syncCardIndex(t)
@@ -1442,7 +1578,7 @@ func (a *app) paint() {
 		previous := t.fill
 		t.fill = fill
 		if t.foldView != nil && !t.vt.IsAltScreen() {
-			if !t.alignFold(lines, time.Now()) {
+			if !t.alignFold(lines, now) {
 				// The replay hasn't reached this row yet. Keep the previous
 				// frame and its hit targets until the next paint tick.
 				t.fill = previous
@@ -1465,7 +1601,7 @@ func (a *app) paint() {
 		} else {
 			// Until a replay brings back the rows being read, the shorter
 			// history must not pull the reading position down for good.
-			if !t.rebuilding(time.Now()) {
+			if !t.rebuilding(now) {
 				t.scroll = min(t.scroll, max(0, t.vt.ScrollbackLen()-t.fill))
 			}
 			if t.scroll == 0 && t.watch != "" {
@@ -1473,9 +1609,15 @@ func (a *app) paint() {
 			}
 		}
 	}
-	var out strings.Builder
+	a.outBuf.Reset()
+	out := &a.outBuf
+	fullRedraw := a.frames == nil
+	if fullRedraw {
+		a.barFrames = nil
+		a.cursorValid = false
+	}
 	drawPanel := a.barDirty || a.side.frames == nil
-	if a.barDirty || a.frames == nil {
+	if a.barDirty || fullRedraw {
 		labels := make([]label, len(a.tabs))
 		for i, s := range a.tabs {
 			labels[i] = a.tabLabel(s)
@@ -1483,18 +1625,31 @@ func (a *app) paint() {
 		rows, hits, first := a.barFrame(labels)
 		a.first = first
 		a.hits = hits
+		if len(a.barFrames) != len(rows) {
+			a.barFrames = make([]string, len(rows))
+			for i := range a.barFrames {
+				a.barFrames[i] = "\x00"
+			}
+		}
 		for i, line := range rows {
-			fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", i+1, line, reset)
+			if a.barFrames[i] != line {
+				appendPaintedRow(out, i+1, 1, true, line)
+				a.barFrames[i] = line
+			}
 		}
 		a.barDirty = false
 	}
 	offset := a.panelOffset()
 	if a.side.open && drawPanel {
-		a.paintPanel(&out)
+		a.paintPanel(out)
 	}
 	if a.side.width == a.total {
 		a.dirty = false
-		fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
+		if out.Len() == 0 && a.cursorValid && !a.cursorVis {
+			return
+		}
+		a.cursorVis, a.cursorValid = false, true
+		writeSyncFrame(os.Stdout, out.String())
 		return
 	}
 	visibleHistory := t.scroll + t.fill
@@ -1526,10 +1681,16 @@ func (a *app) paint() {
 		if findOn {
 			findDelta = a.find.delta
 		}
-		// Pane rows belonging to the selected card get a soft focus band.
-		var focusRows map[int]bool
-		if !subview && !t.vt.IsAltScreen() && t.cardFocus != "" {
-			focusRows = a.cardFocusMask(t, lines, visibleHistory)
+		// Pane rows belonging to the selected card get a subtle focus band;
+		// mouse-hovered cards get a borderless accent-rail + bright foreground highlight.
+		var focusRows, hoverRows map[int]bool
+		if !subview && !t.vt.IsAltScreen() {
+			if t.cardFocus != "" {
+				focusRows = a.cardFocusMask(t, lines, visibleHistory)
+			}
+			if t.cardHover != "" && a.cardFocusable(t) && !a.sel.visible() {
+				hoverRows = a.cardHoverMask(t, lines, visibleHistory)
+			}
 		}
 		for y := 0; y < a.h; y++ {
 			line := ""
@@ -1558,10 +1719,14 @@ func (a *app) paint() {
 					line = a.findHighlight(t, line, findBase+t.dock.sourceY(source))
 				}
 			}
-			if subRows == nil && !subview && !(findOn && y == 0) && focusRows[pane] {
-				line = paintCardFocus(line, a.w)
+			if subRows == nil && !subview && !(findOn && y == 0) {
+				if focusRows[pane] {
+					line = paintCardFocus(line, a.w)
+				} else if hoverRows[pane] {
+					line = paintCardHover(line, a.w)
+				}
 			}
-			if !t.painted && time.Since(t.started) < 2*time.Second && y == 1 && subRows == nil {
+			if !t.painted && now.Sub(t.started) < 2*time.Second && y == 1 && subRows == nil {
 				line = muted + "  Starting omp…" + reset
 			}
 			if subRows == nil && !subview && a.sel.visible() {
@@ -1589,9 +1754,9 @@ func (a *app) paint() {
 			}
 			if a.frames[y] != line {
 				if offset == 0 {
-					fmt.Fprintf(&out, "\x1b[%d;1H\x1b[2K%s%s", a.screenY(y), line, reset)
+					appendPaintedRow(out, a.screenY(y), 1, true, line)
 				} else {
-					fmt.Fprintf(&out, "\x1b[%d;%dH\x1b[K%s%s", a.screenY(y), offset+1, line, reset)
+					appendPaintedRow(out, a.screenY(y), offset+1, false, line)
 				}
 				a.frames[y] = line
 			}
@@ -1600,24 +1765,138 @@ func (a *app) paint() {
 		a.dirty = false
 	}
 	if subview {
-		if t.subs.cursorValid && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil {
-			row := max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(t.subs.cursorRow)))
-			col := offset + max(1, min(a.w, t.subs.cursorCol+1))
-			fmt.Fprintf(&out, "\x1b[%d;%dH\x1b[?25h", row, col)
+		vis := t.subs.cursorValid && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil
+		row, col := 0, 0
+		if vis {
+			row = max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(t.subs.cursorRow)))
+			col = offset + max(1, min(a.w, t.subs.cursorCol+1))
 		}
-		fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
+		if out.Len() == 0 && a.cursorValid && a.cursorVis == vis && (!vis || (a.cursorRow == row && a.cursorCol == col)) {
+			return
+		}
+		if vis {
+			appendCSI2(out, row, col)
+			out.WriteString("\x1b[?25h")
+		}
+		a.cursorRow, a.cursorCol, a.cursorVis, a.cursorValid = row, col, vis, true
+		writeSyncFrame(os.Stdout, out.String())
 		return
 	}
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
-	fmt.Fprintf(&out, "\x1b[%d;%dH", max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(pos.Y))), offset+max(1, min(a.w, pos.X+1)))
-	if !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil {
+	row := max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(pos.Y)))
+	col := offset + max(1, min(a.w, pos.X+1))
+	vis := !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil
+	if out.Len() == 0 && a.cursorValid && a.cursorRow == row && a.cursorCol == col && a.cursorVis == vis {
+		return
+	}
+	appendCSI2(out, row, col)
+	if vis {
 		out.WriteString("\x1b[?25h")
 	}
-	fmt.Fprint(os.Stdout, "\x1b[?25l"+out.String())
+	a.cursorRow, a.cursorCol, a.cursorVis, a.cursorValid = row, col, vis, true
+	writeSyncFrame(os.Stdout, out.String())
 }
 
 const version = "1.14.1"
+
+const (
+	maxEventDrainCount = 32
+	maxEventDrainBytes = 64 * 1024
+)
+
+func (a *app) flushTabOutput(t *tab, data []byte, now time.Time) error {
+	if t == nil || len(data) == 0 || !slices.Contains(a.tabs, t) {
+		return nil
+	}
+	if err := t.output(data, now); err != nil {
+		return err
+	}
+	t.painted = true
+	if t == a.active {
+		a.dirty = true
+		if a.find != nil && a.find.tab == t {
+			a.find.stale = true
+		}
+	}
+	return nil
+}
+
+// handleEventBatch processes one received event plus any already-queued events
+// up to a bounded budget, coalescing consecutive PTY chunks for the same tab
+// into a single vt.Write so bursty build/test logs do not stall the paint tick.
+func (a *app) handleEventBatch(first event, keys *parser) (bool, error) {
+	now := time.Now()
+	var batchTab *tab
+	var batchData []byte
+	flush := func() error {
+		if batchTab == nil {
+			return nil
+		}
+		err := a.flushTabOutput(batchTab, batchData, now)
+		batchTab = nil
+		batchData = batchData[:0]
+		return err
+	}
+	process := func(e event) (bool, error) {
+		keys.keys = a.keys
+		keys.imeEnter = a.settings.imeEnter
+		if e.call == nil && e.t != nil && !e.ended {
+			if batchTab == e.t {
+				batchData = append(batchData, e.data...)
+				return false, nil
+			}
+			if err := flush(); err != nil {
+				return true, err
+			}
+			batchTab = e.t
+			batchData = append(batchData[:0], e.data...)
+			return false, nil
+		}
+		if err := flush(); err != nil {
+			return true, err
+		}
+		if e.call != nil {
+			e.call()
+		} else if e.t == nil {
+			if e.ended {
+				return true, e.err
+			}
+			keys.feed(a, e.data)
+		} else if e.ended {
+			a.exited(e.t, e.err)
+			if len(a.tabs) == 0 {
+				return true, e.err
+			}
+			if a.active == nil {
+				return true, cmp.Or(e.err, errors.New("could not start another OMP session"))
+			}
+		}
+		return false, nil
+	}
+	if stop, err := process(first); stop {
+		return true, err
+	}
+	drainedBytes := len(first.data)
+	for drained := 1; drained < maxEventDrainCount && drainedBytes < maxEventDrainBytes; drained++ {
+		select {
+		case next := <-a.events:
+			drainedBytes += len(next.data)
+			if stop, err := process(next); stop {
+				return true, err
+			}
+		default:
+			if err := flush(); err != nil {
+				return true, err
+			}
+			return false, nil
+		}
+	}
+	if err := flush(); err != nil {
+		return true, err
+	}
+	return false, nil
+}
 
 // Prefer a pinned OMP installation. Never pick up omp from the project
 // being worked on through a relative PATH component.
@@ -1700,9 +1979,9 @@ func run() error {
 	stamp := fileStamp(settingsFile)
 	preferences, problems := loadSettings(settingsFile)
 	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, self: self, admin: preferences.admin, w: w, h: h - 1, fullH: h, events: make(chan event, 128)}
-	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h" + askKeys + askColor)
+	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1003h\x1b[?1006h\x1b[?2004h" + askKeys + askColor)
 	defer func() {
-		fmt.Print(a.outer.restore() + "\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l")
+		fmt.Print(a.outer.restore() + terminalExitSeq)
 	}()
 	if len(problems) > 0 {
 		a.alert("omp-tabs.yml: " + problems[0].Error())
@@ -1754,34 +2033,8 @@ func run() error {
 		case <-quit:
 			return nil
 		case e := <-a.events:
-			keys.keys = a.keys
-			keys.imeEnter = a.settings.imeEnter
-			if e.call != nil {
-				e.call()
-			} else if e.t == nil {
-				if e.ended {
-					return e.err
-				}
-				keys.feed(a, e.data)
-			} else if e.ended {
-				a.exited(e.t, e.err)
-				if len(a.tabs) == 0 {
-					return e.err
-				}
-				if a.active == nil {
-					return cmp.Or(e.err, errors.New("could not start another OMP session"))
-				}
-			} else if slices.Contains(a.tabs, e.t) {
-				if err := e.t.output(e.data, time.Now()); err != nil {
-					return err
-				}
-				e.t.painted = true
-				if e.t == a.active {
-					a.dirty = true
-					if a.find != nil && a.find.tab == e.t {
-						a.find.stale = true
-					}
-				}
+			if stop, err := a.handleEventBatch(e, &keys); stop {
+				return err
 			}
 		case now := <-timer.C:
 			keys.keys = a.keys

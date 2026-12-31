@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/charmbracelet/x/ansi"
@@ -42,6 +44,106 @@ const (
 	overflowNext = -24
 )
 
+const (
+	barGlideDuration = 140 * time.Millisecond
+	barFlashDuration = 600 * time.Millisecond
+	barFadeDuration  = 250 * time.Millisecond
+)
+
+type rgbColor struct{ r, g, b int }
+
+var (
+	rgbBG     = rgbColor{10, 10, 10}
+	rgbWhite  = rgbColor{255, 255, 255}
+	rgbBlue   = rgbColor{140, 193, 254}
+	rgbAmber  = rgbColor{255, 193, 108}
+	rgbRed    = rgbColor{255, 112, 112}
+	rgbPurple = rgbColor{198, 150, 255}
+	rgbGreen  = rgbColor{131, 205, 162}
+	rgbDim    = rgbColor{105, 113, 124}
+)
+
+func clamp01(x float64) float64 {
+	if x < 0 {
+		return 0
+	}
+	if x > 1 {
+		return 1
+	}
+	return x
+}
+
+func easeOutCubic(t float64) float64 {
+	u := 1 - clamp01(t)
+	return 1 - u*u*u
+}
+
+func mixRGB(from, to rgbColor, share float64) rgbColor {
+	s := clamp01(share)
+	return rgbColor{
+		r: from.r + int(math.Round(float64(to.r-from.r)*s)),
+		g: from.g + int(math.Round(float64(to.g-from.g)*s)),
+		b: from.b + int(math.Round(float64(to.b-from.b)*s)),
+	}
+}
+
+func rgbANSI(c rgbColor) string {
+	var buf [24]byte
+	out := append(buf[:0], "\x1b[38;2;"...)
+	out = strconv.AppendInt(out, int64(c.r), 10)
+	out = append(out, ';')
+	out = strconv.AppendInt(out, int64(c.g), 10)
+	out = append(out, ';')
+	out = strconv.AppendInt(out, int64(c.b), 10)
+	out = append(out, 'm')
+	return string(out)
+}
+
+func mixColorANSI(from, to rgbColor, share float64) string {
+	return rgbANSI(mixRGB(from, to, share))
+}
+
+func statusRGB(style string) (rgbColor, bool) {
+	switch style {
+	case stateBlue:
+		return rgbBlue, true
+	case stateAmber:
+		return rgbAmber, true
+	case stateRed:
+		return rgbRed, true
+	case statePurple:
+		return rgbPurple, true
+	case stateGreen:
+		return rgbGreen, true
+	default:
+		return rgbColor{}, false
+	}
+}
+
+// barBreathPhase returns 1 + k (k in [0, 1]) so zero means static/off while
+// every point of the breathing wave (including k=0) stays distinguishable.
+func barBreathPhase(now time.Time) float64 {
+	sec := float64(now.UnixNano()) / 1e9
+	return 1 + 0.5 + 0.5*math.Sin(sec*4.2)
+}
+
+func animatedStatusColor(base string, pulse, flash float64) string {
+	if pulse <= 0 && flash <= 0 {
+		return base
+	}
+	c, ok := statusRGB(base)
+	if !ok {
+		return base
+	}
+	if flash > 0 {
+		return mixColorANSI(c, rgbWhite, 0.72*clamp01(flash))
+	}
+	k := clamp01(pulse - 1)
+	lo := mixRGB(rgbBG, c, 0.45)
+	hi := mixRGB(c, rgbWhite, 0.22)
+	return mixColorANSI(lo, hi, k)
+}
+
 type hit struct{ from, to, action int }
 type label struct {
 	number                int
@@ -57,6 +159,8 @@ type label struct {
 	stateMessage          bool // background message arrived, not viewed yet
 	buddy                 bool // project Buddy: leftmost, unnumbered, never closable
 	buddyPaused           bool // Buddy outreach paused (dim diamond)
+	pulse                 float64 // 0=static, 1..2=live breathing wave phase
+	flash                 float64 // 0=none, (0..1]=arrival flash intensity
 }
 
 func clean(s string) string {
@@ -165,15 +269,15 @@ func statusOf(t label) (mark, color string, rank int) {
 	case t.closeHint != "":
 		return "!", stateAmber, 2
 	case t.waiting || t.asking || t.stateWaiting:
-		return "!", stateAmber, 2
+		return "!", animatedStatusColor(stateAmber, t.pulse, t.flash), 2
 	case t.stateError:
-		return "◆", stateRed, 3
+		return "◆", animatedStatusColor(stateRed, 0, t.flash), 3
 	case t.stateMessage:
-		return "✉", statePurple, 4
+		return "✉", animatedStatusColor(statePurple, 0, t.flash), 4
 	case t.busy || t.working:
-		return "◉", stateBlue, 5
+		return "◉", animatedStatusColor(stateBlue, t.pulse, 0), 5
 	case t.unread:
-		return "●", stateGreen, 6
+		return "●", animatedStatusColor(stateGreen, 0, t.flash), 6
 	case t.dormant:
 		return "○", stateDim, 7
 	default:
@@ -193,13 +297,13 @@ func buddyStatusOf(t label) (mark, color string, rank int) {
 	}
 	switch {
 	case t.waiting || t.asking || t.stateWaiting || t.stateError:
-		return "!", stateAmber, 2
+		return "!", animatedStatusColor(stateAmber, t.pulse, t.flash), 2
 	case t.stateMessage:
-		return "◆", statePurple, 4
+		return "◆", animatedStatusColor(statePurple, 0, t.flash), 4
 	case t.unread:
-		return "◆", stateGreen, 6
+		return "◆", animatedStatusColor(stateGreen, 0, t.flash), 6
 	case t.busy || t.working:
-		return "◈", stateBlue, 5
+		return "◈", animatedStatusColor(stateBlue, t.pulse, 0), 5
 	default:
 		return "◇", stateDim, 8
 	}
@@ -567,15 +671,21 @@ func bar(tabs []label, cur, cols, previous int, widthMode ...string) (string, []
 
 // barView carries the launcher overlays painted on the bar's text row.
 type barView struct {
-	mode        string
-	rows        int
-	flash       string
-	flashStyle  string
-	copied      string
-	button      string
-	buttonStyle string
-	notice      string
-	rename      string
+	mode         string
+	rows         int
+	flash        string
+	flashStyle   string
+	flashFade    float64
+	copied       string
+	copiedFade   float64
+	button       string
+	buttonStyle  string
+	notice       string
+	rename       string
+	ruleOverride bool
+	ruleFrom     int
+	ruleTo       int
+	ruleGlow     float64
 }
 
 // activeColumns returns the column span of the active tab (body plus close
@@ -602,20 +712,38 @@ func activeColumns(hits []hit, cur int) (int, int, bool) {
 // barRuleLine paints the full-width light separator with a bold accent bar
 // (amber for a close confirmation) under the active tab's columns.
 func barRuleLine(cols, from, to int, hint bool) string {
+	return barRuleLineStyled(cols, from, to, hint, 0)
+}
+
+func barRuleLineStyled(cols, from, to int, hint bool, glow float64) string {
 	cols = max(0, cols)
 	from = max(0, min(cols, from))
 	to = max(from, min(cols, to))
 	color := stateBlue
+	baseRGB := rgbBlue
 	if hint {
 		color = stateAmber
+		baseRGB = rgbAmber
 	}
 	var b strings.Builder
 	b.WriteString(reset + bg + stateDim)
 	if from > 0 {
 		b.WriteString(strings.Repeat("─", from))
 	}
-	if to > from {
-		b.WriteString(reset + bg + color + strings.Repeat("━", to-from))
+	span := to - from
+	if span > 0 {
+		if glow > 0 && span >= 3 {
+			edge := mixColorANSI(baseRGB, rgbDim, 0.35)
+			mid := mixColorANSI(baseRGB, rgbWhite, 0.32*clamp01(glow))
+			b.WriteString(reset + bg + edge + "━")
+			b.WriteString(reset + bg + mid + strings.Repeat("━", span-2))
+			b.WriteString(reset + bg + edge + "━")
+		} else {
+			if glow > 0 {
+				color = mixColorANSI(baseRGB, rgbWhite, 0.32*clamp01(glow))
+			}
+			b.WriteString(reset + bg + color + strings.Repeat("━", span))
+		}
 	}
 	if to < cols {
 		b.WriteString(reset + bg + stateDim + strings.Repeat("─", cols-to))
@@ -678,11 +806,21 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 		if v.copied != "" && len(hits) > 0 {
 			cw := ansi.StringWidth(v.copied)
 			if bw-hits[len(hits)-1].to >= cw {
-				line = cutWidth(line, bw-cw, "") + reset + bg + stateGreen + v.copied + reset
+				copiedStyle := stateGreen
+				if v.copiedFade > 0 {
+					copiedStyle = mixColorANSI(rgbGreen, rgbBG, v.copiedFade)
+				}
+				line = cutWidth(line, bw-cw, "") + reset + bg + copiedStyle + v.copied + reset
 			}
 		}
 		if v.flash != "" {
-			line = flashBar(line, bw, v.flash, v.flashStyle)
+			fStyle := v.flashStyle
+			if v.flashFade > 0 {
+				if c, ok := statusRGB(fStyle); ok {
+					fStyle = mixColorANSI(c, rgbBG, v.flashFade)
+				}
+			}
+			line = flashBar(line, bw, v.flash, fStyle)
 			hits = visibleBarHits(hits, bw, v.flash)
 		}
 		if button != "" {
@@ -696,6 +834,10 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 		}
 	}
 	from, to, _ := activeColumns(hits, cur)
+	ruleFrom, ruleTo := from, to
+	if v.ruleOverride {
+		ruleFrom, ruleTo = v.ruleFrom, v.ruleTo
+	}
 	hint := tabs[cur].closeHint != ""
 	textIdx := 0
 	if rows == 3 {
@@ -709,7 +851,7 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 		case rows == 3 && r == 0:
 			out[r] = barTopLine(cols, from, to)
 		case r == rows-1:
-			out[r] = barRuleLine(cols, from, to, hint)
+			out[r] = barRuleLineStyled(cols, ruleFrom, ruleTo, hint, v.ruleGlow)
 		default:
 			out[r] = reset + bg + strings.Repeat(" ", cols) + reset
 		}
@@ -724,8 +866,10 @@ func barLines(tabs []label, cur, cols, previous int, mode string, rows int) ([]s
 }
 
 // barFrame renders the launcher bar, including flash, copied marker, sidebar
-// toggle, notice and rename overlays.
+// toggle, notice, rename overlays and smooth active-indicator glide.
 func (a *app) barFrame(labels []label) ([]string, []hit, int) {
+	now := a.animNow
+	motionOn := !now.IsZero() && subMotionMode(a.settings.appearance.Motion) != "off"
 	v := barView{
 		mode:       a.settings.appearance.TabWidth,
 		rows:       a.barRows(),
@@ -735,6 +879,16 @@ func (a *app) barFrame(labels []label) ([]string, []hit, int) {
 	}
 	if !a.copiedUntil.IsZero() {
 		v.copied = local("✓ 已复制  ", "✓ Copied  ")
+		if motionOn {
+			if rem := a.copiedUntil.Sub(now); rem > 0 && rem < barFadeDuration {
+				v.copiedFade = clamp01(1 - float64(rem)/float64(barFadeDuration))
+			}
+		}
+	}
+	if motionOn && a.flash != "" && !a.flashUntil.IsZero() {
+		if rem := a.flashUntil.Sub(now); rem > 0 && rem < barFadeDuration {
+			v.flashFade = clamp01(1 - float64(rem)/float64(barFadeDuration))
+		}
 	}
 	if a.total >= 52 {
 		v.button = a.panelButton()
@@ -746,7 +900,35 @@ func (a *app) barFrame(labels []label) ([]string, []hit, int) {
 	if a.rename != nil {
 		v.rename = a.renameBar(a.total)
 	}
-	return renderBarView(labels, a.current, a.total, a.first, v)
+	rows, hits, first := renderBarView(labels, a.current, a.total, a.first, v)
+	targetFrom, targetTo, ok := activeColumns(hits, a.current)
+	if !ok || v.rows <= 1 || !motionOn {
+		a.barGlideActive = false
+		if ok {
+			a.lastRuleFrom, a.lastRuleTo, a.lastRuleValid = targetFrom, targetTo, true
+		}
+		return rows, hits, first
+	}
+	if a.barGlideActive {
+		p := float64(now.Sub(a.barGlideStart)) / float64(barGlideDuration)
+		if p >= 1 {
+			a.barGlideActive = false
+			a.lastRuleFrom, a.lastRuleTo, a.lastRuleValid = targetFrom, targetTo, true
+		} else {
+			e := easeOutCubic(p)
+			curFrom := a.barGlideFrom + int(math.Round(float64(targetFrom-a.barGlideFrom)*e))
+			curTo := a.barGlideTo + int(math.Round(float64(targetTo-a.barGlideTo)*e))
+			if curTo <= curFrom {
+				curTo = min(a.total, curFrom+1)
+			}
+			hint := len(labels) > 0 && a.current >= 0 && a.current < len(labels) && labels[a.current].closeHint != ""
+			rows[len(rows)-1] = barRuleLineStyled(a.total, curFrom, curTo, hint, math.Sin(math.Pi*clamp01(p)))
+			a.lastRuleFrom, a.lastRuleTo, a.lastRuleValid = curFrom, curTo, true
+		}
+	} else {
+		a.lastRuleFrom, a.lastRuleTo, a.lastRuleValid = targetFrom, targetTo, true
+	}
+	return rows, hits, first
 }
 
 // barRows is the number of terminal rows the top bar currently occupies.

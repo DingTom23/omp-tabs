@@ -21,7 +21,7 @@ type cardIndex struct {
 }
 
 func (a *app) syncCardIndex(t *tab) {
-	if t.channel == "" {
+	if t == nil || t.channel == "" {
 		return
 	}
 	path := t.channel + ".cards"

@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { groupLook, installFolds } from "../src/omp-tabs-folds.ts";
-import { appearance, cut, elapsed, paintLabel, paintRows } from "../src/omp-tabs-look.ts";
+import { appearance, cut, elapsed, paintLabel, paintRows, paintShine } from "../src/omp-tabs-look.ts";
 import { workRow } from "../src/omp-tabs-progress.ts";
 
 const theme = {
@@ -260,8 +260,9 @@ test("a finished step flashes once, then its rows stay as they are", () => {
   expect(flash.ticks).toBe(1);
   expect(after.ticks).toBe(0);
   expect(flash.rows).not.toEqual(after.rows);
-  // The tint covers the whole row and survives resets inside it.
-  expect(Bun.stringWidth(Bun.stripANSI(after.rows[0]))).toBe(100);
+  // No full-width background tint or trailing space padding on active groups.
+  expect(after.rows[0]).not.toContain("\x1b[48;2;");
+  expect(Bun.stripANSI(after.rows[0])).toBe("● ok  #1.1 ▸");
 });
 
 test("the working row keeps the meter first and the stop key last", () => {
@@ -297,8 +298,11 @@ test("no glyph turns into an emoji", () => {
 test("motion modes keep static rows stable and limit per-character color to full", () => {
   const look = { live: true, rows: [{ dot: "run", spans: [{ t: "scanning", fx: "shine", c: "text" }] }] };
   const show = (mode, time) => paintRows(look, 80, theme, () => time, 0, mode)[0];
-  expect(show("full", 100)).not.toContain("scanning");
-  expect(show("subtle", 100)).toContain("scanning");
+  // At 500ms the sweep beam crosses "scanning" and colors characters individually;
+  // at 100ms the beam has not reached it yet so unlit characters coalesce into one run.
+  expect(show("full", 500)).not.toContain("scanning");
+  expect(show("full", 100)).toContain("scanning");
+  expect(show("subtle", 500)).toContain("scanning");
   expect(show("subtle", 100)).not.toBe(show("subtle", 800));
   expect(show("off", 100)).toBe(show("off", 800));
   paintRows(look, 80, theme, () => { throw Error("animated"); }, 100, "off");
@@ -496,5 +500,86 @@ test("IRC notice rows paint with the violet notice dot and fall back to accent w
   const [flat] = paintRows(look, 60, lowColor, () => 0, 1000);
   expect(Bun.stripANSI(flat)).toContain("● IRC  agent_a → main · heads up");
   expect(seen).not.toContain("notice");
+  s.fire("session_shutdown");
+});
+
+test("paintShine coalesces unlit runs and preserves exact ASCII and CJK text", () => {
+  const ascii = "Checking project build and running tests across workspace";
+  const lit = paintShine(ascii, "#666666", "#ffffff", 1500);
+  expect(Bun.stripANSI(lit)).toBe(ascii);
+  // Single trailing reset and far fewer foreground SGR sequences than character count.
+  expect(lit.match(/\x1b\[39m/g)?.length).toBe(1);
+  expect(lit.match(/\x1b\[38;2;/g)?.length).toBeLessThan(20);
+
+  const cjk = "正在编译并运行全部测试套件";
+  const litCjk = paintShine(cjk, "#666666", "#ffffff", 200);
+  expect(Bun.stripANSI(litCjk)).toBe(cjk);
+  expect(litCjk.match(/\x1b\[39m/g)?.length).toBe(1);
+});
+
+test("paintRows caches static output per width/theme while keeping flash and live animations fresh", () => {
+  const look = {
+    still: false,
+    rows: [
+      { dot: "done", at: 10_000, ref: "1.1", spans: [{ t: "Finished step", c: "text" }] },
+    ],
+  };
+  // Active flash is never frozen by the static cache.
+  const flashing = paintRows(look, 60, theme, () => 0, 10_100, "subtle");
+  const settled1 = paintRows(look, 60, theme, () => 0, 11_000, "subtle");
+  const settled2 = paintRows(look, 60, theme, () => 0, 12_000, "subtle");
+  expect(flashing).not.toEqual(settled1);
+  // Identical static call hits the cache and returns the same array reference.
+  expect(settled2).toBe(settled1);
+  // Different width or theme invalidates the cache key cleanly.
+  const narrow = paintRows(look, 30, theme, () => 0, 12_000, "subtle");
+  expect(narrow).not.toBe(settled1);
+  const light = { ...theme, dark: false };
+  const lightRows = paintRows(look, 60, light, () => 0, 12_000, "subtle");
+  expect(lightRows).not.toBe(settled1);
+});
+
+test("chromatic paintShine tints beam edges with accent, workRow star breathes, and live notices flash briefly", async () => {
+  const plainBeam = paintShine("Checking project build", "#666666", "#ffffff", 600);
+  const tintedBeam = paintShine("Checking project build", "#666666", "#ffffff", 600, "#3399ff");
+  expect(Bun.stripANSI(tintedBeam)).toBe("Checking project build");
+  expect(tintedBeam).not.toBe(plainBeam);
+
+  // workRow spinning star breathes in truecolor across time.
+  const star1 = workRow("2s", "linting", "⎋", "", { theme, width: 50, now: () => 0 }, "subtle");
+  const star2 = workRow("2s", "linting", "⎋", "", { theme, width: 50, now: () => 400 }, "subtle");
+  expect(star1).toContain("\x1b[38;2;");
+  expect(star1).not.toBe(star2);
+
+  // Live notice arrives with a brief 600ms dot flash and then settles statically.
+  const s = setup("en");
+  await s.fire("session_start");
+  const block = s.present({
+    type: "message",
+    id: "irc-flash-1",
+    message: {
+      role: "custom",
+      customType: "irc:incoming",
+      display: true,
+      details: { from: "buddy", to: "main", message: "ready" },
+      timestamp: Date.now(),
+    },
+  });
+  const look = block.compact.label[0].look;
+  const at = look.rows[0].at;
+  expect(typeof at).toBe("number");
+  const during = paintRows(look, 60, theme, () => 0, at + 50, "subtle");
+  const settled = paintRows(look, 60, theme, () => 0, at + 1000, "subtle");
+  expect(during[0]).not.toBe(settled[0]);
+  s.fire("session_shutdown");
+});
+
+test("newest live command group renders without a full-width background block", async () => {
+  const s = setup("en");
+  await s.fire("session_start");
+  s.start("a");
+  s.end("a", "ok");
+  const rows = paintRows(s.look("a"), 80, theme, () => 0, 10_000, "subtle");
+  expect(rows.join("\n")).not.toContain("\x1b[48;2;");
   s.fire("session_shutdown");
 });

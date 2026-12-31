@@ -89,18 +89,64 @@ export async function wrapPainter(kind, role, apply, { prefix = false, probe = r
   };
 }
 
-const rgb = (hex) => [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16));
 const clamp = (x) => Math.max(0, Math.min(1, x));
+const HEX_RGB_CACHE = new Map();
+const FG_ESC_CACHE = new Map();
+const MAX_COLOR_CACHE = 1024;
+const ASCII_RE = /^[\x20-\x7e]*$/;
+const PALETTE_CACHE = new WeakMap();
+const LOOK_CACHE = new WeakMap();
+const ROW_CACHE = new WeakMap();
+
+function hexToRgb(hex) {
+  let c = HEX_RGB_CACHE.get(hex);
+  if (c !== undefined) return c;
+  c =
+    (Number.parseInt(hex.slice(1, 3), 16) << 16) |
+    (Number.parseInt(hex.slice(3, 5), 16) << 8) |
+    Number.parseInt(hex.slice(5, 7), 16);
+  if (HEX_RGB_CACHE.size >= MAX_COLOR_CACHE) HEX_RGB_CACHE.clear();
+  HEX_RGB_CACHE.set(hex, c);
+  return c;
+}
+
+function mixRgb(a, b, share) {
+  const k = clamp(share);
+  if (k <= 0) return a;
+  if (k >= 1) return b;
+  const ar = (a >> 16) & 255,
+    ag = (a >> 8) & 255,
+    ab = a & 255;
+  const br = (b >> 16) & 255,
+    bg = (b >> 8) & 255,
+    bb = b & 255;
+  return (
+    (Math.round(ar + (br - ar) * k) << 16) |
+    (Math.round(ag + (bg - ag) * k) << 8) |
+    Math.round(ab + (bb - ab) * k)
+  );
+}
+
+function fgEsc(c) {
+  let s = FG_ESC_CACHE.get(c);
+  if (s !== undefined) return s;
+  s = `\x1b[38;2;${(c >> 16) & 255};${(c >> 8) & 255};${c & 255}m`;
+  if (FG_ESC_CACHE.size >= MAX_COLOR_CACHE) FG_ESC_CACHE.clear();
+  FG_ESC_CACHE.set(c, s);
+  return s;
+}
+
 export function mix(from, to, share) {
-  const a = rgb(from),
-    b = rgb(to);
-  return "#" + a.map((v, i) => Math.round(v + (b[i] - v) * clamp(share)).toString(16).padStart(2, "0")).join("");
+  const c = mixRgb(hexToRgb(from), hexToRgb(to), share);
+  return "#" + c.toString(16).padStart(6, "0");
 }
 
 // Colors come from the theme, so light themes and custom ones keep working.
 // `strong` is the brightest ink against the theme's background.
 function palette(theme) {
   const dark = theme.dark !== false;
+  const cached = PALETTE_CACHE.get(theme);
+  if (cached && cached.dark === dark && cached.hex === theme.hex) return cached.rgb;
   const get = (token, fallback) => {
     try {
       const hex = theme.hex(token);
@@ -109,19 +155,22 @@ function palette(theme) {
       return fallback;
     }
   };
-  return {
-    strong: dark ? "#ffffff" : "#000000",
-    ground: dark ? "#0b0d10" : "#ffffff",
-    text: get("text", dark ? "#d7e1ed" : "#24292f"),
-    accent: get("accent", "#84baf1"),
-    success: get("success", "#83cda2"),
-    error: get("error", "#f28580"),
-    warning: get("warning", "#f0bb6b"),
-    muted: get("muted", "#8b99ab"),
-    dim: get("dim", "#5d6877"),
+  const rgb = {
+    strong: hexToRgb(dark ? "#ffffff" : "#000000"),
+    ground: hexToRgb(dark ? "#0b0d10" : "#ffffff"),
+    text: hexToRgb(get("text", dark ? "#d7e1ed" : "#24292f")),
+    accent: hexToRgb(get("accent", "#84baf1")),
+    success: hexToRgb(get("success", "#83cda2")),
+    error: hexToRgb(get("error", "#f28580")),
+    warning: hexToRgb(get("warning", "#f0bb6b")),
+    muted: hexToRgb(get("muted", "#8b99ab")),
+    dim: hexToRgb(get("dim", "#5d6877")),
     // IRC notices carry their own soft violet; themes have no key for it.
-    notice: dark ? "#c696ff" : "#8250df",
+    notice: hexToRgb(dark ? "#c696ff" : "#8250df"),
   };
+  rgb.shineBase = mixRgb(rgb.dim, rgb.text, 0.8);
+  PALETTE_CACHE.set(theme, { dark, hex: theme.hex, rgb });
+  return rgb;
 }
 
 /** The lit share of each character while light sweeps over `count` of them. */
@@ -136,6 +185,61 @@ export const breath = (now) => 0.5 + 0.5 * Math.sin((now / 1000) * 4.2);
 
 const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const cells = (text) => Bun.stringWidth(text);
+
+/**
+ * Paint a sweeping highlight over `text`, coalescing adjacent characters that
+ * share the same RGB color into one escape run with a single trailing reset.
+ * When `accent` is provided, the beam's outer halo tints through the theme
+ * accent before blooming into `strong` at the crest.
+ */
+export function paintShine(text, base, strong, now, accent) {
+  if (!text) return "";
+  const baseRgb = typeof base === "number" ? base : hexToRgb(base);
+  const strongRgb = typeof strong === "number" ? strong : hexToRgb(strong);
+  const accentRgb = accent === undefined ? undefined : typeof accent === "number" ? accent : hexToRgb(accent);
+  const colorAt = (d) => {
+    if (d >= 6) return baseRgb;
+    const lit = 0.5 * (1 + Math.cos((Math.PI * d) / 6));
+    if (accentRgb === undefined) return mixRgb(baseRgb, strongRgb, lit);
+    if (lit <= 0.55) return mixRgb(baseRgb, accentRgb, lit / 0.55);
+    return mixRgb(accentRgb, strongRgb, (lit - 0.55) / 0.45);
+  };
+  if (ASCII_RE.test(text)) {
+    const len = text.length;
+    const at = ((now / 1000) * 18) % (len + 16);
+    let out = "";
+    let runColor = -1;
+    let runStart = 0;
+    for (let i = 0; i < len; i++) {
+      const color = colorAt(Math.abs(i + 8 - at));
+      if (color !== runColor) {
+        if (runColor !== -1) out += fgEsc(runColor) + text.slice(runStart, i);
+        runColor = color;
+        runStart = i;
+      }
+    }
+    if (runColor !== -1) out += fgEsc(runColor) + text.slice(runStart) + "\x1b[39m";
+    return out;
+  }
+  const chars = [...segments.segment(text)].map((x) => x.segment);
+  const len = chars.length;
+  const at = ((now / 1000) * 18) % (len + 16);
+  let out = "";
+  let runColor = -1;
+  let runText = "";
+  for (let i = 0; i < len; i++) {
+    const color = colorAt(Math.abs(i + 8 - at));
+    if (color !== runColor) {
+      if (runColor !== -1) out += fgEsc(runColor) + runText;
+      runColor = color;
+      runText = chars[i];
+    } else {
+      runText += chars[i];
+    }
+  }
+  if (runColor !== -1) out += fgEsc(runColor) + runText + "\x1b[39m";
+  return out;
+}
 export function cut(text, width) {
   if (cells(text) <= width) return text;
   if (width < 1) return "";
@@ -167,17 +271,24 @@ export function elapsed(ms) {
  * `clock(fast)` asks OMP to repaint on its timer. Rows call it only while they move.
  */
 export function paintRows(look, width, theme, clock, wall = Date.now(), motion = appearance.motion) {
-  const colors = palette(theme);
   const full = theme.depth === "truecolor";
+  const dark = theme.dark !== false;
   const live = look.live && !look.still && motion !== "off";
-  const flash = (at) => (at && !look.still && motion !== "off" ? clamp(1 - (wall - at) / FLASH_MS) : 0);
+  const flash = (at) => (at && !look.still && motion !== "off" && wall >= at ? clamp(1 - (wall - at) / FLASH_MS) : 0);
   const moving = live || look.rows.some((r) => flash(r.at) > 0 || r.spans.some((p) => flash(p.at) > 0));
+  if (!moving) {
+    const hit = LOOK_CACHE.get(look);
+    if (hit && hit.width === width && hit.theme === theme && hit.full === full && hit.dark === dark && hit.motion === motion) {
+      return hit.rows;
+    }
+  }
+  const colors = palette(theme);
   const now = moving ? clock(true) : 0;
-  const ink = (hex, token, text) => {
+  const ink = (cInt, token, text) => {
     if (!text) return "";
     // Themes don't define `notice`; 16-color terminals fall back to accent.
     if (!full) return theme.fg(token === "notice" ? "accent" : token, text);
-    return `\x1b[38;2;${rgb(hex).join(";")}m${text}\x1b[39m`;
+    return fgEsc(cInt) + text + "\x1b[39m";
   };
   const strong = (text) => "\x1b[1m" + text + "\x1b[22m";
   // Without truecolor there is nothing to fade through: pulse between two tokens.
@@ -187,43 +298,79 @@ export function paintRows(look, width, theme, clock, wall = Date.now(), motion =
     const base = colors[token];
     if ((state === "run" || state === "work") && live) {
       const k = breath(now);
-      return ink(mix(mix(colors.ground, base, 0.35), base, k), k > 0.4 ? token : "dim", DOT);
+      return ink(mixRgb(mixRgb(colors.ground, base, 0.35), base, k), k > 0.4 ? token : "dim", DOT);
     }
-    return ink(mix(base, colors.strong, flash(at)), token, DOT);
+    return ink(mixRgb(base, colors.strong, flash(at)), token, DOT);
   };
   const paint = (part) => {
     const token = part.c ?? "text";
     if (part.fx === "dot") return dot(part.state, part.at);
     if (part.fx === "shine" && live && motion === "full" && full) {
-      const chars = [...segments.segment(part.t)].map((x) => x.segment);
-      const lit = sweep(chars.length, now);
-      return chars.map((ch, i) => ink(mix(mix(colors.dim, colors.text, 0.8), colors.strong, lit[i]), "text", ch)).join("");
+      return paintShine(part.t, colors.shineBase, colors.strong, now, colors.accent);
     }
     const text = ink(part.c === "strong" ? colors.strong : colors[token] ?? colors.text, token === "strong" ? "text" : token, part.t);
     return part.b ? strong(text) : text;
   };
-  const band = full && look.band ? mix(colors.ground, colors.strong, live ? 0.075 : 0.045) : undefined;
+  const dimTailCache = full ? fgEsc(colors.dim) : "";
 
-  return look.rows.map((row) => {
+  const result = look.rows.map((row) => {
+    let rowAnimated = false;
+    if (!row.native) {
+      if (flash(row.at) > 0 || (live && (row.dot === "run" || row.dot === "work"))) {
+        rowAnimated = true;
+      } else {
+        for (const p of row.spans) {
+          if (
+            flash(p.at) > 0 ||
+            (live &&
+              (p.fx === "clock" ||
+                (p.fx === "shine" && motion === "full" && full) ||
+                (p.fx === "dot" && (p.state === "run" || p.state === "work"))))
+          ) {
+            rowAnimated = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!rowAnimated) {
+      const hit = ROW_CACHE.get(row);
+      if (hit && hit.width === width && hit.theme === theme && hit.full === full && hit.dark === dark && hit.motion === motion) {
+        return hit.line;
+      }
+    }
     let line;
     if (row.native) {
       line = row.spans.map((p) => (p.s ? theme.style(p.s, p.t) : p.t)).join("");
     } else {
       const spans = [];
       for (const part of row.spans) {
-        if (part.fx !== "clock") spans.push({ ...part, t: part.fx === "dot" ? DOT : part.t });
-        else if (live) spans.push({ ...part, t: part.t + elapsed(wall - part.since), optional: true });
+        if (part.fx !== "clock") {
+          const text = part.fx === "dot" ? DOT : part.t;
+          spans.push({ ...part, t: text, w: cells(text) });
+        } else if (live) {
+          const text = part.t + elapsed(wall - part.since);
+          spans.push({ ...part, t: text, w: cells(text), optional: true });
+        }
       }
       const tail = row.ref ? `  #${row.ref} ${row.open ? "▾" : "▸"}` : "";
-      const room = width - cells(tail) - 2;
-      let over = spans.reduce((n, p) => n + cells(p.t), 0) - room;
+      const tailW = tail ? cells(tail) : 0;
+      const room = width - tailW - 2;
+      let totalSpanW = 0;
+      for (const p of spans) totalSpanW += p.w;
+      let over = totalSpanW - room;
       // Leave a readable piece of the main label. A clock or a diff
       // count is useful only if it fits in full.
       if (over > 0) {
-        const spare = spans.reduce((n, p) => n + (p.give === 1 ? cells(p.t) : p.give === 2 ? Math.max(0, cells(p.t) - 4) : 0), 0);
+        let spare = 0;
+        for (const p of spans) {
+          if (p.give === 1) spare += p.w;
+          else if (p.give === 2 && p.w > 4) spare += p.w - 4;
+        }
         for (let i = spans.length - 1; over > spare && i >= 0; i--) {
           if (!spans[i].optional) continue;
-          over -= cells(spans[i].t);
+          over -= spans[i].w;
+          totalSpanW -= spans[i].w;
           spans.splice(i, 1);
         }
       }
@@ -231,11 +378,14 @@ export function paintRows(look, width, theme, clock, wall = Date.now(), motion =
         if (over <= 0) break;
         for (const part of spans) {
           if (part.give !== level || over <= 0) continue;
-          const had = cells(part.t);
+          const had = part.w;
           // A stub of a command says nothing. Drop it instead.
           const keep = Math.max(0, had - over);
           part.t = level === 1 && keep < 8 ? "" : cut(part.t, Math.max(level === 1 ? 0 : 4, keep));
-          over -= had - cells(part.t);
+          part.w = part.t ? cells(part.t) : 0;
+          const saved = had - part.w;
+          over -= saved;
+          totalSpanW -= saved;
         }
       }
       // Fixed text (branches, verbs, failure labels) may itself be too
@@ -244,17 +394,33 @@ export function paintRows(look, width, theme, clock, wall = Date.now(), motion =
         let left = Math.max(0, room);
         for (const part of spans) {
           part.t = cut(part.t, left);
-          left -= cells(part.t);
+          part.w = part.t ? cells(part.t) : 0;
+          left -= part.w;
         }
       }
-      if (room < 0 && tail) line = ink(colors.dim, "dim", cut(tail.trimStart(), width));
-      else line = (row.dot ? dot(row.dot, row.at) : " ") + " " + spans.filter((p) => p.t).map(paint).join("") + ink(colors.dim, "dim", tail);
+      if (room < 0 && tail) {
+        const clippedTail = cut(tail.trimStart(), width);
+        line = ink(colors.dim, "dim", clippedTail);
+      } else {
+        let body = (row.dot ? dot(row.dot, row.at) : " ") + " ";
+        for (const p of spans) {
+          if (p.t) body += paint(p);
+        }
+        if (tail) {
+          body += full ? dimTailCache + tail + "\x1b[39m" : theme.fg("dim", tail);
+        }
+        line = body;
+      }
     }
-    if (!band) return line;
-    const open = `\x1b[48;2;${rgb(band).join(";")}m`;
-    const pad = " ".repeat(Math.max(0, width - cells(Bun.stripANSI(line))));
-    return open + line.replace(/\x1b\[(?:0|49)m/g, "$&" + open) + pad + "\x1b[49m";
+    if (!rowAnimated) {
+      ROW_CACHE.set(row, { width, theme, full, dark, motion, line });
+    }
+    return line;
   });
+  if (!moving) {
+    LOOK_CACHE.set(look, { width, theme, full, dark, motion, rows: result });
+  }
+  return result;
 }
 
 const lookOf = (props) => {

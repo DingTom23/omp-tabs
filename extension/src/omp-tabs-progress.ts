@@ -1,7 +1,7 @@
 // Live status for one foreground agent. No content is copied to the
 // launcher. The small, transient tokenization batch is discarded on flush.
 import { existsSync, readFileSync, renameSync } from "node:fs";
-import { appearance, cut, mix, sweep, wrapPainter } from "./omp-tabs-look.ts";
+import { appearance, breath, cut, mix, paintShine, wrapPainter } from "./omp-tabs-look.ts";
 
 const number = new Intl.NumberFormat("en-US");
 const seconds = (ms) => Math.max(0, Math.floor(ms / 1000));
@@ -138,26 +138,27 @@ export function workRow(label, doing, key, quiet, cx, motion = appearance.motion
   const { theme } = cx;
   if (theme.depth !== "truecolor" || cx.reduceMotion || motion === "off") return;
   const now = cx.now(true);
-  const rgb = (hex) => [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)).join(";");
-  const ink = (hex, text) => `\x1b[38;2;${rgb(hex)}m${text}\x1b[39m`;
   let room = cx.width - 2 - Bun.stringWidth(label);
   if (room < 0) return;
   const stop = room >= 3 + Bun.stringWidth(key) ? "   " + key : "";
   room -= Bun.stringWidth(stop) + 3;
   let text = "";
+  const strong = theme.dark === false ? "#000000" : "#ffffff";
+  const accentHex = theme.hex(quiet ? "warning" : "accent") || (quiet ? "#f0bb6b" : "#84baf1");
   if (doing && room >= 8) {
     const title = cut(doing, room);
     text = theme.fg("dim", " · ");
     if (motion === "full") {
-      const chars = [...title];
-      const lit = sweep(chars.length, now);
-      const strong = theme.dark === false ? "#000000" : "#ffffff";
-      text += chars.map((c, i) => ink(mix(theme.hex("muted"), strong, lit[i]), c)).join("");
+      text += paintShine(title, theme.hex("muted") || "#8b99ab", strong, now, accentHex);
     } else text += theme.fg("muted", title);
   }
+  const starGlyph = STAR[Math.floor(now / 125) % STAR.length];
+  const starHex = mix(accentHex, strong, 0.1 + 0.55 * breath(now));
+  const starR = Number.parseInt(starHex.slice(1, 3), 16);
+  const starG = Number.parseInt(starHex.slice(3, 5), 16);
+  const starB = Number.parseInt(starHex.slice(5, 7), 16);
   return (
-    theme.fg(quiet ? "warning" : "accent", STAR[Math.floor(now / 125) % STAR.length]) +
-    " " +
+    `\x1b[38;2;${starR};${starG};${starB}m${starGlyph}\x1b[39m ` +
     theme.fg(quiet ? "warning" : "muted", label) +
     text +
     theme.fg("dim", stop)
