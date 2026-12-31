@@ -1937,6 +1937,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     timer,
     nativeExpanded = false,
     loaded = false, // load() rebuilt the calls for this session
+    loading = false, // suppress per-item refresh() while load() replays branch
     unlistenInput,
     restorePainters;
   // #group.position is a display label. File effects, retries and splitAt
@@ -2036,7 +2037,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     writeTimer.unref?.();
   }
   function refresh(group) {
-    if (!owner || !group?.items.length || nativeExpanded) return;
+    if (loading || !owner || !group?.items.length || nativeExpanded) return;
     dirty.add(group);
     timer ??= setTimeout(() => {
       timer = undefined;
@@ -2688,28 +2689,38 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     epoch = crypto.randomUUID();
     indexChanged();
     const shown = keepNotices ? [] : clearNotices();
+    if (!keepNotices) {
+      clearTimeout(timer);
+      timer = undefined;
+      dirty.clear();
+    }
     owner = ctx;
     const wasExpanded = nativeExpanded;
     nativeExpanded = Boolean(ctx?.ui?.getToolsExpanded?.());
     if (nativeExpanded !== wasExpanded && keepNotices) wakePainted();
     const branch = ctx.sessionManager.getBranch();
-    for (const entry of branch) {
-      if (entry.type !== "custom_message" || !entry.display || !IRC_TYPES.has(entry.customType)) continue;
-      const d = entry.details && typeof entry.details === "object" ? entry.details : {};
-      if (d.ompTabsPersistent === true) continue;
-      const ts = Date.parse(entry.timestamp ?? "") || 0;
-      const key = incomingKey({ role: "custom", details: d, content: entry.content, timestamp: ts });
-      if (key) historicalIncoming.add(key);
-    }
-    // Rebuild on /resume and /chats, including old sessions made before
-    // this extension. No session files or model-visible messages are edited.
-    for (const entry of branch) {
-      if (entry.type === "message") message(entry.message);
-      else if (entry.type === "custom_message" && entry.display) {
-        if (entry.id) seenIds.add(entry.id);
-        last = undefined;
-      } else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") last = undefined;
-      else if (entry.type === "custom" && entry.data && typeof entry.data === "object" && entry.data.marker) last = undefined;
+    // Rebuild on /resume and /chats in a single pass, suppressing per-item
+    // refresh timers until the whole branch is reconstructed.
+    loading = true;
+    try {
+      for (const entry of branch) {
+        if (entry.type === "message") message(entry.message);
+        else if (entry.type === "custom_message" && entry.display) {
+          if (IRC_TYPES.has(entry.customType)) {
+            const d = entry.details && typeof entry.details === "object" ? entry.details : {};
+            if (d.ompTabsPersistent !== true) {
+              const ts = Date.parse(entry.timestamp ?? "") || 0;
+              const key = incomingKey({ role: "custom", details: d, content: entry.content, timestamp: ts });
+              if (key) historicalIncoming.add(key);
+            }
+          }
+          if (entry.id) seenIds.add(entry.id);
+          last = undefined;
+        } else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") last = undefined;
+        else if (entry.type === "custom" && entry.data && typeof entry.data === "object" && entry.data.marker) last = undefined;
+      }
+    } finally {
+      loading = false;
     }
     last = undefined;
     // A reload or switch can ask the presenter before load() has rebuilt the
@@ -2723,7 +2734,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (ids.size) owner?.ui?.refreshTranscript?.([...ids]);
     // Ask again for any row still showing a forgotten notice, so its number
     // never names a different notice.
-    refresh({ items: shown });
+    if (shown.length) refresh({ items: shown });
   }
   function on(name, fn) {
     pi.on(name, (ev, ctx) => {

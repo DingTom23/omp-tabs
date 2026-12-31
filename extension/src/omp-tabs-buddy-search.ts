@@ -1,9 +1,14 @@
 // Project Buddy cross-session search: views.ts active-branch reuse, CJK/English tokens, MMR and provenance.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { readSubsessionStates } from "./omp-tabs-tree.ts";
-import { parseSessionJsonl, sessionBranch } from "./omp-tabs-views.ts";
+import { parseSessionJsonl, readSessionFileWindow, sessionBranch } from "./omp-tabs-views.ts";
 import { readNativePeers } from "./omp-tabs-buddy-observe.ts";
 const MAX_MESSAGE_CHARS = 1800, MAX_EXCERPT = 220;
+const SEARCH_FULL_BYTES = 16 * 1024 * 1024;
+const SEARCH_TAIL_BYTES = 8 * 1024 * 1024;
+const MAX_CACHED_SESSIONS = 64;
+const SESSION_CACHE = new Map();
+export function clearSearchCache() { SESSION_CACHE.clear(); }
 const IRC_TYPES = new Set(["irc:incoming", "irc:autoreply", "irc:relay", "irc:workpool"]);
 const oneLine = (v, max = 400) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 const toMs = (v) => {
@@ -131,10 +136,13 @@ async function loadCatalog(options, ctx) {
   } catch { return []; }
 }
 async function loadEntries(path, options) {
-  if (typeof options.loadEntries === "function") { const res = await options.loadEntries(path); return res?.entries ?? res; }
+  if (typeof options.loadEntries === "function") {
+    const res = await options.loadEntries(path);
+    return Array.isArray(res) ? res : res?.entries;
+  }
   if (options.pi?.pi?.loadSessionFile) {
     const res = await options.pi.pi.loadSessionFile(path, undefined, { throwIfMissing: true });
-    return res?.entries ?? res ?? [];
+    return Array.isArray(res) ? res : (res?.entries ?? []);
   }
   return parseSessionJsonl(readFileSync(path, "utf8"));
 }
@@ -146,17 +154,52 @@ function sessionTitle(session, entries) {
   const first = entries.find((e) => e?.type === "message" && e.message?.role === "user");
   return oneLine(first ? contentText(first.message.content) : "", 100) || session.id || "untitled";
 }
-async function loadSession(session, options) {
+async function loadSession(session, options = {}) {
   if (!session || !session.path) return undefined;
-  let entries, branch;
-  try { entries = await loadEntries(session.path, options); } catch { return undefined; }
+  const customLoader = typeof options.loadEntries === "function";
+  let entries, branch, truncated = false, cacheKey = "";
+  if (!customLoader) {
+    let st;
+    try { st = statSync(session.path); } catch { st = null; }
+    if (st) {
+      cacheKey = `${session.path}\0${st.size}:${st.mtimeMs}\0${session.title || ""}\0${session.firstMessage || ""}\0${options.maxFullBytes ?? ""}:${options.tailBytes ?? ""}`;
+      const hit = SESSION_CACHE.get(cacheKey);
+      if (hit) {
+        SESSION_CACHE.delete(cacheKey);
+        SESSION_CACHE.set(cacheKey, hit);
+        return hit;
+      }
+      try {
+        const win = readSessionFileWindow(session.path, session.id, {
+          maxFullBytes: options.maxFullBytes ?? SEARCH_FULL_BYTES,
+          tailBytes: options.tailBytes ?? SEARCH_TAIL_BYTES,
+          stripToolBodies: true,
+          stripExecBodies: true,
+        });
+        entries = win.entries;
+        truncated = win.truncated;
+      } catch {
+        entries = undefined;
+      }
+    }
+  }
+  if (!Array.isArray(entries)) {
+    try { entries = await loadEntries(session.path, options); } catch { return undefined; }
+    truncated = false;
+  }
   if (!Array.isArray(entries) || !entries.length || entries[0]?.type !== "session" || !entries[0].id) return undefined;
   if (session.id && session.id !== entries[0].id) return undefined;
   try { branch = sessionBranch(entries, entries[0].id); } catch { return undefined; }
   const title = sessionTitle(session, entries), messages = extractMessages(branch, { modified: session.modified });
   const ts = Math.max(toMs(session.modified), toMs(entries[0]?.timestamp), ...messages.map((m) => m.ts)), date = fmtDate(ts);
-  return { id: entries[0].id, title, date, ts, path: session.path,
-    items: messages.map((m) => ({ ...m, sessionId: entries[0].id, title, sessionTitle: title, date, path: session.path })) };
+  const items = messages.map((m) => ({ ...m, sessionId: entries[0].id, title, sessionTitle: title, date, path: session.path }));
+  const prepared = items.map((raw) => withTokens(prepareItem(raw)));
+  const record = { id: entries[0].id, title, date, ts, path: session.path, truncated, items, prepared };
+  if (cacheKey) {
+    if (SESSION_CACHE.size >= MAX_CACHED_SESSIONS) SESSION_CACHE.delete(SESSION_CACHE.keys().next().value);
+    SESSION_CACHE.set(cacheKey, record);
+  }
+  return record;
 }
 const makeResult = (item, query, score) => ({
   sessionId: item.sessionId, title: item.title, sessionTitle: item.title, date: item.date, ts: item.ts, turn: item.turn,
@@ -177,23 +220,41 @@ export async function searchSessions(query, options = {}) {
   if (mode === "session" && !sessionId) throw Error("sessionId is required for session mode");
   let catalog = await loadCatalog(options, ctx);
   if (sessionId) catalog = catalog.filter((s) => s.id === sessionId || s.sessionId === sessionId);
-  const loaded = [];
-  for (const s of catalog) { const one = await loadSession(s, options); if (one) loaded.push(one); }
   if (mode === "browse" && !q) {
-    const rows = loaded.map((s) => [...s.items].reverse().find((m) => m.source !== "system") || s.items.at(-1))
-      .filter(Boolean).map((item) => ({ ...withTokens(prepareItem(item)), score: 0 }));
+    const ordered = catalog.slice().sort((a, b) => {
+      const ma = toMs(a.modified), mb = toMs(b.modified);
+      if ((ma === 0) !== (mb === 0)) return ma === 0 ? -1 : 1;
+      return mb - ma;
+    });
+    const rows = [];
+    const minInspect = Math.max(limit * 2, limit + 4);
+    let inspected = 0;
+    for (const s of ordered) {
+      const mod = toMs(s.modified);
+      if (inspected >= minInspect && rows.length >= limit && mod > 0) {
+        const sortedTop = rows.map((r) => r.ts).sort((a, b) => b - a);
+        const lowestTopTs = sortedTop[limit - 1];
+        if (mod < lowestTopTs) break;
+      }
+      const one = await loadSession(s, options);
+      inspected++;
+      if (!one) continue;
+      const latest = [...one.prepared].reverse().find((m) => m.source !== "system") || one.prepared.at(-1);
+      if (latest) rows.push({ ...latest, score: 0 });
+    }
     rows.sort((a, b) => b.ts - a.ts || b.turn - a.turn);
     return rows.slice(0, limit).map((item) => makeResult(item, "", 0));
   }
   if (!q) return [];
   const qTokens = tokenize(q);
   if (!qTokens.length) return [];
+  const loaded = [];
+  for (const s of catalog) { const one = await loadSession(s, options); if (one) loaded.push(one); }
   let scored = [];
   for (const s of loaded) {
-    for (const raw of s.items) {
-      const item = prepareItem(raw);
+    for (const item of s.prepared) {
       const score = scoreItem(item, qTokens, q);
-      if (score > 0) scored.push({ ...withTokens(item), score });
+      if (score > 0) scored.push({ ...item, score });
     }
   }
   if (mode === "browse") {
@@ -260,19 +321,15 @@ export async function readSession(target, options = {}) {
     return [head, ...lines].join("\n");
   }
   const session = resolved.session;
-  let entries;
-  try { entries = await loadEntries(session.path, options); } catch {
-    return `Could not read session "${session.title || session.id}": no readable session file.`;
+  const loaded = await loadSession(session, options);
+  if (!loaded) {
+    return `Could not read session "${session.title || session.id}": no readable or valid session file.`;
   }
-  if (!entries[0]?.id) return `Could not parse session "${session.id}": invalid or mismatched session header.`;
-  let branch;
-  try { branch = sessionBranch(entries, entries[0].id); } catch {
-    return `Could not parse session "${session.id}": invalid or mismatched session header.`;
-  }
-  const id = entries[0].id, title = sessionTitle(session, entries);
-  const items = extractMessages(branch, { modified: session.modified }).map((m) => ({ ...m, sessionId: id, title }));
-  const date = fmtDate(toMs(session.modified) || toMs(entries[0]?.timestamp));
-  const lines = [`Session: ${oneLine(title, 100)} · ${id}${date ? ` · ${date}` : ""}`];
+  const { id, title, items, prepared, truncated } = loaded;
+  const date = loaded.date || fmtDate(toMs(session.modified));
+  const en = options.en !== false;
+  const tailNote = truncated ? (en ? " · recent tail only" : " · 仅近期片段") : "";
+  const lines = [`Session: ${oneLine(title, 100)} · ${id}${date ? ` · ${date}` : ""}${tailNote}`];
   if (!items.length) return [...lines, "(no visible messages)"].join("\n");
   lines.push("Source key: USER = user's own words; SYSTEM = injected; AGENT = assistant/report/advisor (not a user decision).");
   const turns = Number.isFinite(Number(options.turns)) ? Math.max(1, Math.min(50, Math.trunc(Number(options.turns)))) : null;
@@ -287,9 +344,9 @@ export async function readSession(target, options = {}) {
   } else if (query) {
     const qTokens = tokenize(query);
     let best, bestScore = 0;
-    for (const raw of items) {
-      const score = scoreItem(prepareItem(raw), qTokens, query);
-      if (score > bestScore) { best = raw; bestScore = score; }
+    for (const item of prepared) {
+      const score = scoreItem(item, qTokens, query);
+      if (score > bestScore) { best = item; bestScore = score; }
     }
     if (!best) return [...lines, `No message matches "${oneLine(query, 80)}".`].join("\n");
     const radius = turns ?? 2;

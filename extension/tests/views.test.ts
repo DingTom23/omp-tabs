@@ -1,6 +1,27 @@
-import { expect, test } from "bun:test";
-import { transcript, inspectPrompt, reader } from "../src/omp-tabs-views.ts";
+import { afterEach, expect, test } from "bun:test";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  parseSessionJsonl,
+  readSessionFileAppend,
+  readSessionFileWindow,
+  transcript,
+  inspectPrompt,
+  reader,
+} from "../src/omp-tabs-views.ts";
 import { applyOverride, parseOverride } from "../src/omp-tabs-library.ts";
+
+const tempViews = new Set<string>();
+afterEach(() => {
+  for (const d of tempViews) rmSync(d, { recursive: true, force: true });
+  tempViews.clear();
+});
+function tempDir() {
+  const d = mkdtempSync(join(tmpdir(), "omp-tabs-views-"));
+  tempViews.add(d);
+  return d;
+}
 
 test("reader shows only the persisted active branch and hides tool data and thinking", () => {
   const entries = [
@@ -240,4 +261,88 @@ test("read-only transcript shows unified native IRC reports with readable labels
   expect(shown).toContain("audit complete");
   expect(shown).toContain("remote ping");
   expect(shown).not.toContain("hidden");
+});
+
+test("readSessionFileWindow fast-skips large toolResult bodies while matching full parse transcript", () => {
+  const dir = tempDir();
+  const file = join(dir, "fast-skip.jsonl");
+  const big = "X".repeat(24 * 1024);
+  const lines = [
+    JSON.stringify({ type: "session", id: "fs1", timestamp: "2026-12-30T10:00:00Z" }),
+    JSON.stringify({ type: "message", id: "m1", parentId: null, message: { role: "user", content: "run checks" } }),
+    JSON.stringify({ type: "message", id: "m2", parentId: "m1", message: { role: "toolResult", toolName: "bash", content: big, isError: false } }),
+    JSON.stringify({ type: "message", id: "m3", parentId: "m2", message: { role: "toolResult", toolName: "grep", content: big, isError: true } }),
+    // activeLeafId forces full JSON.parse even on a large line.
+    JSON.stringify({ type: "message", id: "m4", parentId: "m3", activeLeafId: "m3", message: { role: "toolResult", toolName: "read", content: big, isError: false } }),
+    JSON.stringify({ type: "message", id: "m5", parentId: "m3", message: { role: "assistant", content: [{ type: "text", text: "all done" }] } }),
+  ];
+  writeFileSync(file, lines.join("\n") + "\n");
+  const win = readSessionFileWindow(file, "fs1", { stripToolBodies: true, stripExecBodies: false });
+  expect(win.truncated).toBe(false);
+  const full = parseSessionJsonl(readFileSync(file, "utf8"));
+  // m4 has activeLeafId: "m3", so m5 is excluded from the active branch on both paths.
+  expect(transcript(win.entries, "fs1", true)).toEqual(transcript(full, "fs1", true));
+  const shown = JSON.stringify(transcript(win.entries, "fs1", true));
+  expect(shown).toContain("✓ bash");
+  expect(shown).toContain("× grep");
+});
+
+test("readSessionFileWindow tail-truncates huge sessions cleanly across CJK UTF-8 boundaries", () => {
+  const dir = tempDir();
+  const file = join(dir, "huge-cjk.jsonl");
+  const header = [
+    JSON.stringify({ type: "title", title: "中文大文件会话" }),
+    JSON.stringify({ type: "session", id: "cjk1", timestamp: "2026-12-30T10:00:00Z" }),
+  ];
+  const body = [];
+  for (let i = 0; i < 60; i++) {
+    body.push(
+      JSON.stringify({
+        type: "message",
+        id: `c${i}`,
+        parentId: i === 0 ? null : `c${i - 1}`,
+        message: { role: i % 2 === 0 ? "user" : "assistant", content: `第${i}条消息：中文多字节边界测试内容 ${"测试".repeat(30)}` },
+      }),
+    );
+  }
+  writeFileSync(file, [...header, ...body].join("\n") + "\n");
+  const win = readSessionFileWindow(file, "cjk1", { maxFullBytes: 1024, tailBytes: 2048, stripToolBodies: true });
+  expect(win.truncated).toBe(true);
+  expect(win.entries[0]?.id).toBe("cjk1");
+  expect(win.entries[0]?.title).toBe("中文大文件会话");
+  const rendered = JSON.stringify(transcript(win.entries, "cjk1", false));
+  expect(rendered).toContain("第59条消息");
+  expect(rendered).not.toContain("\uFFFD");
+  expect(rendered).not.toContain("第0条消息");
+});
+
+test("readSessionFileAppend handles incremental writes, partial trailing lines and truncation", () => {
+  const dir = tempDir();
+  const file = join(dir, "append.jsonl");
+  const initial = [
+    JSON.stringify({ type: "session", id: "ap1" }),
+    JSON.stringify({ type: "message", id: "a1", parentId: null, message: { role: "user", content: "first" } }),
+  ].join("\n") + "\n";
+  writeFileSync(file, initial);
+  const state = readSessionFileWindow(file, "ap1", { stripToolBodies: true });
+  expect(state.entries).toHaveLength(2);
+  const savedOffset = state.offset;
+
+  // Unterminated line must not advance offset or fail.
+  const partial = JSON.stringify({ type: "message", id: "a2", parentId: "a1", message: { role: "assistant", content: [{ type: "text", text: "second" }] } });
+  appendFileSync(file, partial);
+  expect(readSessionFileAppend(file, state, { stripToolBodies: true })).toBe(0);
+  expect(state.offset).toBe(savedOffset);
+  expect(state.entries).toHaveLength(2);
+
+  // Completing the line appends exactly one entry.
+  appendFileSync(file, "\n");
+  expect(readSessionFileAppend(file, state, { stripToolBodies: true })).toBe(1);
+  expect(state.entries).toHaveLength(3);
+  expect(state.offset).toBeGreaterThan(savedOffset);
+  expect(JSON.stringify(transcript(state.entries, "ap1", true))).toContain("second");
+
+  // File shrink signals caller to reload the window.
+  truncateSync(file, 10);
+  expect(readSessionFileAppend(file, state, { stripToolBodies: true })).toBe(-1);
 });

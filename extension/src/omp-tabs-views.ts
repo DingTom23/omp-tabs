@@ -2,7 +2,7 @@
 // entry or the launcher's control files.
 import { cut } from "./omp-tabs-look.ts";
 import { loadCounter } from "./omp-tabs-progress.ts";
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 
 const safe = (s) => String(s).replace(/\r\n?/g, "\n").replace(/\t/g, "    ").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "�");
@@ -138,6 +138,222 @@ export async function inspectPrompt(ctx, snapshot, apply, en, page) {
   });
 }
 
+export const PEEK_FULL_BYTES = 4 * 1024 * 1024;
+export const PEEK_TAIL_BYTES = 2 * 1024 * 1024;
+const CHUNK_BYTES = 256 * 1024;
+const FAST_SKIP_MIN_LINE_BYTES = 16 * 1024;
+const MAX_INCREMENTAL_ENTRIES = 20_000;
+
+function parseJsonlLineFast(line, options = {}) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  if (options.stripToolBodies && trimmed.length > FAST_SKIP_MIN_LINE_BYTES && !trimmed.includes('"activeLeafId"')) {
+    const head = trimmed.slice(0, 1024);
+    const tail = trimmed.slice(-1024);
+    if (/"type"\s*:\s*"message"/.test(head)) {
+      const roleMatch = /"role"\s*:\s*"(toolResult|bashExecution|pythonExecution)"/.exec(head);
+      const role = roleMatch?.[1];
+      const canSkip = role === "toolResult" || ((role === "bashExecution" || role === "pythonExecution") && options.stripExecBodies === true);
+      if (canSkip) {
+        const idMatch = /"id"\s*:\s*"([^"\\]+)"/.exec(head);
+        const parentMatch = /"parentId"\s*:\s*(null|"([^"\\]+)")/.exec(head);
+        if (idMatch && parentMatch) {
+          const tsMatch = /"timestamp"\s*:\s*(?:"([^"\\]+)"|(\d+))/.exec(head);
+          const timestamp = tsMatch ? (tsMatch[1] ?? Number(tsMatch[2])) : undefined;
+          let toolName;
+          let isError = false;
+          if (role === "toolResult" && !options.stripExecBodies) {
+            const tnMatch = /"toolName"\s*:\s*"([^"\\]+)"/.exec(head) ?? /"toolName"\s*:\s*"([^"\\]+)"/.exec(tail);
+            if (!tnMatch) {
+              try {
+                return JSON.parse(trimmed);
+              } catch {
+                return null;
+              }
+            }
+            toolName = tnMatch[1];
+            const errMatch = /"isError"\s*:\s*(true|false)/.exec(tail) ?? /"isError"\s*:\s*(true|false)/.exec(head);
+            isError = errMatch?.[1] === "true";
+          }
+          return {
+            type: "message",
+            id: idMatch[1],
+            parentId: parentMatch[1] === "null" ? null : parentMatch[2],
+            ...(timestamp !== undefined ? { timestamp } : {}),
+            message: {
+              role,
+              ...(toolName ? { toolName } : {}),
+              ...(isError ? { isError: true } : {}),
+            },
+          };
+        }
+      }
+    }
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function collapseLeadingTitle(entries) {
+  if (entries[0]?.type === "title") {
+    const slot = entries.shift();
+    if (entries[0]?.type === "session" && typeof slot.title === "string" && slot.title) {
+      entries[0] = { ...entries[0], title: slot.title };
+    }
+  }
+  return entries;
+}
+
+function streamLinesFromFd(fd, startOffset, endOffset, options = {}, skipFirstPartial = false) {
+  const entries = [];
+  const buf = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, Math.max(1, endOffset - startOffset)));
+  let pos = startOffset;
+  let carry = Buffer.alloc(0);
+  let skipFirst = skipFirstPartial;
+  let lastCompleteOffset = startOffset;
+
+  while (pos < endOffset) {
+    const toRead = Math.min(buf.length, endOffset - pos);
+    const n = readSync(fd, buf, 0, toRead, pos);
+    if (n <= 0) break;
+    const chunk = buf.subarray(0, n);
+    let idx = 0;
+    while (idx < n) {
+      const nl = chunk.indexOf(0x0a, idx);
+      if (nl < 0) {
+        if (!skipFirst) {
+          const slice = chunk.subarray(idx, n);
+          carry = carry.length ? Buffer.concat([carry, slice]) : Buffer.from(slice);
+        }
+        break;
+      }
+      const lineEndOffset = pos + nl + 1;
+      if (skipFirst) {
+        skipFirst = false;
+        carry = Buffer.alloc(0);
+      } else {
+        const piece = chunk.subarray(idx, nl);
+        const lineBuf = carry.length ? Buffer.concat([carry, piece]) : piece;
+        carry = Buffer.alloc(0);
+        if (lineBuf.length > 0) {
+          const obj = parseJsonlLineFast(lineBuf.toString("utf8"), options);
+          if (obj) entries.push(obj);
+        }
+      }
+      lastCompleteOffset = lineEndOffset;
+      idx = nl + 1;
+    }
+    pos += n;
+  }
+
+  if (!options.completeLinesOnly && !skipFirst && carry.length > 0) {
+    const obj = parseJsonlLineFast(carry.toString("utf8"), options);
+    if (obj) entries.push(obj);
+  }
+  return { entries, lastCompleteOffset };
+}
+
+export function readSessionFileWindow(path, expectedId, options = {}) {
+  const maxFullBytes = options.maxFullBytes ?? 16 * 1024 * 1024;
+  const tailBytes = options.tailBytes ?? 8 * 1024 * 1024;
+  const st = statSync(path);
+  const fileSize = st.size;
+  const fd = openSync(path, "r");
+  try {
+    if (fileSize <= maxFullBytes) {
+      const { entries, lastCompleteOffset } = streamLinesFromFd(fd, 0, fileSize, options, false);
+      collapseLeadingTitle(entries);
+      return { entries, offset: lastCompleteOffset, size: fileSize, mtimeMs: st.mtimeMs, truncated: false };
+    }
+    const headerCap = Math.min(8192, fileSize);
+    const headerBuf = Buffer.allocUnsafe(headerCap);
+    const hn = readSync(fd, headerBuf, 0, headerCap, 0);
+    const headerEntries = [];
+    let headerEndOffset = 0;
+    let cursor = 0;
+    let foundSession = false;
+    while (cursor < hn) {
+      const nl = headerBuf.indexOf(0x0a, cursor);
+      if (nl < 0) break;
+      const line = headerBuf.subarray(cursor, nl).toString("utf8");
+      cursor = nl + 1;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let obj;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        break;
+      }
+      headerEntries.push(obj);
+      if (obj?.type === "session") {
+        headerEndOffset = cursor;
+        foundSession = true;
+        break;
+      }
+      if (obj?.type !== "title") break;
+    }
+    if (!foundSession) {
+      const { entries, lastCompleteOffset } = streamLinesFromFd(fd, 0, fileSize, options, false);
+      collapseLeadingTitle(entries);
+      return { entries, offset: lastCompleteOffset, size: fileSize, mtimeMs: st.mtimeMs, truncated: false };
+    }
+    collapseLeadingTitle(headerEntries);
+    if (expectedId && headerEntries[0]?.id !== expectedId) {
+      return { entries: headerEntries, offset: fileSize, size: fileSize, mtimeMs: st.mtimeMs, truncated: false };
+    }
+    const tailStart = Math.max(headerEndOffset, fileSize - tailBytes);
+    const { entries: tailEntries, lastCompleteOffset } = streamLinesFromFd(
+      fd,
+      tailStart,
+      fileSize,
+      options,
+      tailStart > headerEndOffset,
+    );
+    return {
+      entries: [...headerEntries, ...tailEntries],
+      offset: lastCompleteOffset,
+      size: fileSize,
+      mtimeMs: st.mtimeMs,
+      truncated: tailStart > headerEndOffset,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readSessionFileAppend(path, state, options = {}) {
+  const st = statSync(path);
+  if (!state || !Array.isArray(state.entries) || st.size < state.offset || state.entries.length >= MAX_INCREMENTAL_ENTRIES) {
+    return -1;
+  }
+  if (st.size === state.offset) {
+    state.size = st.size;
+    state.mtimeMs = st.mtimeMs;
+    return 0;
+  }
+  const fd = openSync(path, "r");
+  try {
+    const { entries, lastCompleteOffset } = streamLinesFromFd(
+      fd,
+      state.offset,
+      st.size,
+      { ...options, completeLinesOnly: true },
+      false,
+    );
+    if (entries.length) state.entries.push(...entries);
+    state.offset = lastCompleteOffset;
+    state.size = st.size;
+    state.mtimeMs = st.mtimeMs;
+    return entries.length;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // Lenient JSONL reader shared by transcript/search readers. OMP's own loader
 // remains the primary source; this only avoids a second branch parser.
 export function parseSessionJsonl(text) {
@@ -150,13 +366,7 @@ export function parseSessionJsonl(text) {
       /* skip a truncated tail line */
     }
   }
-  if (entries[0]?.type === "title") {
-    const slot = entries.shift();
-    if (entries[0]?.type === "session" && typeof slot.title === "string" && slot.title) {
-      entries[0] = { ...entries[0], title: slot.title };
-    }
-  }
-  return entries;
+  return collapseLeadingTitle(entries);
 }
 
 // Follow the persisted active branch only. Pure so read-only views and Buddy
@@ -403,7 +613,7 @@ export function installWatch(pi, channel, projectKey, en = process.env.OMP_TABS_
       const picker = await pi.pi.SessionManager.listForPicker(cwd,dir,undefined,"directory");
       const match = (await picker.complete).find((s) => s.path && s.id === id && s.cwd && projectKey(s.cwd) === project);
       if (!match) throw Error(t("No saved session in this project", "本项目中还没有该会话的记录"));
-      let status, stamp, closed = false, updating = false, issue = "";
+      let status, stamp, readState = null, closed = false, updating = false, issue = "";
       const page = { name: safe(match.title || match.firstMessage || id).split("\n")[0], lines: [] };
       async function refresh() {
         if (updating || closed) return;
@@ -414,9 +624,38 @@ export function installWatch(pi, channel, projectKey, en = process.env.OMP_TABS_
           const info = await stat(match.path);
           const key = info.size + ":" + info.mtimeMs;
           if (key !== stamp) {
-            const {entries} = await pi.pi.loadSessionFile(match.path, undefined, {throwIfMissing:true});
-            page.lines = transcript(entries,id,en);
-            stamp = key;
+            let loadedOk = false;
+            try {
+              const added = readState
+                ? readSessionFileAppend(match.path, readState, { stripToolBodies: true, stripExecBodies: false })
+                : -1;
+              if (!readState || added < 0) {
+                readState = readSessionFileWindow(match.path, id, {
+                  maxFullBytes: PEEK_FULL_BYTES,
+                  tailBytes: PEEK_TAIL_BYTES,
+                  stripToolBodies: true,
+                  stripExecBodies: false,
+                });
+              }
+              const lines = transcript(readState.entries, id, en);
+              if (readState.truncated) {
+                lines.unshift([
+                  en
+                    ? "… Earlier history omitted (showing recent tail of large session)"
+                    : "… 更早历史已省略（大型会话仅展示近期片段）",
+                  "dim",
+                ]);
+              }
+              page.lines = lines;
+              loadedOk = true;
+            } catch (readErr) {
+              if (!pi.pi.loadSessionFile) throw readErr;
+              readState = null;
+              const {entries} = await pi.pi.loadSessionFile(match.path, undefined, {throwIfMissing:true});
+              page.lines = transcript(entries,id,en);
+              loadedOk = true;
+            }
+            if (loadedOk) stamp = key;
           }
           issue = "";
         } catch (e) {

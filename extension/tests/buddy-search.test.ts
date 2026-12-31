@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  clearSearchCache,
   classifyMessageSource, cleanSearchText, formatSearchResults, installBuddySearch, mmrSelect, readSession,
   resolveSessionTarget, searchSessions, sourceLabel, tokenize,
 } from "../src/omp-tabs-buddy-search.ts";
@@ -260,4 +261,79 @@ test("search tools register only in Buddy sessions and execute both tools", asyn
   const readPid = await buddy.tools.get("read_session").execute("id", { target: "42424" }, undefined, undefined, ctx);
   expect(readPid.content[0].text).toContain(B);
   expect(sourceLabel({ source: "user" })).toBe("USER");
+});
+
+test("search caches by file size/mtime, invalidates on update and supports clearSearchCache", async () => {
+  clearSearchCache();
+  const root = dir();
+  const file = writeJsonl(root, A, [
+    msg("m1", null, "2026-12-20T09:00:01.000Z", "user", "alpha unique keyword"),
+  ], "Cache test");
+  const sessions = [{ id: A, path: file, title: "Cache test", modified: Date.parse("2026-12-20T09:00:01Z"), cwd: root }];
+  const first = await searchSessions("alpha", { sessions });
+  expect(first).toHaveLength(1);
+  // Rewrite with new content and bump mtime explicitly to guarantee invalidation.
+  writeJsonl(root, A, [
+    msg("m1", null, "2026-12-20T09:00:01.000Z", "user", "beta updated keyword"),
+  ], "Cache test");
+  const later = new Date(Date.now() + 5000);
+  utimesSync(file, later, later);
+  expect(await searchSessions("alpha", { sessions })).toEqual([]);
+  const second = await searchSessions("beta", { sessions });
+  expect(second).toHaveLength(1);
+  clearSearchCache();
+  const third = await searchSessions("beta", { sessions });
+  expect(third).toHaveLength(1);
+});
+
+test("fast-skip of huge toolResult preserves branch linkage and readSession notes tail truncation", async () => {
+  clearSearchCache();
+  const root = dir();
+  const huge = "TOOLBODY_" + "Z".repeat(24 * 1024);
+  const file = writeJsonl(root, A, [
+    msg("u1", null, "2026-12-20T09:00:01.000Z", "user", "alphaBeforeTool marker"),
+    { type: "message", id: "t1", parentId: "u1", timestamp: "2026-12-20T09:00:02.000Z", message: { role: "toolResult", toolName: "bash", content: huge } },
+    msg("a1", "t1", "2026-12-20T09:00:03.000Z", "assistant", "omegaAfterTool marker"),
+  ], "Large tool test");
+  const sessions = [{ id: A, path: file, title: "Large tool test", modified: Date.parse("2026-12-20T09:00:03Z"), cwd: root }];
+  expect(await searchSessions("alphaBeforeTool", { sessions })).toHaveLength(1);
+  expect(await searchSessions("omegaAfterTool", { sessions })).toHaveLength(1);
+  expect(await searchSessions("TOOLBODY_", { sessions })).toEqual([]);
+
+  const tail = await readSession(A, { sessions, maxFullBytes: 1024, tailBytes: 2048, en: true });
+  expect(tail).toContain("recent tail only");
+  expect(tail).toContain("omegaAfterTool marker");
+  expect(tail).not.toContain("alphaBeforeTool marker");
+});
+
+test("empty-query browse mode stops early once enough newer sessions are loaded", async () => {
+  clearSearchCache();
+  const total = 25;
+  const sessions = [];
+  const entriesByPath = new Map();
+  for (let i = 0; i < total; i++) {
+    const id = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+    const path = `/virtual/${id}.jsonl`;
+    const ts = Date.parse("2026-12-01T00:00:00Z") + i * 3600_000;
+    sessions.push({ id, path, title: `Session ${i}`, modified: ts });
+    entriesByPath.set(path, [
+      { type: "session", id, timestamp: new Date(ts).toISOString() },
+      msg("m1", null, new Date(ts).toISOString(), "user", `content ${i}`),
+    ]);
+  }
+  // Shuffle order to verify catalog sorting handles unsorted input.
+  sessions.reverse();
+  let calls = 0;
+  const results = await searchSessions("", {
+    sessions,
+    mode: "browse",
+    limit: 3,
+    loadEntries: async (p) => {
+      calls++;
+      return entriesByPath.get(p);
+    },
+  });
+  expect(results).toHaveLength(3);
+  expect(results.map((r) => r.title)).toEqual(["Session 24", "Session 23", "Session 22"]);
+  expect(calls).toBeLessThan(total);
 });

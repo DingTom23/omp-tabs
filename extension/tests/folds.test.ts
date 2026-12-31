@@ -2010,3 +2010,66 @@ test("A wrapped command head never exceeds its cap", () => {
   expect(head.at(-1)).toContain("Full command");
   fire("session_shutdown");
 });
+
+test("single-pass load triggers refreshTranscript once and preserves historical IRC suppression", async () => {
+  const events = new Map();
+  const refreshCalls = [];
+  const sent = [];
+  const oldTs = Date.now() - 20_000;
+  const branch = [
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "c1", name: "bash", arguments: { command: "echo 1" } },
+          { type: "toolCall", id: "c2", name: "bash", arguments: { command: "echo 2" } },
+        ],
+      },
+    },
+    { type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "1" }] } },
+    { type: "message", message: { role: "toolResult", toolCallId: "c2", toolName: "bash", content: [{ type: "text", text: "2" }] } },
+    {
+      type: "custom_message",
+      id: "irc-hist-1",
+      customType: "irc:incoming",
+      display: true,
+      content: "raw",
+      details: { id: "m1", from: "Buddy", message: "hello", ts: oldTs },
+      timestamp: new Date(oldTs).toISOString(),
+    },
+    {
+      type: "message",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "read", arguments: { path: "a.ts" } }] },
+    },
+    { type: "message", message: { role: "toolResult", toolCallId: "c3", toolName: "read", content: [{ type: "text", text: "ok" }] } },
+  ];
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    isIdle: () => true,
+    sessionManager: { getBranch: () => branch, getSessionId: () => "sid" },
+    ui: { refreshTranscript: (ids) => refreshCalls.push(ids), setWidget() {} },
+  };
+  installFolds(
+    {
+      on: (name, fn) => events.set(name, fn),
+      getAllTools: () => [],
+      registerTranscriptPresenter: () => {},
+      sendMessage: (msg) => sent.push(msg),
+    },
+    "en",
+    async () => {},
+    async () => undefined,
+    async () => () => {},
+  );
+  events.get("session_start")({}, ctx);
+  expect(refreshCalls).toHaveLength(1);
+  expect(refreshCalls[0]).toEqual(expect.arrayContaining(["c1", "c2", "c3"]));
+  // Wait past the 20ms refresh debounce timer to confirm no duplicate delayed batch fired.
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  expect(refreshCalls).toHaveLength(1);
+  // Historical IRC message recorded during the single pass must not emit a duplicate twin.
+  expect(sent).toHaveLength(0);
+  events.get("session_shutdown")({}, ctx);
+});
