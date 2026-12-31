@@ -23,6 +23,8 @@ type selection struct {
 	// drag motion cannot shift the frozen frame.
 	pressed                          bool
 	pressTop, pressBelow, pressEvict int
+	panned                           bool
+	pinScrollback, pinEvict          int
 }
 
 func (s *selection) showing() bool { return s != nil && s.start != s.end }
@@ -36,7 +38,10 @@ func (a *app) pinSelection() {
 		return
 	}
 	s.pinned = true
+	t.foldView = nil
 	n := t.vt.ScrollbackLen()
+	s.pinScrollback = n
+	s.pinEvict = t.evicted
 	below := min(t.scroll, n)
 	top := max(0, n-below-t.fill)
 	frame := s.lines
@@ -85,6 +90,9 @@ func (a *app) panSelection(delta int) {
 	s := a.sel
 	old := s.top
 	s.top = max(0, min(len(s.lines)-a.h, s.top+delta))
+	if s.top != old {
+		s.panned = true
+	}
 	s.end.y += s.top - old
 	a.foldDown = nil
 	a.dirty = true
@@ -166,6 +174,77 @@ func (a *app) deselect() {
 	a.sel = nil
 }
 
+func (a *app) syncScrollToSelection() {
+	s, t := a.sel, a.active
+	if s == nil || t == nil || t.vt == nil || t.vt.IsAltScreen() || a.h <= 0 {
+		return
+	}
+	t.foldView = nil
+	t.rebuild = nil
+	t.cancelReadingReplay()
+	if !s.panned && t.scroll == 0 {
+		return
+	}
+	n := t.vt.ScrollbackLen()
+	end := max(0, n-t.fill)
+	distFromBottom := max(0, len(s.lines)-a.h-s.top)
+	wantScroll := 0
+	if s.pinned {
+		if distFromBottom == 0 && n == s.pinScrollback && t.evicted == s.pinEvict {
+			wantScroll = 0
+		} else {
+			pushed := max(0, (n-s.pinScrollback)+max(0, t.evicted-s.pinEvict))
+			wantScroll = max(0, min(end, distFromBottom+pushed))
+		}
+	} else {
+		wantScroll = max(0, min(end, t.scroll))
+	}
+	hi := min(len(s.lines), s.top+min(8, a.h))
+	var sample []string
+	hasNonBlank := false
+	for i := s.top; i < hi; i++ {
+		plain := strings.TrimRight(ansi.Strip(s.lines[i]), " ")
+		sample = append(sample, plain)
+		if strings.TrimSpace(plain) != "" {
+			hasNonBlank = true
+		}
+	}
+	if hasNonBlank {
+		rows := findScanLines(t)
+		wantTop := max(0, end-wantScroll)
+		scoreAt := func(top int) int {
+			score := 0
+			for i, line := range sample {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				if top+i < len(rows) && rows[top+i] == line {
+					score += len(sample) - i
+				}
+			}
+			return score
+		}
+		if scoreAt(wantTop) == 0 {
+			best, bestScore := wantTop, 0
+			for top := 0; top <= end; top++ {
+				sc := scoreAt(top)
+				if sc > bestScore || (sc == bestScore && sc > 0 && max(top-wantTop, wantTop-top) < max(best-wantTop, wantTop-best)) {
+					best, bestScore = top, sc
+				}
+			}
+			if bestScore > 0 {
+				wantScroll = end - best
+			}
+		}
+	}
+	if wantScroll <= 0 {
+		t.bottom()
+	} else {
+		t.scroll = min(end, wantScroll)
+		t.watchHistory()
+	}
+}
+
 func (a *app) copySelection() {
 	if !a.sel.showing() {
 		return
@@ -179,6 +258,7 @@ func (a *app) copySelection() {
 		a.alert(local("剪贴板暂时不可用，选区已保留，请重试", "Clipboard busy. Selection kept. Please retry."))
 		return
 	}
+	a.syncScrollToSelection()
 	a.deselect()
 	a.copiedUntil = time.Now().Add(time.Millisecond * 950)
 	a.barDirty = true
@@ -215,6 +295,9 @@ func (a *app) selectionMouse(p pointer) bool {
 				s.kept = false
 			}
 			s.dragging = !p.release
+			if p.release {
+				s.edge = 0
+			}
 			if !p.release && (s.showing() || was) {
 				a.pinSelection()
 				edge := 0
@@ -263,7 +346,11 @@ func (a *app) selectionMouse(p pointer) bool {
 		// The pane shows the rows the previous selection was moved to, not
 		// the live view. Start on those rows and keep the pane where it is.
 		at.y += panned.top
-		a.sel = &selection{lines: panned.lines, top: panned.top, pinned: true, kept: true, start: at, end: at, dragging: true}
+		a.sel = &selection{
+			lines: panned.lines, top: panned.top, pinned: true, kept: true,
+			start: at, end: at, dragging: true,
+			panned: panned.panned, pinScrollback: panned.pinScrollback, pinEvict: panned.pinEvict,
+		}
 		return false
 	}
 	n := t.vt.ScrollbackLen()

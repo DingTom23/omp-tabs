@@ -205,8 +205,8 @@ func TestSelectionFromHistoryToBottomAndBack(t *testing.T) {
 	a.pointer(pointer{0, 6, 6, true})
 	a.typeIn([]byte("\x1b[5~"))
 	a.typeIn([]byte{3})
-	if !strings.HasPrefix(*copied, "row 01\r\nrow 02") || !strings.HasSuffix(*copied, "row 11\r\nrow 12") || strings.Count(*copied, "\n") != 11 || a.active.scroll != 10 {
-		t.Fatalf("range %q", *copied)
+	if !strings.HasPrefix(*copied, "row 01\r\nrow 02") || !strings.HasSuffix(*copied, "row 11\r\nrow 12") || strings.Count(*copied, "\n") != 11 || a.active.scroll != 3 {
+		t.Fatalf("range %q scroll=%d", *copied, a.active.scroll)
 	}
 }
 
@@ -310,5 +310,62 @@ func TestResolveOMP(t *testing.T) {
 	t.Setenv("OMP_TABS_OMP", local)
 	if p, e := resolveOMP(t.TempDir()); e != nil || p != local {
 		t.Fatal(p, e)
+	}
+}
+
+func TestRightClickCopyKeepsPannedViewport(t *testing.T) {
+	a, copied := selectionViewport(t, 10)
+	// Drag-select starting at scroll=10 (rows 01..05), pan down to top=6 (rows 07..11),
+	// release, then right-click copy.
+	a.pointer(pointer{0, 1, 2, false})
+	a.pointer(pointer{32, 6, 4, false})
+	a.panSelection(6)
+	a.pointer(pointer{0, 6, 4, true})
+	a.pointer(pointer{2, 3, 3, false})
+	a.pointer(pointer{2, 3, 3, true})
+	if *copied == "" || a.sel != nil {
+		t.Fatalf("copy failed: copied=%q sel=%+v", *copied, a.sel)
+	}
+	if a.active.scroll != 4 {
+		t.Fatalf("right-click copy jumped viewport: scroll=%d, want 4", a.active.scroll)
+	}
+}
+
+func TestSelectionPinClearsFoldViewAndStopsJump(t *testing.T) {
+	a, copied := selectionViewport(t, 0)
+	a.active.foldView = &foldAnchor{ref: "1", row: 0, index: 2}
+	a.pointer(pointer{0, 1, 2, false})
+	a.pointer(pointer{32, 6, 2, false})
+	if a.active.foldView != nil {
+		t.Fatalf("pinSelection did not clear foldView: %+v", a.active.foldView)
+	}
+	a.pointer(pointer{0, 6, 2, true})
+	a.pointer(pointer{2, 3, 2, false})
+	if *copied == "" || a.active.scroll != 0 {
+		t.Fatalf("copy jumped with stale foldView: copied=%q scroll=%d", *copied, a.active.scroll)
+	}
+}
+
+func TestRightClickCopyReanchorsAfterScrollbackDrift(t *testing.T) {
+	a, copied := selectionViewport(t, 5)
+	a.pointer(pointer{0, 1, 2, false})
+	a.pointer(pointer{32, 6, 2, false})
+	a.pointer(pointer{0, 6, 2, true})
+	// Simulate unmatched replay drift pushing t.scroll upward behind the frozen selection.
+	a.active.scroll = 10
+	a.pointer(pointer{2, 3, 2, false})
+	if *copied == "" || a.active.scroll != 5 {
+		t.Fatalf("right-click copy did not re-anchor scroll: copied=%q scroll=%d want 5", *copied, a.active.scroll)
+	}
+}
+
+func TestRightClickCopyAtLiveBottomStaysLive(t *testing.T) {
+	a, copied := selectionViewport(t, 0)
+	a.pointer(pointer{0, 1, 2, false})
+	a.pointer(pointer{32, 6, 2, false})
+	a.pointer(pointer{0, 6, 2, true})
+	a.pointer(pointer{2, 3, 2, false})
+	if *copied == "" || a.active.scroll != 0 {
+		t.Fatalf("live bottom copy drifted scroll: copied=%q scroll=%d", *copied, a.active.scroll)
 	}
 }
