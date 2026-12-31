@@ -64,6 +64,7 @@ func TestSettingsPage(t *testing.T) {
 	}
 	press("\x1b[Z")
 	press("\x1b[Z")
+	press("\x1b[Z")
 	press("\r")
 	press("\x1bw")
 	if !a.page.capture || a.page.message == "" || len(a.tabs) != 1 {
@@ -116,7 +117,6 @@ func TestSettingsLayoutAndMouse(t *testing.T) {
 		t.Fatal("missed category")
 	}
 	a.typeIn([]byte("\x1b[F"))
-	a.typeIn([]byte("\x1b[A"))
 	a.typeIn([]byte("\x1b[D"))
 	if a.settings.sound.after != 4 {
 		t.Fatal(a.settings.sound)
@@ -264,17 +264,21 @@ func TestQueueDeliverySettingOverlayAndUI(t *testing.T) {
 		t.Fatalf("overlay = %q, want %q", string(b), wantSuffix)
 	}
 
-	// Settings UI exposes queue.delivery in group 1 and saves changes.
+	// Settings UI exposes queue.delivery in OMP customization group (not group 1) and saves changes.
 	oldLang := uiLanguage
 	uiLanguage = "zh"
 	t.Cleanup(func() { uiLanguage = oldLang })
 	a.settingsFile = filepath.Join(dir, "settings.yml")
 	a.settings = sDefault
 	a.page = &settingsPage{group: 1}
+	if slices.ContainsFunc(a.preferences(), func(r preference) bool { return r.section == "queue" && r.name == "delivery" }) {
+		t.Fatal("queue.delivery should not appear in Display & sound group")
+	}
+	a.page = &settingsPage{group: settingsOmpGroup}
 	prefs := a.preferences()
 	idx := slices.IndexFunc(prefs, func(r preference) bool { return r.section == "queue" && r.name == "delivery" })
 	if idx < 0 {
-		t.Fatal("queue.delivery missing from settings group 1")
+		t.Fatal("queue.delivery missing from settings OMP customization group")
 	}
 	if prefs[idx].display() != "跟随 OMP" {
 		t.Fatalf("default display = %q", prefs[idx].display())

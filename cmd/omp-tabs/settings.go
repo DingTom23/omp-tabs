@@ -103,6 +103,7 @@ func (a *app) closeSettings() {
 
 func (a *app) toggleSettings() {
 	a.closeFind()
+	a.closeModelPicker()
 	if a.page != nil {
 		a.closeSettings()
 		return
@@ -179,6 +180,7 @@ func (a *app) preferences() []preference {
 		}
 		choice("sound", "chimes", local("提示音", "Chimes"), hint, onOff(!s.sound.off), "off", "on")
 		number("sound", "after", local("提示音等待时间", "Chime delay"), local("短于此时间的对话回合静音。0 秒表示不限时长。", "Mute turns shorter than this. Zero allows turns of any length."), s.sound.after, 0, 600, local(" 秒", " s"), "")
+	case settingsOmpGroup:
 		choice("queue", "delivery", local("排队消息发送", "Queued messages"),
 			local("忙时连续回车排队的追问/纠偏消息：合并一次发送会在下个节点一次性全发给模型，逐条发送则一轮发一条。",
 				"How queued steering and follow-up messages are delivered when busy: all together at the next turn, or one at a time."),
@@ -374,8 +376,9 @@ func (a *app) settingsKey(k press) bool {
 }
 
 const settingsShortcutGroup = 2
+const settingsOmpGroup = 4
 
-var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP")}
+var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP"), local("OMP 个性化", "OMP Behavior")}
 
 func (a *app) settingsLayout() (left, width, top, height int) {
 	width = min(78, a.w)

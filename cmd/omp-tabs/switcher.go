@@ -63,6 +63,7 @@ func (a *app) openSwitcher() {
 	}
 	a.closeFind()
 	a.closeSettings()
+	a.closeModelPicker()
 	a.rename = nil
 	a.menu = nil
 	a.barClick, a.barClickAt = nil, time.Time{}

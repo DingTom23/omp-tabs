@@ -68,7 +68,7 @@ func (a *app) menuItemsFor(m *tabMenuState) []string {
 }
 
 func (a *app) openTabMenu(i, x int) {
-	if i < 0 || i >= len(a.tabs) || a.activePrompt() != nil || a.pasting || a.rename != nil || a.switcher != nil {
+	if i < 0 || i >= len(a.tabs) || a.activePrompt() != nil || a.pasting || a.rename != nil || a.modelPick != nil || a.switcher != nil {
 		return
 	}
 	if a.side.open && a.side.width == a.total {

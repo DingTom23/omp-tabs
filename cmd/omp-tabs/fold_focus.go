@@ -80,7 +80,7 @@ func (a *app) cardFocusable(t *tab) bool {
 	if t == nil || t.vt == nil || t != a.active || t.dormant || t.vt.IsAltScreen() {
 		return false
 	}
-	if a.page != nil || a.rename != nil || a.switcher != nil || a.menu != nil || a.find != nil {
+	if a.page != nil || a.rename != nil || a.modelPick != nil || a.switcher != nil || a.menu != nil || a.find != nil {
 		return false
 	}
 	if a.subviewActive(t) || a.activePrompt() != nil || a.shown != nil {

@@ -34,8 +34,9 @@ type tab struct {
 	id      string
 	caption string
 	dormant bool
-	failed  bool   // its process ended on an error in this window; not restarted on its own
-	closing bool   // OMP acknowledged a close request
+	failed       bool   // its process ended on an error in this window; not restarted on its own
+	missingModel string // saved session model OMP could not restore on exit
+	closing      bool   // OMP acknowledged a close request
 	role    string // the role its conversation carries, as the extension reports it
 	// A new tab's first start passes its role/model/effort to OMP.
 	launchRole, launchModel, launchEffort string
@@ -162,6 +163,7 @@ type app struct {
 	closed                    []closedTab
 	rename                    *renameState
 	switcher                  *switcherState
+	modelPick                 *modelPickerState
 	menu                      *tabMenuState
 	barClick                  *tab
 	barClickX                 int
@@ -460,6 +462,10 @@ func (a *app) selectTab(i int) {
 		return
 	}
 	if t := a.tabs[i]; t.dormant {
+		if t.missingModel != "" {
+			a.openModelPicker(t, t.missingModel)
+			return
+		}
 		if a.storage.ownedElsewhere(t.id) {
 			a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
 			return
@@ -678,7 +684,7 @@ func (a *app) scrollKey(seq []byte) int {
 // Alt+Up and Alt+Down have no default binding and always stay OMP's (Alt+↑
 // restores a queued message in chat and moves turns on /tree).
 func (a *app) owns(c chord) bool {
-	if a.rename != nil || a.switcher != nil || a.menu != nil {
+	if a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil {
 		return true
 	}
 	if a.find != nil {
@@ -704,7 +710,7 @@ func (a *app) typeIn(b []byte) { a.typeKey(press{seq: b}) }
 func (a *app) typeKey(k press) {
 	// A bracketed paste can be split at any byte, including a lone Enter.
 	// Keep it out of command dispatch even for a single control character.
-	if a.pasting && (a.menu != nil || a.rename != nil || a.switcher != nil) {
+	if a.pasting && (a.menu != nil || a.rename != nil || a.switcher != nil || a.modelPick != nil) {
 		if a.menu != nil {
 			return
 		}
@@ -713,6 +719,9 @@ func (a *app) typeKey(k press) {
 		}
 	}
 	if a.renameKey(k) {
+		return
+	}
+	if a.modelPickerKey(k) {
 		return
 	}
 	if a.switcherKey(k) {
@@ -876,7 +885,7 @@ func (a *app) imeTextComposer(t *tab) bool {
 	if t == nil || t.vt == nil || t.vt.IsAltScreen() || a.pasting {
 		return false
 	}
-	if a.rename != nil || a.switcher != nil || a.menu != nil || a.find != nil || a.page != nil || a.shown != nil {
+	if a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil || a.find != nil || a.page != nil || a.shown != nil {
 		return false
 	}
 	if a.frontPrompt() != nil || a.activePrompt() != nil {
@@ -1035,7 +1044,7 @@ func (a *app) scrollBy(delta int) {
 	a.dirty = true
 }
 func (a *app) pasteMode(on bool) {
-	if a.rename != nil || a.switcher != nil || a.menu != nil {
+	if a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil {
 		// Local editors consume pasted input themselves; never send paste
 		// markers to the program in the active tab while they are open.
 		a.pasting = on
@@ -1135,6 +1144,17 @@ func (a *app) pointer(p pointer) {
 		a.active.scrollEsc = time.Time{}
 	}
 	if hover {
+		if a.modelPick != nil {
+			a.setBarHover(ignore)
+			a.clearPanelHover()
+			a.clearFindHover()
+			a.clearActivityHover()
+			if a.active != nil {
+				a.setCardHover(a.active, "")
+			}
+			a.modelPickerHover(p)
+			return
+		}
 		if a.switcher != nil {
 			a.setBarHover(ignore)
 			a.clearPanelHover()
@@ -1207,6 +1227,10 @@ func (a *app) pointer(p pointer) {
 		return
 	}
 	if a.rename != nil {
+		return
+	}
+	if a.modelPick != nil {
+		a.modelPickerMouse(p)
 		return
 	}
 	if a.switcher != nil {
@@ -1416,9 +1440,11 @@ func (a *app) exited(t *tab, err error) {
 	if a.find != nil && a.find.tab == t {
 		a.closeFind()
 	}
+	wasActive := t == a.active
+	missingModel := detectMissingModel(t, time.Now())
 	t.removeChannel()
 	_ = t.vt.Close()
-	parked := &tab{id: t.id, dormant: true, failed: true, visited: t.visited, caption: t.caption, role: t.role, label: t.label}
+	parked := &tab{id: t.id, dormant: true, failed: true, missingModel: missingModel, visited: t.visited, caption: t.caption, role: t.role, label: t.label}
 	parked.busy, parked.waiting, parked.asking = false, false, false
 	parked.working, parked.stateWaiting = false, false
 	parked.unread, parked.stateMessage = false, false
@@ -1433,6 +1459,9 @@ func (a *app) exited(t *tab, err error) {
 	if a.rename != nil && a.rename.tab == t {
 		a.cancelRename()
 	}
+	if a.modelPick != nil && a.modelPick.tab == t {
+		a.closeModelPicker()
+	}
 	if a.menu != nil && a.menu.tab == t {
 		a.menu = nil
 		a.dirty, a.barDirty = true, true
@@ -1444,7 +1473,7 @@ func (a *app) exited(t *tab, err error) {
 		a.dirty = true
 	}
 	next := a.active
-	if t == a.active {
+	if wasActive {
 		next = cmp.Or(a.selectAfterExit(idx+1), a.tabs[(idx+1)%len(a.tabs)])
 	}
 	a.syncPanelCursor()
@@ -1453,6 +1482,18 @@ func (a *app) exited(t *tab, err error) {
 	a.saveLayout(next)
 	if a.side.open {
 		a.requestHistory()
+	}
+	if missingModel != "" {
+		if wasActive && a.active != nil {
+			a.openModelPicker(parked, missingModel)
+			return
+		}
+		if t.buddy {
+			a.alert(fmt.Sprintf(local("Buddy: 模型 %s 不可用，点击标签可重选模型", "Buddy: model %s unavailable, click tab to choose another"), missingModel))
+		} else {
+			a.alert(fmt.Sprintf(local("标签 %d: 模型 %s 不可用，点击标签可重选模型", "Tab %d: model %s unavailable, click tab to choose another"), t.number, missingModel))
+		}
+		return
 	}
 	if t.buddy {
 		a.alert("Buddy: " + err.Error())
@@ -1474,6 +1515,9 @@ func (a *app) remove(t *tab, err error) {
 	delete(a.attentionVisited, t)
 	if a.rename != nil && a.rename.tab == t {
 		a.cancelRename()
+	}
+	if a.modelPick != nil && a.modelPick.tab == t {
+		a.closeModelPicker()
 	}
 	if a.menu != nil && a.menu.tab == t {
 		a.menu = nil
@@ -1809,8 +1853,10 @@ func (a *app) paint() {
 		}
 		overlay := a.promptOverlay()
 		page := a.settingsRows()
-		var swBox, menuBox *overlayBox
-		if a.switcher != nil {
+		var mpBox, swBox, menuBox *overlayBox
+		if a.modelPick != nil {
+			mpBox = a.modelPickerBox()
+		} else if a.switcher != nil {
 			swBox = a.switcherBox()
 		} else if a.menu != nil {
 			menuBox = a.tabMenuBox()
@@ -1890,6 +1936,9 @@ func (a *app) paint() {
 			if findOn && y == 0 {
 				line = a.findBar()
 			}
+			if mpBox != nil {
+				line = mpBox.apply(y, line, a.w)
+			}
 			if swBox != nil {
 				line = swBox.apply(y, line, a.w)
 			}
@@ -1909,7 +1958,7 @@ func (a *app) paint() {
 		a.dirty = false
 	}
 	if subview {
-		vis := t.subs.cursorValid && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil
+		vis := t.subs.cursorValid && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.modelPick == nil && a.switcher == nil && a.menu == nil
 		row, col := 0, 0
 		if vis {
 			row = max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(t.subs.cursorRow)))
@@ -1930,7 +1979,7 @@ func (a *app) paint() {
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
 	row := max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(pos.Y)))
 	col := offset + max(1, min(a.w, pos.X+1))
-	vis := !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.switcher == nil && a.menu == nil
+	vis := !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.modelPick == nil && a.switcher == nil && a.menu == nil
 	if out.Len() == 0 && a.cursorValid && a.cursorRow == row && a.cursorCol == col && a.cursorVis == vis {
 		return
 	}

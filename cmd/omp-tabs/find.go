@@ -324,6 +324,7 @@ func (a *app) openFind() {
 		a.togglePanel()
 	}
 	a.closeSettings()
+	a.closeModelPicker()
 	a.deselect()
 	a.foldDown = nil
 	a.side.focus = false

@@ -282,7 +282,7 @@ func (a *app) startRename(t *tab) bool {
 	if t == nil || !slices.Contains(a.tabs, t) || a.activePrompt() != nil || a.pasting {
 		return false
 	}
-	if a.switcher != nil || a.menu != nil {
+	if a.switcher != nil || a.modelPick != nil || a.menu != nil {
 		return false
 	}
 	a.closeFind()
