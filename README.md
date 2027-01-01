@@ -19,7 +19,7 @@ Keep several [Oh My Pi](https://github.com/can1357/oh-my-pi) conversations in on
   ✶ 1,693 tokens · 23s · Boot it in QEMU   ⎋
 ```
 
-A dim timestamp under the final reply shows when the turn finished in local time. Earlier dates include the month and day, plus the year for previous years.
+A dim timestamp under the final reply shows when the turn finished in local time, and an interrupted turn shows when it was stopped. Earlier dates include the month and day, plus the year for previous years.
 
 One column of dots marks what the model says, with its commands indented below. The **newest group** opens by itself cleanly without a background box and shows each step with the last two lines of output. Hovering any foldable command group or card lights up its left accent rail, foreground text and `#ref ▸` handle without painting a background block. The dot of a running command breathes and its time counts up. Set [appearance.motion](docs/configuration.md#motion-and-command-groups) to `full` for a theme-tinted sweep across the text. A finished one flashes and turns green, or red if it failed. When the model says something next, the group turns into one gray line. Groups you opened yourself stay open. A command the model described shows that description first, with the command itself dimmed after it. In a failed command only the lines that say what went wrong are red, or all of them if none do.
 

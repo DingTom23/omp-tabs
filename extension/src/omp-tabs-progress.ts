@@ -182,10 +182,14 @@ export function replyTime(at, now = new Date(), en = false) {
 
 // The node's "at" identifies the start of a response. The clock belongs to
 // its end, including on replay when the provider didn't record completedAt.
+// An interrupted turn ends at the abort, even when it kept no final text.
 export function replyEnd(m, recordedAt) {
-  if (m?.role !== "assistant" || !Number.isFinite(m.timestamp) || !["stop", "length"].includes(m.stopReason)) return;
-  if (!Array.isArray(m.content) || m.content.some((p) => p.type === "toolCall") ||
-      !m.content.some((p) => p.type === "text" && p.text?.trim())) return;
+  if (m?.role !== "assistant" || !Number.isFinite(m.timestamp)) return;
+  if (m.stopReason !== "aborted") {
+    if (!["stop", "length"].includes(m.stopReason)) return;
+    if (!Array.isArray(m.content) || m.content.some((p) => p.type === "toolCall") ||
+        !m.content.some((p) => p.type === "text" && p.text?.trim())) return;
+  }
   if (Number.isFinite(m.completedAt) && m.completedAt >= m.timestamp) return m.completedAt;
   if (Number.isFinite(m.duration) && m.duration > 0) return m.timestamp + m.duration;
   return Number.isFinite(recordedAt) ? recordedAt : m.timestamp;
@@ -247,8 +251,8 @@ async function decorate(en, replies) {
   const restore = [];
   const revision = signal(0);
   let version = 0;
-  await wrap("col", "omp.assistant", (block, _term, cx, { at, interrupted }, node) => {
-    if (interrupted || !at || !block.rows.length) return block;
+  await wrap("col", "omp.assistant", (block, _term, cx, { at }, node) => {
+    if (!at || !block.rows.length) return block;
     revision(); // the final paint can precede agent_end
     const end = replies.get(at);
     if (!end) return block;

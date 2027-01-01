@@ -103,15 +103,23 @@ test("reply clocks use local calendar days, including midnight and New Year", ()
   expect(replyTime(NaN, now)).toBe("");
 });
 
-test("only a finished answer gets its completion clock", () => {
+test("finished answers and interrupted turns get their completion clock", () => {
   const m = { role: "assistant", stopReason: "stop", timestamp: 1000, content: [{type: "text", text: "reply"}] };
   expect(replyEnd({...m, completedAt: 1800, duration: 700}, 2000)).toBe(1800);
   expect(replyEnd({...m, duration: 700}, 2000)).toBe(1700);
   expect(replyEnd(m, 2000)).toBe(2000);
-  for (const stopReason of ["toolUse", "aborted", "error", undefined])
+  for (const stopReason of ["toolUse", "error", undefined])
     expect(replyEnd({...m, stopReason}, 2000)).toBeUndefined();
   expect(replyEnd({...m, content: [...m.content, {type: "toolCall"}]}, 2000)).toBeUndefined();
   expect(replyEnd({...m, content: [{type: "thinking"}]}, 2000)).toBeUndefined();
+  // Interrupted turns are saved without final text, so the abort clock is the end.
+  const interrupted = { role: "assistant", stopReason: "aborted", timestamp: 1000, content: [] };
+  expect(replyEnd({...interrupted, completedAt: 1800, duration: 700}, 2000)).toBe(1800);
+  expect(replyEnd({...interrupted, duration: 700}, 2000)).toBe(1700);
+  expect(replyEnd(interrupted, 2000)).toBe(2000);
+  expect(replyEnd(interrupted)).toBe(1000);
+  expect(replyEnd({...m, stopReason: "aborted", completedAt: 1800}, 2000)).toBe(1800);
+  expect(replyEnd({...m, content: [{type: "toolCall"}], stopReason: "aborted"}, 2000)).toBe(2000);
 });
 
 test("reply clock merges inline onto omp.turn.usage when present and falls back otherwise", () => {
