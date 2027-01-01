@@ -292,3 +292,29 @@ func TestQueueDeliverySettingOverlayAndUI(t *testing.T) {
 		t.Fatalf("saved settings = %q err=%v", saved, err)
 	}
 }
+
+// tabCommandArgs must point --config and OMP_TABS_OVERLAY at the same file so
+// extensions can recognize omp-tabs' generated queue overlay as a normal tab.
+func TestTabCommandOverlayEnvMatchesConfig(t *testing.T) {
+	dir := t.TempDir()
+	baseCfg := filepath.Join(dir, "omp-tabs.yml")
+	if err := os.WriteFile(baseCfg, []byte("tui:\n  screen: inline\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sAll, errs := parseSettings([]byte("queue:\n  delivery: all\n"))
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	a := &app{config: baseCfg, controlDir: t.TempDir(), settings: sAll}
+	args, overlayEnv := a.tabCommandArgs(&tab{id: "11111111-1111-4111-8111-111111111111"})
+	i := slices.Index(args, "--config")
+	if i < 0 || i+1 >= len(args) {
+		t.Fatalf("missing --config: %q", args)
+	}
+	if args[i+1] == baseCfg {
+		t.Fatalf("queue.delivery=all did not use the generated overlay: %q", args)
+	}
+	if want := "OMP_TABS_OVERLAY=" + args[i+1]; overlayEnv != want {
+		t.Fatalf("OMP_TABS_OVERLAY = %q, want %q", overlayEnv, want)
+	}
+}

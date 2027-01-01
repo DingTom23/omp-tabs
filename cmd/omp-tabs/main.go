@@ -327,6 +327,16 @@ func (a *app) tabConfigFile() string {
 	return a.config
 }
 
+// tabCommandArgs builds the fixed OMP arguments for a tab and the matching
+// OMP_TABS_OVERLAY environment entry. External extensions compare the --config
+// value with OMP_TABS_OVERLAY to recognize omp-tabs' own overlay, including the
+// generated queue-mode one, instead of a temporary config.
+func (a *app) tabCommandArgs(t *tab) (args []string, overlayEnv string) {
+	overlay := a.tabConfigFile()
+	args = []string{"--session-id=" + t.id, "--config", overlay, "--extension", filepath.Join(filepath.Dir(a.config), "omp-tabs-host.ts")}
+	return args, "OMP_TABS_OVERLAY=" + overlay
+}
+
 func (a *app) startTab(t *tab) error {
 	claim, err := a.storage.claim(t.id)
 	if err != nil {
@@ -350,13 +360,14 @@ func (a *app) startTab(t *tab) error {
 	a.serial++
 	channel := filepath.Join(a.controlDir, fmt.Sprintf("%d.close", a.serial))
 	roleArgs, roleEnv := t.launchExtras()
-	cmd := p.Command(a.exe, append([]string{"--session-id=" + t.id, "--config", a.tabConfigFile(), "--extension", filepath.Join(filepath.Dir(a.config), "omp-tabs-host.ts")}, roleArgs...)...)
+	baseArgs, overlayEnv := a.tabCommandArgs(t)
+	cmd := p.Command(a.exe, append(baseArgs, roleArgs...)...)
 	cmd.Dir = a.cwd
 	env := slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		name, _, _ := strings.Cut(pair, "=")
 		return strings.EqualFold(name, "OMP_TABS_ADMIN") || strings.EqualFold(name, "OMP_TABS_EXE") || strings.EqualFold(name, "OMP_TABS_ADMIN_SOCKET") || strings.EqualFold(name, "OMP_TABS_ROLE") || strings.EqualFold(name, "OMP_TABS_APPEARANCE") || strings.EqualFold(name, "OMP_TABS_BUDDY") || strings.EqualFold(name, "OMP_TABS_BUDDY_DIR")
 	})
-	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OMP="+a.exe, "OMP_TABS_OVERLAY="+a.config, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
+	cmd.Env = append(env, "OMP_TABS_ACTIVE=1", "OMP_TABS_WORKSPACE=1", "OMP_TABS_OMP="+a.exe, overlayEnv, "OMP_TABS_CHANNEL="+channel, "OMP_TABS_FOLDS=1", "OMP_TABS_LANG="+uiLanguage)
 	if a.chimes != nil {
 		cmd.Env = append(cmd.Env, "OMP_TABS_CHIMES=1")
 	}
