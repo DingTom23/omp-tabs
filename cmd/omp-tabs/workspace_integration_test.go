@@ -599,23 +599,24 @@ func TestLiveLook(t *testing.T) {
 	finish()
 	w.has("● All done here.")
 	w.wait("one quiet line", func(v string) bool {
-		return strings.Contains(v, "\n  运行 2 条命令  #1 ▸") && !strings.Contains(v, "step-5")
+		return strings.Contains(v, "\n▎ 运行 2 条命令  #1 ▸") && !strings.Contains(v, "step-5")
 	})
 	w.send("\x0f")
 	w.has("Slow step")
 	w.has("#1 ▾")
+	detail11 := regexp.MustCompile(`(?m)╰\s+[^\n]*复制\s+[^\n]*#1\.1(?:\s|$)`)
 	w.send("\x1b[19;3~\x0f")
-	w.has("复制   #1.1")
+	w.wait("detail #1.1 open", detail11.MatchString)
 	w.send("\x1b[111;6u")
 	w.wait("forced native tools", func(v string) bool { return !strings.Contains(v, "#1.1") && strings.Contains(v, "QUICK-OUT") })
 	w.send("\x0f")
-	w.has("复制   #1.1")
+	w.wait("detail #1.1 restored", detail11.MatchString)
 	w.send("\x1bfQuick step")
 	w.has("Ctrl+O")
 	w.send("\x0f")
 	w.has("#1.1 ▸")
 	w.send("\x1b[27u\x0f")
-	w.has("复制   #1.1")
+	w.wait("detail #1.1 reopened", detail11.MatchString)
 }
 
 func TestPromptInspector(t *testing.T) {

@@ -25,7 +25,7 @@ var foldTail = regexp.MustCompile(`(?:^|\s)#(N?[1-9][0-9]{0,8}(?:\.[1-9][0-9]{0,
 // An open detail hangs on a rail: rows starting with │, ▎ (indented >= 2),
 // ▏ or ┆, then ╰ with its controls and its reference. A branch of the
 // command list can run beside it. Col-0 ▎ belongs to compactUserBlock.
-var detailFooter = regexp.MustCompile(`^\s*(?:│\s+)?╰ .*#` + detailRef + `\s*$`)
+var detailFooter = regexp.MustCompile(`^(?:▎\s+|\s*)(?:│\s+)?╰ .*#` + detailRef + `\s*$`)
 
 // The controls a detail shows. Each one is there only while it does something.
 var detailButtons = []struct {
@@ -38,7 +38,7 @@ var detailButtons = []struct {
 	{":input", regexp.MustCompile("显示输入|隐藏输入|显示|隐藏|Show input|Hide input|Show|Hide")},
 	{":copy", regexp.MustCompile(`复制输入|复制预览|复制失败|复制中…|已复制|复制|Copy input|Copy preview|Retry copy|Copying…|Copied|Copy`)},
 }
-var fullCommand = regexp.MustCompile(`^\s*(?:│\s+)?[│▎▏┆] (?:  (?:.* · )?(展开命令|Full command)|(收起命令|Short command))\s*$`)
+var fullCommand = regexp.MustCompile(`^(?:▎\s+|\s*)(?:│\s+)?[│▎▏┆] (?:  (?:.* · )?(展开命令|Full command)|(收起命令|Short command))\s*$`)
 
 // No detail is taller than this: 40 rows of output, and the command above it.
 const detailRows = 56
@@ -51,6 +51,12 @@ func onRail(line string) bool {
 	if strings.HasPrefix(trimmed, "▎") {
 		if indent(line) >= 2 {
 			return true
+		}
+		if strings.HasPrefix(line, "▎ ") {
+			rest := strings.TrimSpace(line[len("▎"):])
+			if strings.HasPrefix(rest, "│") || strings.HasPrefix(rest, "▏") || strings.HasPrefix(rest, "┆") || strings.HasPrefix(rest, "▎") {
+				return true
+			}
 		}
 		if strings.HasPrefix(trimmed, "▎ $ ") || strings.HasPrefix(trimmed, "▎   ") || fullCommand.MatchString(line) {
 			return true

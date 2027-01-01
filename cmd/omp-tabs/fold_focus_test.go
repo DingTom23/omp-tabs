@@ -962,3 +962,69 @@ func TestPaintCardFocusWidthAndBorderless(t *testing.T) {
 		}
 	}
 }
+
+func TestFoldMatchersWithFocusBar(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want string
+	}{
+		{"▎ ╰  复制  1–1/1  #1.1", "1.1"},
+		{"▎   ╰  复制  1–1/1  #1.1", "1.1"},
+		{"▎ │ ╰  复制  1–1/1  #1.1", "1.1"},
+	} {
+		m := detailFooter.FindStringSubmatch(tc.line)
+		if m == nil || m[1] != tc.want {
+			t.Errorf("detailFooter(%q) = %v, want %q", tc.line, m, tc.want)
+		}
+	}
+
+	for _, line := range []string{
+		"▎ ▎   4 more steps · Full command",
+		"▎ │ ▎ 收起命令",
+	} {
+		if !fullCommand.MatchString(line) {
+			t.Errorf("fullCommand(%q) = false, want true", line)
+		}
+	}
+
+	for _, r := range []string{
+		"▎ ▏  1  output",
+		"▎ ▎ $ ls",
+		"▎ │ legacy",
+		"▎ ┆ minimal",
+	} {
+		if !onRail(r) {
+			t.Errorf("onRail(%q) = false, want true", r)
+		}
+	}
+	for _, nonRail := range []string{
+		"▎ look-request",
+		"▎ 运行 2 条命令  #1 ▸",
+	} {
+		if onRail(nonRail) {
+			t.Errorf("onRail(%q) = true, want false", nonRail)
+		}
+	}
+
+	a := foldTestPane(t, 5, "● echo hi  #1.1 ▾\r\nprompt")
+	a.w = 60
+	a.frames = []string{
+		paintCardFocus("  ▎ $ echo hi", a.w),
+		paintCardFocus("  ▎   4 more steps · Full command", a.w),
+		paintCardFocus("  ▏  1  hi", a.w),
+		paintCardFocus("  ╰  复制  1–1/1  #1.1", a.w),
+		"",
+	}
+	copyX := ansi.StringWidth(strings.Split(ansi.Strip(a.frames[3]), "复制")[0]) + 1
+	if got := a.foldedAt(pointer{x: copyX, y: a.barRows() + 4}); got != "1.1:copy" {
+		t.Errorf("foldedAt focused footer copy = %q, want %q (line=%q, x=%d)", got, "1.1:copy", ansi.Strip(a.frames[3]), copyX)
+	}
+	cmdX := ansi.StringWidth(strings.Split(ansi.Strip(a.frames[1]), "Full command")[0]) + 2
+	if got := a.foldedAt(pointer{x: cmdX, y: a.barRows() + 2}); got != "1.1:cmd" {
+		t.Errorf("foldedAt focused fullCommand = %q, want %q (line=%q, x=%d)", got, "1.1:cmd", ansi.Strip(a.frames[1]), cmdX)
+	}
+	a.frames[3] = paintCardHover("  ╰  复制  1–1/1  #1.1", a.w)
+	if got := a.foldedAt(pointer{x: copyX, y: a.barRows() + 4}); got != "1.1:copy" {
+		t.Errorf("foldedAt hovered footer copy = %q, want %q (line=%q, x=%d)", got, "1.1:copy", ansi.Strip(a.frames[3]), copyX)
+	}
+}

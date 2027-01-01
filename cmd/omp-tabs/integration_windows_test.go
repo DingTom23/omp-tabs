@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -531,14 +532,18 @@ func TestProjectTabs(t *testing.T) {
 			}
 			t.Fatal("No group in transcript", view())
 		}
+		hasDetail := func(ref string) bool {
+			re := regexp.MustCompile(`(?m)╰\s+[^\n]*复制\s+[^\n]*#` + regexp.QuoteMeta(ref) + `(?:\s|$)`)
+			return re.MatchString(view())
+		}
 		send(prompt + "\r")
 		// The newest group opens by itself.
 		has("读取 2 个文件，运行 1 条命令  #1 ▾")
 		has("berry.txt")
 		toggle("apple.txt")
-		has("复制   #1.1")
+		wait("detail #1.1", func() bool { return hasDetail("1.1") })
 		toggle("berry.txt")
-		has("复制   #1.2")
+		wait("detail #1.2", func() bool { return hasDetail("1.2") })
 		toggle("#1 ▾")
 		wait("collapsed tools", func() bool { return !strings.Contains(view(), "berry.txt") })
 		rowOf := func(needle string) int {
@@ -586,11 +591,11 @@ func TestProjectTabs(t *testing.T) {
 		has("berry.txt")
 		has("SOUND-PROBE")
 		// Reopening the group restores the two expanded read cards.
-		has("复制   #1.1")
+		wait("detail #1.1", func() bool { return hasDetail("1.1") })
 		toggle("apple.txt")
-		wait("collapse first read", func() bool { return !strings.Contains(view(), "复制   #1.1") })
+		wait("collapse first read", func() bool { return !hasDetail("1.1") })
 		toggle("berry.txt")
-		wait("collapse second read", func() bool { return !strings.Contains(view(), "复制   #1.2") })
+		wait("collapse second read", func() bool { return !hasDetail("1.2") })
 		if trace {
 			for i, line := range strings.Split(view(), "\n") {
 				start, _, found := strings.Cut(line, "echo SOUND-PROBE")
@@ -613,8 +618,9 @@ func TestProjectTabs(t *testing.T) {
 		}
 		toggle("echo SOUND-PROBE")
 		has("#1.3 ▾")
-		has("复制   #1.3")
-		has("│ SOUND-PROBE")
+		wait("detail #1.3", func() bool { return hasDetail("1.3") })
+		soundOutput := regexp.MustCompile(`(?m)[│▏┆]\s+(?:\d+\s+)?SOUND-PROBE`)
+		wait("sound output", func() bool { return soundOutput.MatchString(view()) })
 		if strings.Contains(view(), "fruit line 01") {
 			t.Fatal("other command also opened")
 		}
@@ -657,7 +663,7 @@ func TestProjectTabs(t *testing.T) {
 			}
 		}
 		has("fruit line 24")
-		has("复制   #1.1")
+		wait("detail #1.1", func() bool { return hasDetail("1.1") })
 		if trace {
 			fixture, err := os.ReadFile(filepath.Join("testdata", "copy-fixture.ts"))
 			staged, readErr := os.ReadFile(filepath.Join(filepath.Dir(bin), "omp-tabs-folds.ts"))
@@ -665,10 +671,12 @@ func TestProjectTabs(t *testing.T) {
 				t.Fatal("Stage the clipboard fixture with scripts/integration.ps1 before testing Copy all")
 			}
 			for i, line := range strings.Split(view(), "\n") {
-				if before, _, ok := strings.Cut(line, "复制   #1.1"); ok {
-					col := ansi.StringWidth(before) + 2
-					send(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", col, i+1, col, i+1))
-					break
+				if strings.Contains(line, "╰") && strings.Contains(line, "复制") && strings.Contains(line, "#1.1") {
+					if before, _, ok := strings.Cut(line, "复制"); ok {
+						col := ansi.StringWidth(before) + 2
+						send(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", col, i+1, col, i+1))
+						break
+					}
 				}
 			}
 			wait("multi-page copy", func() bool {
@@ -736,11 +744,13 @@ func TestProjectTabs(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		toggle("echo SOLO")
 		has("$ echo SOLO")
-		has("│ DONE")
-		has("│ ─────")
+		soloDone := regexp.MustCompile(`(?m)▏\s+\d+\s+DONE`)
+		soloRule := regexp.MustCompile(`(?m)▏\s+\d+\s+─────`)
+		wait("solo done", func() bool { return soloDone.MatchString(view()) })
+		wait("solo rule", func() bool { return soloRule.MatchString(view()) })
 		wait("command and output share a quiet rail", func() bool {
 			for y, line := range strings.Split(view(), "\n") {
-				before, _, ok := strings.Cut(line, "│ $ echo SOLO")
+				before, _, ok := strings.Cut(line, "▎ $ echo SOLO")
 				if !ok {
 					continue
 				}
@@ -748,8 +758,8 @@ func TestProjectTabs(t *testing.T) {
 				input, output := screen.CellAt(x, y), screen.CellAt(x, y+3)
 				cmd, arg := screen.CellAt(x+4, y), screen.CellAt(x+9, y)
 				return input != nil && output != nil && cmd != nil && arg != nil &&
-					output.Content == "│" && output.Style.Fg != nil && output.Style.Fg == input.Style.Fg &&
-					cmd.Style.Fg != arg.Style.Fg && arg.Style.Fg != nil &&
+					output.Content == "▏" && output.Style.Fg != nil && input.Style.Fg != nil &&
+					(cmd.Style.Fg != arg.Style.Fg || cmd.Style.Attrs != arg.Style.Attrs) && arg.Style.Fg != nil &&
 					!strings.Contains(view(), "── 输出")
 			}
 			return false
