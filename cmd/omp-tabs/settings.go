@@ -76,12 +76,20 @@ func (s settings) sameLook(other settings) bool {
 		s.queueMode() == other.queueMode()
 }
 
+type themePickerState struct {
+	target string // "dark" or "light"
+	query  string
+	index  int
+	top    int
+}
+
 type settingsPage struct {
 	group, index, top int
 	capture           bool
 	message           string
 	mcpItems          []mcpServerItem
 	mcpErr            string
+	themePicker       *themePickerState
 }
 
 func (a *app) closeSettings() {
@@ -222,26 +230,19 @@ func (a *app) preferences() []preference {
 			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
 		}
 		var darkOpts, lightOpts []string
-		for _, th := range a.themes {
-			if th.Light {
-				lightOpts = append(lightOpts, th.ID)
-			} else {
-				darkOpts = append(darkOpts, th.ID)
-			}
+		for _, th := range a.themeOptions("dark") {
+			darkOpts = append(darkOpts, th.ID)
+		}
+		for _, th := range a.themeOptions("light") {
+			lightOpts = append(lightOpts, th.ID)
 		}
 		curDark := cmp.Or(a.ompCfg.ThemeDark, "titanium")
 		curLight := cmp.Or(a.ompCfg.ThemeLight, "light")
-		if !slices.Contains(darkOpts, curDark) {
-			darkOpts = append([]string{curDark}, darkOpts...)
-		}
-		if !slices.Contains(lightOpts, curLight) {
-			lightOpts = append([]string{curLight}, lightOpts...)
-		}
 		choice("omp-theme", "dark", local("深色主题", "Dark theme"),
-			local("切换 OMP 深色主题并同步外壳配色，包含内置、6 套原创与自定义 JSON 主题。", "Switch OMP dark theme and sync shell colors (built-in, 6 original, and custom JSON themes)."),
+			local("切换 OMP 深色主题并同步外壳配色。Enter 打开可搜索的全部主题列表，←→ 逐个切换。", "Switch OMP dark theme and sync shell colors. Enter opens a searchable list of every theme; ←→ cycles."),
 			curDark, darkOpts...)
 		choice("omp-theme", "light", local("浅色主题", "Light theme"),
-			local("切换 OMP 浅色主题（浅色终端背景时自动启用）。", "Switch OMP light theme (used on light terminal backgrounds)."),
+			local("切换 OMP 浅色主题（浅色终端背景时自动启用）。Enter 打开可搜索列表。", "Switch OMP light theme (used on light terminal backgrounds). Enter opens a searchable list."),
 			curLight, lightOpts...)
 		choice("appearance", "themeSync", local("外壳配色", "Shell theme"),
 			local("跟随 OMP 当前主题自动换色，或保持 OMP Tabs 经典蓝灰。", "Follow the active OMP theme or keep classic OMP Tabs slate blue."),
@@ -438,7 +439,7 @@ func (a *app) changePreference(r preference, value string) {
 				target = "titanium"
 			}
 		}
-		if err := ensureBundledThemeInstalled(agentDir, target); err != nil {
+		if err := ensureThemeInstalled(agentDir, target, a.runtimeTheme); err != nil {
 			p.message = clean(err.Error())
 			return
 		}
@@ -591,10 +592,227 @@ func (a *app) bindPreference(r preference, c chord) {
 	a.changePreference(r, string(data))
 }
 
+// themeOptions lists selectable themes for the given slot. The current value
+// is always included even if its polarity or source disagrees.
+func (a *app) themeOptions(target string) []themeEntry {
+	wantLight := target == "light"
+	out := make([]themeEntry, 0, len(a.themes))
+	for _, th := range a.themes {
+		if th.Light == wantLight {
+			out = append(out, th)
+		}
+	}
+	cur := a.ompCfg.ThemeDark
+	if wantLight {
+		cur = a.ompCfg.ThemeLight
+	}
+	if cur != "" && !slices.ContainsFunc(out, func(e themeEntry) bool { return strings.EqualFold(e.ID, cur) }) {
+		for _, th := range a.themes {
+			if strings.EqualFold(th.ID, cur) {
+				out = append([]themeEntry{th}, out...)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func filterThemeEntries(list []themeEntry, query string) []themeEntry {
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(tokens) == 0 {
+		return list
+	}
+	out := make([]themeEntry, 0, len(list))
+	for _, th := range list {
+		ok := true
+		for _, tok := range tokens {
+			if fuzzySubsequence(tok, strings.ToLower(th.ID)) ||
+				fuzzySubsequence(tok, strings.ToLower(th.Label)) ||
+				fuzzySubsequence(tok, strings.ToLower(th.Source)) {
+				continue
+			}
+			ok = false
+			break
+		}
+		if ok {
+			out = append(out, th)
+		}
+	}
+	return out
+}
+
+func (a *app) themePickerItems(pk *themePickerState) []themeEntry {
+	return filterThemeEntries(a.themeOptions(pk.target), pk.query)
+}
+
+func (a *app) openThemePicker(target string) {
+	p := a.page
+	if p == nil {
+		return
+	}
+	if len(a.themes) == 0 {
+		a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+	}
+	pk := &themePickerState{target: target}
+	cur := a.ompCfg.ThemeDark
+	if target == "light" {
+		cur = a.ompCfg.ThemeLight
+	}
+	for i, th := range a.themeOptions(target) {
+		if strings.EqualFold(th.ID, cur) {
+			pk.index = i
+			break
+		}
+	}
+	p.themePicker = pk
+	a.dirty = true
+}
+
+func (a *app) themePickerMove(pk *themePickerState, delta int) {
+	items := a.themePickerItems(pk)
+	if len(items) == 0 {
+		pk.index = 0
+		return
+	}
+	pk.index = ((pk.index+delta)%len(items) + len(items)) % len(items)
+	a.dirty = true
+}
+
+func (a *app) themePickerKey(p *settingsPage, k press) bool {
+	pk := p.themePicker
+	if pk == nil {
+		return false
+	}
+	a.dirty = true
+	if c, ok := readChord(k.seq); ok {
+		switch {
+		case c == (chord{keyEsc, 0}):
+			p.themePicker = nil
+		case c == (chord{keyUp, 0}):
+			a.themePickerMove(pk, -1)
+		case c == (chord{keyDown, 0}):
+			a.themePickerMove(pk, 1)
+		case c.key == keyPageUp && c.mods == 0:
+			a.themePickerMove(pk, -max(1, a.h-9))
+		case c.key == keyPageDown && c.mods == 0:
+			a.themePickerMove(pk, max(1, a.h-9))
+		case c.key == keyHome && c.mods == 0:
+			pk.index = 0
+		case c.key == keyEnd && c.mods == 0:
+			pk.index = max(0, len(a.themePickerItems(pk))-1)
+		case c.key == keyEnter && c.mods == 0:
+			items := a.themePickerItems(pk)
+			if len(items) > 0 {
+				idx := max(0, min(pk.index, len(items)-1))
+				target, id := pk.target, items[idx].ID
+				p.themePicker = nil
+				a.changePreference(preference{section: "omp-theme", name: target}, id)
+			}
+		case c.key == keyBackspace && c.mods&^ctrlMod == 0:
+			if c.mods&ctrlMod != 0 {
+				pk.query = ""
+			} else if runes := []rune(pk.query); len(runes) > 0 {
+				pk.query = string(runes[:len(runes)-1])
+			}
+			pk.index, pk.top = 0, 0
+		}
+		return true
+	}
+	if text, ok := findTyped(k.seq); ok {
+		runes := []rune(pk.query)
+		for _, ch := range []rune(text) {
+			if len(runes) >= 40 {
+				break
+			}
+			runes = append(runes, ch)
+		}
+		pk.query = string(runes)
+		pk.index, pk.top = 0, 0
+	}
+	return true
+}
+
+func (a *app) themePickerScreen() []string {
+	p := a.page
+	pk := p.themePicker
+	lines := make([]string, a.h)
+	left, w, top, h := a.settingsLayout()
+	put := func(y int, s string) {
+		if y >= 0 && y < a.h {
+			lines[y] = strings.Repeat(" ", left) + cut(s, w) + reset
+		}
+	}
+	if w < 32 || a.h < 6 {
+		put(0, accent+local("主题选择 · Esc 返回", "Themes · Esc"))
+		put(1, muted+local("请放大窗口", "Enlarge window"))
+		return lines
+	}
+	kind := local("深色主题", "Dark theme")
+	if pk.target == "light" {
+		kind = local("浅色主题", "Light theme")
+	}
+	put(0, pale+"\x1b[1m"+fillLine(" 选择"+kind, w-8)+reset+muted+"Esc  ×")
+	search := pk.query
+	if search == "" {
+		search = muted + local("输入名称筛选…", "Type to filter…")
+	} else {
+		search = pale + search + "▏"
+	}
+	put(2, accent+" / "+reset+" "+search)
+	items := a.themePickerItems(pk)
+	rowTop := 3
+	avail := max(1, top+h-rowTop-2)
+	if len(items) > 0 {
+		pk.index = max(0, min(pk.index, len(items)-1))
+		pk.top = min(pk.top, pk.index, max(0, len(items)-avail))
+		pk.top = max(0, pk.top, pk.index-avail+1)
+	}
+	cur := a.ompCfg.ThemeDark
+	if pk.target == "light" {
+		cur = a.ompCfg.ThemeLight
+	}
+	for i := pk.top; i < len(items) && i < pk.top+avail; i++ {
+		e := items[i]
+		style, fg, mark := panelBG, muted, "  "
+		if i == pk.index {
+			style, fg, mark = selectedBG, accent, "› "
+		}
+		label := e.Label
+		if label == "" {
+			label = e.ID
+		}
+		show := e.ID
+		if !strings.EqualFold(label, e.ID) {
+			show = label + " · " + e.ID
+		}
+		switch e.Source {
+		case "bundled":
+			show += local(" · 原创", " · original")
+		case "user":
+			show += local(" · 用户", " · user")
+		case "project":
+			show += local(" · 项目", " · project")
+		}
+		if strings.EqualFold(e.ID, cur) {
+			show += local("  ● 当前", "  ● current")
+		}
+		put(rowTop+i-pk.top, style+fg+mark+pale+fillLine(" "+show, w-2)+reset)
+	}
+	if len(items) == 0 {
+		put(rowTop, muted+local("  没有匹配的主题", "  No matching themes"))
+	}
+	put(a.h-2, muted+local(" 输入筛选 · ↑↓ 选择 · Enter 应用 · Esc 返回", " Type to filter · ↑↓ Select · Enter Apply · Esc Back"))
+	put(a.h-1, muted+fmt.Sprintf(local(" 共 %d 个主题 · 当前 %s", " %d themes · current %s"), len(a.themeOptions(pk.target)), cmp.Or(cur, "-")))
+	return lines
+}
+
 func (a *app) settingsKey(k press) bool {
 	p := a.page
 	if p == nil {
 		return false
+	}
+	if p.themePicker != nil {
+		return a.themePickerKey(p, k)
 	}
 	c, action, bound := a.shortcuts().lookup(k.seq)
 	if a.pasting || c.key == 0 {
@@ -681,6 +899,8 @@ func (a *app) settingsKey(k press) bool {
 			a.changePreference(r, "save")
 		}
 	case r.kind == "info":
+	case r.section == "omp-theme" && c.key == keyEnter:
+		a.openThemePicker(r.name)
 	case c.key == keyLeft, c.key == keyRight, c.key == keyEnter, c.key == keySpace:
 		a.adjustPreference(r, c.key == keyLeft)
 	}
@@ -708,6 +928,9 @@ func (a *app) settingsRows() []string {
 	p := a.page
 	if p == nil {
 		return nil
+	}
+	if p.themePicker != nil {
+		return a.themePickerScreen()
 	}
 	lines := make([]string, a.h)
 	left, w, top, h := a.settingsLayout()
@@ -826,6 +1049,9 @@ func (a *app) settingsRows() []string {
 	}
 	if p.group == settingsThemeGroup && rows[p.index].kind == "action" {
 		keys = local(" Tab 分组   ↑↓ 选择   Enter 导出主题   Esc 返回", " Tab Group   ↑↓ Select   Enter Save theme   Esc Close")
+	}
+	if p.group == settingsThemeGroup && rows[p.index].section == "omp-theme" {
+		keys = local(" Tab 分组   ↑↓ 选择   ←→ 切换   Enter 搜索主题   Esc 返回", " Tab Group   ↑↓ Select   ←→ Cycle   Enter Search themes   Esc Close")
 	}
 	if p.group == settingsOmpGroup && rows[p.index].section == "omp-status-seg" {
 		keys = local(" Tab 分组  ↑↓ 选择  ←→ 隐藏/左/右  [ ] 调顺序  Backspace 默认", " Tab Group  ↑↓ Move  ←→ Side  [ ] Order  Backspace Reset")
@@ -1029,6 +1255,15 @@ func (a *app) settingsMouse(m pointer) bool {
 		return false
 	}
 	if m.release {
+		return true
+	}
+	if p.themePicker != nil {
+		switch m.code {
+		case 64:
+			a.themePickerMove(p.themePicker, -1)
+		case 65:
+			a.themePickerMove(p.themePicker, 1)
+		}
 		return true
 	}
 	left, w, top, h := a.settingsLayout()

@@ -77,12 +77,12 @@ test("readThemeSnapshot and installThemeBridge publish and apply themes safely",
       },
     };
     const bridge = installThemeBridge(pi, channel, { onApplied: () => restyleCount++ });
-    const snap = readThemeSnapshot(ctx);
+    const snap = await readThemeSnapshot(ctx);
     expect(snap.name).toBe("titanium");
     expect(snap.tokens.accent).toBe("#ff4f8b");
     expect(snap.themes.map((t) => t.name)).toEqual(["titanium", "light"]);
 
-    events.get("session_start")({}, ctx);
+    await events.get("session_start")({}, ctx);
     const written = JSON.parse(readFileSync(channel + ".theme", "utf8"));
     expect(written.name).toBe("titanium");
     expect(written.tokens.accent).toBe("#ff4f8b");
@@ -97,6 +97,72 @@ test("readThemeSnapshot and installThemeBridge publish and apply themes safely",
     // Older hosts without setTheme do not throw.
     const fallbackCtx = { mode: "tui", agent: { kind: "main" }, ui: { theme: { name: "dark" } } };
     expect(await bridge.applyTheme("light", fallbackCtx)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("theme bridge awaits async getAllThemes and publishes per-theme palettes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-theme-catalog-"));
+  const channel = join(dir, "tab1");
+  try {
+    const draculaRaw = {
+      vars: { background: "#282A36", purple: "#BD93F9" },
+      colors: { accent: "purple" },
+      terminal: { background: "background" },
+    };
+    const latteRaw = {
+      vars: { background: "#EFF1F5", accent: "#8839EF" },
+      colors: { accent: "accent" },
+      export: { pageBg: "background" },
+    };
+    const make = (name, dark, json) =>
+      makeTheme({
+        name,
+        dark,
+        json,
+        hex: (token) => {
+          const map = {
+            accent: dark ? "#bd93f9" : "#8839ef",
+            text: dark ? "#f8f8f2" : "#4c4f69",
+            muted: dark ? "#8f98b8" : "#6c6f85",
+            dim: dark ? "#6272a4" : "#9ca0b0",
+            success: "#50fa7b",
+            warning: "#f1fa8c",
+            error: "#ff5555",
+            border: "#44475a",
+            borderAccent: "#bd93f9",
+            borderMuted: "#6272a4",
+            selectedBg: "#44475a",
+            userMessageBg: "#282a36",
+            toolPendingBg: "#282a36",
+            customMessageLabel: "#ff79c6",
+          };
+          return map[token] ?? "#f8f8f2";
+        },
+      });
+    const themesByName = {
+      "dark-dracula": make("dark-dracula", true, draculaRaw),
+      "light-catppuccin": make("light-catppuccin", false, latteRaw),
+    };
+    const ctx = {
+      mode: "tui",
+      agent: { kind: "main" },
+      ui: {
+        theme: themesByName["dark-dracula"],
+        getAllThemes: async () => [{ name: "dark-dracula" }, { name: "light-catppuccin" }],
+        getTheme: async (name) => themesByName[name],
+      },
+    };
+    const snap = await readThemeSnapshot(ctx);
+    expect(snap.themes.map((t) => t.name)).toEqual(["dark-dracula", "light-catppuccin"]);
+    const dracula = snap.themes.find((t) => t.name === "dark-dracula");
+    const latte = snap.themes.find((t) => t.name === "light-catppuccin");
+    expect(dracula.dark).toBe(true);
+    expect(dracula.tokens.background).toBe("#282a36");
+    expect(dracula.tokens.accent).toBe("#bd93f9");
+    expect(latte.dark).toBe(false);
+    expect(latte.tokens.background).toBe("#eff1f5");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

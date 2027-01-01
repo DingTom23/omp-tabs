@@ -2201,6 +2201,7 @@ func run() error {
 	a.settings = preferences
 	a.settingsFile, a.settingsStamp = settingsFile, stamp
 	a.ompCfg = readOmpConfig(ompAgentDir())
+	ensureConfiguredThemesInstalled(ompAgentDir(), a.ompCfg, nil)
 	a.themes = discoverThemes(ompAgentDir(), cwd, nil)
 	a.applyActiveTheme()
 	a.clipboard = writeSelectedText

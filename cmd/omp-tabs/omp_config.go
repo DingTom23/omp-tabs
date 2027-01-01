@@ -124,8 +124,9 @@ var (
 )
 
 type runtimeThemeItem struct {
-	Name string `json:"name"`
-	Dark *bool  `json:"dark,omitempty"`
+	Name   string            `json:"name"`
+	Dark   *bool             `json:"dark,omitempty"`
+	Tokens map[string]string `json:"tokens,omitempty"`
 }
 
 type runtimeThemeReport struct {
@@ -529,27 +530,26 @@ func saveOmpTopLevelSetting(agentDir, key, value string) error {
 	return writeFileAtomicMode(path, out, 0o600)
 }
 
-func paletteFromRuntimeTokens(name string, report *runtimeThemeReport) (themePalette, bool) {
-	if report == nil || len(report.Tokens) == 0 {
+func paletteFromThemeTokens(name string, dark bool, tokens map[string]string) (themePalette, bool) {
+	if len(tokens) == 0 {
 		return themePalette{}, false
 	}
 	get := func(keys ...string) string {
 		for _, k := range keys {
-			if v := strings.TrimSpace(report.Tokens[k]); validHexColor(v) {
+			if v := strings.TrimSpace(tokens[k]); validHexColor(v) {
 				return strings.ToLower(v)
 			}
 		}
 		return ""
 	}
-	dark := report.Dark
-	if fb, ok := builtinThemeFallbacks[strings.ToLower(name)]; ok {
-		dark = fb.Dark
+	if ground := get("background", "ground"); ground != "" {
+		dark = luminance(parseHexRGB(ground, rgbColor{10, 10, 10})) < 0.5
 	}
 	base := classicThemePalette()
-	if !dark {
-		base = builtinThemeFallbacks["light"]
-	} else if fb, ok := builtinThemeFallbacks[strings.ToLower(name)]; ok {
+	if fb, ok := builtinThemeFallbacks[strings.ToLower(name)]; ok && fb.Dark == dark {
 		base = fb
+	} else if !dark {
+		base = builtinThemeFallbacks["light"]
 	}
 	pick := func(v, fb string) string {
 		if validHexColor(v) {
@@ -572,6 +572,13 @@ func paletteFromRuntimeTokens(name string, report *runtimeThemeReport) (themePal
 		Notice:  pick(get("customMessageLabel", "selectedBg"), base.Notice),
 	}
 	return pal, true
+}
+
+func paletteFromRuntimeTokens(name string, report *runtimeThemeReport) (themePalette, bool) {
+	if report == nil {
+		return themePalette{}, false
+	}
+	return paletteFromThemeTokens(name, report.Dark, report.Tokens)
 }
 
 func scanThemeDir(dir, source string) []themeEntry {
@@ -622,14 +629,14 @@ func discoverThemes(agentDir, cwd string, runtime *runtimeThemeReport) []themeEn
 		byID[key] = e
 	}
 
-	// 1. Representative built-in fallbacks.
-	builtinOrder := []string{
-		"titanium", "dark", "light",
-		"catppuccin-mocha", "catppuccin-latte",
-		"tokyonight", "nord", "gruvbox", "dracula", "rose-pine",
-	}
-	for _, id := range builtinOrder {
-		pal := builtinThemeFallbacks[id]
+	// 1. Bootstrap the themes OMP ships without needing the live report. The
+	// full catalog (100+ built-ins, user and project themes) arrives with the
+	// runtime theme report from the extension.
+	for _, id := range []string{"titanium", "dark", "light", "dark-terminal"} {
+		pal, ok := builtinThemeFallbacks[id]
+		if !ok {
+			pal = classicThemePalette()
+		}
 		put(themeEntry{
 			ID:      id,
 			Label:   id,
@@ -639,7 +646,7 @@ func discoverThemes(agentDir, cwd string, runtime *runtimeThemeReport) []themeEn
 		})
 	}
 
-	// 2. Runtime themes reported directly by OMP.
+	// 2. Runtime themes reported directly by OMP, each with its real palette.
 	if runtime != nil {
 		for _, item := range runtime.Themes {
 			id := strings.TrimSpace(item.Name)
@@ -648,14 +655,24 @@ func discoverThemes(agentDir, cwd string, runtime *runtimeThemeReport) []themeEn
 			}
 			key := strings.ToLower(id)
 			existing, exists := byID[key]
+			light := strings.Contains(key, "light") || strings.Contains(key, "latte") || strings.Contains(key, "day") || strings.HasPrefix(key, "alabaster") || strings.HasPrefix(key, "birch") || strings.HasPrefix(key, "pearl") || strings.HasPrefix(key, "porcelain")
+			if item.Dark != nil {
+				light = !*item.Dark
+			}
+			pal, hasPal := paletteFromThemeTokens(id, !light, item.Tokens)
+			if hasPal {
+				light = !pal.Dark
+			}
 			if !exists {
-				light := strings.Contains(key, "light") || strings.Contains(key, "latte") || strings.Contains(key, "day")
-				if item.Dark != nil {
-					light = !*item.Dark
-				}
-				pal := classicThemePalette()
-				if light {
-					pal = builtinThemeFallbacks["light"]
+				if !hasPal {
+					if fb, ok := builtinThemeFallbacks[key]; ok {
+						pal = fb
+						light = !pal.Dark
+					} else if light {
+						pal = builtinThemeFallbacks["light"]
+					} else {
+						pal = classicThemePalette()
+					}
 				}
 				existing = themeEntry{
 					ID:      id,
@@ -664,8 +681,10 @@ func discoverThemes(agentDir, cwd string, runtime *runtimeThemeReport) []themeEn
 					Light:   light,
 					Palette: pal,
 				}
-			}
-			if item.Dark != nil {
+			} else if hasPal {
+				existing.Light = light
+				existing.Palette = pal
+			} else if item.Dark != nil {
 				existing.Light = !*item.Dark
 				existing.Palette.Dark = *item.Dark
 			}
@@ -778,7 +797,115 @@ func ensureBundledThemeInstalled(agentDir, id string) error {
 	if _, err := os.Stat(dest); err == nil {
 		return nil
 	}
-	return writeFileAtomicMode(dest, []byte(b.JSON), 0o644)
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(b.JSON), &doc); err != nil {
+		return writeFileAtomicMode(dest, []byte(b.JSON), 0o644)
+	}
+	_, pal, _ := parseThemeJSON([]byte(b.JSON))
+	completeThemeMap(doc, pal)
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return writeFileAtomicMode(dest, encoded, 0o644)
+}
+
+// completeThemeMap adds color tokens required (or commonly expected) by newer
+// OMP versions when a bundled or synthesized theme predates them.
+func completeThemeMap(doc map[string]any, pal themePalette) {
+	colors, ok := doc["colors"].(map[string]any)
+	if !ok {
+		colors = map[string]any{}
+		doc["colors"] = colors
+	}
+	defaults := map[string]string{
+		"thinkingText":         pal.Muted,
+		"statusLineDirty":      pal.Warning,
+		"statusLineBg":         pal.Surface,
+		"assistantMessageText": pal.Text,
+		"btwMode":              pal.Accent,
+		"mdExtensionLink":      pal.Accent,
+		"thinkingMax":          pal.Notice,
+		"thinkingPersistent":   pal.Notice,
+	}
+	for i := 1; i <= 6; i++ {
+		defaults[fmt.Sprintf("subagent%d", i)] = pal.Notice
+	}
+	for key, hex := range defaults {
+		if _, exists := colors[key]; exists {
+			continue
+		}
+		if validHexColor(hex) {
+			colors[key] = strings.ToLower(hex)
+		}
+	}
+}
+
+// ompNativeThemes lists built-in OMP theme names. They must not be shadowed
+// with generated JSON files; other fallback palettes (dracula, nord, ...) are
+// offered by omp-tabs but are not shipped by OMP, so they need a theme file
+// before OMP can load them.
+var ompNativeThemes = map[string]bool{
+	"dark":          true,
+	"light":         true,
+	"titanium":      true,
+	"dark-terminal": true,
+}
+
+func runtimeHasTheme(runtime *runtimeThemeReport, id string) bool {
+	if runtime == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(runtime.Name), id) {
+		return true
+	}
+	for _, item := range runtime.Themes {
+		if strings.EqualFold(strings.TrimSpace(item.Name), id) {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureThemeInstalled makes an omp-tabs selectable theme loadable by OMP:
+// bundled originals are written as-is, fallback palettes are synthesized into
+// a valid OMP JSON theme. Existing files and OMP's own themes are left alone.
+func ensureThemeInstalled(agentDir, id string, runtime *runtimeThemeReport) error {
+	id = strings.TrimSpace(id)
+	if agentDir == "" || id == "" || strings.ContainsAny(id, `/\`) {
+		return nil
+	}
+	if b, ok := findBundledTheme(id); ok {
+		return ensureBundledThemeInstalled(agentDir, b.ID)
+	}
+	if runtimeHasTheme(runtime, id) {
+		return nil
+	}
+	dest := filepath.Join(agentDir, "themes", id+".json")
+	if _, err := os.Stat(dest); err == nil {
+		return nil
+	}
+	lower := strings.ToLower(id)
+	if ompNativeThemes[lower] {
+		return nil
+	}
+	pal, ok := builtinThemeFallbacks[lower]
+	if !ok {
+		return nil
+	}
+	encoded, err := json.MarshalIndent(synthesizeThemeMap(id, pal), "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return writeFileAtomicMode(dest, encoded, 0o644)
+}
+
+func ensureConfiguredThemesInstalled(agentDir string, cfg ompAppearanceConfig, runtime *runtimeThemeReport) {
+	for _, id := range []string{cfg.ThemeDark, cfg.ThemeLight} {
+		_ = ensureThemeInstalled(agentDir, id, runtime)
+	}
 }
 
 func sanitizeThemeSlug(s string) string {
@@ -798,7 +925,7 @@ func sanitizeThemeSlug(s string) string {
 
 func synthesizeThemeMap(name string, pal themePalette) map[string]any {
 	pal = normalizePalette(pal, "")
-	return map[string]any{
+	doc := map[string]any{
 		"name": name,
 		"vars": map[string]any{
 			"ground":  pal.Ground,
@@ -879,6 +1006,8 @@ func synthesizeThemeMap(name string, pal themePalette) map[string]any {
 			"statusLineSubagents": "notice",
 		},
 	}
+	completeThemeMap(doc, pal)
+	return doc
 }
 
 // saveCustomTheme writes a valid OMP theme JSON to <agentDir>/themes/<id>.json
@@ -1023,6 +1152,7 @@ func (a *app) pollTheme() {
 	}
 	a.runtimeTheme = &report
 	a.ompCfg = readOmpConfig(ompAgentDir())
+	ensureConfiguredThemesInstalled(ompAgentDir(), a.ompCfg, a.runtimeTheme)
 	a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
 	a.applyActiveTheme()
 }
