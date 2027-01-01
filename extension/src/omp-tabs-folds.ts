@@ -37,6 +37,10 @@ const families = new Map([
   ["web_search", "搜索"],
 ]);
 const isMcp = (name) => typeof name === "string" && name.startsWith("mcp__");
+// Buddy's stay-silent call registers empty native renderers so proactive
+// checks leave no row. Keep it out of fold groups and hidden in the presenter
+// too, since any other extension tool is claimed by the fold lookup below.
+const hiddenTools: Record<string, true> = { buddy_stay_silent: true };
 // IRC traffic between sessions. These custom messages fold into compact IRC
 // cards here; omp-tabs-irc.ts collects the same messages for the ✉ beacon,
 // Ctrl+Q jumps and the /irc reader.
@@ -2040,6 +2044,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     return tools.get(name);
   }
   const supported = (name, args) => {
+    if (hiddenTools[name]) return false;
     if (isNativeWrite(name, args)) return false;
     return families.has(name) || isMcp(name) ||
       (name !== "ask" && !recordTools.has(name) && toolInfo(name)?.source === "extension");
@@ -2582,6 +2587,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     return !!owner?.done && !!owner.result?.details?.changesOmitted;
   }
   function add(id, name, args, started = false) {
+    // A hidden call never enters a group, splits a run or buries the live group.
+    if (hiddenTools[name]) return;
     if (!id || !supported(name, args)) {
       if (id) detachDraft(id, true);
       pendingGroup = undefined;
@@ -3272,6 +3279,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   }
 
   pi.registerTranscriptPresenter((block) => {
+    // Never let a hidden call reach OMP's native card or the fold rows,
+    // not even while native details are expanded.
+    if (block?.type === "toolCall" && hiddenTools[block.toolName]) return "hidden";
     const wasSeen = Boolean(block?.id && seenIds.has(block.id));
     if (block?.id) {
       // A visible custom notice sent without triggerTurn is delivered live

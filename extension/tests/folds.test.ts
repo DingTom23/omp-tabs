@@ -744,6 +744,60 @@ test("a hidden custom message never splits a run, live or restored, while a visi
   }
 });
 
+// Buddy's stay-silent tool registers empty native renderers, so the fold
+// layer must leave it hidden instead of claiming it as an extension card.
+test("buddy_stay_silent stays hidden and out of fold groups, live and restored", () => {
+  const tools = [
+    { name: "buddy_stay_silent", sourceInfo: { source: "extension" } },
+    { name: "project_overview", sourceInfo: { source: "extension" } },
+  ];
+  const silentArgs = { reason: "nothing to report", category: "quiet" };
+  const silentResult = {
+    content: [{ type: "text", text: "Silent recorded; turn ended." }],
+    details: { outcome: "silent" },
+  };
+  const replies = [
+    {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "p1", name: "project_overview", arguments: { a: 1 } },
+        { type: "toolCall", id: "s2", name: "buddy_stay_silent", arguments: silentArgs },
+        { type: "toolCall", id: "p2", name: "project_overview", arguments: { a: 2 } },
+      ],
+      timestamp: 10,
+    },
+    { role: "toolResult", toolCallId: "p1", toolName: "project_overview", content: [{ type: "text", text: "ok" }], timestamp: 11 },
+    { role: "toolResult", toolCallId: "s2", toolName: "buddy_stay_silent", ...silentResult, timestamp: 12 },
+    { role: "toolResult", toolCallId: "p2", toolName: "project_overview", content: [{ type: "text", text: "ok" }], timestamp: 13 },
+  ];
+
+  // A silent-only wake leaves no row and consumes no group number.
+  const live = setup("zh", {}, tools);
+  live.fire("agent_start");
+  expect(live.show("buddy_stay_silent", "s1", { args: silentArgs, isPartial: true })).toBe("hidden");
+  live.fire("tool_execution_start", { toolCallId: "s1", toolName: "buddy_stay_silent", args: silentArgs });
+  live.fire("tool_execution_end", { toolCallId: "s1", result: silentResult });
+  expect(live.show("buddy_stay_silent", "s1", { args: silentArgs, result: silentResult })).toBe("hidden");
+  live.fire("agent_end");
+  live.call("project_overview", "p1");
+  expect(labelText(live.show("project_overview", "p1"))).toContain("#1.1");
+
+  // Mixed turn: the two visible extension calls fold together, the silent call is not counted.
+  const mixed = setup("zh", {}, tools);
+  mixed.fire("tool_execution_start", { toolCallId: "p1", toolName: "project_overview", args: { a: 1 } });
+  mixed.fire("tool_execution_start", { toolCallId: "s2", toolName: "buddy_stay_silent", args: silentArgs });
+  mixed.fire("tool_execution_start", { toolCallId: "p2", toolName: "project_overview", args: { a: 2 } });
+  expect(mixed.show("buddy_stay_silent", "s2", { args: silentArgs, result: silentResult })).toBe("hidden");
+  const mixedLabel = labelText(mixed.show("project_overview", "p1", { args: { a: 1 } }));
+  expect(mixedLabel).toContain("2 项操作");
+  expect(mixedLabel).not.toContain("3 项操作");
+
+  // Restored history rebuilds the same rows without the silent call.
+  const restored = setup("zh", { getBranch: () => replies.map((message) => ({ type: "message", message })) }, tools);
+  expect(restored.show("buddy_stay_silent", "s2", { args: silentArgs, result: silentResult })).toBe("hidden");
+  expect(labelText(restored.show("project_overview", "p1", { args: { a: 1 } }))).toContain("2 项操作");
+});
+
 // OMP persists a compaction as a `compaction` entry (and, for idle/shake
 // compactions, a `shake-delta-v1` custom entry carrying the marker). The live
 // extension event is `session_compact`. Both paths must end the current run.
