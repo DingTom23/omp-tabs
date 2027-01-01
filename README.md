@@ -131,7 +131,7 @@ Commands: `/buddy [open|memory|settings|mcp [list|on <name...>|off <name...>|onl
 
 **Buddy triggers** live under **Settings → Triggers** (`triggers:` in `omp-tabs.yml`). By default only **hook-back receipts** are on: when a session finishes work Buddy assigned with `message_session`, a compact receipt returns through the normal incoming card and wakes Buddy automatically. Ambient **new commits**, **scheduled scans** and **background tab completion** triggers default off and can be enabled independently. See [Buddy triggers](docs/configuration.md#buddy-triggers-and-hook-back-receipts).
 
-Ordinary coding tabs get a separate, lightweight **Project Memory** at `<sessionDir>/memory/MEMORY.md` (plus topic `.md` files in `<sessionDir>/memory/`). It auto-loads the first 200 lines or 25 KB (after stripping YAML frontmatter and HTML comments) once at session start and freezes that block for the session to protect prompt cache. Oversized writes/edits to `MEMORY.md` receive a gentle reminder to split details into topic files. Buddy reads `MEMORY.md` read-only and keeps its own five ledgers isolated.
+Ordinary coding tabs can save lasting preferences, corrections and project decisions for future sessions in **Project Memory** (`<sessionDir>/memory/MEMORY.md`). You can ask the agent to remember, correct or forget a detail in plain language. The agent creates the index when it first saves a note. Each session starts with a fixed snapshot of the first 200 lines or 25 KB and reads topic files on demand. Buddy can read the index and keeps its own five ledgers separate.
 
 ## Workflows
 

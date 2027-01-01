@@ -253,7 +253,9 @@ Configure under **Settings → Triggers** or under `triggers:` in `~/.omp/agent/
 
 All trigger decisions (fired, disabled, duplicate, throttled, timeout, receipt sent/failed, fallback wake) are appended best-effort to `<sessionDir>/.omp-tabs-buddy/trigger-log.jsonl` and rotated after about 256 KB. Task files are cleaned after one hour; failures degrade quietly without changing normal messaging or session behavior.
 
-Ordinary coding tabs use a separate **Project Memory** at `<sessionDir>/memory/MEMORY.md` (with topic `.md` files in the same directory). At session start it loads the first **200 lines or 25 KB** (UTF-8, after stripping leading YAML frontmatter and HTML comments) and freezes that block for the entire session so edits from any tab never invalidate prompt cache. Editing or writing `MEMORY.md` past the cap triggers a concise `tool_result` reminder to move details into topic files.
+Ordinary coding tabs that share a session directory also share **Project Memory** at `<sessionDir>/memory/MEMORY.md`. The agent decides which preferences, corrections, project decisions and external references will help in future sessions. You can ask it to remember, correct or forget something. It is instructed to respect read-only tasks, skip secrets and temporary details, and never treat a note as permission to act.
+
+The agent creates the index on the first useful note and reads the latest files before updating them. At startup, each session loads the first **200 lines or 25 KB** of the index (UTF-8, after stripping leading YAML frontmatter and HTML comments), whichever comes first. That snapshot stays fixed even when another tab updates the file. Topic files in the same directory load on demand. If a write or edit leaves the index over the limit, the agent gets a reminder to move details into topic files.
 
 ## Workflows
 

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -84,6 +84,35 @@ test("readProjectAgentMemory strips frontmatter and HTML comments and enforces 2
   expect(huge.bytes).toBeLessThanOrEqual(PROJECT_MEMORY_MAX_BYTES);
 });
 
+test("ordinary tabs share a memory index, keep independent snapshots and load no topic bodies", () => {
+  const first = fakeHost();
+  const { sessionDir } = first;
+  const directory = projectMemoryDir(sessionDir);
+  const file = projectMemoryFile(sessionDir);
+  const prompt = (host) => host.fire("before_agent_start", { systemPrompt: ["base"] }).systemPrompt[1];
+  first.fire("session_start");
+  expect(existsSync(directory)).toBe(false);
+  const empty = prompt(first);
+  expect(empty).toContain(file);
+  expect(empty).toMatch(/remember.*correct.*forget/i);
+  expect(empty).toMatch(/proactively save/i);
+  expect(empty).toContain("read-only");
+  expect(empty).toContain("secrets");
+  expect(existsSync(directory)).toBe(false);
+
+  mkdirSync(directory);
+  const entry = "- [Release decisions](release.md)";
+  writeFileSync(join(directory, "release.md"), "Detailed rollout schedule");
+  writeFileSync(file, entry);
+  const second = fakeHost({ sessionDir, sessionId: "s-2" });
+  const loaded = prompt(second);
+  expect(loaded).toContain(entry);
+  expect(loaded.split("--- Saved project memory ---")[0]).toBe(empty.split("--- Saved project memory ---")[0]);
+  expect(loaded).not.toContain("Detailed rollout schedule");
+  expect(prompt(first)).toBe(empty);
+  expect(prompt(fakeHost())).not.toContain(entry);
+});
+
 test("installProjectMemory freezes per session for prompt cache and refreshes on session_switch / session_clear", () => {
   const sessionDir = dir();
   mkdirSync(projectMemoryDir(sessionDir), { recursive: true });
@@ -135,8 +164,21 @@ test("installProjectMemory warns on oversize MEMORY.md writes and excludes Buddy
   const editWarn = h.fire("tool_result", { toolName: "edit", input: { path: file } });
   expect(editWarn?.additionalContext).toContain("topic .md files");
 
+  // OMP provides paths without a single input.path when editing multiple files.
+  const topic = join(projectMemoryDir(sessionDir), "topic.md");
+  const editMany = (paths) => h.fire("tool_result", { toolName: "edit", input: { paths }, details: { editedPaths: paths } });
+  expect(editMany([topic, file])?.additionalContext).toContain("exceeding");
+  expect(editMany([topic, join(sessionDir, "other", "MEMORY.md")])).toBeUndefined();
+  const relative = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, getCwd: () => sessionDir } };
+  const paths = ["memory/topic.md", "memory/MEMORY.md"];
+  expect(h.fire("tool_result", { toolName: "edit", input: { paths } }, relative)?.additionalContext).toContain("exceeding");
+  expect(h.fire("tool_result", { toolName: "edit", input: { paths }, details: { editedPaths: [topic] } }, relative)).toBeUndefined();
+
   // Unrelated files or failed tool calls produce no warning.
   expect(h.fire("tool_result", { toolName: "write", input: { path: join(sessionDir, "other.md") } })).toBeUndefined();
   expect(h.fire("tool_result", { toolName: "write", input: { path: file }, isError: true })).toBeUndefined();
   expect(h.fire("tool_result", { toolName: "write", input: { path: file } }, { ...h.ctx, agent: { kind: "sub" } })).toBeUndefined();
+
+  writeFileSync(file, "- compact index\n");
+  expect(editMany([file, topic])).toBeUndefined();
 });

@@ -131,7 +131,7 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 
 **Buddy 触发器** 位于 **设置 → Buddy 触发**（`omp-tabs.yml` 的 `triggers:`）。默认只开启 **派活完成回调**：其他会话完成 Buddy 通过 `message_session` 派出的任务时，会通过现有入站卡片把紧凑回执送回 Buddy 并自动唤醒 Buddy。环境型的 **新 commit**、**定时扫描** 和 **后台标签完成** 默认关闭，可按需分别开启。详见[Buddy 触发器与派活完成回调](docs/configuration.zh-CN.md#buddy-触发器与派活完成回调)。
 
-普通编程标签配有独立轻量的 **项目记忆（`MEMORY.md`）**，位于 `<sessionDir>/memory/MEMORY.md`（主题文件同目录）。会话启动时按 Claude Code 口径（去除 YAML frontmatter 和 HTML 注释后）只读取前 **200 行或 25 KB**（先到为准），并在本会话内冻结该块以保护 Prompt Cache；若 `write`/`edit` 使 `MEMORY.md` 超出限制，会收到拆分为主题文件的轻量提示。Buddy 可只读查阅 `MEMORY.md`，但与自身的五本账本物理隔离。
+普通编程标签可以把长期偏好、纠正和项目决定保存到**项目记忆**（`<sessionDir>/memory/MEMORY.md`），供后续会话使用。你也可以直接告诉模型要记住、更正或忘记什么。模型首次保存时才创建索引。每个会话启动时加载索引前 200 行或 25 KB 的固定快照，按需读取主题文件。Buddy 可只读查阅索引，自己的五本账本仍独立保存。
 
 ## Workflows（动态工作流）
 
