@@ -1874,9 +1874,16 @@ test("a streaming read never switches to OMP's hidden presentation", async () =>
   await started;
   fire("agent_start");
   fire("tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "echo" } });
-  // The read streams as our draft look...
+  // The read joins the active fold group immediately as a zero-row blankRead
+  // presentation (never "hidden"), while the group's own live look already
+  // displays it.
   const draft = show("read", "r1", { args: { path: "a.ts:1-5" }, isPartial: true });
-  expect(draft.compact.label[0].look.live).toBe(true);
+  expect(draft).not.toBe("hidden");
+  expect(draft).not.toBe("compact");
+  expect(draft.compact.label[0].look.rows).toEqual([]);
+  const liveGroupLook = show("bash", "b1").compact.label[0].look;
+  expect(liveGroupLook.live).toBe(true);
+  expect(liveGroupLook.rows.map((r) => r.spans.map((s) => s.t).join("")).join("\n")).toContain("a.ts:1-5");
   // ...then joins the fold group as a non-first item. OMP's read-group block
   // paints a native `• Read path` row when an entry moves from a compact label
   // to `hidden`, so the row must stay a zero-row compact presentation instead.

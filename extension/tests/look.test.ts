@@ -19,6 +19,7 @@ const draw = (look, { width = 100, at = 0, wall = 10_000 } = {}) => {
 
 function setup(lang = "zh", history = [], options = {}) {
   const events = new Map();
+  const refreshed = [];
   let present;
   const toggle = installFolds(
     { on: (name, fn) => events.set(name, fn), registerTranscriptPresenter: (fn) => (present = fn) },
@@ -31,17 +32,18 @@ function setup(lang = "zh", history = [], options = {}) {
     mode: "tui",
     agent: { kind: "main" },
     sessionManager: { getBranch: () => history.map((message) => ({ type: "message", message })) },
-    ui: { refreshTranscript() {} },
+    ui: { refreshTranscript: (ids) => refreshed.push(...ids) },
   };
   const fire = (name, ev = {}) => events.get(name)(ev, ctx);
   const ask = (id, extra = {}) => present({ type: "toolCall", toolName: "bash", id, ...extra });
-  const look = (id) => ask(id).compact?.label[0].look;
+  const look = (id, extra = {}) => ask(id, extra).compact?.label[0].look;
   return {
     fire,
     toggle,
     ask,
     present,
     look,
+    refreshed,
     text: (id, opts) => plain(draw(look(id), opts).rows),
     start: (id, args = {}, name = "bash") =>
       fire("tool_execution_start", { toolCallId: id, toolName: name, args: { command: "echo " + id, ...args } }),
@@ -588,5 +590,177 @@ test("newest live command group renders without a full-width background block", 
   s.end("a", "ok");
   const rows = paintRows(s.look("a"), 80, theme, () => 0, 10_000, "subtle");
   expect(rows.join("\n")).not.toContain("\x1b[48;2;");
+  s.fire("session_shutdown");
+});
+
+test("streaming drafts join the active group directly and promote in place without flashing outside", async () => {
+  const original = { ...appearance };
+  const s = setup("zh");
+  try {
+    await s.fire("session_start");
+    s.fire("agent_start");
+    // 1 -> 2: first real item + streaming draft
+    s.start("a", { command: "echo a" });
+    expect(s.text("a")).toEqual(["● echo a  0.0s  #1.1 ▸"]);
+    const draftB = s.ask("b", { args: { command: "echo b" } });
+    expect(draftB).toBe("hidden");
+    expect(s.text("a")).toEqual([
+      "● 正在运行 2 条命令  0.0s  #1 ▾",
+      "  ├ ● echo a  0.0s  #1.1 ▸",
+      "  └ ● echo b",
+    ]);
+    // 2 -> 3: another streaming draft joins before b starts
+    expect(s.ask("c", { args: { command: "echo c" } })).toBe("hidden");
+    expect(s.text("a")).toEqual([
+      "● 正在运行 3 条命令  0.0s  #1 ▾",
+      "  ├ ● echo a  0.0s  #1.1 ▸",
+      "  ├ ● echo b",
+      "  └ ● echo c",
+    ]);
+    // Promote b in place: ref #1.2 appears inside the group without losing c.
+    s.start("b", { command: "echo b" });
+    expect(s.text("a")).toEqual([
+      "● 正在运行 3 条命令  0.0s  #1 ▾",
+      "  ├ ● echo a  0.0s  #1.1 ▸",
+      "  ├ ● echo b  0.0s  #1.2 ▸",
+      "  └ ● echo c",
+    ]);
+    // Respects manual collapse and liveGroup: "collapsed"
+    s.toggle(1);
+    expect(s.text("a")).toEqual(["● 正在运行 3 条命令  0.0s  #1 ▸"]);
+    expect(s.ask("d", { args: { command: "echo d" } })).toBe("hidden");
+    expect(s.text("a")).toEqual(["● 正在运行 4 条命令  0.0s  #1 ▸"]);
+    // message_end promotes remaining or clears unexecuted drafts
+    s.fire("message_end", {
+      message: {
+        role: "assistant",
+        timestamp: 10,
+        content: [
+          { type: "toolCall", id: "a", name: "bash", arguments: { command: "echo a" } },
+          { type: "toolCall", id: "b", name: "bash", arguments: { command: "echo b" } },
+        ],
+      },
+    });
+    expect(s.text("a")).toEqual(["● 正在运行 2 条命令  0.0s  #1 ▸"]);
+    // Also respects liveGroup: "collapsed" on a fresh active group
+    Object.assign(appearance, { liveGroup: "collapsed" });
+    s.start("e", { command: "echo e" });
+    expect(s.ask("f", { args: { command: "echo f" } })).toBe("hidden");
+    expect(s.text("a")).toEqual(["● 正在运行 4 条命令  0.0s  #1 ▸"]);
+  } finally {
+    s.fire("session_shutdown");
+    Object.assign(appearance, original);
+  }
+});
+
+test("parallel first-turn streaming drafts group in the first draft block and transfer into group #1", async () => {
+  const s = setup("en");
+  await s.fire("session_start");
+  s.fire("agent_start");
+  const first = s.ask("p1", { args: { command: "echo 1" } });
+  expect(first.compact.label[0].look.live).toBe(true);
+  expect(s.ask("p2", { args: { command: "echo 2" } })).toBe("hidden");
+  expect(s.ask("p3", { args: { command: "echo 3" } })).toBe("hidden");
+  expect(plain(draw(s.look("p1", { args: { command: "echo 1" } })).rows)).toEqual([
+    "● Running 3 commands",
+    "  ├ ● echo 1",
+    "  ├ ● echo 2",
+    "  └ ● echo 3",
+  ]);
+  // Start p2 first (out-of-order execution): remaining drafts p1, p3 move into group #1,
+  // and p1's old owner block is refreshed.
+  s.refreshed.length = 0;
+  s.start("p2", { command: "echo 2" });
+  expect(s.text("p2")).toEqual([
+    "● Running 3 commands  0.0s  #1 ▾",
+    "  ├ ● echo 2  0.0s  #1.1 ▸",
+    "  ├ ● echo 1",
+    "  └ ● echo 3",
+  ]);
+  await Bun.sleep(30);
+  expect(s.refreshed).toContain("p1");
+  expect(s.refreshed).toContain("p2");
+  expect(s.ask("p1", { args: { command: "echo 1" } })).toBe("hidden");
+  s.fire("session_shutdown");
+});
+
+test("assistant text_delta isolates later streaming drafts into a new pending group below prose", async () => {
+  const s = setup("en");
+  await s.fire("session_start");
+  s.fire("agent_start");
+  s.start("a", { command: "echo a" });
+  s.fire("message_end", {
+    message: {
+      role: "assistant",
+      timestamp: 1,
+      content: [{ type: "toolCall", id: "a", name: "bash", arguments: { command: "echo a" } }],
+    },
+  });
+  s.end("a", "ok");
+  // Prose arrives on a new message timestamp: settle group #1 and isolate subsequent drafts.
+  s.say("Now checking next step.", 2);
+  expect(s.text("a")).toEqual(["  echo a  #1.1 ▸"]);
+  const d1 = s.ask("b", { args: { command: "echo b" } });
+  expect(d1.compact.label[0].look).toBeTruthy();
+  expect(s.ask("c", { args: { command: "echo c" } })).toBe("hidden");
+  expect(s.text("a")).toEqual(["  echo a  #1.1 ▸"]);
+  expect(plain(draw(s.look("b", { args: { command: "echo b" } })).rows)).toEqual([
+    "● Running 2 commands",
+    "  ├ ● echo b",
+    "  └ ● echo c",
+  ]);
+  s.fire("session_shutdown");
+});
+
+test("streaming draft guards: held groups stay untouched, ambiguous writes stay standalone until path settles, content chunks do not spam refresh, and agent_end cleans up", async () => {
+  const s = setup("en");
+  await s.fire("session_start");
+  s.fire("agent_start");
+  // 1) A held (scrollback-pinned) group must not absorb new streaming drafts.
+  s.start("h1", { command: "echo h1" });
+  s.end("h1", "done");
+  // Force held via a buried call (e.g. unsupported native tool card below it).
+  s.fire("tool_execution_start", { toolCallId: "ask1", toolName: "ask", args: { questions: [] } });
+  s.text("h1"); // recomputes group.held
+  s.start("h2", { command: "echo h2" });
+  s.end("h2", "done2");
+  // Directly simulate buried/held on group #2's front
+  s.fire("tool_execution_start", { toolCallId: "ask2", toolName: "ask", args: { questions: [] } });
+  expect(s.look("h2").still).toBe(true);
+  const standalone = s.ask("afterHeld", { args: { command: "echo after" } });
+  expect(standalone.compact?.label?.[0]?.look).toBeTruthy();
+  expect(s.text("h2")).toEqual(["● echo h2  #2.1 ▸", "  ⎿ done2"]);
+
+  // 2) Fresh turn: write with missing/empty path or special scheme stays standalone,
+  //    joins once a normal path arrives, and ignores streaming content updates.
+  s.fire("agent_start");
+  s.start("base", { command: "echo base" });
+  const wMissing = s.present({ type: "toolCall", id: "w1", toolName: "write", args: {} });
+  expect(wMissing.compact?.label?.[0]?.look).toBeTruthy();
+  const wScheme = s.present({ type: "toolCall", id: "w2", toolName: "write", args: { path: "agent://peer" } });
+  expect(wScheme).toBeUndefined();
+  const wPrefix = s.present({ type: "toolCall", id: "w3", toolName: "write", args: { path: "cfg:" } });
+  expect(wPrefix.compact?.label?.[0]?.look).toBeTruthy();
+  // Once w1's path settles to a regular file, it joins the active group immediately.
+  const wFile = s.present({ type: "toolCall", id: "w1", toolName: "write", args: { path: "src/app.ts", content: "a" } });
+  expect(wFile).toBe("hidden");
+  expect(s.text("base").join("\n")).toContain("src/app.ts");
+
+  await Bun.sleep(30);
+  s.refreshed.length = 0;
+  // Streaming more content for the same file path must not trigger refreshTranscript.
+  s.present({ type: "toolCall", id: "w1", toolName: "write", args: { path: "src/app.ts", content: "a\nb\nc\nd".repeat(50) } });
+  await Bun.sleep(30);
+  expect(s.refreshed).toEqual([]);
+
+  // 3) agent_end clears aborted drafts from the group and refreshes both the group and aborted draft IDs.
+  s.refreshed.length = 0;
+  s.fire("agent_end");
+  await Bun.sleep(30);
+  expect(s.text("base")).toEqual(["● echo base  #3.1 ▸"]);
+  expect(s.refreshed).toContain("base");
+  expect(s.refreshed).toContain("w1");
+  expect(s.refreshed).toContain("w3");
+  expect(s.refreshed).not.toContain("w2");
   s.fire("session_shutdown");
 });
