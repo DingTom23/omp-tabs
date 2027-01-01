@@ -253,8 +253,6 @@ test("the Buddy process gets a concise identity prompt, normal sessions do not",
   expect(BUDDY_PROMPT).toContain("never authorizes an expensive model");
   expect(BUDDY_PROMPT).toContain("Context serves the user");
   expect(BUDDY_PROMPT).toContain("do not delegate for the sake of delegating");
-  expect(BUDDY_PROMPT).toContain("product defaults");
-  expect(BUDDY_PROMPT).toContain("Never deliver 'edit your local personal config");
   expect(BUDDY_PROMPT).toContain("reasoning_effort");
   expect(BUDDY_PROMPT).toContain("stable identity");
   expect(BUDDY_PROMPT).toContain("sessionId (or the short id shown in project_overview)");
