@@ -585,10 +585,10 @@ export function installWorkflow(pi, options = {}) {
     loadMode: "essential",
     approval: "exec",
     description:
-      "Run a Claude-style workflow script on OMP's eval kernel. JS scripts use `export const meta = {name, description, phases}` and return a final report; available globals: `agent(prompt, {label, phase, schema, model, agent, agentType, isolated, apply, merge})`, `parallel(thunks)`, `pipeline(items, ...stages)`, `phase(title)`, `log(message)`, `args`, `meta`, `budget`. Saved workflows live in `.omp/workflows/<name>.js` or `.claude/workflows/<name>.js` (project) and `~/.omp/workflows/` or `~/.claude/workflows/` (user). Pass `name`, or `script`/`path` for inline or arbitrary files.",
+      "Use for substantive multi-step work that benefits from many parallel agents: codebase-wide audits, large migrations, cross-checked research, multi-angle design, or generate→verify loops. Prefer `workflow` for wide fan-out or multi-stage scripts (intermediate results stay in script variables, not your context); use `subsession`/`task` for a few conversational or long-running workers. Run a Claude-style workflow script on OMP's eval kernel. JS scripts use `export const meta = {name, description, phases}` and return a final report; available globals: `agent(prompt, {label, phase, schema, model, agent, agentType, isolated, apply, merge})`, `parallel(thunks)`, `pipeline(items, ...stages)`, `phase(title)`, `log(message)`, `args`, `meta`, `budget`. Saved workflows live in `.omp/workflows/<name>.js` or `.claude/workflows/<name>.js` (project) and `~/.omp/workflows/` or `~/.claude/workflows/` (user). Call with no `name`/`script`/`path` to list saved workflows. Pass `name`, or `script`/`path` for inline or arbitrary files.",
     parameters: T.Object({
       name: T.Optional(T.String({ description: "Saved workflow name (file name without .js)." })),
-      script: T.Optional(T.String({ description: "Inline workflow JS source (trusted code; use only when needed)." })),
+      script: T.Optional(T.String({ description: "Inline workflow JS source for this task (trusted code)." })),
       path: T.Optional(T.String({ description: "Path to a workflow .js file, relative to the session cwd or absolute." })),
       args: T.Optional(T.String({ description: "JSON-encoded value passed to the script as the global args." })),
       timeout: T.Optional(T.Number({ description: "Timeout in seconds (default 1800, max 3600)." })),
@@ -602,6 +602,25 @@ export function installWorkflow(pi, options = {}) {
       } catch (error) {
         return workflowErrorResult(`Invalid workflow args JSON: ${errorMessage(error)}`);
       }
+      const cwd = contextCwd(c, options);
+      const home = homeDir(env, options.home);
+      if (!p.name && !p.script && !p.path) {
+        const entries = listWorkflowScripts({ cwd, env, home });
+        const text = entries.length
+          ? entries
+              .map((entry) => {
+                const scope = entry.scope === "user" ? "user" : "project";
+                const description = entry.description ? ` — ${entry.description}` : "";
+                const phases = entry.phases?.length ? ` — phases: ${entry.phases.join(" → ")}` : "";
+                return `- ${entry.name} (${scope})${description}${phases}`;
+              })
+              .join("\n")
+          : "No saved workflows. Save one under .omp/workflows/<name>.js or .claude/workflows/<name>.js (project) or ~/.omp/workflows/ (user), or pass an inline script.";
+        return {
+          content: [{ type: "text", text }],
+          details: { ok: true, workflows: entries.map((entry) => entry.name) },
+        };
+      }
       const result = await runWorkflow(
         { name: p.name, script: p.script, path: p.path, timeout: p.timeout },
         {
@@ -609,8 +628,8 @@ export function installWorkflow(pi, options = {}) {
           pi,
           env,
           ctx: c,
-          cwd: contextCwd(c, options),
-          home: homeDir(env, options.home),
+          cwd,
+          home,
           args,
           signal,
           callId,

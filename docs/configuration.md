@@ -269,6 +269,17 @@ The `workflow` tool is an `exec`-tier extension tool (subject to OMP approval) t
 
 Compatibility globals: `agent(prompt, opts)` returning the subagent's text or schema-validated data, `parallel(thunks)` and `pipeline(items, ...stages)` mapping failed items/stages to `null` (pipeline skips later stages for a failed item), plus OMP eval's `phase`, `log`, `budget`, `wait` and related helpers. Limits are 16 concurrent agents, 1,000 `agent()` calls and 4,096 pipeline items. `opts.model` accepts an exact `provider/model` selector or `haiku` (mapped to the bundled `sonic` agent); `sonnet`/`opus` use the default subagent model, and role aliases are not accepted by OMP's eval bridge. Scripts can use `opts.phase` for progress labels and `opts.schema`/`opts.schemaMode`, `opts.label`, `opts.agent`/`opts.agentType`, `opts.isolated`, `opts.apply`, `opts.merge` and `opts.tools` are forwarded when present. There is no resume cache yet.
 
+## Ultra mode
+
+Ultra mode is a session-scoped orchestration policy inspired by Claude Code's `ultracode` setting, independent of reasoning effort. The extension hooks `before_agent_start` and appends a `# Ultra mode` block to the system prompt (without rewriting OMP's own template), asking the model to plan substantive tasks as dynamic workflows and parallel subagents while keeping the main context for planning, judgment and user communication.
+
+- `/ultra [on | off | status]`: no argument toggles the mode, `on`/`off` set it explicitly and `status` reports it. The setting is stored as a custom session entry (`omp-tabs-ultra`) on the conversation branch: resume and fork keep it, while `/new` and `/clear` start off.
+- Prompt keyword: including the standalone word `ultracode` (case-insensitive, outside inline backticks and fenced code blocks) in a user message injects the Ultra block for that request only, without changing the session toggle.
+- Injected content: decide whether the task warrants orchestration (trivial requests are answered directly); use `workflow` for wide fan-out, multi-stage or cross-checked work and `subsession` (or `task` when unavailable) for a few conversational or long-running parallel slices; includes a workflow-script cheatsheet and example, the saved workflows available to the project/user (up to 20) and a quality bar requiring independent verification.
+- Indicator: while on, `ctx.ui.setStatus("ultra", "⚡ Ultra mode")` shows `⚡ Ultra mode` in the status line; subagents do not inherit the mode.
+- Relation to the `workflow` tool: Ultra mode only raises the chance the model chooses orchestration on its own; the `workflow` tool description also states when to use it, and calling it without `name`/`script`/`path` lists saved workflows.
+- Cost: Ultra mode spends more tokens and agent calls; turn it off for routine edits.
+
 ## Terminal forwarding
 
 OMP Tabs draws the screen itself, so by default nothing OMP tells the terminal gets out. Switch on what you need.

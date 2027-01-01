@@ -517,3 +517,25 @@ test("command falls back to notify without a custom UI and ignores non-main cont
   expect(h.statuses.length).toBe(before);
   expect(h.notices.at(-1).text).toBe("hi there");
 });
+
+test("workflow tool lists saved workflows when called without a source and steers toward orchestration", async () => {
+  const cwd = dir();
+  const home = dir();
+  mkdirSync(join(cwd, ".omp", "workflows"), { recursive: true });
+  writeFileSync(
+    join(cwd, ".omp", "workflows", "triage.js"),
+    `export const meta = { name: "triage", description: "Scan and verify", phases: [{ title: "Scan" }, { title: "Verify" }] };\nreturn 1;`
+  );
+  const h = host({ cwd, home });
+  const tool = h.tools.get("workflow");
+  expect(tool.description).toContain("Use for substantive multi-step work");
+  expect(tool.description).toContain("Call with no `name`/`script`/`path` to list saved workflows");
+  const listed = await tool.execute("call-list", {}, undefined, undefined, h.ctx);
+  expect(listed.isError).toBeUndefined();
+  expect(listed.content[0].text).toBe("- triage (project) — Scan and verify — phases: Scan → Verify");
+  expect(listed.details).toEqual({ ok: true, workflows: ["triage"] });
+
+  const empty = host({ cwd: dir(), home: dir() });
+  const none = await empty.tools.get("workflow").execute("call-empty", {}, undefined, undefined, empty.ctx);
+  expect(none.content[0].text).toContain("No saved workflows");
+});

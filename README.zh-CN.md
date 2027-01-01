@@ -166,6 +166,16 @@ return await pipeline(
 - `model` 支持精确的 OMP `provider/model` 选择器或 Claude 的 `haiku` 档（映射到内置 `sonic` agent）；`sonnet`/`opus` 使用 OMP 默认子代理配置。OMP eval 此处不接受 `@smol` 这类角色别名。
 - Workflow 脚本是拥有 Bun 与文件系统权限的本地可信 JavaScript。`workflow` 工具属于 `exec` 审批等级（受 OMP 审批控制），`/workflow` 则由用户显式输入触发。静态 import 会被提升到脚本顶部；当前尚无断点续跑缓存。
 
+### Ultra 模式
+
+Ultra 模式是仿照 Claude Code `ultracode` 的会话级编排策略，不改变思考强度：开启后扩展会在系统提示词末尾附加一段指令，要求模型对实质任务默认拆解成动态 workflow 和并行子代理，而不是全部在主上下文里串行完成。
+
+- 用 `/ultra on`、`/ultra off` 或 `/ultra`（切换）开关；`/ultra status` 查看状态。设置记录在会话分支上，恢复/分叉会保留，`/new` 和 `/clear` 则从关闭开始。
+- 在单条提示里写 `ultracode` 关键词可只对这一条请求启用（会话开关仍关闭时也有效）；反引号内或代码块里的 `ultracode` 不算触发。
+- 开启时，附加块会列出已保存的 workflow、说明 `workflow` 与 `subsession`/`task` 各自何时使用、给出 workflow 脚本速查示例，并要求模型用独立代理交叉验证结果；状态栏显示 `⚡ Ultra mode`。
+- `workflow` 工具描述也会说明何时该用它；不带 `name`/`script`/`path` 调用 `workflow` 会列出已保存脚本。
+- Ultra 模式比串行工作消耗更多 token 和代理调用，日常小改动请关闭。
+
 顶栏、溢出计数和侧边栏共用七态语义状态，多个状态同时存在时最紧急的优先：**◉** 工作中（蓝）· **!** 等待审批或输入（琥珀）· **◆** 后台执行失败（红）· **✉** 后台收到未读消息（紫）· **●** 后台已完成（绿）· **○** 已恢复但尚未启动（暗）· **·** 空闲（暗）。拖选时会暂时冻结当前标签的终端内容和滚动历史，后台仍然运行。弹窗接管鼠标时，按住 Shift 拖选可使用 Windows Terminal 的原生选择。复制多页详情时，参数、命令和结果可能包含敏感信息。
 
 ## 子会话

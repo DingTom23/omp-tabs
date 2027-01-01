@@ -269,6 +269,17 @@ Buddy 采用紧凑上下文：系统提示、约 2,400 字符的记忆摘要（�
 
 兼容全局量：`agent(prompt, opts)` 返回子代理文本或经 schema 校验的数据；`parallel(thunks)` 与 `pipeline(items, ...stages)` 将失败项/阶段映射为 `null`（pipeline 会跳过失败项的后续阶段）；另可使用 OMP eval 的 `phase`、`log`、`budget`、`wait` 等辅助函数。限制为 16 个并发 agent、1,000 次 `agent()` 调用和 4,096 个 pipeline 项。`opts.model` 接受精确的 `provider/model` 选择器或 `haiku`（映射到内置 `sonic` agent）；`sonnet`/`opus` 使用默认子代理模型，OMP eval 桥不接受角色别名。脚本可通过 `opts.phase` 标记进度；`opts.schema`/`opts.schemaMode`、`opts.label`、`opts.agent`/`opts.agentType`、`opts.isolated`、`opts.apply`、`opts.merge`、`opts.tools` 会在提供时转发。当前尚无断点续跑缓存。
 
+## Ultra 模式
+
+Ultra 模式是仿照 Claude Code `ultracode` 的会话级编排策略，和思考强度相互独立。扩展通过 `before_agent_start` 在系统提示词末尾附加一段 `# Ultra mode` 指令（不修改 OMP 自带的提示词模板），要求模型对实质任务默认拆解成动态 workflow 与并行子代理，并保留主上下文用于规划、判断和与用户沟通。
+
+- `/ultra [on | off | status]`：无参数切换开关，`on`/`off` 显式设置，`status` 报告当前状态。设置以自定义会话 entry（`omp-tabs-ultra`）记录在当前会话分支上：恢复、分叉会保留；`/new`、`/clear` 后从关闭开始。
+- 提示词关键词：在单条用户消息中包含独立的 `ultracode` 词（不区分大小写，反引号内联代码和 fenced 代码块除外）时，只对该条请求注入 Ultra 指令，不改变会话开关。
+- 注入内容：先判断任务是否值得编排（琐碎请求直接做）；实质任务优先用 `workflow` 做大规模扇出、多阶段或交叉验证，用 `subsession`（不可用时 `task`）做少量需要对话或长时运行的并行分片；附带 workflow 脚本速查与示例、当前已保存 workflow 列表（最多 20 个）以及用独立代理验证结果的质量要求。
+- 状态提示：开启时通过 `ctx.ui.setStatus("ultra", "⚡ Ultra mode")` 在状态栏显示 `⚡ Ultra mode`；子代理不继承该模式。
+- 与 `workflow` 工具的关系：Ultra 模式只是提高模型主动使用编排的概率；`workflow` 工具描述本身也写明了适用场景，并且不带 `name`/`script`/`path` 调用时会列出已保存的 workflow。
+- 消耗：Ultra 模式会增加 token 与代理调用，日常小改动建议关闭。
+
 ## 终端转发
 
 OMP Tabs 自己绘制画面，OMP 发给终端的控制信息默认不会传出去。需要时逐项打开。

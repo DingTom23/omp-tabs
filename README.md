@@ -166,6 +166,16 @@ return await pipeline(
 - `model` accepts an exact OMP `provider/model` selector or Claude's `haiku` tier (mapped to the bundled `sonic` agent); `sonnet`/`opus` use OMP's default subagent configuration. OMP eval does not accept role aliases such as `@smol` here.
 - Workflow scripts are local trusted JavaScript with Bun and filesystem access. The `workflow` tool is an `exec`-tier tool (subject to OMP approval), and `/workflow` is explicit user invocation. Static imports are hoisted; there is no checkpoint/resume cache yet.
 
+### Ultra mode
+
+Ultra mode is a session-scoped orchestration policy inspired by Claude Code's `ultracode` setting. It does not change reasoning effort: while it is on, the extension appends a system-prompt block telling the model to plan substantive tasks as dynamic workflows and parallel subagents instead of doing everything serially in the main context.
+
+- Toggle it with `/ultra on`, `/ultra off`, or `/ultra` (toggle); `/ultra status` reports the current state. The setting is recorded on the conversation branch, so resume/fork keep it while `/new` and `/clear` start off.
+- Prefix a single prompt with the `ultracode` keyword to opt that request in even when the session toggle is off; occurrences inside backticks or fenced code blocks are ignored.
+- While active, the block lists saved workflows, explains when to use `workflow` versus `subsession`/`task`, includes a short workflow-script cheatsheet and asks the model to cross-check findings with independent agents. The status line shows `⚡ Ultra mode`.
+- The `workflow` tool description also tells the model when to use it; calling `workflow` with no `name`/`script`/`path` lists saved workflows.
+- Ultra mode spends more tokens and agent calls than working serially; turn it off for routine edits.
+
 Tabs share seven semantic states across the bar, overflow counters and sidebar, with the most urgent one winning: **◉** working (blue) · **!** waiting for approval or input (amber) · **◆** failed in the background (red) · **✉** unread background message (purple) · **●** finished in the background (green) · **○** restored but not started yet (dim) · **·** idle (dim). Dragging a selection holds the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
 
 ## Subsessions
