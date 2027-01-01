@@ -146,3 +146,83 @@ func TestSettingsOmpGroupLivePreviewAndReorderKeys(t *testing.T) {
 		t.Fatalf("Shift+Right reorder got %v, want [model cost context_pct]", a.ompCfg.StatusLine.RightSegments)
 	}
 }
+
+func TestDefaultStatusLinePresetPreservesNativeSegmentsWhenEdited(t *testing.T) {
+	agentDir := t.TempDir()
+	cfgFile := filepath.Join(agentDir, "config.yml")
+	initial := "statusLine:\n  preset: default\n  separator: powerline-thin\n"
+	if err := os.WriteFile(cfgFile, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := readOmpConfig(agentDir)
+	wantLeft := []string{"pi", "vim", "model", "mode", "collab", "stream", "path", "git", "pr", "context_pct", "cost"}
+	left, right := effectiveSegments(cfg.StatusLine)
+	if !slices.Equal(left, wantLeft) || !slices.Equal(right, []string{"session_name"}) {
+		t.Fatalf("default preset expanded to left=%v right=%v", left, right)
+	}
+
+	cfg, err := setStatusSegmentSlot(agentDir, cfg, "model", "right")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StatusLine.Preset != "custom" {
+		t.Fatalf("preset = %q, want custom", cfg.StatusLine.Preset)
+	}
+	wantEditedLeft := []string{"pi", "vim", "mode", "collab", "stream", "path", "git", "pr", "context_pct", "cost"}
+	if !slices.Equal(cfg.StatusLine.LeftSegments, wantEditedLeft) {
+		t.Fatalf("edited left = %v, want %v", cfg.StatusLine.LeftSegments, wantEditedLeft)
+	}
+	if !slices.Equal(cfg.StatusLine.RightSegments, []string{"session_name", "model"}) {
+		t.Fatalf("edited right = %v, want [session_name model]", cfg.StatusLine.RightSegments)
+	}
+}
+
+func TestEffectiveSegmentsExpandsBundledPresetsAndCustomDefaults(t *testing.T) {
+	defaultLeft := []string{"pi", "vim", "model", "mode", "collab", "stream", "path", "git", "pr", "context_pct", "cost"}
+	tests := []struct {
+		name  string
+		sl    ompStatusLineConfig
+		left  []string
+		right []string
+	}{
+		{
+			name:  "minimal",
+			sl:    ompStatusLineConfig{Preset: "minimal"},
+			left:  []string{"vim", "path", "git"},
+			right: []string{"session_name", "mode", "context_pct"},
+		},
+		{
+			name:  "custom defaults",
+			sl:    ompStatusLineConfig{Preset: "custom"},
+			left:  []string{"vim", "model", "mode", "path", "git", "pr"},
+			right: []string{"session_name", "token_total", "cost", "context_pct"},
+		},
+		{
+			name:  "custom explicit empty",
+			sl:    ompStatusLineConfig{Preset: "custom", LeftSegments: []string{}, RightSegments: []string{}},
+			left:  []string{},
+			right: []string{},
+		},
+		{
+			name:  "unknown falls back to default",
+			sl:    ompStatusLineConfig{Preset: "unknown"},
+			left:  defaultLeft,
+			right: []string{"session_name"},
+		},
+		{
+			name:  "explicit segments ignored outside custom",
+			sl:    ompStatusLineConfig{Preset: "default", LeftSegments: []string{"model"}, RightSegments: []string{"cost"}},
+			left:  defaultLeft,
+			right: []string{"session_name"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			left, right := effectiveSegments(tc.sl)
+			if !slices.Equal(left, tc.left) || !slices.Equal(right, tc.right) {
+				t.Fatalf("got left=%v right=%v, want left=%v right=%v", left, right, tc.left, tc.right)
+			}
+		})
+	}
+}

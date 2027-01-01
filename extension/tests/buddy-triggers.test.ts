@@ -517,6 +517,58 @@ test("background tab completion inbox wakes once with attribution, dedupes and i
   expect(log).toContain('"reason":"disabled"');
 });
 
+test("background tab completions in one batch or throttle window merge into one wake", () => {
+  const stateDir = dir();
+  const config = defaultConfig({ tabCompleted: true });
+  let now = 60_000_000;
+  const sender = makeHub({
+    buddy: true, selfPid: SENDER_PID, sessionId: BUDDY, stateDir, config,
+    now: () => now, inboxPollMs: 100,
+    minIntervalMs: { newCommit: 30_000, schedule: 0, tabCompleted: 15_000 },
+  });
+  const file = join(stateDir, TRIGGER_INBOX_FILE);
+  mkdirSync(stateDir, { recursive: true });
+  const event = (id, name, at) => JSON.stringify({
+    v: 1, kind: "tab_completed", id, at,
+    tab: { id: `worker-${id}`, name },
+  });
+
+  writeFileSync(file, [
+    event("tab:a:1", "Worker A", now),
+    event("tab:b:1", "Worker B", now),
+  ].join("\n") + "\n");
+  sender.hub.poll(now);
+  expect(sender.wakes).toHaveLength(1);
+  expect(sender.wakes[0].prompt).toContain("2 background tabs completed tasks");
+  expect(sender.wakes[0].prompt).toContain("Worker A");
+  expect(sender.wakes[0].prompt).toContain("Worker B");
+  expect(sender.wakes[0].prompt).toContain("sessionId worker-tab:a:1");
+  expect(sender.wakes[0].prompt).toContain("sessionId worker-tab:b:1");
+  expect(sender.hub.snapshot().pendingTabCompletions).toHaveLength(0);
+
+  // A second completion inside the 15s throttle window is retained.
+  now += 5_000;
+  writeFileSync(file, event("tab:c:1", "Worker C", now) + "\n");
+  sender.hub.poll(now);
+  expect(sender.wakes).toHaveLength(1);
+  expect(sender.hub.snapshot().pendingTabCompletions).toHaveLength(1);
+
+  // Another completion arriving before the retry merges into the same pending batch.
+  now += 3_000;
+  writeFileSync(file, event("tab:d:1", "Worker D", now) + "\n");
+  sender.hub.poll(now);
+  expect(sender.wakes).toHaveLength(1);
+  expect(sender.hub.snapshot().pendingTabCompletions).toHaveLength(2);
+
+  // At the end of the throttle window one wake lists both workers.
+  now += 7_000;
+  sender.hub.poll(now);
+  expect(sender.wakes).toHaveLength(2);
+  expect(sender.wakes[1].prompt).toContain("Worker C");
+  expect(sender.wakes[1].prompt).toContain("Worker D");
+  expect(sender.hub.snapshot().pendingTabCompletions).toHaveLength(0);
+});
+
 test("installBuddyTriggers wires receiver lifecycle events and keeps receipt formatting bounded", async () => {
   const shared = dir();
   const stateDir = dir();

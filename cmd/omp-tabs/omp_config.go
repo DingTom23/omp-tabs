@@ -45,6 +45,11 @@ type ompLayoutPreset struct {
 	ShowProvider  *bool
 }
 
+type ompStatusLinePreset struct {
+	Left  []string
+	Right []string
+}
+
 type statusSegmentDef struct {
 	ID      string
 	LabelZh string
@@ -108,6 +113,38 @@ var (
 			Left:          []string{"pi", "model", "mode", "path", "git"},
 			Right:         []string{"token_total", "context_pct", "cost", "subagents"},
 			ShowProvider:  boolPtr(true),
+		},
+	}
+	// Mirrors OMP's bundled status-line presets (v19.8.14). Explicit left/right
+	// segments only override a preset when the preset is custom.
+	ompStatusLinePresets = map[string]ompStatusLinePreset{
+		"default": {
+			Left:  []string{"pi", "vim", "model", "mode", "collab", "stream", "path", "git", "pr", "context_pct", "cost"},
+			Right: []string{"session_name"},
+		},
+		"minimal": {
+			Left:  []string{"vim", "path", "git"},
+			Right: []string{"session_name", "mode", "context_pct"},
+		},
+		"compact": {
+			Left:  []string{"vim", "model", "mode", "git", "pr"},
+			Right: []string{"session_name", "cost", "context_pct"},
+		},
+		"full": {
+			Left:  []string{"pi", "vim", "hostname", "model", "mode", "path", "git", "pr", "subagents"},
+			Right: []string{"session_name", "cache_hit", "token_in", "token_out", "token_rate", "cache_read", "cache", "usage", "cost", "context_pct", "time_spent", "time"},
+		},
+		"nerd": {
+			Left:  []string{"pi", "vim", "hostname", "model", "mode", "path", "git", "pr", "session", "subagents"},
+			Right: []string{"session_name", "token_in", "token_out", "cache_read", "cache_write", "token_rate", "cache", "usage", "cost", "context_pct", "context_total", "time_spent", "time"},
+		},
+		"ascii": {
+			Left:  []string{"vim", "model", "mode", "path", "git", "pr"},
+			Right: []string{"session_name", "token_total", "cost", "context_pct"},
+		},
+		"custom": {
+			Left:  []string{"vim", "model", "mode", "path", "git", "pr"},
+			Right: []string{"session_name", "token_total", "cost", "context_pct"},
 		},
 	}
 	statusSegmentDefs = []statusSegmentDef{
@@ -260,11 +297,16 @@ func detectLayoutPreset(cfg ompAppearanceConfig) string {
 	curShape := cmp.Or(cfg.ComposerShape, "box")
 	curPreset := cmp.Or(sl.Preset, "default")
 	curSep := cmp.Or(sl.Separator, "powerline")
+	curLeft, curRight := effectiveSegments(sl)
 	for _, p := range ompLayoutPresets {
 		if curShape != p.ComposerShape || curPreset != p.Preset || curSep != p.Separator {
 			continue
 		}
-		if !slices.Equal(sl.LeftSegments, p.Left) || !slices.Equal(sl.RightSegments, p.Right) {
+		wantLeft, wantRight := p.Left, p.Right
+		if p.Preset != "custom" {
+			wantLeft, wantRight = effectiveSegments(ompStatusLineConfig{Preset: p.Preset})
+		}
+		if !slices.Equal(curLeft, wantLeft) || !slices.Equal(curRight, wantRight) {
 			continue
 		}
 		if p.ShowProvider != nil && !boolOptEqual(sl.ShowProvider, p.ShowProvider) {
@@ -285,10 +327,26 @@ func findLayoutPreset(id string) (ompLayoutPreset, bool) {
 }
 
 func effectiveSegments(sl ompStatusLineConfig) (left, right []string) {
-	if strings.EqualFold(sl.Preset, "custom") || len(sl.LeftSegments) > 0 || len(sl.RightSegments) > 0 {
-		return slices.Clone(sl.LeftSegments), slices.Clone(sl.RightSegments)
+	presetID := strings.ToLower(strings.TrimSpace(sl.Preset))
+	if presetID == "" {
+		presetID = "default"
 	}
-	return []string{"model", "path", "git", "cost"}, []string{"context_pct"}
+	preset, ok := ompStatusLinePresets[presetID]
+	if !ok {
+		presetID = "default"
+		preset = ompStatusLinePresets[presetID]
+	}
+	if presetID != "custom" {
+		return slices.Clone(preset.Left), slices.Clone(preset.Right)
+	}
+	left, right = preset.Left, preset.Right
+	if sl.LeftSegments != nil {
+		left = sl.LeftSegments
+	}
+	if sl.RightSegments != nil {
+		right = sl.RightSegments
+	}
+	return slices.Clone(left), slices.Clone(right)
 }
 
 func segmentSlot(sl ompStatusLineConfig, segID string) (side string, pos int) {

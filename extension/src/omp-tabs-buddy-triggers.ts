@@ -1031,49 +1031,82 @@ export function createTriggerHub(options = {}) {
   }
 
   let lastInboxPoll = -Infinity;
+  let tabRetryAt = 0;
+  const pendingTabCompletions = new Map();
+
+  function tryDispatchTabCompletions(at) {
+    if (!pendingTabCompletions.size || at < tabRetryAt) return;
+    const events = [...pendingTabCompletions.values()].sort((a, b) => a.eventAt - b.eventAt || a.key.localeCompare(b.key));
+    const single = events.length === 1;
+    const tabLine = (event) => `Tab: ${event.name}${event.bits.length ? ` (${event.bits.join("; ")})` : ""}`;
+    const lines = [];
+    let title;
+    if (single) {
+      title = `Background tab completed a task: ${events[0].name}`;
+      lines.push(tabLine(events[0]), `Completed at: ${new Date(events[0].eventAt).toISOString()}`);
+    } else {
+      const names = events.slice(0, 4).map((event) => event.name);
+      title = `${events.length} background tabs completed tasks: ${names.join(", ")}${events.length > names.length ? `, +${events.length - names.length} more` : ""}`;
+      for (const event of events.slice(0, 10)) {
+        lines.push(`${tabLine(event)} — completed at ${new Date(event.eventAt).toISOString()}`);
+      }
+      if (events.length > 10) lines.push(`+${events.length - 10} more background tabs completed`);
+    }
+    lines.push("The user is currently focused on another tab; do not interrupt unless this changes something they need to know.");
+    const key = single ? events[0].key : contentHash(events.map((event) => event.key).join("\n")).slice(0, 20);
+    const result = dispatcher.dispatch({ type: "tabCompleted", key, at, title, lines });
+    if (result.ok || result.reason === "duplicate" || result.reason === "disabled") {
+      pendingTabCompletions.clear();
+      tabRetryAt = 0;
+      if (!result.ok) log("tab-completed", { action: "skipped", reason: result.reason || "unknown", count: events.length, at });
+    } else if (result.reason === "throttled") {
+      tabRetryAt = Number(result.retryAt) || at + (Number(result.retryInMs) || 0);
+      log("tab-completed", { action: "deferred", reason: result.reason, count: events.length, retryInMs: result.retryInMs, at });
+    } else if (result.reason === "wake-failed") {
+      log("tab-completed", { action: "deferred", reason: result.reason, count: events.length, at });
+    }
+  }
 
   function pollInbox(at, ctx) {
     if (!buddy) return;
-    if (at - lastInboxPoll < inboxPollMs) return;
+    if (at - lastInboxPoll < inboxPollMs) {
+      if (pendingTabCompletions.size) tryDispatchTabCompletions(at);
+      return;
+    }
     lastInboxPoll = at;
     const dir = stateDirOf(ctx);
-    if (!dir) return;
-    const file = join(dir, TRIGGER_INBOX_FILE);
-    if (!existsSync(file)) return;
-    const read = `${file}.read-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    try { renameSync(file, read); } catch { return; }
-    let text = "";
-    try { text = readFileSync(read, "utf8"); } catch {}
-    try { unlinkSync(read); } catch {}
-    for (const line of text.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      let event;
-      try { event = JSON.parse(line); } catch { continue; }
-      if (!isObj(event) || event.v !== 1 || event.kind !== "tab_completed") continue;
-      const eventAt = Number(event.at) || at;
-      if (at - eventAt > (options.tabCompletedMaxAgeMs ?? TAB_COMPLETED_MAX_AGE_MS)) {
-        log("tab-completed", { action: "skipped", reason: "stale", id: event.id || "", at });
-        continue;
+    if (dir) {
+      const file = join(dir, TRIGGER_INBOX_FILE);
+      if (existsSync(file)) {
+        const read = `${file}.read-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        let renamed = false;
+        try { renameSync(file, read); renamed = true; } catch {}
+        if (renamed) {
+          let text = "";
+          try { text = readFileSync(read, "utf8"); } catch {}
+          try { unlinkSync(read); } catch {}
+          for (const line of text.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            let event;
+            try { event = JSON.parse(line); } catch { continue; }
+            if (!isObj(event) || event.v !== 1 || event.kind !== "tab_completed") continue;
+            const eventAt = Number(event.at) || at;
+            if (at - eventAt > (options.tabCompletedMaxAgeMs ?? TAB_COMPLETED_MAX_AGE_MS)) {
+              log("tab-completed", { action: "skipped", reason: "stale", id: event.id || "", at });
+              continue;
+            }
+            const tab = isObj(event.tab) ? event.tab : {};
+            const name = clipLine(tab.name || tab.title || tab.id || "tab", 60);
+            const bits = [];
+            if (tab.id) bits.push(`sessionId ${tab.id}`);
+            if (Number(tab.pid) > 0) bits.push(`pid ${tab.pid}`);
+            const key = String(event.id || `tab:${tab.id || ""}:${eventAt}`);
+            pendingTabCompletions.set(key, { key, name, bits, eventAt });
+          }
+        }
       }
-      const tab = isObj(event.tab) ? event.tab : {};
-      const name = clipLine(tab.name || tab.title || tab.id || "tab", 60);
-      const bits = [];
-      if (tab.id) bits.push(`sessionId ${tab.id}`);
-      if (Number(tab.pid) > 0) bits.push(`pid ${tab.pid}`);
-      const key = String(event.id || `tab:${tab.id || ""}:${eventAt}`);
-      const result = dispatcher.dispatch({
-        type: "tabCompleted",
-        key,
-        at,
-        title: `Background tab completed a task: ${name}`,
-        lines: [
-          `Tab: ${name}${bits.length ? ` (${bits.join("; ")})` : ""}`,
-          `Completed at: ${new Date(eventAt).toISOString()}`,
-          "The user is currently focused on another tab; do not interrupt unless this changes something they need to know.",
-        ],
-      });
-      if (!result.ok) log("tab-completed", { action: "skipped", reason: result.reason || "unknown", id: event.id || "", at });
     }
+    if (pendingTabCompletions.size) tryDispatchTabCompletions(at);
   }
 
   let lastHookPoll = -Infinity;
@@ -1171,6 +1204,7 @@ export function createTriggerHub(options = {}) {
       retrying,
       activeTasks: [...activeTasks.values()].map((entry) => ({ id: entry.id, status: entry.task?.status || "" })),
       pendingCommits: [...pendingCommits.keys()],
+      pendingTabCompletions: [...pendingTabCompletions.keys()],
     };
   }
 
