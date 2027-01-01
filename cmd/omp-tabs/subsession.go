@@ -1746,12 +1746,12 @@ func (a *app) subWidgetClick(p pointer, pressed []string) bool {
 	if row < 0 || row >= len(a.frames) {
 		return false
 	}
-	line := ansi.Strip(a.frames[row])
+	line := a.paneText(a.frames[row])
 	m := subMarker.FindStringSubmatch(line)
 	if m == nil {
 		return false
 	}
-	if len(pressed) != len(a.frames) || !slices.Equal(subMarker.FindStringSubmatch(ansi.Strip(pressed[row])), m) {
+	if len(pressed) != len(a.frames) || !slices.Equal(subMarker.FindStringSubmatch(a.paneText(pressed[row])), m) {
 		return false
 	}
 	ref := 0

@@ -148,7 +148,7 @@ func (a *app) pinFold(t *tab, ref string) {
 			}
 			paneRow = row - 1 + a.find.delta
 		}
-		line := ansi.Strip(frame)
+		line := a.paneText(frame)
 		heading := foldHeading(line) == ref
 		// PgUp/PgDn can target a detail whose header is above the viewport.
 		m := detailFooter.FindStringSubmatch(line)
@@ -172,6 +172,18 @@ func (a *app) pinFold(t *tab, ref string) {
 }
 
 func indent(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
+
+// paneText returns a painted pane row as plain text without the right-hand
+// scrollbar strip. Fold matchers anchor at the end of the line, so the strip's
+// "│"/"┃" glyphs must not hide a heading, footer or button while the bar is
+// visible (auto mode shows it as soon as the user scrolls into history).
+func (a *app) paneText(frame string) string {
+	plain := ansi.Strip(frame)
+	if a.scrollCols > 0 && a.w > 0 {
+		plain = ansi.Truncate(plain, a.w, "")
+	}
+	return plain
+}
 
 func (t *tab) alignFold(live []string, now time.Time) bool {
 	p := t.foldView
@@ -282,7 +294,7 @@ func (a *app) pageDetail(action string) bool {
 		return false
 	}
 	for _, frame := range a.frames {
-		line := ansi.Strip(frame)
+		line := a.paneText(frame)
 		if m := detailFooter.FindStringSubmatch(line); m != nil && m[1] == t.detailFocus && (detailCan(line, ":prev") || detailCan(line, ":next")) {
 			a.sendFold(t, t.detailFocus+action)
 			return true
@@ -291,7 +303,7 @@ func (a *app) pageDetail(action string) bool {
 	// A collapsed heading with the same reference means the detail is closed;
 	// leftover rail rows from a stale frame must not swallow paging keys.
 	for _, frame := range a.frames {
-		line := ansi.Strip(frame)
+		line := a.paneText(frame)
 		if foldHeading(line) == t.detailFocus && foldClosed(line) {
 			t.detailFocus = ""
 			return false
@@ -301,7 +313,7 @@ func (a *app) pageDetail(action string) bool {
 	// visible. Keep paging the focused detail; the extension clamps at its ends.
 	above, below := false, false
 	for _, frame := range a.frames {
-		line := ansi.Strip(frame)
+		line := a.paneText(frame)
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -309,7 +321,7 @@ func (a *app) pageDetail(action string) bool {
 		break
 	}
 	for i := len(a.frames) - 1; i >= 0; i-- {
-		line := ansi.Strip(a.frames[i])
+		line := a.paneText(a.frames[i])
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -331,7 +343,7 @@ func (a *app) detailAt(row int) (ref, footer string) {
 		return "", ""
 	}
 	for j := row; j < len(a.frames) && j <= row+detailRows; j++ {
-		line := ansi.Strip(a.frames[j])
+		line := a.paneText(a.frames[j])
 		if end := detailFooter.FindStringSubmatch(line); end != nil {
 			return end[1], line
 		}
@@ -339,7 +351,7 @@ func (a *app) detailAt(row int) (ref, footer string) {
 			break
 		}
 	}
-	if onRail(ansi.Strip(a.frames[row])) {
+	if onRail(a.paneText(a.frames[row])) {
 		return a.frameCardRef(row), ""
 	}
 	return "", ""
@@ -405,7 +417,7 @@ func (a *app) foldedAt(p pointer) string {
 	if y < 0 || y >= len(a.frames) || a.active == nil || a.active.vt == nil || a.active.vt.IsAltScreen() {
 		return ""
 	}
-	line := ansi.Strip(a.frames[y])
+	line := a.paneText(a.frames[y])
 	if p.x < 1 || p.x > ansi.StringWidth(line) {
 		return ""
 	}

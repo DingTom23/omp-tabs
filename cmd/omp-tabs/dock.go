@@ -150,14 +150,14 @@ func (a *app) clickAgentRow(pressed []string, p pointer) bool {
 		a.clickBar || a.closeDown != nil || a.foldDown != nil || a.page != nil || a.shown != nil {
 		return false
 	}
-	line := strings.TrimRight(ansi.Strip(a.frames[y]), " \r\t")
+	line := strings.TrimRight(a.paneText(a.frames[y]), " \r\t")
 	if !agentItem.MatchString(strings.TrimSpace(line)) || p.x < 1 || p.x > ansi.StringWidth(line) ||
-		line != strings.TrimRight(ansi.Strip(pressed[y]), " \r\t") {
+		line != strings.TrimRight(a.paneText(pressed[y]), " \r\t") {
 		return false
 	}
 	// Never turn a row from the scrollback or a different panel into input.
 	for i := y - 1; i >= top; i-- {
-		head := strings.TrimSpace(ansi.Strip(a.frames[i]))
+		head := strings.TrimSpace(a.paneText(a.frames[i]))
 		if !agentHeading.MatchString(head) {
 			if head == "" {
 				break
@@ -168,7 +168,7 @@ func (a *app) clickAgentRow(pressed []string, p pointer) bool {
 		// Bytes can arrive between paint ticks. Don't focus the neighbour if
 		// an agent finished or the dock moved since the last painted frame.
 		raw := strings.Split(t.vt.Render(), "\n")
-		if row < 0 || row >= len(raw) || strings.TrimSpace(ansi.Strip(pressed[i])) != head ||
+		if row < 0 || row >= len(raw) || strings.TrimSpace(a.paneText(pressed[i])) != head ||
 			strings.TrimSpace(ansi.Strip(raw[row])) != strings.TrimSpace(line) {
 			return false
 		}

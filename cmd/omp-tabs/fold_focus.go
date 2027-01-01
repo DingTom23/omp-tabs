@@ -134,7 +134,7 @@ func (a *app) updateCardHover(p pointer) {
 		a.setCardHover(t, "")
 		return
 	}
-	plain := ansi.Strip(a.frames[row])
+	plain := a.paneText(a.frames[row])
 	if ref := foldHeading(plain); ref != "" {
 		a.setCardHover(t, ref)
 		return
@@ -461,7 +461,7 @@ func (a *app) clickCardFocus(p pointer) {
 func (a *app) frameCardRef(y int) string {
 	rows := make([]string, len(a.frames))
 	for i, s := range a.frames {
-		rows[i] = ansi.Strip(s)
+		rows[i] = a.paneText(s)
 	}
 	t := a.active
 	context, offset := t.withCardContext(rows, t.scroll+t.fill)
@@ -527,7 +527,7 @@ func (a *app) toggleSelectedCard(t *tab) bool {
 	// for a visible card, especially on key repeat.
 	if !a.dirty {
 		for _, frame := range a.frames {
-			line := ansi.Strip(frame)
+			line := a.paneText(frame)
 			m := detailFooter.FindStringSubmatch(line)
 			if foldHeading(line) == ref || m != nil && m[1] == ref {
 				a.sendFold(t, ref)

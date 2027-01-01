@@ -251,3 +251,61 @@ func TestScrollBarHiddenWhenFullscreenSidebar(t *testing.T) {
 		t.Fatalf("fullscreen sidebar reserve = %d cols, content width %d, sidebar %d", a.scrollCols, a.w, a.side.width)
 	}
 }
+
+// The visible scrollbar strip lives in a.frames after the pane content. Row
+// matchers anchor at the end of the line, so the strip must never hide fold
+// headings, detail buttons or card rails while the user is scrolled up.
+func TestScrollBarVisibleKeepsFoldClicksWorking(t *testing.T) {
+	screen := countedRows("hist", 1, 24) +
+		"● 运行 2 条命令  #7 ▸\r\n" +
+		"● echo done  #7.1 ▾\r\n" +
+		"  │ output line\r\n" +
+		"  ╰ 复制   #7.1\r\n" +
+		"plain tail\r\n"
+	a := livePane(t, 50, 9, screen)
+	a.settings, _ = parseSettings(nil)
+	a.side.width = 0
+	a.total = 50
+	a.fit(50, 9)
+	tab := a.active
+	a.repaint(t)
+	a.scrollBy(1)
+	rows := a.repaint(t)
+	if !strings.HasSuffix(rows[0], "│") && !strings.HasSuffix(rows[0], "┃") {
+		t.Fatalf("scrollbar not visible after scrolling up:\n%s", strings.Join(rows, "\n"))
+	}
+	heading := frameWith(a, "#7 ▸")
+	if heading < 0 {
+		t.Fatalf("fold heading not painted:\n%s", strings.Join(rows, "\n"))
+	}
+	y := a.screenY(heading)
+	a.pointer(pointer{code: 0, x: 4, y: y})
+	if tab.cardFocus != "7" {
+		t.Fatalf("heading press selected %q, want 7", tab.cardFocus)
+	}
+	a.pointer(pointer{code: 0, x: 4, y: y, release: true})
+	if got := foldFile(t, tab); got != "7" {
+		t.Fatalf("fold heading click with visible scrollbar wrote %q, want 7", got)
+	}
+
+	// The detail footer and its copy button share the same row matching.
+	footer := frameWith(a, "╰ 复制")
+	if footer < 0 {
+		t.Fatalf("detail footer not painted:\n%s", strings.Join(rows, "\n"))
+	}
+	fy := a.screenY(footer)
+	if got := a.foldedAt(pointer{code: 0, x: 6, y: fy}); got != "7.1:copy" {
+		t.Fatalf("footer copy hit = %q, want 7.1:copy", got)
+	}
+	a.pointer(pointer{code: 0, x: 6, y: fy})
+	a.pointer(pointer{code: 0, x: 6, y: fy, release: true})
+	if got := foldFile(t, tab); got != "7\n7.1:copy" {
+		t.Fatalf("footer click with visible scrollbar wrote %q", got)
+	}
+
+	// Hovering a heading while scrolled up must still resolve the card.
+	a.pointer(pointer{code: 35, x: 4, y: y})
+	if tab.cardHover != "7" {
+		t.Fatalf("hover with visible scrollbar = %q, want 7", tab.cardHover)
+	}
+}
