@@ -27,7 +27,7 @@ func TestFoldIndexRemapsSelectionAndInvalidatesOldSession(t *testing.T) {
 	a.foldDown, a.foldID = tab, "2.2"
 	feed(t, tab, replay+"● Running 3 commands  #2 ▾\r\n  ├ ● c  #2.1 ▸\r\n  ├ ● Write  #2.2 ▸\r\n  └ ● d  #2.3 ▸\r\nprompt")
 	write(epoch, "{\"2.1\":17,\"2.2\":19,\"2.3\":18}")
-	if tab.cardFocus != "2.3" || tab.detailFocus != "2.3" || a.foldDown != nil || !strings.Contains(a.frames[3], cardFocusBG) {
+	if tab.cardFocus != "2.3" || tab.detailFocus != "2.3" || a.foldDown != nil || !hasCardFocus(a.frames[3]) {
 		t.Fatalf("remapped focus=%s detail=%s", tab.cardFocus, tab.detailFocus)
 	}
 	sendKeys(t, a, "\x0f")
@@ -65,7 +65,7 @@ func TestFoldFocusAfterAutoCloseAndRemoval(t *testing.T) {
 	sendKeys(t, a, "\x1b[18;3~")
 	feed(t, a.active, replay+"  Ran 2 commands  #1 ▸\r\n● reply\r\nprompt")
 	a.repaint(t)
-	if a.active.cardFocus != "1" || !strings.Contains(a.frames[0], cardFocusBG) {
+	if a.active.cardFocus != "1" || !hasCardFocus(a.frames[0]) {
 		t.Error("selection did not follow auto-close")
 	}
 	sendKeys(t, a, "\x0f")
@@ -141,7 +141,7 @@ func TestFoldPartialRailAndPreview(t *testing.T) {
 		a.pointer(pointer{code: 0, x: 5, y: a.screenY(1), release: release})
 	}
 	a.repaint(t)
-	if a.active.cardFocus != "1.1" || !strings.Contains(a.frames[1], cardFocusBG) {
+	if a.active.cardFocus != "1.1" || !hasCardFocus(a.frames[1]) {
 		t.Error("clipped footer lost rail focus")
 	}
 	lines := []string{"● echo  #1.1 ▸", "  ⎿ needle  #99 ▸", "    second line  #88 ▸", "  ordinary reply"}
@@ -201,7 +201,7 @@ func TestFoldClippedRailAndOffscreenToggle(t *testing.T) {
 	a.repaint(t)
 	a.clickCardFocus(pointer{x: 4, y: a.screenY(1)})
 	a.repaint(t)
-	if tab.cardFocus != "1.1" || !strings.Contains(a.frames[1], cardFocusBG) {
+	if tab.cardFocus != "1.1" || !hasCardFocus(a.frames[1]) {
 		t.Fatal("both ends clipped")
 	}
 	a.scrollBy(-30)

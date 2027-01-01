@@ -63,9 +63,12 @@ appearance:
   outputPreview: 2
   highlightFailures: true
   detailRows: auto
+  detailStyle: gutter
+  detailLineNumbers: true
   sidebarWidth: auto
   tabBarHeight: 1
   tabWidth: normal
+  themeSync: follow
 
 forward:
   title: off
@@ -110,6 +113,11 @@ keys:
 - `liveGroup` 选 `auto` 自动展开最新命令组，选 `collapsed` 保持折叠，仍可手动展开。
 - `outputPreview` 设置每条命令最多预览的输出行数，范围 0 到 8。设为 0 后，点开详情仍能看到输出。
 - `highlightFailures` 设为 `false` 时，命令输出中的报错行不再标红。失败状态和计数仍然显示。
+- `appearance.detailStyle` 控制命令详情样式：`gutter`（默认，发丝细轨 + 行号槽 + 限宽命令微色面 + 芯片操作栏）、`surface`（无行号清爽微面）或 `minimal`（极简呼吸排版）。
+- `appearance.detailLineNumbers` 默认 `true`，在 `gutter` 模式下显示暗色行号，并在报错行高亮 `!` 标记。
+- `appearance.themeSync` 可选 `follow`（默认，自动跟随 OMP 当前主题换色）或 `classic`（保留经典蓝灰外壳）。
+- `appearance.accentOverride` 可选填 `#RRGGBB` 十六进制色值，覆盖当前主题的主强调色与边框微光。
+- 设置页（**Alt+Shift+S**）新增 **主题设计** 分组：可实时切换 OMP `theme.dark` / `theme.light`、`composer.shape`、`symbolPreset`，实时预览色板与迷你命令详情，或将当前配色另存为自定义 JSON 主题写入 `~/.omp/agent/themes/`。内置 6 套原创主题：`neon-titanium`（霓虹钛玫）、`obsidian-amber`（黑曜琥珀）、`frost-linear`（极光霜蓝）、`matcha-ink`（墨玉抹茶）、`vapor-dusk`（落日赛博）、`paper-daylight`（纸墨浅色）。
 
 ## 快捷键
 

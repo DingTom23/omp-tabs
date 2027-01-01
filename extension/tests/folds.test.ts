@@ -73,7 +73,7 @@ test("Failed calls show up in the heading and controls cannot escape the preview
   const rows = show("bash", "z")
     .compact.rows.map((row) => row.map((part) => part.t).join(""))
     .join("\n");
-  expect(rows).toContain("│ bad ab\n    │ cd");
+  expect(rows).toMatch(/▏  1  bad ab\n    ▏  2  cd/);
   expect(rows).not.toContain("\x1b");
   expect(result.content[0].text).toContain("\x1b[2J");
   fire("session_switch");
@@ -147,23 +147,22 @@ test("An open command shows its steps quietly above the output", () => {
   toggle("1.1");
   const card = show("bash", "s");
   expect(bodyText(card).split("\n")).toEqual([
-    "  │ $ cd /work/app",
-    "  │ $ uname -a",
-    '  │ $ echo "a | b" 2>/dev/null | head -5',
-    "  │",
-    "  │ Linux",
+    expect.stringMatching(/^  ▎ \$ cd \/work\/app\s+bash · \d+ms$/),
+    expect.stringMatching(/^  ▎ \$ uname -a\s*$/),
+    expect.stringMatching(/^  ▎ \$ echo "a \| b" 2>\/dev\/null \| head -5\s*$/),
+    "  ▏  1  Linux",
     // The line that `echo ===` drew between two steps, and only that one.
-    "  │ ────────────────",
-    "  │ echo --plain | head",
-    "  │ ====",
-    "  ╰ Copy   #1.1",
+    "  ▏  2  ────────────────",
+    "  ▏  3  echo --plain | head",
+    "  ▏  4  ====",
+    expect.stringMatching(/^  ╰  Copy\s+1–4\/4  #1\.1$/),
   ]);
   const input = card.compact.rows.slice(0, 3).map((r) => r.slice(2));
-  const loud = input.flat().filter((s) => !s.s);
-  expect(loud.map((s) => s.t)).toEqual(["uname", "echo", "head"]);
-  expect(input[0].every((s) => s.s === "dim")).toBe(true);
-  expect(new Set(input.slice(1).flat().map((s) => s.s))).toEqual(new Set(["dim", "muted", undefined]));
-  expect(card.compact.rows.every((r) => r[1].s === "dim")).toBe(true);
+  const cmds = input.flat().filter((s) => s.s === "cmd");
+  expect(cmds.map((s) => s.t)).toEqual(["uname", "echo", "head"]);
+  expect(input[0].filter((s) => s.t.trim()).every((s) => s.s === "dim" || s.s === "accent")).toBe(true);
+  expect(card.compact.rows.slice(0, 3).every((r) => r[1].s === "accent")).toBe(true);
+  expect(card.compact.rows.slice(3).every((r) => r[1].s === "borderMuted")).toBe(true);
   fire("session_shutdown");
 });
 
@@ -192,7 +191,7 @@ test("A long command stays short until it is asked for, and copies in full", asy
   expect(view()).not.toContain("step3");
   expect(view()).toMatch(/还有 \d 段 · 展开命令/);
   toggle("1.1:cmd");
-  expect(view().replace(/\n\s*│ /g, "")).toContain("$ " + command);
+  expect(view().replace(/\n\s*▏\s*\d+\s*/g, "")).toContain("$ " + command);
   expect(view()).toContain("收起命令");
   await toggle("1.1:copy");
   expect(copied).toEqual(["$ " + command + EOL + "out"]);
@@ -211,7 +210,7 @@ test("A failed command opens at what went wrong, with a red rail and a dim one f
   expect(bodyText(show("powershell", "p"))).toContain("Error: broken");
   expect(bodyText(show("powershell", "p"))).not.toContain("row 1\n");
   expect(rows().every((row) => row[1].s === "error")).toBe(true);
-  expect(rows().at(-1).map((s) => s.t).join("")).toMatch(/╰ ↑ 前面 \d+ 行 +还有 \d+ 行 ↓ +复制 +#1\.1$/);
+  expect(rows().at(-1).map((s) => s.t).join("")).toMatch(/╰  ↑ 前面 \d+ 行   还有 \d+ 行 ↓   复制\s+\d+–\d+\/40  #1\.1$/);
   // The wheel moves by the number of lines the launcher asks for.
   const above = () => Number(/前面 (\d+)/.exec(bodyText(show("powershell", "p")))[1]);
   const before = above();
@@ -1715,7 +1714,7 @@ test("IRC cards use violet, blue and green look rows and a red dot on failure", 
   const rows = draw(incomingBlock).compact.label[0].look.rows;
   expect(rows.length).toBeGreaterThan(2);
   expect(rows[1].native).toBe(true);
-  expect(rows[1].spans[0].t).toBe("│ ");
+  expect(rows[1].spans[0].t).toBe("▏ ");
   events.get("session_shutdown")({}, ctx);
 });
 
@@ -1725,7 +1724,7 @@ test("uncertain shell syntax keeps literal lines, even echo dividers", () => {
   fire("tool_execution_end", { toolCallId: "p", result: { text: "===" } });
   toggle("1.1");
   expect(bodyText(show("bash", "p"))).toContain("echo ===");
-  expect(bodyText(show("bash", "p"))).toContain("│ ===");
+  expect(bodyText(show("bash", "p"))).toMatch(/▏  1  ===/);
   expect(commandSteps("[[ x && y ]]; z")).toBeUndefined();
   fire("session_shutdown");
 });
@@ -2003,8 +2002,7 @@ test("A wrapped command head never exceeds its cap", () => {
   toggle("1.1");
   const rows = show("bash", "cap").compact.rows.map((r) => r.map((p) => p.t).join(""));
   const head = rows
-    .slice(0, rows.findIndex((r) => r.includes("│ done")))
-    .filter((r) => r.trim() !== "│");
+    .slice(0, rows.findIndex((r) => r.includes("done") && r.includes("▏")));
   const cap = (process.stdout.rows || 26) < 30 ? 3 : 4;
   expect(head.length).toBeLessThanOrEqual(cap);
   expect(head.at(-1)).toContain("Full command");

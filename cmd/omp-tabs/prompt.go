@@ -308,6 +308,8 @@ func (a *app) promptMouse(m pointer) bool {
 	return true
 }
 
+var promptHeaderFG = "\x1b[38;2;255;193;108m"
+
 // promptOverlay lays out the prompt in front for the lower rows of the tab.
 func (a *app) promptOverlay() []string {
 	p := a.frontPrompt()
@@ -316,7 +318,7 @@ func (a *app) promptOverlay() []string {
 	}
 	w := a.w
 	line := func(style, text string) string { return reset + panelBG + style + fillLine("  "+text, w) + reset }
-	rows := []string{reset + selectedBG + "\x1b[38;2;255;193;108m\x1b[1m" + fillLine(" ! "+local("管理员权限 · OMP Tabs", "Administrator access · OMP Tabs"), w) + reset}
+	rows := []string{reset + selectedBG + promptHeaderFG + "\x1b[1m" + fillLine(" ! "+local("管理员权限 · OMP Tabs", "Administrator access · OMP Tabs"), w) + reset}
 	choiceAt := []int{-1}
 	// A title is one line of context, never raw terminal text. Keep at most
 	// two wrapped rows so it can't push the choices or hint out of the window.

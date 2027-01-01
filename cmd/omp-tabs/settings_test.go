@@ -65,6 +65,7 @@ func TestSettingsPage(t *testing.T) {
 	press("\x1b[Z")
 	press("\x1b[Z")
 	press("\x1b[Z")
+	press("\x1b[Z")
 	press("\r")
 	press("\x1bw")
 	if !a.page.capture || a.page.message == "" || len(a.tabs) != 1 {

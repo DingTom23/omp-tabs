@@ -156,9 +156,13 @@ type appearanceSettings struct {
 	OutputPreview     int    `json:"outputPreview"`
 	HighlightFailures bool   `json:"highlightFailures"`
 	DetailRows        int    `json:"detailRows"` // 0 follows the window height
-	// Launcher-only top bar preferences. They never reach the extension's .look.
+	DetailStyle       string `json:"detailStyle"`
+	DetailLineNumbers bool   `json:"detailLineNumbers"`
+	AccentOverride    string `json:"accentOverride,omitempty"`
+	// Launcher-only preferences. They never reach the extension's .look.
 	TabBarHeight int    `json:"-"`
 	TabWidth     string `json:"-"`
+	ThemeSync    string `json:"-"`
 }
 
 func (s settings) nativeHint() string {
@@ -170,12 +174,17 @@ func (s settings) nativeHint() string {
 
 // look is what the extension in each tab needs to know.
 func (s settings) look() []byte {
+	return s.lookWithTheme("")
+}
+
+func (s settings) lookWithTheme(ompTheme string) []byte {
 	data, _ := json.Marshal(struct {
 		appearanceSettings
 		ChimeAfter    int    `json:"chimeAfter"`
 		NativeHint    string `json:"nativeHint"`
 		QueueDelivery string `json:"queueDelivery,omitempty"`
-	}{s.appearance, s.sound.after, s.nativeHint(), s.queueMode()})
+		OmpTheme      string `json:"ompTheme,omitempty"`
+	}{s.appearance, s.sound.after, s.nativeHint(), s.queueMode(), ompTheme})
 	return data
 }
 
@@ -191,7 +200,7 @@ func parseSettings(data []byte) (settings, []error) {
 	chosen := map[int][]chord{}
 	where := map[int]*yaml.Node{}
 	var result settings
-	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, TabBarHeight: 1, TabWidth: "normal"}
+	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, DetailStyle: "gutter", DetailLineNumbers: true, AccentOverride: "", TabBarHeight: 1, TabWidth: "normal", ThemeSync: "follow"}
 	result.sound.after = 5
 	result.imeEnter = "smart"
 	result.queueDelivery = "default"
@@ -400,6 +409,31 @@ func parseSettings(data []byte) (settings, []error) {
 			case "tabwidth":
 				if v == "compact" || v == "normal" || v == "wide" {
 					result.appearance.TabWidth = v
+					return
+				}
+			case "themesync":
+				if v == "follow" || v == "classic" {
+					result.appearance.ThemeSync = v
+					return
+				}
+			case "detailstyle":
+				if v == "gutter" || v == "surface" || v == "minimal" {
+					result.appearance.DetailStyle = v
+					return
+				}
+			case "detaillinenumbers":
+				switch v {
+				case "true", "on", "false", "off":
+					result.appearance.DetailLineNumbers = v == "on" || v == "true"
+					return
+				}
+			case "accentoverride":
+				if v == "" || v == "none" || v == "default" {
+					result.appearance.AccentOverride = ""
+					return
+				}
+				if validHexColor(v) {
+					result.appearance.AccentOverride = v
 					return
 				}
 			default:

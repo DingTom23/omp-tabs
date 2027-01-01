@@ -15,6 +15,7 @@ import { appearance } from "./omp-tabs-look.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
 import { canonicalModel, installSubsessions } from "./omp-tabs-subsessions.ts";
 import { installIrc } from "./omp-tabs-irc.ts";
+import { installThemeBridge } from "./omp-tabs-theme.ts";
 import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
 import { installWorkflow } from "./omp-tabs-workflow.ts";
 
@@ -838,6 +839,7 @@ export default function tabHost(pi) {
   const toggle = process.env.OMP_TABS_FOLDS === "1"
     ? installFolds(pi, undefined, undefined, undefined, undefined, { formatParty, publishIndex })
     : undefined;
+  const themeBridge = installThemeBridge(pi, channel, { onApplied: () => toggle?.restyle() });
   const workspace = process.env.OMP_TABS_WORKSPACE === "1" ? attachWorkspace(pi, channel) : undefined;
   const library = installLibrary(pi, channel);
   const buddyGate = { suppressCompletion: false };
@@ -936,6 +938,9 @@ export default function tabHost(pi) {
           const next = JSON.parse(data);
           for (const k of Object.keys(appearance)) if (typeof next[k] === typeof appearance[k]) appearance[k] = next[k];
           if (typeof next.queueDelivery === "string") queueSync.update(next.queueDelivery, active);
+          if (typeof next.ompTheme === "string" && next.ompTheme.trim()) {
+            void themeBridge.applyTheme(next.ompTheme.trim(), active);
+          }
           toggle?.restyle();
         } catch {
           // The window can disappear while we read.

@@ -157,8 +157,11 @@ func (s *selection) line(y, width int, highlight bool) string {
 		return strings.TrimRight(text, " ")
 	}
 	fill := strings.Repeat(" ", max(0, right-left-ansi.StringWidth(text)))
-	return ansi.Cut(raw, 0, left) + reset + "\x1b[48;2;59;97;147m\x1b[38;2;255;255;255m" + text + fill + reset + ansi.Cut(raw, right, width) + reset
+	return ansi.Cut(raw, 0, left) + reset + selectionStyle + text + fill + reset + ansi.Cut(raw, right, width) + reset
 }
+
+var selectionStyle = "\x1b[48;2;59;97;147m\x1b[38;2;255;255;255m"
+
 func (s *selection) text(width int) string {
 	lo, hi := s.bounds()
 	rows := make([]string, 0, hi.y-lo.y+1)

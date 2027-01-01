@@ -10,10 +10,11 @@ import (
 // Search highlights keep the row's existing colours outside matches. The
 // focused match uses a bright amber background; other visible matches use a
 // dimmer one.
-const (
+var (
 	findCurrentStyle = "\x1b[48;2;250;204;21m\x1b[38;2;20;20;20m\x1b[1m"
 	findOtherStyle   = "\x1b[48;2;92;80;38m\x1b[38;2;248;248;248m"
 	findBarBG        = "\x1b[48;2;28;32;40m"
+	findErrFG        = "\x1b[38;2;255;170;90m"
 )
 
 // findHighlight overlays every match on one painted row. line is the styled
@@ -100,7 +101,7 @@ func (a *app) findBar() string {
 	}
 	b.WriteString(countStyle + fmt.Sprintf(" %d/%d ", pos, total) + reset + findBarBG)
 	if f.err != "" {
-		b.WriteString("\x1b[38;2;255;170;90m" + f.err + " " + reset + findBarBG)
+		b.WriteString(findErrFG + f.err + " " + reset + findBarBG)
 	}
 	b.WriteString(" ")
 	caseFrom := ansi.StringWidth(b.String())

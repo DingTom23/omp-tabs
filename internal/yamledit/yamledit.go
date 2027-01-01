@@ -543,3 +543,170 @@ func editTopLevelListTree(data []byte, name string, items []string) []byte {
 	}
 	return out.Bytes()
 }
+
+// SetTopLevelScalar updates, inserts, or removes a top-level scalar key in a
+// YAML file while preserving comments, key order, and line endings. When
+// value is empty the key is deleted.
+func SetTopLevelScalar(data []byte, name, value string, tr Translate) ([]byte, error) {
+	want, err := values(data, tr)
+	if err != nil {
+		return nil, err
+	}
+	key := name
+	for k := range want {
+		if strings.EqualFold(k, name) {
+			key = k
+			break
+		}
+	}
+	if value == "" {
+		if _, ok := want[key]; !ok {
+			return data, nil
+		}
+		delete(want, key)
+	} else {
+		var v any
+		if err := yaml.Unmarshal([]byte(value), &v); err != nil {
+			return nil, err
+		}
+		want[key] = v
+	}
+	for _, edit := range []func([]byte, string, string) []byte{editTopLevelScalarLine, editTopLevelScalarTree} {
+		out := safeEdit(func() []byte { return edit(data, key, value) })
+		if out == nil {
+			continue
+		}
+		got, err := values(out, tr)
+		if err != nil {
+			continue
+		}
+		if reflect.DeepEqual(got, want) {
+			return out, nil
+		}
+	}
+	return nil, errors.New(tr.local("无法自动修改这个文件，请手动编辑", "cannot edit this file, change it by hand"))
+}
+
+func editTopLevelScalarLine(data []byte, name, value string) []byte {
+	var doc yaml.Node
+	if len(bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))) > 0 {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return nil
+		}
+	}
+	var root *yaml.Node
+	if len(doc.Content) > 0 {
+		root = doc.Content[0]
+	}
+	if root != nil && (root.Kind != yaml.MappingNode || root.Style&yaml.FlowStyle != 0) {
+		return nil
+	}
+	text := string(data)
+	if hasNonLFBreak(text) {
+		return nil
+	}
+	end := "\n"
+	if strings.Contains(text, "\r\n") {
+		end = "\r\n"
+	}
+	var lines []string
+	if text != "" {
+		lines = strings.SplitAfter(text, "\n")
+		if len(lines) > 0 && lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+	}
+	join := func(ls []string) []byte {
+		out := []byte(strings.Join(ls, ""))
+		if len(bytes.TrimSpace(bytes.TrimPrefix(out, []byte("\xef\xbb\xbf")))) == 0 {
+			return []byte{}
+		}
+		return out
+	}
+	keyNode, valNode := child(root, name)
+	if keyNode == nil {
+		if value == "" {
+			return data
+		}
+		if n := len(lines); n > 0 {
+			if !strings.HasSuffix(lines[n-1], "\n") {
+				lines[n-1] += end
+			}
+			if strings.TrimSpace(strings.TrimPrefix(lines[n-1], "\xef\xbb\xbf")) != "" {
+				lines = append(lines, end)
+			}
+		}
+		lines = append(lines, name+": "+value+end)
+		return join(lines)
+	}
+	start := keyNode.Line - 1
+	stop := max(keyNode.Line, lastLine(valNode))
+	if start < 0 || start >= len(lines) || stop > len(lines) {
+		return nil
+	}
+	if value == "" {
+		lines = slices.Delete(lines, start, stop)
+		return join(lines)
+	}
+	line := lines[start]
+	colon := strings.Index(line, name)
+	if colon < 0 || !strings.HasPrefix(line[colon+len(name):], ":") {
+		return nil
+	}
+	head, rest := line[:colon+len(name)+1], line[colon+len(name)+1:]
+	comment := ""
+	if at := commentStart(rest); at >= 0 {
+		comment = "  " + strings.TrimSpace(rest[at:])
+	}
+	lines[start] = head + " " + value + comment + end
+	if stop > start+1 {
+		lines = slices.Delete(lines, start+1, stop)
+	}
+	return join(lines)
+}
+
+func editTopLevelScalarTree(data []byte, name, value string) []byte {
+	var doc yaml.Node
+	if len(bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))) == 0 {
+		if value == "" {
+			return []byte{}
+		}
+		doc = yaml.Node{
+			Kind:    yaml.DocumentNode,
+			Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}},
+		}
+	} else if yaml.Unmarshal(data, &doc) != nil || len(doc.Content) == 0 {
+		return nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil
+	}
+	if value == "" {
+		key, _ := child(root, name)
+		if i := slices.Index(root.Content, key); i >= 0 {
+			root.Content = slices.Delete(root.Content, i, i+2)
+		}
+		if len(root.Content) == 0 && root.HeadComment == "" && root.FootComment == "" {
+			return []byte{}
+		}
+	} else {
+		var fresh yaml.Node
+		if yaml.Unmarshal([]byte(value), &fresh) != nil || len(fresh.Content) == 0 {
+			return nil
+		}
+		if _, existing := child(root, name); existing != nil {
+			fresh.Content[0].LineComment = existing.LineComment
+			*existing = *fresh.Content[0]
+		} else {
+			root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: name}, fresh.Content[0])
+		}
+	}
+	var out bytes.Buffer
+	enc := yaml.NewEncoder(&out)
+	enc.SetIndent(2)
+	if enc.Encode(&doc) != nil || enc.Close() != nil {
+		return nil
+	}
+	return out.Bytes()
+}

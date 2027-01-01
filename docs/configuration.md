@@ -63,9 +63,12 @@ appearance:
   outputPreview: 2
   highlightFailures: true
   detailRows: auto
+  detailStyle: gutter
+  detailLineNumbers: true
   sidebarWidth: auto
   tabBarHeight: 1
   tabWidth: normal
+  themeSync: follow
 
 forward:
   title: off
@@ -110,6 +113,11 @@ keys:
 - `liveGroup` opens the latest group automatically with `auto`. Choose `collapsed` to open groups by hand.
 - `outputPreview` sets the maximum preview lines per command, from 0 to 8. At 0 you can still open the details.
 - `highlightFailures` set to `false` disables red text in failure output. Failure status and counts remain visible.
+- `appearance.detailStyle` selects the command detail layout: `gutter` (default: hairline rail, line numbers, subtle command header tint, chip action footer), `surface` (clean tinted command bar without line numbers), or `minimal` (borderless with minimal guides).
+- `appearance.detailLineNumbers` (`true` by default) shows dim line numbers in `gutter` mode and highlights error lines with `!`.
+- `appearance.themeSync` accepts `follow` (default, syncs launcher chrome with the active OMP theme) or `classic` (original slate-blue launcher palette).
+- `appearance.accentOverride` optionally accepts a `#RRGGBB` hex color to tint the active theme's accent and border.
+- **Themes** group in Settings (**Alt+Shift+S**): switch OMP `theme.dark` / `theme.light`, `composer.shape`, `symbolPreset`, preview the active palette and mini command detail live, or save the active theme + accent tint as a custom OMP JSON file under `~/.omp/agent/themes/`. Six original themes ship bundled: `neon-titanium`, `obsidian-amber`, `frost-linear`, `matcha-ink`, `vapor-dusk`, and `paper-daylight`.
 
 ## Shortcuts
 

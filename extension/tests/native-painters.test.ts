@@ -207,8 +207,8 @@ test("wrapPainter takes over IRC, compaction, branch and handoff cards and chain
   expect(nowCalls).toContain(true);
   out = painted(node);
   expect(out[0]).toMatch(/#N1 ▾$/);
-  expect(out.some((row) => row.startsWith("│ ") && row.includes("hello from peer"))).toBe(true);
-  expect(out.some((row) => row.startsWith("│ ") && row.includes("incoming"))).toBe(true);
+  expect(out.some((row) => row.startsWith("▏ ") && row.includes("hello from peer"))).toBe(true);
+  expect(out.some((row) => row.startsWith("▏ ") && row.includes("incoming"))).toBe(true);
   expect(out.at(-1)).toMatch(/^╰ .*#N1$/);
 
   // Detail paging controls and copy reuse paintDetails/copyDetail.

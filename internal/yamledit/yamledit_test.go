@@ -196,3 +196,49 @@ func TestSetTopLevelListExoticLineBreaksAndComments(t *testing.T) {
 		t.Fatalf("delete indentless: %q %v", out, err)
 	}
 }
+
+func TestSetTopLevelScalar(t *testing.T) {
+	// Create on empty input.
+	out, err := SetTopLevelScalar(nil, "symbolPreset", "nerd", nil)
+	if err != nil || string(out) != "symbolPreset: nerd\n" {
+		t.Fatalf("create = %q, %v", out, err)
+	}
+	// Update preserving comments and CRLF.
+	before := "# config\r\nsymbolPreset: unicode  # glyphs\r\ntheme:\r\n  dark: titanium\r\n"
+	out, err = SetTopLevelScalar([]byte(before), "symbolPreset", "nerd", nil)
+	want := "# config\r\nsymbolPreset: nerd  # glyphs\r\ntheme:\r\n  dark: titanium\r\n"
+	if err != nil || string(out) != want {
+		t.Fatalf("update = %q, want %q, err=%v", out, want, err)
+	}
+	// Insert with CRLF spacing.
+	noKey := "# config\r\ntheme:\r\n  dark: titanium\r\n"
+	out, err = SetTopLevelScalar([]byte(noKey), "symbolPreset", "ascii", nil)
+	wantInsert := noKey + "\r\nsymbolPreset: ascii\r\n"
+	if err != nil || string(out) != wantInsert {
+		t.Fatalf("insert = %q, want %q, err=%v", out, wantInsert, err)
+	}
+	// Delete key preserving others.
+	out, err = SetTopLevelScalar([]byte(before), "symbolPreset", "", nil)
+	if err != nil || strings.Contains(string(out), "symbolPreset") || !strings.Contains(string(out), "dark: titanium") {
+		t.Fatalf("delete = %q, err=%v", out, err)
+	}
+	// Delete only key -> empty slice.
+	out, err = SetTopLevelScalar([]byte("symbolPreset: unicode\n"), "symbolPreset", "", nil)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("delete-all = %q, err=%v", out, err)
+	}
+	// Delete missing key -> no-op.
+	out, err = SetTopLevelScalar([]byte("foo: bar\n"), "symbolPreset", "", nil)
+	if err != nil || string(out) != "foo: bar\n" {
+		t.Fatalf("delete-missing = %q, err=%v", out, err)
+	}
+	// Exotic line break fallback.
+	out, err = SetTopLevelScalar([]byte("symbolPreset: unicode\rfoo: bar\r"), "symbolPreset", "nerd", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := values(out, nil)
+	if err != nil || got["symbolPreset"] != "nerd" || got["foo"] != "bar" {
+		t.Fatalf("exotic = %v, %v", got, err)
+	}
+}

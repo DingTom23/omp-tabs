@@ -13,15 +13,18 @@ import (
 )
 
 const reset = "\x1b[0m"
-const bg = "\x1b[48;2;10;10;10m"
-const muted = "\x1b[38;2;137;137;137m"
-const pale = "\x1b[38;2;248;248;248m"
-const accent = "\x1b[38;2;140;193;254m"
-const highlight = "\x1b[48;2;34;34;34m"
+
+var (
+	bg        = "\x1b[48;2;10;10;10m"
+	muted     = "\x1b[38;2;137;137;137m"
+	pale      = "\x1b[38;2;248;248;248m"
+	accent    = "\x1b[38;2;140;193;254m"
+	highlight = "\x1b[48;2;34;34;34m"
+)
 
 // Shared semantic status colours (also used by the sidebar and overflow
 // markers) and the active tab's stronger visual treatment.
-const (
+var (
 	stateBlue   = accent
 	stateAmber  = "\x1b[38;2;255;193;108m"
 	stateRed    = "\x1b[38;2;255;112;112m"

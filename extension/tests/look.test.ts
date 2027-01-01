@@ -341,13 +341,20 @@ test("an open row grows a rail under its dot and keeps the branch beside it", as
   s.toggle("1.1");
   // The heading leaves the command to the detail.
   expect(s.text("a")).toEqual([
-    expect.stringMatching(/^● 列出文件  \d+ms  #1\.1 ▾$/), "│ $ ls -la src", "│", "│ one", "│ two", "╰ 复制   #1.1",
+    expect.stringMatching(/^● 列出文件  \d+ms  #1\.1 ▾$/),
+    expect.stringMatching(/^▎ \$ ls -la src\s+bash · \d+ms$/),
+    "▏  1  one",
+    "▏  2  two",
+    expect.stringMatching(/^╰  复制\s+1–2\/2  #1\.1$/),
   ]);
   s.start("b", { i: "第二条" });
   s.end("b", "end");
   expect(s.text("a").slice(1)).toEqual([
     expect.stringMatching(/^  ├ ● 列出文件  \d+ms  #1\.1 ▾$/),
-    "  │ │ $ ls -la src", "  │ │", "  │ │ one", "  │ │ two", "  │ ╰ 复制   #1.1",
+    expect.stringMatching(/^  │ ▎ \$ ls -la src\s+bash · \d+ms$/),
+    "  │ ▏  1  one",
+    "  │ ▏  2  two",
+    expect.stringMatching(/^  │ ╰  复制\s+1–2\/2  #1\.1$/),
     "  └ ● 第二条  echo b  #1.2 ▸", "      ⎿ end",
   ]);
   s.fire("session_shutdown");

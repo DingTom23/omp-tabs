@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,24 +52,11 @@ func (a *app) reloadSettings(stamp string) {
 		a.barDirty = true
 		a.hits = nil
 	}
+	a.applyActiveTheme()
 	if prev.sameLook(s) {
 		return
 	}
-	data := s.look()
-	for _, t := range a.tabs {
-		if t.dormant || t.channel == "" {
-			continue
-		}
-		path := t.channel + ".look"
-		tmp := path + ".tmp"
-		err := os.WriteFile(tmp, data, 0600)
-		if err == nil {
-			err = os.Rename(tmp, path)
-		}
-		if err != nil {
-			a.alert(err.Error())
-		}
-	}
+	a.broadcastLook("")
 }
 
 // sameLook reports whether only settings sent to the extension's .look file
@@ -81,6 +68,9 @@ func (s settings) sameLook(other settings) bool {
 		a.OutputPreview == b.OutputPreview &&
 		a.HighlightFailures == b.HighlightFailures &&
 		a.DetailRows == b.DetailRows &&
+		a.DetailStyle == b.DetailStyle &&
+		a.DetailLineNumbers == b.DetailLineNumbers &&
+		a.AccentOverride == b.AccentOverride &&
 		s.nativeHint() == other.nativeHint() &&
 		s.sound.after == other.sound.after &&
 		s.queueMode() == other.queueMode()
@@ -122,6 +112,8 @@ func (a *app) toggleSettings() {
 	}
 	a.page = &settingsPage{}
 	a.dirty, a.barDirty = true, true
+	a.ompCfg = readOmpConfig(ompAgentDir())
+	a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
 	a.settingsCheck = time.Time{}
 	a.pollSettings(time.Now())
 }
@@ -185,6 +177,76 @@ func (a *app) preferences() []preference {
 			local("忙时连续回车排队的追问/纠偏消息：合并一次发送会在下个节点一次性全发给模型，逐条发送则一轮发一条。",
 				"How queued steering and follow-up messages are delivered when busy: all together at the next turn, or one at a time."),
 			s.queueMode(), "default", "all", "one-at-a-time")
+	case settingsThemeGroup:
+		if len(a.themes) == 0 {
+			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+		}
+		var darkOpts, lightOpts []string
+		for _, th := range a.themes {
+			if th.Light {
+				lightOpts = append(lightOpts, th.ID)
+			} else {
+				darkOpts = append(darkOpts, th.ID)
+			}
+		}
+		curDark := cmp.Or(a.ompCfg.ThemeDark, "titanium")
+		curLight := cmp.Or(a.ompCfg.ThemeLight, "light")
+		if !slices.Contains(darkOpts, curDark) {
+			darkOpts = append([]string{curDark}, darkOpts...)
+		}
+		if !slices.Contains(lightOpts, curLight) {
+			lightOpts = append([]string{curLight}, lightOpts...)
+		}
+		choice("omp-theme", "dark", local("深色主题", "Dark theme"),
+			local("切换 OMP 深色主题并同步外壳配色，包含内置、6 套原创与自定义 JSON 主题。", "Switch OMP dark theme and sync shell colors (built-in, 6 original, and custom JSON themes)."),
+			curDark, darkOpts...)
+		choice("omp-theme", "light", local("浅色主题", "Light theme"),
+			local("切换 OMP 浅色主题（浅色终端背景时自动启用）。", "Switch OMP light theme (used on light terminal backgrounds)."),
+			curLight, lightOpts...)
+		choice("appearance", "themeSync", local("外壳配色", "Shell theme"),
+			local("跟随 OMP 当前主题自动换色，或保持 OMP Tabs 经典蓝灰。", "Follow the active OMP theme or keep classic OMP Tabs slate blue."),
+			cmp.Or(s.appearance.ThemeSync, "follow"), "follow", "classic")
+		choice("appearance", "detailStyle", local("命令详情样式", "Detail style"),
+			local("细槽微面：发丝行号槽 + 命令微色面；纯净微面：无行号清爽面；极简呼吸：零底色。", "Gutter: hairline rail + numbers + subtle command bar; Surface: clean tint without numbers; Minimal: borderless."),
+			cmp.Or(s.appearance.DetailStyle, "gutter"), "gutter", "surface", "minimal")
+		choice("appearance", "detailLineNumbers", local("详情行号", "Detail line numbers"),
+			local("在细槽微面样式下显示行号，报错行自动高亮叹号。", "Show line numbers in gutter detail style, highlighting error lines."),
+			onOff(s.appearance.DetailLineNumbers), "off", "on")
+		var accOpts []string
+		for _, p := range accentPresets {
+			accOpts = append(accOpts, p.Hex)
+		}
+		curAcc := strings.ToLower(strings.TrimSpace(s.appearance.AccentOverride))
+		if !slices.Contains(accOpts, curAcc) {
+			accOpts = append(accOpts, curAcc)
+		}
+		choice("appearance", "accentOverride", local("强调色微调", "Accent tint"),
+			local("临时覆盖当前主题的主强调色与边框微光，可再另存为自定义主题。", "Override accent and border tint over the current theme; save as a custom theme below."),
+			curAcc, accOpts...)
+		curShape := cmp.Or(a.ompCfg.ComposerShape, "box")
+		shapeOpts := append([]string(nil), composerShapeOptions...)
+		if !slices.Contains(shapeOpts, curShape) {
+			shapeOpts = append(shapeOpts, curShape)
+		}
+		choice("omp-composer", "shape", local("OMP 输入框", "Composer shape"),
+			local("保存到 ~/.omp/agent/config.yml 的 composer.shape（新会话或 /reload 生效）。", "Saved to composer.shape in ~/.omp/agent/config.yml (applies on new session or /reload)."),
+			curShape, shapeOpts...)
+		curSym := cmp.Or(a.ompCfg.SymbolPreset, "unicode")
+		symOpts := append([]string(nil), symbolPresetOptions...)
+		if !slices.Contains(symOpts, curSym) {
+			symOpts = append(symOpts, curSym)
+		}
+		choice("omp-symbol", "symbolPreset", local("OMP 图标集", "Symbol preset"),
+			local("保存到 ~/.omp/agent/config.yml 的 symbolPreset（新会话或 /reload 生效）。", "Saved to symbolPreset in ~/.omp/agent/config.yml (applies on new session or /reload)."),
+			curSym, symOpts...)
+		rows = append(rows, preference{
+			section: "omp-theme-save",
+			name:    "save",
+			kind:    "action",
+			label:   local("另存为自定义主题", "Save as custom theme"),
+			value:   local("Enter 导出 JSON", "Enter to save"),
+			help:    local("基于当前主题与强调色微调生成 OMP 标准 JSON，写入 ~/.omp/agent/themes/ 并立即启用。", "Save the active theme + accent tint as an OMP JSON file in ~/.omp/agent/themes/ and activate it."),
+		})
 	case settingsMcpGroup:
 		rows = a.mcpPreferences()
 	case settingsShortcutGroup:
@@ -239,6 +301,39 @@ func (r preference) display() string {
 			"one-at-a-time": local("逐条发送", "One at a time"),
 		}[r.value]
 	}
+	if r.section == "appearance" && r.name == "themeSync" {
+		return map[string]string{
+			"follow":  local("跟随 OMP", "Follow OMP"),
+			"classic": local("经典蓝灰", "Classic"),
+		}[r.value]
+	}
+	if r.section == "appearance" && r.name == "detailStyle" {
+		return map[string]string{
+			"gutter":  local("细槽微面", "Gutter"),
+			"surface": local("纯净微面", "Surface"),
+			"minimal": local("极简呼吸", "Minimal"),
+		}[r.value]
+	}
+	if r.section == "appearance" && r.name == "accentOverride" {
+		for _, p := range accentPresets {
+			if strings.EqualFold(p.Hex, r.value) {
+				if p.Hex == "" {
+					return local(p.LabelZh, p.LabelEn)
+				}
+				return local(p.LabelZh, p.LabelEn) + " " + p.Hex
+			}
+		}
+		return r.value
+	}
+	if r.section == "omp-theme" {
+		if b, ok := findBundledTheme(r.value); ok {
+			return local(b.LabelZh+" · 原创", b.LabelEn+" · Original")
+		}
+		return r.value
+	}
+	if r.section == "omp-composer" || r.section == "omp-symbol" {
+		return r.value
+	}
 	return map[string]string{
 		"on": local("开启", "On"), "off": local("关闭", "Off"), "auto": local("自动", "Auto"), "half": local("半页", "Half page"), "collapsed": local("折叠", "Collapsed"), "subtle": local("轻微", "Subtle"), "full": local("完整", "Full"),
 		"compact": local("紧凑", "Compact"), "normal": local("标准", "Normal"), "wide": local("宽松", "Wide"),
@@ -273,6 +368,87 @@ func (a *app) adjustPreference(r preference, decrease bool) {
 func (a *app) changePreference(r preference, value string) {
 	p := a.page
 	p.capture = false
+	agentDir := ompAgentDir()
+	switch r.section {
+	case "omp-theme":
+		target := value
+		if target == "" {
+			if r.name == "light" {
+				target = "light"
+			} else {
+				target = "titanium"
+			}
+		}
+		if err := ensureBundledThemeInstalled(agentDir, target); err != nil {
+			p.message = clean(err.Error())
+			return
+		}
+		if err := saveOmpNestedSetting(agentDir, "theme", r.name, target); err != nil {
+			p.message = clean(err.Error())
+			return
+		}
+		if r.name == "light" {
+			a.ompCfg.ThemeLight = target
+		} else {
+			a.ompCfg.ThemeDark = target
+		}
+		a.themes = discoverThemes(agentDir, a.cwd, a.runtimeTheme)
+		// Optimistically update runtime name when switching the matching polarity.
+		if (r.name == "dark" && (a.runtimeTheme == nil || a.runtimeTheme.Dark)) ||
+			(r.name == "light" && a.runtimeTheme != nil && !a.runtimeTheme.Dark) {
+			if a.runtimeTheme != nil {
+				a.runtimeTheme.Name = target
+			}
+		}
+		a.applyActiveTheme()
+		a.broadcastLook(target)
+		p.message = fmt.Sprintf(local("已切换主题为 %s", "Theme switched to %s"), target)
+		return
+	case "omp-composer":
+		target := cmp.Or(value, "box")
+		if err := saveOmpNestedSetting(agentDir, "composer", "shape", target); err != nil {
+			p.message = clean(err.Error())
+			return
+		}
+		a.ompCfg.ComposerShape = target
+		p.message = local("已保存输入框样式，新会话或 /reload 生效", "Saved composer shape (new session or /reload)")
+		return
+	case "omp-symbol":
+		target := cmp.Or(value, "unicode")
+		if err := saveOmpTopLevelSetting(agentDir, "symbolPreset", target); err != nil {
+			p.message = clean(err.Error())
+			return
+		}
+		a.ompCfg.SymbolPreset = target
+		p.message = local("已保存图标集，新会话或 /reload 生效", "Saved symbol preset (new session or /reload)")
+		return
+	case "omp-theme-save":
+		base := a.activeThemeEntry()
+		id, path, err := saveCustomTheme(agentDir, base, a.settings.appearance.AccentOverride)
+		if err != nil {
+			p.message = clean(err.Error())
+			return
+		}
+		field := "dark"
+		if base.Light {
+			field = "light"
+			a.ompCfg.ThemeLight = id
+		} else {
+			a.ompCfg.ThemeDark = id
+		}
+		_ = saveOmpNestedSetting(agentDir, "theme", field, id)
+		a.themes = discoverThemes(agentDir, a.cwd, a.runtimeTheme)
+		if a.runtimeTheme != nil {
+			a.runtimeTheme.Name = id
+		}
+		a.applyActiveTheme()
+		a.broadcastLook(id)
+		p.message = fmt.Sprintf(local("已保存自定义主题：%s", "Saved custom theme: %s"), filepath.Base(path))
+		return
+	}
+	if strings.HasPrefix(value, "#") {
+		value = `"` + value + `"`
+	}
 	if err := saveSetting(a.settingsFile, r.section, r.name, value); err != nil {
 		p.message = clean(err.Error())
 		return
@@ -340,6 +516,9 @@ func (a *app) settingsKey(k press) bool {
 		*p = settingsPage{group: group}
 		if group == settingsMcpGroup {
 			a.refreshProjectMcp()
+		} else if group == settingsThemeGroup {
+			a.ompCfg = readOmpConfig(ompAgentDir())
+			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
 		}
 	case c.mods != 0:
 		return true
@@ -368,6 +547,10 @@ func (a *app) settingsKey(k press) bool {
 		if c.key == keyEnter || c.key == keySpace || c.key == keyLeft || c.key == keyRight {
 			a.toggleProjectMcp(r.name)
 		}
+	case r.kind == "action":
+		if c.key == keyEnter || c.key == keySpace {
+			a.changePreference(r, "save")
+		}
 	case r.kind == "info":
 	case c.key == keyLeft, c.key == keyRight, c.key == keyEnter, c.key == keySpace:
 		a.adjustPreference(r, c.key == keyLeft)
@@ -377,8 +560,9 @@ func (a *app) settingsKey(k press) bool {
 
 const settingsShortcutGroup = 2
 const settingsOmpGroup = 4
+const settingsThemeGroup = 5
 
-var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP"), local("OMP 个性化", "OMP Behavior")}
+var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP"), local("OMP 个性化", "OMP Behavior"), local("主题设计", "Themes")}
 
 func (a *app) settingsLayout() (left, width, top, height int) {
 	width = min(78, a.w)
@@ -423,10 +607,16 @@ func (a *app) settingsRows() []string {
 		return lines
 	}
 	p.index = max(0, min(p.index, len(rows)-1))
-	p.top = min(p.top, p.index, max(0, len(rows)-h))
-	p.top = max(p.top, p.index-h+1)
+	availRows := h
+	showPreview := p.group == settingsThemeGroup && h >= 11
+	if showPreview {
+		availRows = max(3, h-6)
+	}
+	p.top = min(p.top, p.index, max(0, len(rows)-availRows))
+	p.top = max(p.top, p.index-availRows+1)
 	p.top = max(0, p.top)
-	for i := p.top; i < min(len(rows), p.top+h); i++ {
+	shownEnd := min(len(rows), p.top+availRows)
+	for i := p.top; i < shownEnd; i++ {
 		r := rows[i]
 		style, fg, mark := panelBG, muted, "  "
 		if i == p.index {
@@ -453,7 +643,7 @@ func (a *app) settingsRows() []string {
 			labelW := max(0, w-ansi.StringWidth(value)-6)
 			put(top+i-p.top, style+fg+mark+box+labelStyle+fillLine(clean(r.label), labelW)+valueStyle+value+"  ")
 			continue
-		case "info":
+		case "info", "action":
 		default:
 			value = "‹  " + value + "  ›"
 		}
@@ -461,6 +651,16 @@ func (a *app) settingsRows() []string {
 		put(top+i-p.top, style+fg+mark+pale+fillLine(clean(r.label), w-ansi.StringWidth(value)-4)+valueStyle+value+"  ")
 	}
 	bottom := min(top+len(rows)+1, a.h-3)
+	if showPreview {
+		previewTop := top + (shownEnd - p.top) + 1
+		if previewTop+5 <= a.h-3 {
+			previewLines := a.themePreviewRows(w)
+			for idx, pl := range previewLines {
+				put(previewTop+idx, pl)
+			}
+			bottom = previewTop + len(previewLines)
+		}
+	}
 	help := rows[p.index].help
 	if p.capture {
 		help = local("按下新快捷键，Esc 取消。", "Press a shortcut or Esc to cancel.")
@@ -477,6 +677,9 @@ func (a *app) settingsRows() []string {
 	if p.group == settingsMcpGroup {
 		keys = local(" Tab 分组   ↑↓ 选择   Space/Enter 开关   Backspace 全部启用", " Tab Group   ↑↓ Select   Space/Enter Toggle   Backspace Enable all")
 	}
+	if p.group == settingsThemeGroup && rows[p.index].kind == "action" {
+		keys = local(" Tab 分组   ↑↓ 选择   Enter 导出主题   Esc 返回", " Tab Group   ↑↓ Select   Enter Save theme   Esc Close")
+	}
 	if ansi.StringWidth(keys) > w {
 		keys = local(" Tab 分组  ↑↓ 选择  ←→ 调整", " Tab Group  ↑↓ Move  ←→ Edit")
 		if p.group == settingsShortcutGroup {
@@ -489,10 +692,68 @@ func (a *app) settingsRows() []string {
 	savePath := a.settingsFile
 	if p.group == settingsMcpGroup {
 		savePath = projectConfigPath(a.cwd)
+	} else if strings.HasPrefix(rows[p.index].section, "omp-") {
+		savePath = ompGlobalConfigPath(ompAgentDir())
 	}
 	put(bottom+1, accent+keys)
 	put(bottom+2, muted+local(" 自动保存 · ", " Auto-save · ")+clean(savePath))
 	return lines
+}
+
+func (a *app) themePreviewRows(w int) []string {
+	pal := activeThemePalette
+	accCol := parseHexRGB(pal.Accent, rgbBlue)
+	okCol := parseHexRGB(pal.Success, rgbGreen)
+	warnCol := parseHexRGB(pal.Warning, rgbAmber)
+	errCol := parseHexRGB(pal.Error, rgbRed)
+	borderCol := parseHexRGB(pal.Border, rgbDim)
+	groundCol := parseHexRGB(pal.Ground, rgbBG)
+	cmdBar := bgRGBANSI(mixRGB(groundCol, accCol, 0.12))
+	chipBG := bgRGBANSI(mixRGB(groundCol, accCol, 0.20))
+
+	style := cmp.Or(a.settings.appearance.DetailStyle, "gutter")
+	showNums := style == "gutter" && a.settings.appearance.DetailLineNumbers
+	activeName := a.activeThemeEntry().Label
+
+	innerW := max(16, min(w-6, 66))
+	swatches := local(" 预览  ", " Preview  ") +
+		rgbANSI(accCol) + "● " + muted + local("主色 ", "acc ") +
+		rgbANSI(okCol) + "● " + muted + local("成功 ", "ok ") +
+		rgbANSI(warnCol) + "● " + muted + local("警告 ", "warn ") +
+		rgbANSI(errCol) + "● " + muted + local("错误 ", "err ") +
+		rgbANSI(borderCol) + "● " + muted + local("边框", "bdr")
+	head := "  " + rgbANSI(okCol) + "● " + pale + "Checking OMP config  " + muted + "42ms  #1.1 ▾"
+
+	cmdText := "$ omp config list --json"
+	badge := "bash · 42ms"
+	var cmdRow string
+	if style == "minimal" {
+		cmdRow = "    " + muted + "⎿ " + rgbANSI(accCol) + "\x1b[1m$ \x1b[22m" + pale + "omp config list --json"
+	} else {
+		gap := max(2, innerW-ansi.StringWidth(cmdText)-ansi.StringWidth(badge))
+		cmdRow = "    " + rgbANSI(accCol) + "▎ " + cmdBar +
+			rgbANSI(accCol) + "\x1b[1m$ \x1b[22m" + pale + "omp " + rgbANSI(accCol) + "config" + pale + " list " + rgbANSI(mixRGB(accCol, rgbWhite, 0.35)) + "--json" +
+			strings.Repeat(" ", gap) + muted + badge + reset
+	}
+
+	numPrefix := ""
+	if showNums {
+		numPrefix = stateDim + " 1  " + reset
+	}
+	bodyRail := "▏ "
+	if style == "minimal" {
+		bodyRail = "┆ "
+	}
+	outRow := "    " + rgbANSI(borderCol) + bodyRail + reset + numPrefix + pale + "theme.dark = " + rgbANSI(accCol) + clean(activeName)
+
+	copyBtn := chipBG + accent + " " + local("复制", "Copy") + " " + reset
+	nextBtn := panelBG + accent + " " + local("↓ 6 行", "6 ↓") + " " + reset
+	if style == "minimal" {
+		copyBtn = accent + local("复制", "Copy") + reset
+		nextBtn = accent + local("↓ 6 行", "6 ↓") + reset
+	}
+	footRow := "    " + rgbANSI(borderCol) + "╰ " + copyBtn + "  " + nextBtn + "   " + muted + "1–1/7  #1.1"
+	return []string{swatches, head, cmdRow, outRow, footRow}
 }
 
 func (a *app) settingsMouse(m pointer) bool {
@@ -533,6 +794,9 @@ func (a *app) settingsMouse(m pointer) bool {
 		*p = settingsPage{group: group}
 		if group == settingsMcpGroup {
 			a.refreshProjectMcp()
+		} else if group == settingsThemeGroup {
+			a.ompCfg = readOmpConfig(ompAgentDir())
+			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
 		}
 	case y >= top && y < top+h && p.top+y-top < len(rows):
 		p.index = p.top + y - top
@@ -543,6 +807,10 @@ func (a *app) settingsMouse(m pointer) bool {
 		}
 		if r.kind == "check" {
 			a.toggleProjectMcp(r.name)
+			break
+		}
+		if r.kind == "action" {
+			a.changePreference(r, "save")
 			break
 		}
 		if r.kind == "info" {

@@ -1216,30 +1216,48 @@ function writeDetail(entry, put, en) {
 }
 
 const shellTools = new Set(["bash", "shell", "exec", "powershell", "admin_run"]);
-// One step of a command, over one or more rows. What runs stands out from
-// its arguments, and all of it stays quieter than the output below.
+// One step of a command, over one or more rows. Semantic tokens let the look
+// painter tint executables, flags, strings and operators using the active theme.
 function shellRows(parts) {
   const text = parts.join("");
   const token = /\s+|"(?:\\.|[^"\\])*"?|'[^']*'?|[|&;]+|\d*[<>]+(?:&\d+)?|[^\s"'|&;<>]+/gu;
   const place = /^\s*cd\s/.test(text);
   let head = true,
     pos = 0,
-    ink;
+    ink = "text",
+    bold = false;
   return parts.map((part) => {
     const row = [];
     const end = pos + part.length;
     while (pos < end) {
       if (pos === token.lastIndex) {
         const word = token.exec(text)[0];
-        ink = place ? "dim" : muted;
-        if (/^[|&;]/.test(word)) head = true;
-        else if (!/^(?:\s|\d*[<>])/.test(word)) {
-          if (head && !place) ink = "#dce5ef";
+        bold = false;
+        if (place) {
+          ink = "dim";
+        } else if (/^\s+$/.test(word)) {
+          ink = "text";
+        } else if (/^[|&;]/.test(word)) {
+          ink = "op";
+          head = true;
+        } else if (/^\d*[<>]+/.test(word)) {
+          ink = "op";
+        } else if (/^["']/.test(word)) {
+          ink = "str";
           head = false;
+        } else if (head) {
+          ink = "cmd";
+          bold = true;
+          head = false;
+        } else if (/^-{1,2}[A-Za-z0-9]/.test(word)) {
+          ink = "flag";
+        } else {
+          ink = "text";
         }
       }
       const stop = Math.min(end, token.lastIndex);
-      row.push(span(text.slice(pos, stop), ink));
+      const piece = text.slice(pos, stop);
+      row.push(bold ? span(piece, ink, { b: true }) : span(piece, ink));
       pos = stop;
     }
     return row;
@@ -1321,7 +1339,7 @@ function commandHead(entry, command, width, en) {
     const text = cut(step.replace(/\s*\n\s*/g, " "), room);
     const mark = shell && (steps || index === 0) ? "$ " : "  ";
     const spans = shell ? shellRows([text])[0] ?? [] : [span(text, muted)];
-    return [[span(mark, "dim"), ...spans]];
+    return [[span(mark, shell && mark === "$ " ? "accent" : "dim", shell && mark === "$ " ? { b: true } : undefined), ...spans]];
   };
   const paint = (step, index) => {
     const out = [];
@@ -1331,7 +1349,7 @@ function commandHead(entry, command, width, en) {
         : wrapLine(line, room).map((part) => [span(part, muted)]);
       for (const row of rows) {
         const mark = shell && out.length === 0 && (steps || index === 0) ? "$ " : "  ";
-        out.push([span(mark, "dim"), ...row]);
+        out.push([span(mark, shell && mark === "$ " ? "accent" : "dim", shell && mark === "$ " ? { b: true } : undefined), ...row]);
       }
     }
     return out;
@@ -1504,9 +1522,16 @@ function detailLines(entry, width, en) {
 function paintDetails(rows, entry, ref, en, lead = "", outer = 2, reserve = 0) {
   // Width available to detail content: the current viewport minus the actual
   // branch/rail prefix and any rows the group/block already shows above it.
+  const style = appearance.detailStyle === "surface" || appearance.detailStyle === "minimal" ? appearance.detailStyle : "gutter";
+  const hasNativeNums =
+    (entry.name === "read" && !entry.error && hasText(readDisplay(entry.result)?.text)) ||
+    (entry.name === "write" && !entry.error && Boolean(entry.writeDiff));
+  const showLineNums = style === "gutter" && appearance.detailLineNumbers !== false && !hasNativeNums;
+  const gutterW = showLineNums ? 4 : 0;
   const prefix = Bun.stringWidth(lead) + 2 + outer;
   const width = Math.max(8, (process.stdout.columns || 80) - prefix);
-  const lines = detailLines(entry, width, en);
+  const contentWidth = Math.max(8, width - gutterW);
+  const lines = detailLines(entry, contentWidth, en);
   const { head, outputStart } = entry.cache;
   const height = process.stdout.rows || 26;
   const room = Math.max(3, height - head.length - 5 - reserve);
@@ -1523,43 +1548,127 @@ function paintDetails(rows, entry, ref, en, lead = "", outer = 2, reserve = 0) {
   }
   entry.offset = Math.max(0, Math.min(entry.offset || 0, Math.max(0, lines.length - limit)));
   const last = Math.min(lines.length, entry.offset + limit);
-  const rail = entry.error || entry.card?.ink === red ? red : "dim";
-  const row = (mark, spans) => rows.push([...(lead ? [span(lead, "dim")] : []), span(mark, rail), ...spans]);
-  for (const spans of head) row("│ ", spans);
-  if (head.length && lines.length) row("│", []);
-  for (let i = entry.offset; i < last; i++) row("│ ", Array.isArray(lines[i]) ? lines[i] : [lines[i]]);
+  const isError = Boolean(entry.error || entry.card?.ink === red);
+  const running = !isError && entry.done === false;
+  const railTone = isError ? red : "borderMuted";
+  const headRailTone = isError ? red : running ? amber : blue;
+  const minimal = style === "minimal";
+  const bodyRailGlyph = minimal ? "┆ " : "▏ ";
+  const headRailGlyph = minimal ? "⎿ " : "▎ ";
+  const cells = (spans) => spans.reduce((n, part) => n + Bun.stringWidth(part.t), 0);
+  const stripW = Math.min(width, 96);
+  const leadSpans = lead ? [span(lead, "dim")] : [];
+  const row = (mark, tone, spans) => rows.push([...leadSpans, span(mark, tone), ...spans]);
+
+  // Command header strip: subtle borderless theme-tinted surface capped to
+  // comfort width (never sprawling full-width on ultrawide monitors).
+  const headBg = minimal ? undefined : isError ? "cmdBarErr" : "cmdBar";
+  const badgeText = (() => {
+    if (!shellTools.has(entry.name) && !sessionVerbs.has(entry.name)) return "";
+    const parts = [];
+    if (entry.name === "powershell") parts.push("pwsh");
+    else if (entry.name === "admin_run") parts.push(shellName(entry));
+    else parts.push(entry.name);
+    if (isError && entry.receipt?.code) parts.push("exit " + entry.receipt.code);
+    else if (running) parts.push(en ? "running" : "运行中");
+    else if (entry.ms !== undefined) parts.push(took(entry.ms));
+    return parts.join(" · ");
+  })();
+  for (let hi = 0; hi < head.length; hi++) {
+    const rawSpans = head[hi];
+    const tinted = headBg
+      ? rawSpans.map((p) => ({ ...p, bg: p.bg ?? headBg }))
+      : rawSpans;
+    if (hi === 0 && headBg) {
+      const used = cells(tinted);
+      const badgeTone = isError ? "error" : running ? "warning" : "dim";
+      if (badgeText && used + 2 + Bun.stringWidth(badgeText) <= stripW) {
+        const gap = Math.max(2, stripW - used - Bun.stringWidth(badgeText));
+        tinted.push(span(" ".repeat(gap), "dim", { bg: headBg }), span(badgeText, badgeTone, { bg: headBg }));
+      } else if (used < stripW) {
+        tinted.push(span(" ".repeat(stripW - used), "dim", { bg: headBg }));
+      }
+    } else if (headBg) {
+      const used = cells(tinted);
+      if (used < stripW) tinted.push(span(" ".repeat(stripW - used), "dim", { bg: headBg }));
+    }
+    const mark = minimal ? (hi === 0 ? headRailGlyph : "  ") : headRailGlyph;
+    row(mark, hi === 0 || !minimal ? headRailTone : "dim", tinted);
+  }
+
+  // Output body: transparent background, crisp hairline rail, optional dim
+  // line numbers in gutter mode, and soft diff row tints for write/edit.
+  const numDigits = showLineNums ? Math.max(2, String(last).length) : 0;
+  const isDiffEntry = entry.name === "edit" || entry.name === "write";
+  for (let i = entry.offset; i < last; i++) {
+    const raw = Array.isArray(lines[i]) ? lines[i] : [lines[i]];
+    const lineText = raw.map((p) => p.t).join("");
+    const lineErr = isError && appearance.highlightFailures && trouble.test(lineText);
+    const out = [];
+    if (showLineNums) {
+      const numStr = String(i + 1);
+      if (lineErr) {
+        out.push(span(("!" + numStr).padStart(numDigits + 1) + " ", "error"));
+      } else {
+        out.push(span(numStr.padStart(numDigits) + "  ", "gutter"));
+      }
+    }
+    let lineBg;
+    if (!minimal && isDiffEntry) {
+      if (/^\+(?!\+\+)/.test(lineText)) lineBg = "diffAdd";
+      else if (/^-(?!--)/.test(lineText)) lineBg = "diffDel";
+    }
+    for (const p of raw) {
+      out.push(lineBg && !p.bg ? { ...p, bg: lineBg } : p);
+    }
+    row(bodyRailGlyph, railTone, out);
+  }
 
   const details = entry.result?.details;
   const above = entry.offset, below = lines.length - last;
   const preview = entry.cache.clipped || entry.writeDiff?.clipped || details?.truncation?.truncated;
   const copy = entry.copyStatus || (preview ? (en ? "Copy preview" : "复制预览") : en ? "Copy" : "复制");
+  const rangeText = lines.length > 0 ? `${entry.offset + 1}–${last}/${lines.length}` : "";
   // Keep the reference and page controls intact when the sidebar narrows a tab.
   const footer = (compact, short = false) => {
     const spans = [];
-    const say = (text, ink) => spans.push(span(text, ink), span(compact ? " " : "   ", muted));
-    if (above) say(compact ? "↑ " + above : en ? "↑ " + above + " above" : "↑ 前面 " + above + " 行", blue);
-    if (below) say(compact ? below + " ↓" : en ? below + " more ↓" : "还有 " + below + " 行 ↓", blue);
+    const chip = (text, ink, bg = "chip") => {
+      if (minimal) spans.push(span(text, ink), span(compact ? " " : "   ", muted));
+      else spans.push(span(" " + text + " ", ink, { bg }), span(" ", muted));
+    };
+    const note = (text, ink) => spans.push(span(text, ink), span(compact ? " " : "  ", muted));
+    if (above) chip(compact ? "↑ " + above : en ? "↑ " + above + " above" : "↑ 前面 " + above + " 行", blue);
+    if (below) chip(compact ? below + " ↓" : en ? below + " more ↓" : "还有 " + below + " 行 ↓", blue);
     if (entry.name === "admin_run" && entry.receipt?.raw)
-      say(entry.raw ? (en ? "Summary" : "整理视图") : short ? (en ? "Raw" : "原文") : en ? "Raw receipt" : "原始回执", blue);
+      chip(entry.raw ? (en ? "Summary" : "整理视图") : short ? (en ? "Raw" : "原文") : en ? "Raw receipt" : "原始回执", blue);
     if (privateInput(entry))
-      say(entry.reveal ? (short ? (en ? "Hide" : "隐藏") : en ? "Hide input" : "隐藏输入")
+      chip(entry.reveal ? (short ? (en ? "Hide" : "隐藏") : en ? "Hide input" : "隐藏输入")
         : short ? (en ? "Show" : "显示") : en ? "Show input" : "显示输入", blue);
-    if (!concealed(entry))
-      say(!short && privateInput(entry) && !entry.copyStatus && !preview ? (en ? "Copy input" : "复制输入") : copy,
-        entry.copyStatus ? (entry.copyFailed ? red : green) : blue);
-    if (!compact && entry.name === "read") {
-      if (details?.summary) say(en ? "summary" : "摘要", muted);
-      if (details?.truncation?.truncated) say(en ? "clipped" : "已截断", muted);
-      if (details?.isDirectory) say(en ? "directory" : "目录", muted);
+    if (!concealed(entry)) {
+      const label = !short && privateInput(entry) && !entry.copyStatus && !preview ? (en ? "Copy input" : "复制输入") : copy;
+      const ink = entry.copyStatus ? (entry.copyFailed ? red : green) : blue;
+      chip(label, ink, entry.copyStatus ? "chip" : "chipAccent");
     }
-    spans.push(span("#" + ref, "dim"));
+    if (!compact && entry.name === "read") {
+      if (details?.summary) note(en ? "summary" : "摘要", muted);
+      if (details?.truncation?.truncated) note(en ? "clipped" : "已截断", muted);
+      if (details?.isDirectory) note(en ? "directory" : "目录", muted);
+    }
+    const refText = !compact && rangeText ? `${rangeText}  #${ref}` : `#${ref}`;
+    const used = cells(spans);
+    const refW = Bun.stringWidth(refText);
+    if (used + 2 + refW <= stripW) {
+      spans.push(span(" ".repeat(stripW - used - refW), "dim"));
+    } else if (spans.length) {
+      spans.push(span(" ", "dim"));
+    }
+    spans.push(span(refText, "dim"));
     return spans;
   };
-  const cells = (spans) => spans.reduce((n, part) => n + Bun.stringWidth(part.t), 0);
   let controls = footer(false);
   if (cells(controls) > width) controls = footer(true);
   if (cells(controls) > width) controls = footer(true, true);
-  row("╰ ", controls);
+  row("╰ ", railTone, controls);
 }
 function diffLabel(spans, entry) {
   const d = entry.writeDiff;
@@ -1614,11 +1723,32 @@ const roles = new Map([
   [muted, "muted"],
   ["key", "accent"],
   ["dim", "dim"],
+  ["accent", "accent"],
+  ["error", "error"],
+  ["success", "success"],
+  ["warning", "warning"],
+  ["muted", "muted"],
+  ["text", "text"],
+  ["strong", "strong"],
+  ["gutter", "gutter"],
+  ["cmd", "cmd"],
+  ["flag", "flag"],
+  ["str", "str"],
+  ["op", "op"],
+  ["border", "border"],
+  ["borderMuted", "borderMuted"],
+  ["borderAccent", "borderAccent"],
 ]);
 // The look painter has a violet token for IRC notices. Native spans keep the
 // explicit RGB foreground only, since themes have no such role.
 const lookInk = (fg) => (fg === purple ? "notice" : roles.get(fg));
-const span = (t, fg) => ({ t, fg: fg.startsWith("#") ? fg : undefined, s: roles.get(fg) });
+const span = (t, fg, opts?) => {
+  const s = roles.get(fg);
+  const out = { t, fg: typeof fg === "string" && fg.startsWith("#") ? fg : undefined, s };
+  if (opts?.bg) out.bg = opts.bg;
+  if (opts?.b) out.b = true;
+  return out;
+};
 
 // The look rows of a folded notice/record card: its one-line heading with the
 // `#N ▸` reference, followed by the painted detail rows when open. Shared by
@@ -3147,6 +3277,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   };
   let size = "";
   toggle.restyle = () => {
+    wakePainted();
     if (front) {
       if (front.auto && appearance.liveGroup === "collapsed") {
         front.open = front.items.some((x) => x.open);

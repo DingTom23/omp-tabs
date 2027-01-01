@@ -19,10 +19,15 @@ const (
 	panelRefresh  = -9
 	openSettings  = -10
 )
-const panelBG = "\x1b[48;2;28;28;31m"
-const sideHoverBG = "\x1b[48;2;36;39;46m"
-const selectedBG = "\x1b[48;2;49;53;62m"
-const panelEdge = "\x1b[38;2;72;79;92m" // faint vertical split border
+
+var (
+	panelBG      = "\x1b[48;2;28;28;31m"
+	sideHoverBG  = "\x1b[48;2;36;39;46m"
+	selectedBG   = "\x1b[48;2;49;53;62m"
+	sideFocusBG  = "\x1b[48;2;45;65;85m"
+	sideItemText = "\x1b[38;2;210;211;216m"
+	panelEdge    = "\x1b[38;2;72;79;92m" // faint vertical split border
+)
 
 // panelInner is the sidebar content width. In split mode the last column is
 // reserved for the faint vertical border.
@@ -874,7 +879,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 				break
 			}
 			s.hits[y] = i
-			style, fg := panelBG, "\x1b[38;2;210;211;216m"
+			style, fg := panelBG, sideItemText
 			activeRow := a.activeSidebarRow(row)
 			focusedRow := s.focus && i == s.cursor
 			if activeRow {
@@ -882,7 +887,7 @@ func (a *app) paintPanel(out *strings.Builder) {
 				fg = pale + "\x1b[1m"
 			}
 			if focusedRow {
-				style = "\x1b[48;2;45;65;85m"
+				style = sideFocusBG
 				fg = pale
 			} else if !activeRow && s.hoverOn && s.hoverPaneRow == y && s.hoverX <= inner {
 				style = sideHoverBG

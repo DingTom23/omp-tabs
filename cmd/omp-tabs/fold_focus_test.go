@@ -73,6 +73,10 @@ func frameWith(a *app, text string) int {
 	return -1
 }
 
+func hasCardFocus(frame string) bool {
+	return strings.Contains(frame, cardHoverTail) || strings.Contains(frame, cardFocusBar) || strings.Contains(frame, "\x1b[1m"+accent)
+}
+
 func TestCardFocusPrevNextTraversesCardsAndScrolls(t *testing.T) {
 	a := livePane(t, 60, 8, cardFocusScreen())
 	findSetup(t, a)
@@ -110,13 +114,13 @@ func TestCardFocusPrevNextTraversesCardsAndScrolls(t *testing.T) {
 		}
 		a.repaint(t)
 		y := frameWith(a, step.text)
-		if y < 0 || !strings.Contains(a.frames[y], cardFocusBG) {
+		if y < 0 || !hasCardFocus(a.frames[y]) {
 			t.Fatalf("selected card %q not highlighted at row %d: %q", step.ref, y, a.frames)
 		}
-		// Only the selected card carries the band.
+		// Only the selected card carries the borderless highlight.
 		bands := 0
 		for _, frame := range a.frames {
-			if strings.Contains(frame, cardFocusBG) {
+			if hasCardFocus(frame) {
 				bands++
 			}
 		}
@@ -137,7 +141,7 @@ func TestCardFocusPrevNextTraversesCardsAndScrolls(t *testing.T) {
 	}
 	a.repaint(t)
 	y := frameWith(a, "Reviewer → main")
-	if y < 0 || !strings.Contains(a.frames[y], cardFocusBG) || !strings.Contains(ansi.Strip(a.frames[y]), "#N1") {
+	if y < 0 || !hasCardFocus(a.frames[y]) || !strings.Contains(ansi.Strip(a.frames[y]), "#N1") {
 		t.Fatalf("IRC card not highlighted after scrolling back: %d %q", y, a.frames[y])
 	}
 
@@ -162,7 +166,7 @@ func TestCardFocusCtrlOTogglesOnlySelectedCard(t *testing.T) {
 	}
 	a.repaint(t)
 	y := frameWith(a, "#N1")
-	if y < 0 || !strings.Contains(a.frames[y], cardFocusBG) {
+	if y < 0 || !hasCardFocus(a.frames[y]) {
 		t.Fatalf("selected IRC card not highlighted: %d %q", y, a.frames[y])
 	}
 
@@ -419,7 +423,7 @@ func TestFindLinksCardFocusAndSearchCtrlO(t *testing.T) {
 		t.Fatalf("search bar misses the Ctrl+O hint: %q", bar)
 	}
 	y := frameWith(a, "#N1")
-	if y <= 0 || !strings.Contains(a.frames[y], cardFocusBG) {
+	if y <= 0 || !hasCardFocus(a.frames[y]) {
 		t.Fatalf("searched card not highlighted: row %d %q", y, a.frames)
 	}
 
@@ -462,7 +466,7 @@ func TestFindLinksCardFocusAndSearchCtrlO(t *testing.T) {
 		t.Fatalf("opened card rows missing: head=%d rail=%d foot=%d", head, rail, foot)
 	}
 	for _, row := range []int{head, rail, foot} {
-		if !strings.Contains(a.frames[row], cardFocusBG) {
+		if !hasCardFocus(a.frames[row]) {
 			t.Fatalf("row %d of the opened card not highlighted: %q", row, a.frames[row])
 		}
 	}
@@ -492,7 +496,7 @@ func TestFindLinksCardFocusAndSearchCtrlO(t *testing.T) {
 		t.Fatalf("closing search: find=%v focus=%q", a.find != nil, tab.cardFocus)
 	}
 	a.repaint(t)
-	if y := frameWith(a, "#N1"); y < 0 || !strings.Contains(a.frames[y], cardFocusBG) {
+	if y := frameWith(a, "#N1"); y < 0 || !hasCardFocus(a.frames[y]) {
 		t.Fatalf("card highlight lost after closing search: %d %q", y, a.frames)
 	}
 	sendKeys(t, a, "\x1b[27u")
@@ -907,43 +911,54 @@ func TestCardFocusNewDefaultsTriggerAndYAMLSettings(t *testing.T) {
 	}
 }
 
-func TestPaintCardFocusWidthAndSGR(t *testing.T) {
+func TestPaintCardFocusWidthAndBorderless(t *testing.T) {
 	// A cvt.Render()-style line already padded with trailing spaces to width
-	// must stay exactly width display columns (never overflow/wrap).
+	// must render borderless (col-0 accent bar, no full-width background slab)
+	// and never exceed width display columns.
 	padded := "  project_memory #9.1" + strings.Repeat(" ", 19)
 	got := paintCardFocus(padded, 40)
-	if w := ansi.StringWidth(ansi.Strip(got)); w != 40 {
-		t.Fatalf("padded line display width = %d, want 40", w)
+	if w := ansi.StringWidth(ansi.Strip(got)); w > 40 {
+		t.Fatalf("padded line display width = %d, want <= 40", w)
 	}
-	if !strings.HasPrefix(got, cardFocusBG) || !strings.HasSuffix(got, reset) {
-		t.Fatalf("missing focus band wrapper: %q", got)
+	if !strings.HasPrefix(got, cardFocusBar) || !strings.HasSuffix(got, reset) {
+		t.Fatalf("missing borderless focus bar wrapper: %q", got)
+	}
+	if strings.Contains(got, "\x1b[48;2;") {
+		t.Fatalf("paintCardFocus must not emit a full-width background slab: %q", got)
 	}
 
-	// A line wider than width must also be clamped strictly to width.
+	// Heading row lights up `#ref ▸` in bold accent while preserving width.
+	heading := "  ● echo hi  #1.1 ▸"
+	gotHead := paintCardFocus(heading, 40)
+	if !strings.HasPrefix(gotHead, cardFocusBar) || !strings.Contains(gotHead, cardHoverTail+"#1.1 ▸") {
+		t.Fatalf("heading focus missing bar or bold ref: %q", gotHead)
+	}
+	if strings.Contains(gotHead, "\x1b[48;2;") {
+		t.Fatalf("heading focus must not paint background slab: %q", gotHead)
+	}
+
+	// Detail rail row lights up only the leading rail glyph.
+	rail := "  ▏  1  output │ keep"
+	gotRail := paintCardFocus(rail, 40)
+	if !strings.HasPrefix(gotRail, cardFocusBar) || !strings.Contains(gotRail, "\x1b[1m"+accent+"▏\x1b[22;39m") {
+		t.Fatalf("rail focus missing accent rail: %q", gotRail)
+	}
+
+	// A line wider than width must be clamped strictly to width.
 	wide := "中文宽字符测试" + strings.Repeat("x", 50)
 	gotWide := paintCardFocus(wide, 20)
-	if w := ansi.StringWidth(ansi.Strip(gotWide)); w != 20 {
-		t.Fatalf("wide line display width = %d, want 20", w)
+	if w := ansi.StringWidth(ansi.Strip(gotWide)); w > 20 {
+		t.Fatalf("wide line display width = %d, want <= 20", w)
 	}
 
-	// SGR handling: reapply after empty/\x1b[0m/49 resets, skip RGB 0/49
-	// payload bytes, and preserve explicit search highlight backgrounds.
-	cases := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"empty reset", "a\x1b[mb", "a\x1b[m" + cardFocusBG + "b"},
-		{"zero reset", "a\x1b[0mb", "a\x1b[0m" + cardFocusBG + "b"},
-		{"fg plus 49 reset", "\x1b[38;2;150;150;150;49mhi", "\x1b[38;2;150;150;150;49m" + cardFocusBG + "hi"},
-		{"0 plus rgb", "\x1b[0;38;2;0;49;80mhi", "\x1b[0;38;2;0;49;80m" + cardFocusBG + "hi"},
-		{"rgb payload 0 and 49 only", "\x1b[38;2;0;49;80mhi", "\x1b[38;2;0;49;80mhi"},
-		{"search highlight preserved", "\x1b[48;2;250;204;21mhit\x1b[0mrest", "\x1b[48;2;250;204;21mhit\x1b[0m" + cardFocusBG + "rest"},
-		{"49 then explicit bg", "\x1b[49;48;2;250;204;21mhit", "\x1b[49;48;2;250;204;21mhit"},
+	// Col-0 `▎` user messages are never treated as detail rails; indented and
+	// `▎ $ ` command header rows are.
+	if onRail("▎ hello user message") {
+		t.Fatal("col-0 user message misclassified as detail rail")
 	}
-	for _, tc := range cases {
-		if res := reapplyCardFocusBG(tc.in); res != tc.want {
-			t.Errorf("%s: got %q, want %q", tc.name, res, tc.want)
+	for _, r := range []string{"  │ legacy", "  ▏ hairline", "  ┆ minimal", "  ▎ $ ls", "▎ $ single-item"} {
+		if !onRail(r) {
+			t.Errorf("onRail(%q) = false, want true", r)
 		}
 	}
 }

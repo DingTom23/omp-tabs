@@ -6,7 +6,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const (
+var (
 	backdropDim      = "\x1b[38;2;78;84;96m"
 	scrollThumbColor = "\x1b[38;2;126;140;162m"
 )

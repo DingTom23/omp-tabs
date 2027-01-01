@@ -178,6 +178,11 @@ type app struct {
 	buddyPurgePending bool
 	buddyReturn       *tab
 	rosterLast        string
+	ompCfg            ompAppearanceConfig
+	runtimeTheme      *runtimeThemeReport
+	themes            []themeEntry
+	themeStamp        string
+	appliedThemeKey   string
 }
 
 // Keep both sides of each PTY serviced even when another tab has focus.
@@ -2134,6 +2139,7 @@ var launcherAssets = []string{
 	"omp-tabs-buddy.ts", "omp-tabs-buddy-observe.ts", "omp-tabs-buddy-search.ts",
 	"omp-tabs-buddy-memory.ts", "omp-tabs-buddy-relay.ts", "omp-tabs-buddy-proactive.ts",
 	"omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts", "omp-tabs-mcp.ts", "omp-tabs-workflow.ts",
+	"omp-tabs-theme.ts",
 }
 
 func run() error {
@@ -2194,6 +2200,9 @@ func run() error {
 	}
 	a.settings = preferences
 	a.settingsFile, a.settingsStamp = settingsFile, stamp
+	a.ompCfg = readOmpConfig(ompAgentDir())
+	a.themes = discoverThemes(ompAgentDir(), cwd, nil)
+	a.applyActiveTheme()
 	a.clipboard = writeSelectedText
 	a.controlDir, err = os.MkdirTemp("", "omp-tabs-ctrl-")
 	if err != nil {
@@ -2253,6 +2262,7 @@ func run() error {
 				a.pollPresence(now)
 				a.pollPanel()
 				a.pollSettings(now)
+				a.pollTheme()
 				last = now
 			}
 			a.paint()

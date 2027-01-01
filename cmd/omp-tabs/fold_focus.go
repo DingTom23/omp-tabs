@@ -21,9 +21,12 @@ const (
 // cardFocusBG is a whisper-subtle dark slate band behind keyboard-focused
 // card rows (Alt+F7/F8). Mouse hover uses a borderless foreground + left-bar
 // highlight (paintCardHover) with no full-width background block.
-const cardFocusBG = "\x1b[48;2;26;32;44m"
-const cardHoverText = "\x1b[38;2;232;238;246m"
-const cardHoverTail = accent + "\x1b[1m"
+var (
+	cardFocusBG   = "\x1b[48;2;26;32;44m"
+	cardFocusBar  = accent + "▎\x1b[39m"
+	cardHoverText = "\x1b[38;2;232;238;246m"
+	cardHoverTail = accent + "\x1b[1m"
+)
 
 // SGR sequence matcher used by reapplyCardFocusBG.
 var cardFocusSGR = regexp.MustCompile(`\x1b\[([0-9;]*)m`)
@@ -347,18 +350,51 @@ func (a *app) cardRefMask(t *tab, ref string, live []string, visibleHistory int)
 	return mark
 }
 
-// paintCardFocus overlays the soft focus band on one content row, clamping
-// first and measuring actual display width so already-padded lines never
-// overflow width or wrap onto the row below.
+// paintCardFocus renders a borderless focus highlight on one content row:
+// col 0 gets the solid accent bar (`cardFocusBar`) when leading space exists,
+// heading text lifts subtly with `#ref` in bold accent, and detail rails
+// light up in accent — never painting a full-width dark background slab.
 func paintCardFocus(line string, width int) string {
 	if width <= 0 {
 		return line
 	}
 	clipped := ansi.Cut(line, 0, width)
-	w := ansi.StringWidth(ansi.Strip(clipped))
-	pad := max(0, width-w)
-	body := reapplyCardFocusBG(clipped)
-	return cardFocusBG + body + strings.Repeat(" ", pad) + reset
+	plain := ansi.Strip(clipped)
+	leadSpace := strings.HasPrefix(plain, " ")
+	startCol := 0
+	prefix := ""
+	if leadSpace {
+		startCol = 1
+		prefix = cardFocusBar
+	}
+	trimmed := strings.TrimRight(plain, " ")
+	if m := foldTail.FindStringSubmatchIndex(trimmed); m != nil && foldHeading(plain) != "" {
+		hashStart := strings.LastIndex(trimmed[:m[1]], "#")
+		if hashStart >= startCol {
+			headEndCol := ansi.StringWidth(trimmed[:hashStart])
+			tailText := trimmed[hashStart:m[1]]
+			head := cardHoverDimReplacer.Replace(ansi.Cut(clipped, startCol, headEndCol))
+			return prefix + head + cardHoverTail + tailText + "\x1b[22;39m" + reset
+		}
+	}
+	rest := ansi.Cut(clipped, startCol, width)
+	if foldHeading(plain) != "" {
+		rest = cardHoverDimReplacer.Replace(rest)
+		return prefix + rest + reset
+	}
+	if onRail(plain) || detailFooter.MatchString(plain) {
+		rest = highlightLeadRail(rest)
+	}
+	return prefix + rest + reset
+}
+
+func highlightLeadRail(s string) string {
+	for _, glyph := range []string{"│", "▏", "▎", "┆", "╰"} {
+		if idx := strings.Index(s, glyph); idx >= 0 && ansi.StringWidth(ansi.Strip(s[:idx])) <= 4 {
+			return s[:idx] + "\x1b[1m" + accent + glyph + "\x1b[22;39m" + s[idx+len(glyph):]
+		}
+	}
+	return s
 }
 
 var cardHoverDimReplacer = strings.NewReplacer(

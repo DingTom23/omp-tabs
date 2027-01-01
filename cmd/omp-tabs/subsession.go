@@ -19,12 +19,15 @@ import (
 // Subsession is an in-tab layer owned by the launcher, not another top-bar
 // tab. The extension keeps the snapshot current; the launcher only renders it
 // and sends small private command files back through the tab channel.
+var (
+	subGreen  = "\x1b[38;2;131;205;162m"
+	subAmber  = "\x1b[38;2;240;187;107m"
+	subRed    = "\x1b[38;2;242;133;128m"
+	subDim    = "\x1b[38;2;93;104;119m"
+	subBright = "\x1b[38;2;215;225;237m"
+)
+
 const (
-	subGreen   = "\x1b[38;2;131;205;162m"
-	subAmber   = "\x1b[38;2;240;187;107m"
-	subRed     = "\x1b[38;2;242;133;128m"
-	subDim     = "\x1b[38;2;93;104;119m"
-	subBright  = "\x1b[38;2;215;225;237m"
 	subBold    = "\x1b[1m"
 	subBoldOff = "\x1b[22m"
 )

@@ -6,7 +6,18 @@
 export const DOT = "●";
 const FLASH_MS = 600;
 export const appearance = (() => {
-  const defaults = { motion: "subtle", liveGroup: "auto", outputPreview: 2, highlightFailures: true, detailRows: 0, chimeAfter: 5, nativeHint: "Esc → Ctrl+O" };
+  const defaults = {
+    motion: "subtle",
+    liveGroup: "auto",
+    outputPreview: 2,
+    highlightFailures: true,
+    detailRows: 0,
+    detailStyle: "gutter",
+    detailLineNumbers: true,
+    accentOverride: "",
+    chimeAfter: 5,
+    nativeHint: "Esc → Ctrl+O",
+  };
   try {
     return { ...defaults, ...JSON.parse(process.env.OMP_TABS_APPEARANCE || "{}") };
   } catch {
@@ -92,7 +103,9 @@ export async function wrapPainter(kind, role, apply, { prefix = false, probe = r
 const clamp = (x) => Math.max(0, Math.min(1, x));
 const HEX_RGB_CACHE = new Map();
 const FG_ESC_CACHE = new Map();
+const BG_ESC_CACHE = new Map();
 const MAX_COLOR_CACHE = 1024;
+const HEX_RE = /^#[0-9a-f]{6}$/i;
 const ASCII_RE = /^[\x20-\x7e]*$/;
 const PALETTE_CACHE = new WeakMap();
 const LOOK_CACHE = new WeakMap();
@@ -136,6 +149,15 @@ function fgEsc(c) {
   return s;
 }
 
+function bgEsc(c) {
+  let s = BG_ESC_CACHE.get(c);
+  if (s !== undefined) return s;
+  s = `\x1b[48;2;${(c >> 16) & 255};${(c >> 8) & 255};${c & 255}m`;
+  if (BG_ESC_CACHE.size >= MAX_COLOR_CACHE) BG_ESC_CACHE.clear();
+  BG_ESC_CACHE.set(c, s);
+  return s;
+}
+
 export function mix(from, to, share) {
   const c = mixRgb(hexToRgb(from), hexToRgb(to), share);
   return "#" + c.toString(16).padStart(6, "0");
@@ -145,31 +167,57 @@ export function mix(from, to, share) {
 // `strong` is the brightest ink against the theme's background.
 function palette(theme) {
   const dark = theme.dark !== false;
+  const accentOverride = typeof appearance.accentOverride === "string" && HEX_RE.test(appearance.accentOverride)
+    ? appearance.accentOverride.toLowerCase()
+    : "";
   const cached = PALETTE_CACHE.get(theme);
-  if (cached && cached.dark === dark && cached.hex === theme.hex) return cached.rgb;
+  if (cached && cached.dark === dark && cached.hex === theme.hex && cached.accentOverride === accentOverride) return cached.rgb;
   const get = (token, fallback) => {
     try {
       const hex = theme.hex(token);
-      return /^#[0-9a-f]{6}$/i.test(hex) ? hex : fallback;
+      return HEX_RE.test(hex) ? hex : fallback;
     } catch {
       return fallback;
     }
   };
+  const groundHex = get("background", dark ? "#0b0d10" : "#f8f6f1");
+  const accentHex = accentOverride || get("accent", dark ? "#84baf1" : "#2563eb");
+  const successHex = get("success", dark ? "#83cda2" : "#16a34a");
+  const errorHex = get("error", dark ? "#f28580" : "#dc2626");
+  const warningHex = get("warning", dark ? "#f0bb6b" : "#d97706");
+  const mutedHex = get("muted", dark ? "#8b99ab" : "#5f6672");
+  const dimHex = get("dim", dark ? "#5d6877" : "#8b929e");
+  const textHex = get("text", dark ? "#d7e1ed" : "#24292f");
   const rgb = {
     strong: hexToRgb(dark ? "#ffffff" : "#000000"),
-    ground: hexToRgb(dark ? "#0b0d10" : "#ffffff"),
-    text: hexToRgb(get("text", dark ? "#d7e1ed" : "#24292f")),
-    accent: hexToRgb(get("accent", "#84baf1")),
-    success: hexToRgb(get("success", "#83cda2")),
-    error: hexToRgb(get("error", "#f28580")),
-    warning: hexToRgb(get("warning", "#f0bb6b")),
-    muted: hexToRgb(get("muted", "#8b99ab")),
-    dim: hexToRgb(get("dim", "#5d6877")),
+    ground: hexToRgb(groundHex),
+    text: hexToRgb(textHex),
+    accent: hexToRgb(accentHex),
+    success: hexToRgb(get("toolDiffAdded", successHex)),
+    error: hexToRgb(get("toolDiffRemoved", errorHex)),
+    warning: hexToRgb(warningHex),
+    muted: hexToRgb(mutedHex),
+    dim: hexToRgb(dimHex),
+    border: hexToRgb(get("border", dimHex)),
+    borderAccent: hexToRgb(accentOverride || get("borderAccent", accentHex)),
+    borderMuted: hexToRgb(get("borderMuted", dimHex)),
     // IRC notices carry their own soft violet; themes have no key for it.
-    notice: hexToRgb(dark ? "#c696ff" : "#8250df"),
+    notice: hexToRgb(get("customMessageLabel", dark ? "#c696ff" : "#8250df")),
   };
   rgb.shineBase = mixRgb(rgb.dim, rgb.text, 0.8);
-  PALETTE_CACHE.set(theme, { dark, hex: theme.hex, rgb });
+  rgb.gutter = mixRgb(rgb.dim, rgb.muted, 0.35);
+  rgb.cmd = mixRgb(rgb.text, rgb.strong, 0.65);
+  rgb.flag = mixRgb(rgb.accent, rgb.text, 0.35);
+  rgb.str = hexToRgb(get("syntaxString", successHex));
+  rgb.op = hexToRgb(get("syntaxOperator", accentHex));
+  // Subtle borderless surface tints derived from the active theme.
+  rgb.cmdBar = mixRgb(rgb.ground, rgb.accent, dark ? 0.08 : 0.06);
+  rgb.cmdBarErr = mixRgb(rgb.ground, rgb.error, dark ? 0.11 : 0.08);
+  rgb.chip = mixRgb(rgb.ground, rgb.text, dark ? 0.11 : 0.08);
+  rgb.chipAccent = mixRgb(rgb.ground, rgb.accent, dark ? 0.18 : 0.12);
+  rgb.diffAdd = mixRgb(rgb.ground, rgb.success, dark ? 0.10 : 0.08);
+  rgb.diffDel = mixRgb(rgb.ground, rgb.error, dark ? 0.10 : 0.08);
+  PALETTE_CACHE.set(theme, { dark, hex: theme.hex, accentOverride, rgb });
   return rgb;
 }
 
@@ -273,12 +321,13 @@ export function elapsed(ms) {
 export function paintRows(look, width, theme, clock, wall = Date.now(), motion = appearance.motion) {
   const full = theme.depth === "truecolor";
   const dark = theme.dark !== false;
+  const styleKey = `${appearance.detailStyle}|${appearance.detailLineNumbers}|${appearance.accentOverride}`;
   const live = look.live && !look.still && motion !== "off";
   const flash = (at) => (at && !look.still && motion !== "off" && wall >= at ? clamp(1 - (wall - at) / FLASH_MS) : 0);
   const moving = live || look.rows.some((r) => flash(r.at) > 0 || r.spans.some((p) => flash(p.at) > 0));
   if (!moving) {
     const hit = LOOK_CACHE.get(look);
-    if (hit && hit.width === width && hit.theme === theme && hit.full === full && hit.dark === dark && hit.motion === motion) {
+    if (hit && hit.width === width && hit.theme === theme && hit.full === full && hit.dark === dark && hit.motion === motion && hit.styleKey === styleKey) {
       return hit.rows;
     }
   }
@@ -335,13 +384,48 @@ export function paintRows(look, width, theme, clock, wall = Date.now(), motion =
     }
     if (!rowAnimated) {
       const hit = ROW_CACHE.get(row);
-      if (hit && hit.width === width && hit.theme === theme && hit.full === full && hit.dark === dark && hit.motion === motion) {
+      if (hit && hit.width === width && hit.theme === theme && hit.full === full && hit.dark === dark && hit.motion === motion && hit.styleKey === styleKey) {
         return hit.line;
       }
     }
     let line;
     if (row.native) {
-      line = row.spans.map((p) => (p.s ? theme.style(p.s, p.t) : p.t)).join("");
+      const fallbackToken = {
+        cmd: "text",
+        flag: "accent",
+        str: "success",
+        op: "accent",
+        gutter: "dim",
+        border: "dim",
+        borderMuted: "dim",
+        borderAccent: "accent",
+        notice: "accent",
+        strong: "text",
+      };
+      line = row.spans
+        .map((p) => {
+          if (!p.t) return "";
+          if (!full) {
+            const tok = p.s ? (fallbackToken[p.s] ?? p.s) : undefined;
+            if (!tok) return p.t;
+            return typeof theme.style === "function" ? theme.style(tok, p.t) : theme.fg(tok, p.t);
+          }
+          const fg = p.s && colors[p.s] !== undefined
+            ? colors[p.s]
+            : (typeof p.fg === "string" && HEX_RE.test(p.fg) ? hexToRgb(p.fg) : undefined);
+          const bg = p.bg && colors[p.bg] !== undefined ? colors[p.bg] : undefined;
+          if (fg === undefined && bg === undefined && !p.b) return p.t;
+          return (
+            (bg !== undefined ? bgEsc(bg) : "") +
+            (fg !== undefined ? fgEsc(fg) : "") +
+            (p.b ? "\x1b[1m" : "") +
+            p.t +
+            (p.b ? "\x1b[22m" : "") +
+            (fg !== undefined ? "\x1b[39m" : "") +
+            (bg !== undefined ? "\x1b[49m" : "")
+          );
+        })
+        .join("");
     } else {
       const spans = [];
       for (const part of row.spans) {
@@ -413,12 +497,12 @@ export function paintRows(look, width, theme, clock, wall = Date.now(), motion =
       }
     }
     if (!rowAnimated) {
-      ROW_CACHE.set(row, { width, theme, full, dark, motion, line });
+      ROW_CACHE.set(row, { width, theme, full, dark, motion, styleKey, line });
     }
     return line;
   });
   if (!moving) {
-    LOOK_CACHE.set(look, { width, theme, full, dark, motion, rows: result });
+    LOOK_CACHE.set(look, { width, theme, full, dark, motion, styleKey, rows: result });
   }
   return result;
 }
