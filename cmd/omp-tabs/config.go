@@ -123,9 +123,25 @@ type settings struct {
 	sidebar       int    // columns, or 0 for a quarter of the window
 	imeEnter      string // keys.imeEnter: "off", "smart" or "strict"
 	queueDelivery string // queue.delivery: "default", "all" or "one-at-a-time"
+	triggers      triggerSettings
 }
 
 func (s settings) queueMode() string { return cmp.Or(s.queueDelivery, "default") }
+
+// triggerSettings are the user-visible Buddy trigger rules. Ambient triggers
+// default off so a fresh install stays quiet; hookBack only reports back on
+// work the user explicitly delegated through Buddy's message_session.
+type triggerSettings struct {
+	HookBack        bool `json:"hookBack"`
+	NewCommit       bool `json:"newCommit"`
+	Schedule        bool `json:"schedule"`
+	ScheduleMinutes int  `json:"scheduleMinutes"`
+	TabCompleted    bool `json:"tabCompleted"`
+}
+
+func defaultTriggerSettings() triggerSettings {
+	return triggerSettings{HookBack: true, ScheduleMinutes: 60}
+}
 
 // How far the view moves. Zero means the default.
 type scrolling struct {
@@ -180,11 +196,12 @@ func (s settings) look() []byte {
 func (s settings) lookWithTheme(ompTheme string) []byte {
 	data, _ := json.Marshal(struct {
 		appearanceSettings
-		ChimeAfter    int    `json:"chimeAfter"`
-		NativeHint    string `json:"nativeHint"`
-		QueueDelivery string `json:"queueDelivery,omitempty"`
-		OmpTheme      string `json:"ompTheme,omitempty"`
-	}{s.appearance, s.sound.after, s.nativeHint(), s.queueMode(), ompTheme})
+		ChimeAfter    int             `json:"chimeAfter"`
+		NativeHint    string          `json:"nativeHint"`
+		QueueDelivery string          `json:"queueDelivery,omitempty"`
+		OmpTheme      string          `json:"ompTheme,omitempty"`
+		Triggers      triggerSettings `json:"triggers"`
+	}{s.appearance, s.sound.after, s.nativeHint(), s.queueMode(), ompTheme, s.triggers})
 	return data
 }
 
@@ -204,6 +221,7 @@ func parseSettings(data []byte) (settings, []error) {
 	result.sound.after = 5
 	result.imeEnter = "smart"
 	result.queueDelivery = "default"
+	result.triggers = defaultTriggerSettings()
 	jump := altMod
 
 	section := func(n *yaml.Node, each func(name, value *yaml.Node)) {
@@ -461,6 +479,45 @@ func parseSettings(data []byte) (settings, []error) {
 			fail(value, errors.New(local("queue.delivery 只能是 default、all 或 one-at-a-time", "queue.delivery is default, all or one-at-a-time")))
 		}
 	}
+	triggerBool := func(name string, value *yaml.Node, target *bool) bool {
+		if value.Kind != yaml.ScalarNode {
+			fail(value, fmt.Errorf(local("%s 只能是 on 或 off", "%s is on or off"), name))
+			return false
+		}
+		switch v := strings.ToLower(strings.TrimSpace(value.Value)); v {
+		case "on", "true":
+			*target = true
+			return true
+		case "off", "false":
+			*target = false
+			return true
+		default:
+			fail(value, fmt.Errorf(local("%s 只能是 on 或 off", "%s is on or off"), name))
+			return false
+		}
+	}
+	trigger := func(name, value *yaml.Node) {
+		switch strings.ToLower(strings.TrimSpace(name.Value)) {
+		case "hookback":
+			triggerBool("triggers.hookBack", value, &result.triggers.HookBack)
+		case "newcommit":
+			triggerBool("triggers.newCommit", value, &result.triggers.NewCommit)
+		case "schedule":
+			triggerBool("triggers.schedule", value, &result.triggers.Schedule)
+		case "tabcompleted":
+			triggerBool("triggers.tabCompleted", value, &result.triggers.TabCompleted)
+		case "scheduleminutes":
+			if value.Kind == yaml.ScalarNode {
+				if n, err := strconv.Atoi(strings.ToLower(strings.TrimSpace(value.Value))); err == nil && n >= 5 && n <= 1440 {
+					result.triggers.ScheduleMinutes = n
+					return
+				}
+			}
+			fail(value, errors.New(local("triggers.scheduleMinutes 需要 5 到 1440 的整数", "triggers.scheduleMinutes must be an integer from 5 to 1440")))
+		default:
+			unknown(name)
+		}
+	}
 	var adminSection, adminMode bool
 	admin := func(name, value *yaml.Node) {
 		if !strings.EqualFold(name.Value, "mode") {
@@ -508,6 +565,8 @@ func parseSettings(data []byte) (settings, []error) {
 				section(value, sound)
 			case "queue":
 				section(value, queue)
+			case "triggers":
+				section(value, trigger)
 			case "voice":
 				// Voice input was removed. Keep reading files that still
 				// contain its old section so they never fail validation.
