@@ -22,8 +22,122 @@ const (
 
 const (
 	maxClosedTabs = 20
+	maxOpenTabs   = 15
 	maxTabName    = 80
 )
+
+func tabLimitError() error {
+	return fmt.Errorf(local("标签已达上限（%d 个），请先关闭一个标签", "Tab limit reached (%d). Close a tab first."), maxOpenTabs)
+}
+
+func pinnedTabLimitError() error {
+	return fmt.Errorf(local("标签已达上限（%d 个），且所有标签都已固定", "Tab limit reached (%d) and every tab is pinned. Unpin one first."), maxOpenTabs)
+}
+
+// tabLimitTarget picks what a new tab replaces when the layout is full: the
+// selected tab when it is an ordinary unpinned tab, otherwise the least
+// recently visited unpinned tab. A nil target with nil error means there is
+// still room for another tab.
+func (a *app) tabLimitTarget() (*tab, error) {
+	if a.ordinaryTabCount() < maxOpenTabs {
+		return nil, nil
+	}
+	if t := a.active; t != nil && !t.buddy && !t.pinned && slices.Contains(a.tabs, t) {
+		return t, nil
+	}
+	var oldest *tab
+	for _, t := range a.tabs {
+		if t == nil || t.buddy || t.pinned {
+			continue
+		}
+		if oldest == nil || t.visited < oldest.visited {
+			oldest = t
+		}
+	}
+	if oldest == nil {
+		return nil, pinnedTabLimitError()
+	}
+	return oldest, nil
+}
+
+// evictTab removes a tab to free its slot for a new one and returns its index.
+// The old session goes to the reopen stack; its process is stopped without
+// stealing focus or disturbing the remaining tabs.
+func (a *app) evictTab(victim *tab) int {
+	idx := slices.Index(a.tabs, victim)
+	if idx < 0 {
+		return -1
+	}
+	a.rememberClosed(victim, idx)
+	if a.attentionAnchor == victim {
+		a.clearAttentionTour()
+	}
+	delete(a.attentionVisited, victim)
+	if a.rename != nil && a.rename.tab == victim {
+		a.cancelRename()
+	}
+	if a.modelPick != nil && a.modelPick.tab == victim {
+		a.closeModelPicker()
+	}
+	if a.menu != nil && a.menu.tab == victim {
+		a.menu = nil
+		a.dirty, a.barDirty = true, true
+	}
+	if a.find != nil && a.find.tab == victim {
+		a.closeFind()
+	}
+	if a.buddyReturn == victim {
+		a.buddyReturn = nil
+	}
+	if a.pendingSub != nil && a.pendingSub.tab == victim {
+		a.pendingSub = nil
+	}
+	if a.prewarmTab == victim {
+		a.prewarmTab = nil
+	}
+	if !victim.dormant {
+		if victim.vt != nil {
+			_ = victim.vt.Close()
+		}
+		if victim.process != nil {
+			retireTab(victim)
+		} else {
+			victim.removeChannel()
+		}
+	}
+	if a.active == victim {
+		a.active = nil
+		a.deselect()
+	}
+	a.tabs = slices.Delete(a.tabs, idx, idx+1)
+	a.cycle = nil
+	a.hits = nil
+	a.renumberTabs()
+	a.barDirty = true
+	if a.switcher != nil {
+		a.dirty = true
+	}
+	return idx
+}
+
+// placeNewTab inserts an already started tab, replacing victim when the limit
+// forced one, and selects it.
+func (a *app) placeNewTab(t, victim *tab) int {
+	pos := -1
+	if victim != nil {
+		pos = a.evictTab(victim)
+	}
+	if pos < 0 {
+		a.tabs = append(a.tabs, t)
+		pos = len(a.tabs) - 1
+	} else {
+		a.tabs = slices.Insert(a.tabs, pos, t)
+	}
+	a.renumberTabs()
+	a.hits = nil
+	a.selectTab(pos)
+	return pos
+}
 
 type closedTab struct {
 	ID         string
@@ -124,12 +238,21 @@ func (a *app) reopenClosedAt(ci int) {
 		a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
 		return
 	}
+	victim, err := a.tabLimitTarget()
+	if err != nil {
+		a.alert(err.Error())
+		return
+	}
 	t := &tab{id: entry.ID, label: label{number: a.ordinaryTabCount() + 1, pinned: entry.Pinned, customName: entry.CustomName}}
 	if err := a.startTab(t); err != nil {
 		a.alert(err.Error())
 		return
 	}
 	a.closed = slices.Delete(a.closed, ci, ci+1)
+	if victim != nil {
+		a.placeNewTab(t, victim)
+		return
+	}
 	lead := 0
 	for _, x := range a.tabs {
 		if x.buddy {

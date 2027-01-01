@@ -34,6 +34,7 @@ type tab struct {
 	id           string
 	caption      string
 	dormant      bool
+	warming      bool   // started by the background prewarm queue; stay quiet until settled
 	failed       bool   // its process ended on an error in this window; not restarted on its own
 	missingModel string // saved session model OMP could not restore on exit
 	closing      bool   // OMP acknowledged a close request
@@ -161,6 +162,9 @@ type app struct {
 	flashStyle                string
 	flashUntil                time.Time
 	closed                    []closedTab
+	prewarmSince              time.Time // first tick after the current tab painted
+	prewarmAt                 time.Time // next time the slow loader may start a restored tab
+	prewarmTab                *tab      // restored tab currently loading in the background
 	rename                    *renameState
 	switcher                  *switcherState
 	modelPick                 *modelPickerState
@@ -261,13 +265,15 @@ func (a *app) openTab(id string) error {
 	if a.storage.ownedElsewhere(id) {
 		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
 	}
+	victim, err := a.tabLimitTarget()
+	if err != nil {
+		return err
+	}
 	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}}
 	if err := a.startTab(t); err != nil {
 		return err
 	}
-	a.tabs = append(a.tabs, t)
-	a.renumberTabs()
-	a.selectTab(len(a.tabs) - 1)
+	a.placeNewTab(t, victim)
 	return nil
 }
 
@@ -300,6 +306,9 @@ func (a *app) openTabInBackground(id, model, effort string) error {
 	}
 	if a.storage != nil && a.storage.ownedElsewhere(id) {
 		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
+	}
+	if a.ordinaryTabCount() >= maxOpenTabs {
+		return tabLimitError()
 	}
 	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}, launchModel: model, launchEffort: effort}
 	if err := a.startTab(t); err != nil {
@@ -450,7 +459,7 @@ func (a *app) retitle(t *tab, raw string) {
 	}
 	wasWaiting := t.waiting
 	newlyUnread := false
-	if a.active != t && t.stateSeq == 0 && ((t.busy && !busy) || wait) {
+	if a.active != t && t.stateSeq == 0 && !t.warming && ((t.busy && !busy) || wait) {
 		// Fallback for hosts without a .state beacon; once the beacon has
 		// reported anything, done/error/message come from it exclusively.
 		if !t.unread {
@@ -464,7 +473,7 @@ func (a *app) retitle(t *tab, raw string) {
 	if prevName != name {
 		a.writeRoster()
 	}
-	if (wait && !wasWaiting) || newlyUnread {
+	if !t.warming && ((wait && !wasWaiting) || newlyUnread) {
 		a.touchAttention(t)
 	}
 	if busy || wait {
@@ -494,6 +503,7 @@ func (a *app) selectTab(i int) {
 			return
 		}
 	}
+	a.tabs[i].warming = false
 	keepAnchor := a.attentionKeepAnchor
 	a.attentionKeepAnchor = false
 	if !keepAnchor {
@@ -1481,6 +1491,7 @@ func (a *app) exited(t *tab, err error) {
 		a.closeFind()
 	}
 	wasActive := t == a.active
+	quiet := t.warming && !wasActive
 	missingModel := detectMissingModel(t, time.Now())
 	t.removeChannel()
 	_ = t.vt.Close()
@@ -1489,12 +1500,15 @@ func (a *app) exited(t *tab, err error) {
 	parked.working, parked.stateWaiting = false, false
 	parked.unread, parked.stateMessage = false, false
 	// A crash parks the session as a failed error tab instead of dropping it.
-	parked.stateError = true
-	parked.flashAt = time.Now()
-	if a.attentionAnchor == t {
-		a.attentionAnchor = parked
+	// A background prewarm failure stays quiet and dormant for a manual retry.
+	if !quiet {
+		parked.stateError = true
+		parked.flashAt = time.Now()
+		if a.attentionAnchor == t {
+			a.attentionAnchor = parked
+		}
+		a.touchAttention(parked)
 	}
-	a.touchAttention(parked)
 	a.tabs[idx] = parked
 	if a.rename != nil && a.rename.tab == t {
 		a.cancelRename()
@@ -1528,11 +1542,17 @@ func (a *app) exited(t *tab, err error) {
 			a.openModelPicker(parked, missingModel)
 			return
 		}
+		if quiet {
+			return
+		}
 		if t.buddy {
 			a.alert(fmt.Sprintf(local("Buddy: 模型 %s 不可用，点击标签可重选模型", "Buddy: model %s unavailable, click tab to choose another"), missingModel))
 		} else {
 			a.alert(fmt.Sprintf(local("标签 %d: 模型 %s 不可用，点击标签可重选模型", "Tab %d: model %s unavailable, click tab to choose another"), t.number, missingModel))
 		}
+		return
+	}
+	if quiet {
 		return
 	}
 	if t.buddy {
@@ -2297,6 +2317,7 @@ func run() error {
 				a.checkSounds()
 				a.pollPresence(now)
 				a.pollPanel()
+				a.prewarm(now)
 				a.pollSettings(now)
 				a.pollTheme()
 				last = now

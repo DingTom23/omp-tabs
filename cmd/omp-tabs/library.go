@@ -169,15 +169,17 @@ func (a *app) useLibrary(it *libraryItem) error {
 }
 
 func (a *app) openRole(it *libraryItem) error {
-	t := &tab{id: newID(), role: it.Name, label: label{number: len(a.tabs) + 1}}
+	victim, err := a.tabLimitTarget()
+	if err != nil {
+		return err
+	}
+	t := &tab{id: newID(), role: it.Name, label: label{number: a.ordinaryTabCount() + 1}}
 	t.launchRole = it.Location + "\t" + it.Key
 	t.launchModel = it.Model
 	if err := a.startTab(t); err != nil {
 		return err
 	}
-	a.tabs = append(a.tabs, t)
-	a.renumberTabs()
-	a.selectTab(len(a.tabs) - 1)
+	a.placeNewTab(t, victim)
 	return nil
 }
 

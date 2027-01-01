@@ -312,10 +312,41 @@ func (a *app) restore(saved checkpoint) error {
 	for _, id := range saved.Pinned {
 		pinned[id] = true
 	}
+	var ids []string
 	for _, id := range saved.Tabs {
 		if a.storage.ownedElsewhere(id) {
 			continue
 		}
+		ids = append(ids, id)
+	}
+	if len(ids) > maxOpenTabs {
+		// Older layouts could exceed the tab limit. Keep the selected tab,
+		// pinned tabs, then the earliest remaining tabs in their saved order.
+		keep := make(map[string]bool, maxOpenTabs)
+		add := func(id string) {
+			if len(keep) < maxOpenTabs && slices.Contains(ids, id) {
+				keep[id] = true
+			}
+		}
+		add(saved.Active)
+		for _, id := range saved.Pinned {
+			add(id)
+		}
+		for _, id := range ids {
+			if len(keep) >= maxOpenTabs {
+				break
+			}
+			keep[id] = true
+		}
+		kept := make([]string, 0, maxOpenTabs)
+		for _, id := range ids {
+			if keep[id] {
+				kept = append(kept, id)
+			}
+		}
+		ids = kept
+	}
+	for _, id := range ids {
 		a.tabs = append(a.tabs, &tab{id: id, dormant: true, label: label{
 			number: len(a.tabs) + 1, pinned: pinned[id], customName: saved.Names[id],
 		}})
