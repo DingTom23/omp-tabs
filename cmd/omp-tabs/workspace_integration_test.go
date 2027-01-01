@@ -25,8 +25,8 @@ type testWindow struct {
 	p         pty.Pty
 	vt        *cvt.SafeEmulator
 	stopChild func()
-	done      chan struct{}
-	doneErr   error
+	done      chan error
+	exited    chan struct{}
 }
 
 func (w *testWindow) view() string { return ansi.Strip(w.vt.Render()) }
@@ -43,9 +43,9 @@ func (w *testWindow) wait(label string, check func(string) bool) {
 			return
 		}
 		select {
-		case <-w.done:
+		case e := <-w.done:
 			time.Sleep(200 * time.Millisecond)
-			w.t.Fatalf("unexpected exit %s %v\n%s", label, w.doneErr, w.compact())
+			w.t.Fatalf("unexpected exit %s %v\n%s", label, e, w.compact())
 		case <-time.After(60 * time.Millisecond):
 		}
 	}
@@ -74,11 +74,15 @@ func (w *testWindow) stop() {
 	w.stopChild = nil
 	w.p.Close()
 	w.vt.Close()
-	select {
-	case <-w.done:
-	case <-time.After(10 * time.Second):
+	if w.exited != nil {
+		select {
+		case <-w.exited:
+		case <-time.After(10 * time.Second):
+		}
+		time.Sleep(150 * time.Millisecond)
+		return
 	}
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(650 * time.Millisecond)
 }
 
 // testProject is a private home whose OMP talks only to a local model fixture.
@@ -138,10 +142,13 @@ func (p *testProject) start(width, height int) *testWindow {
 			return true
 		})
 	}
-	w := &testWindow{t: t, p: pt, vt: screen, done: make(chan struct{})}
+	w := &testWindow{t: t, p: pt, vt: screen, done: make(chan error, 1), exited: make(chan struct{})}
 	t.Cleanup(w.stop)
 	w.stopChild = startTestWindow(t, cmd)
-	go func() { w.doneErr = cmd.Wait(); close(w.done) }()
+	go func() {
+		w.done <- cmd.Wait()
+		close(w.exited)
+	}()
 	go io.Copy(screen, pt)
 	go io.Copy(pt, screen)
 	w.has("Local Probe")
