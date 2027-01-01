@@ -148,6 +148,16 @@ type scrolling struct {
 	wheel  int
 	detail int // -1 leaves details to the page keys and their buttons
 	half   bool
+	bar    string // scroll.bar: "auto" (when scrolled up), "on" or "off"
+}
+
+func (s scrolling) barMode() string {
+	switch s.bar {
+	case "off", "on":
+		return s.bar
+	default:
+		return "auto"
+	}
 }
 
 func (s scrolling) lines() int { return cmp.Or(s.wheel, 3) }
@@ -218,6 +228,7 @@ func parseSettings(data []byte) (settings, []error) {
 	where := map[int]*yaml.Node{}
 	var result settings
 	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, DetailStyle: "gutter", DetailLineNumbers: true, AccentOverride: "", TabBarHeight: 1, TabWidth: "normal", ThemeSync: "follow"}
+	result.scrolling.bar = "auto"
 	result.sound.after = 5
 	result.imeEnter = "smart"
 	result.queueDelivery = "default"
@@ -356,6 +367,17 @@ func parseSettings(data []byte) (settings, []error) {
 			v := strings.ToLower(strings.TrimSpace(value.Value))
 			if ok = v == "full" || v == "half"; ok {
 				result.scrolling.half = v == "half"
+			}
+		case "bar":
+			if value.Kind == yaml.ScalarNode {
+				switch strings.ToLower(strings.TrimSpace(value.Value)) {
+				case "", "auto":
+					result.scrolling.bar, ok = "auto", true
+				case "on", "true":
+					result.scrolling.bar, ok = "on", true
+				case "off", "false":
+					result.scrolling.bar, ok = "off", true
+				}
 			}
 		default:
 			unknown(name)

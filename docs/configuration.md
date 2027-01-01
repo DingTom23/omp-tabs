@@ -54,6 +54,7 @@ scroll:
   wheel: 3
   detail: 3
   page: full
+  bar: auto
 
 sound:
   chimes: on
@@ -95,6 +96,7 @@ admin:
 - `scroll.wheel` sets the number of rows per wheel tick in chat, the sidebar and drag selections, from 1 to 20.
 - `scroll.detail` sets the wheel step inside details, from 1 to 20. Set it to `off` to scroll the conversation everywhere. The page keys and footer buttons still work. Scrolling past either end of a detail also scrolls the conversation.
 - `scroll.page` moves through chat history by a screen with two rows of overlap (`full`) or half a screen (`half`).
+- `scroll.bar` controls the Codex-style scrollbar on the right of the conversation: `auto` (default) shows it while you are scrolled away from the bottom, `on` always shows it when history overflows, and `off` hides it and returns its two columns to the conversation. Click the track to jump, or drag the thumb to move through history.
 - `appearance.detailRows` follows the window height by default (`auto`). Set it to 3–40 for a fixed page size, limited by window height. The command summary sits above the output.
 - `appearance.sidebarWidth` accepts `auto` or 20–80 columns. Chat keeps at least 40 columns when shown alongside the sidebar. Below 82 columns the sidebar uses the whole screen.
 - `appearance.tabBarHeight` accepts `1`, `2` or `3` rows (default `1`). Two rows add a full-width rule with a bold blue bar under the active tab; three rows add an extra active fill row above the tab strip. Very short windows fall back to one row so the content keeps at least three rows. All bar rows share the same click targets.

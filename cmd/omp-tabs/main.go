@@ -168,6 +168,9 @@ type app struct {
 	barClick                  *tab
 	barClickX                 int
 	barClickAt                time.Time
+	scrollCols                int            // right-hand scrollbar strip reserved columns
+	scrollDrag                *scrollBarDrag // active pointer capture while dragging the thumb
+	scrollHover               bool           // pointer rests on the visible track
 
 	buddySessionDir   string // OMP session directory that owns buddy.json
 	buddyDir          string // <sessionDir>/.omp-tabs-buddy
@@ -1044,14 +1047,21 @@ func (t *tab) kitty() int {
 	return t.keyFlags[len(t.keyFlags)-1] & 1
 }
 func (a *app) scrollBy(delta int) {
-	t := a.active
+	a.scrollTo(a.active, a.active.scroll+delta)
+}
+
+// scrollTo moves the reading position and keeps the history-watch state in step.
+func (a *app) scrollTo(t *tab, target int) {
+	if t == nil || t.vt == nil {
+		return
+	}
 	t.cancelReadingReplay()
 	t.foldView = nil
 	t.detailFocus = ""
 	t.scrollEsc = time.Time{}
 	// Scrolling moves to rows that exist now. Later replay rows add to them.
 	t.rebuild = nil
-	t.scroll = max(0, min(t.vt.ScrollbackLen()-t.fill, t.scroll+delta))
+	t.scroll = max(0, min(max(0, t.vt.ScrollbackLen()-t.fill), target))
 	if t.scroll > 0 {
 		t.watchHistory()
 	} else {
@@ -1129,6 +1139,7 @@ func (a *app) clearAllHovers() {
 	a.clearPanelHover()
 	a.clearFindHover()
 	a.clearActivityHover()
+	a.setScrollBarHover(false)
 	if a.active != nil {
 		a.setCardHover(a.active, "")
 	}
@@ -1137,6 +1148,7 @@ func (a *app) clearAllHovers() {
 func (a *app) focus(on bool) {
 	if !on {
 		a.clearAllHovers()
+		a.scrollDrag = nil
 		a.setDragTarget(-1)
 		if a.sel != nil {
 			a.sel.dragging = false
@@ -1160,6 +1172,7 @@ func (a *app) pointer(p pointer) {
 		a.active.scrollEsc = time.Time{}
 	}
 	if hover {
+		a.setScrollBarHover(a.scrollBarTrackAt(p))
 		if a.modelPick != nil {
 			a.setBarHover(ignore)
 			a.clearPanelHover()
@@ -1219,6 +1232,14 @@ func (a *app) pointer(p pointer) {
 			return
 		}
 		a.clearPanelHover()
+		if a.scrollCols > 0 && p.x > a.panelOffset()+a.w {
+			a.clearFindHover()
+			a.clearActivityHover()
+			if a.active != nil {
+				a.setCardHover(a.active, "")
+			}
+			return
+		}
 		if a.find != nil {
 			a.clearActivityHover()
 			if a.active != nil {
@@ -1255,6 +1276,9 @@ func (a *app) pointer(p pointer) {
 	}
 	if a.menu != nil {
 		a.menuMouse(p)
+		return
+	}
+	if a.scrollBarMouse(p) {
 		return
 	}
 	// While searching, the pane ignores the pointer except for the find bar
@@ -1610,13 +1634,16 @@ func (a *app) fit(w, h int) {
 	a.dragSource = nil
 	a.dragMoved = false
 	a.dragTarget = -1
+	a.scrollDrag = nil
+	a.scrollHover = false
 	a.activity = activityBar{}
 	a.total = w
 	a.side.width = panelWidth(a.side.open, w, a.settings.sidebar)
 	if a.side.width == w {
 		a.closeSettings()
 	}
-	a.w = w - a.panelOffset()
+	a.scrollCols = a.scrollBarReserve(w - a.panelOffset())
+	a.w = w - a.panelOffset() - a.scrollCols
 	a.side.frames = nil
 	a.side.top = 0
 	a.h = h
@@ -1882,6 +1909,11 @@ func (a *app) paint() {
 		if subview && page == nil {
 			subRows = a.subsessionRows(t)
 		}
+		var sbGeom scrollBarGeom
+		sbOn := false
+		if a.scrollCols > 0 {
+			sbGeom, sbOn = a.scrollBarGeometry(t, a.scrollDrag != nil)
+		}
 		findOn := a.find != nil && a.find.tab == t && page == nil && !subview
 		findBase := findBase(t)
 		findDelta := 0
@@ -1961,6 +1993,9 @@ func (a *app) paint() {
 			}
 			if menuBox != nil {
 				line = menuBox.apply(y, line, a.w)
+			}
+			if a.scrollCols > 0 {
+				line = a.withScrollBar(line, y, sbGeom, sbOn)
 			}
 			if a.frames[y] != line {
 				if offset == 0 {
