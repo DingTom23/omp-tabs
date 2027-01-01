@@ -191,6 +191,54 @@ export function replyEnd(m, recordedAt) {
   return Number.isFinite(recordedAt) ? recordedAt : m.timestamp;
 }
 
+export function turnUsageText(node) {
+  const children = node?.children?.();
+  if (!Array.isArray(children)) return "";
+  for (let i = children.length - 1; i >= 0; i--) {
+    const child = children[i];
+    if (child?.props?.()?.role !== "omp.turn.usage") continue;
+    const textNode = child.children?.()?.find?.((c) => c?.key?.() === "text");
+    const text = textNode?.props?.()?.text;
+    return typeof text === "string" ? text.trim() : "";
+  }
+  return "";
+}
+
+export function appendReplyTime(block, label, cx, node, { stripEscapes, visibleWidth, sliceColumns }) {
+  if (!label || !block?.rows?.length) return block;
+  const usage = turnUsageText(node);
+  if (usage) {
+    let target = -1;
+    for (let i = block.rows.length - 1; i >= Math.max(0, block.rows.length - 4); i--) {
+      if (stripEscapes(block.rows[i]).trimEnd().endsWith(usage)) {
+        target = i;
+        break;
+      }
+    }
+    if (target < 0) {
+      const children = node?.children?.();
+      const lastChild = Array.isArray(children) ? children.at(-1) : undefined;
+      if (lastChild?.props?.()?.role === "omp.turn.usage") {
+        const tail = usage.split(/\s+/).at(-1);
+        if (tail && stripEscapes(block.rows.at(-1)).trimEnd().endsWith(tail)) {
+          target = block.rows.length - 1;
+        }
+      }
+    }
+    if (target >= 0) {
+      const used = visibleWidth(stripEscapes(block.rows[target]).trimEnd());
+      const suffix = " · " + label;
+      if (used + visibleWidth(suffix) <= cx.width) {
+        const rows = block.rows.slice();
+        rows[target] = sliceColumns(rows[target], 0, used) + cx.theme.fg("dim", suffix);
+        return { ...block, rows };
+      }
+    }
+  }
+  if (block.rows.length >= cx.height || visibleWidth(label) + 2 > cx.width) return block;
+  return { ...block, rows: [...block.rows, "  " + cx.theme.fg("dim", label)] };
+}
+
 async function decorate(en, replies) {
   const { stripEscapes } = await import("@oh-my-pi/pi-tui/text/ansi");
   const { sliceColumns, visibleWidth, truncate } = await import("@oh-my-pi/pi-tui/text/width");
@@ -199,21 +247,20 @@ async function decorate(en, replies) {
   const restore = [];
   const revision = signal(0);
   let version = 0;
-  await wrap("col", "omp.assistant", (block, _term, cx, { at, interrupted }) => {
+  await wrap("col", "omp.assistant", (block, _term, cx, { at, interrupted }, node) => {
     if (interrupted || !at || !block.rows.length) return block;
     revision(); // the final paint can precede agent_end
     const end = replies.get(at);
-    if (!end || block.rows.length >= cx.height) return block;
+    if (!end) return block;
     const label = replyTime(end, new Date(), en);
-    if (!label || visibleWidth(label) + 2 > cx.width) return block;
-    return { ...block, rows: [...block.rows, "  " + cx.theme.fg("dim", label)] };
+    return appendReplyTime(block, label, cx, node, { stripEscapes, visibleWidth, sliceColumns });
   });
   async function wrap(kind, role, apply) {
     const off = await wrapPainter(kind, role, (next, node, cx) => {
       const block = next(node, cx);
       try {
         const props = node.props();
-        return apply(block, props.term, cx, props) ?? block;
+        return apply(block, props.term, cx, props, node) ?? block;
       } catch {
         return block;
       }

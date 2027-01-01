@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createMeter, meterLabel, replyTime, replyEnd } from "../src/omp-tabs-progress.ts";
+import { createMeter, meterLabel, replyTime, replyEnd, turnUsageText, appendReplyTime } from "../src/omp-tabs-progress.ts";
 
 test("Waiting, estimated increments, silence and recovery are separate states", () => {
   let clock = 0;
@@ -112,4 +112,67 @@ test("only a finished answer gets its completion clock", () => {
     expect(replyEnd({...m, stopReason}, 2000)).toBeUndefined();
   expect(replyEnd({...m, content: [...m.content, {type: "toolCall"}]}, 2000)).toBeUndefined();
   expect(replyEnd({...m, content: [{type: "thinking"}]}, 2000)).toBeUndefined();
+});
+
+test("reply clock merges inline onto omp.turn.usage when present and falls back otherwise", () => {
+  const stripEscapes = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+  const visibleWidth = (s: string) => Bun.stringWidth(stripEscapes(s));
+  const sliceColumns = (s: string, start: number, end: number) => {
+    let out = "", col = 0, i = 0;
+    while (i < s.length) {
+      if (s[i] === "\x1b" && s[i + 1] === "[") {
+        const stop = s.indexOf("m", i);
+        if (stop >= 0) {
+          out += s.slice(i, stop + 1);
+          i = stop + 1;
+          continue;
+        }
+      }
+      const ch = s[i++];
+      const w = Bun.stringWidth(ch);
+      if (col >= start && col + w <= end) out += ch;
+      col += w;
+    }
+    return out;
+  };
+  const helpers = { stripEscapes, visibleWidth, sliceColumns };
+  const theme = { fg: (role: string, text: string) => `<${role}:${text}>` };
+  const usageText = "31.4s · 4.9K tok · $0.01 this turn";
+  const usageNode = {
+    props: () => ({ role: "omp.turn.usage" }),
+    children: () => [{ key: () => "text", props: () => ({ text: usageText }) }],
+  };
+  const markerNode = {
+    props: () => ({ role: "omp.marker.note" }),
+    children: () => [],
+  };
+  const label = "2026年12月29日 16:35";
+
+  // 1. Inline merge onto omp.turn.usage (even when rows.length === cx.height), trimming trailing spaces.
+  const usageLine = " \x1b[36m⏱\x1b[39m \x1b[2m" + usageText + "\x1b[22m   ";
+  const block1 = { rows: [" 之后正常用电脑观察就行。", usageLine] };
+  const node1 = { children: () => [usageNode] };
+  expect(turnUsageText(node1)).toBe(usageText);
+  const res1 = appendReplyTime(block1, label, { width: 80, height: 2, theme }, node1, helpers);
+  expect(res1.rows).toHaveLength(2);
+  expect(stripEscapes(res1.rows[1])).toBe(" ⏱ " + usageText + "<dim: · " + label + ">");
+
+  // 2. Inline merge when omp.turn.usage is followed by an omp.marker.* row.
+  const block2 = { rows: [" done", usageLine, " marker"] };
+  const node2 = { children: () => [usageNode, markerNode] };
+  const res2 = appendReplyTime(block2, label, { width: 80, height: 3, theme }, node2, helpers);
+  expect(res2.rows).toHaveLength(3);
+  expect(stripEscapes(res2.rows[1])).toBe(" ⏱ " + usageText + "<dim: · " + label + ">");
+  expect(res2.rows[2]).toBe(" marker");
+
+  // 3. Narrow terminal width falls back to a separate row when height allows.
+  const res3 = appendReplyTime(block1, label, { width: 50, height: 5, theme }, node1, helpers);
+  expect(res3.rows).toHaveLength(3);
+  expect(res3.rows[1]).toBe(usageLine);
+  expect(res3.rows[2]).toBe("  <dim:" + label + ">");
+
+  // 4. No omp.turn.usage child keeps the separate row behavior.
+  const block4 = { rows: [" plain answer"] };
+  const res4 = appendReplyTime(block4, label, { width: 80, height: 5, theme }, { children: () => [] }, helpers);
+  expect(res4.rows).toEqual([" plain answer", "  <dim:" + label + ">"]);
 });
