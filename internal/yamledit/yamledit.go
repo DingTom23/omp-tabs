@@ -710,3 +710,139 @@ func editTopLevelScalarTree(data []byte, name, value string) []byte {
 	}
 	return out.Bytes()
 }
+
+// SetPath updates, inserts, or removes a nested mapping key at path in a YAML
+// file while preserving comments and unrelated keys. Empty value deletes the
+// leaf key (without pruning non-empty ancestor maps).
+func SetPath(data []byte, path []string, value string, tr Translate) ([]byte, error) {
+	if len(path) == 0 {
+		return nil, errors.New(tr.local("配置路径不能为空", "setting path cannot be empty"))
+	}
+	if len(path) == 1 {
+		return SetTopLevelScalar(data, path[0], value, tr)
+	}
+	if len(path) == 2 {
+		return Set(data, path[0], path[1], value, tr)
+	}
+	want, err := values(data, tr)
+	if err != nil {
+		return nil, err
+	}
+	normPath := make([]string, len(path))
+	matchKey := func(m map[string]any, target string) string {
+		for k := range m {
+			if strings.EqualFold(k, target) {
+				return k
+			}
+		}
+		return target
+	}
+	cur := want
+	missing := false
+	for i := 0; i < len(path)-1; i++ {
+		k := matchKey(cur, path[i])
+		normPath[i] = k
+		raw, exists := cur[k]
+		if !exists || raw == nil {
+			if value == "" {
+				return data, nil
+			}
+			next := map[string]any{}
+			cur[k] = next
+			cur = next
+			missing = true
+			continue
+		}
+		next, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf(tr.local("%s 应当是一组设置", "%s must be a group of settings"), strings.Join(normPath[:i+1], "."))
+		}
+		cur = next
+	}
+	leaf := matchKey(cur, path[len(path)-1])
+	normPath[len(normPath)-1] = leaf
+	if value == "" {
+		if missing {
+			return data, nil
+		}
+		if _, exists := cur[leaf]; !exists {
+			return data, nil
+		}
+		delete(cur, leaf)
+	} else {
+		var v any
+		if err := yaml.Unmarshal([]byte(value), &v); err != nil {
+			return nil, err
+		}
+		cur[leaf] = v
+	}
+
+	out := safeEdit(func() []byte { return editPathTree(data, normPath, value) })
+	if out != nil {
+		if got, err := values(out, tr); err == nil && reflect.DeepEqual(got, want) {
+			return out, nil
+		}
+	}
+	return nil, errors.New(tr.local("无法自动修改这个文件，请手动编辑", "cannot edit this file, change it by hand"))
+}
+
+func editPathTree(data []byte, path []string, value string) []byte {
+	var doc yaml.Node
+	if len(bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))) == 0 {
+		if value == "" {
+			return []byte{}
+		}
+		doc = yaml.Node{
+			Kind:    yaml.DocumentNode,
+			Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}},
+		}
+	} else if yaml.Unmarshal(data, &doc) != nil || len(doc.Content) == 0 {
+		return nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil
+	}
+	node := root
+	for i := 0; i < len(path)-1; i++ {
+		_, next := child(node, path[i])
+		if next == nil {
+			if value == "" {
+				return data
+			}
+			next = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: path[i]}, next)
+		} else if next.Kind != yaml.MappingNode {
+			if value == "" {
+				return data
+			}
+			*next = yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		}
+		node = next
+	}
+	leaf := path[len(path)-1]
+	if value == "" {
+		key, _ := child(node, leaf)
+		if i := slices.Index(node.Content, key); i >= 0 {
+			node.Content = slices.Delete(node.Content, i, i+2)
+		}
+	} else {
+		var fresh yaml.Node
+		if yaml.Unmarshal([]byte(value), &fresh) != nil || len(fresh.Content) == 0 {
+			return nil
+		}
+		if _, existing := child(node, leaf); existing != nil {
+			fresh.Content[0].LineComment = existing.LineComment
+			*existing = *fresh.Content[0]
+		} else {
+			node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: leaf}, fresh.Content[0])
+		}
+	}
+	var out bytes.Buffer
+	enc := yaml.NewEncoder(&out)
+	enc.SetIndent(2)
+	if enc.Encode(&doc) != nil || enc.Close() != nil {
+		return nil
+	}
+	return out.Bytes()
+}

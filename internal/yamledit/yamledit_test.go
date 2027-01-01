@@ -242,3 +242,47 @@ func TestSetTopLevelScalar(t *testing.T) {
 		t.Fatalf("exotic = %v, %v", got, err)
 	}
 }
+
+func TestSetPath(t *testing.T) {
+	// 4-level insert on existing config preserving comments and siblings.
+	before := "# main\ntheme:\n  dark: titanium  # keep\nstatusLine:\n  preset: custom\n"
+	out, err := SetPath([]byte(before), []string{"statusLine", "segmentOptions", "model", "showProvider"}, "false", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	for _, want := range []string{"# main", "dark: titanium", "# keep", "preset: custom", "showProvider: false"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("SetPath insert missing %q:\n%s", want, text)
+		}
+	}
+	// 4-level update.
+	out, err = SetPath(out, []string{"statusLine", "segmentOptions", "model", "showProvider"}, "true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "showProvider: true") {
+		t.Fatalf("SetPath update failed:\n%s", out)
+	}
+	// 4-level delete.
+	out, err = SetPath(out, []string{"statusLine", "segmentOptions", "model", "showProvider"}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "showProvider") {
+		t.Fatalf("SetPath delete failed:\n%s", out)
+	}
+	// 1-level and 2-level delegation.
+	out1, err := SetPath(nil, []string{"symbolPreset"}, "nerd", nil)
+	if err != nil || string(out1) != "symbolPreset: nerd\n" {
+		t.Fatalf("SetPath len 1 = %q, %v", out1, err)
+	}
+	out2, err := SetPath(nil, []string{"composer", "shape"}, "claude", nil)
+	if err != nil || string(out2) != "composer:\n  shape: claude\n" {
+		t.Fatalf("SetPath len 2 = %q, %v", out2, err)
+	}
+	// Non-map intermediate returns error.
+	if _, err := SetPath([]byte("statusLine: minimal\n"), []string{"statusLine", "segmentOptions", "model", "showProvider"}, "false", nil); err == nil {
+		t.Fatal("expected error for non-map intermediate")
+	}
+}

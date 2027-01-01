@@ -16,12 +16,112 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+type ompStatusLineConfig struct {
+	Preset         string
+	Separator      string
+	LeftSegments   []string
+	RightSegments  []string
+	ShowProvider   *bool
+	PathAbbreviate *bool
+}
+
 type ompAppearanceConfig struct {
 	ThemeDark     string
 	ThemeLight    string
 	ComposerShape string
 	SymbolPreset  string
+	StatusLine    ompStatusLineConfig
 }
+
+type ompLayoutPreset struct {
+	ID            string
+	LabelZh       string
+	LabelEn       string
+	ComposerShape string
+	Preset        string
+	Separator     string
+	Left          []string
+	Right         []string
+	ShowProvider  *bool
+}
+
+type statusSegmentDef struct {
+	ID      string
+	LabelZh string
+	LabelEn string
+	Sample  string
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+var (
+	statusSeparatorOptions = []string{"none", "powerline", "powerline-thin", "slash", "pipe", "block", "ascii"}
+	ompLayoutPresets       = []ompLayoutPreset{
+		{
+			ID:            "claude-code",
+			LabelZh:       "Claude Code 极简",
+			LabelEn:       "Claude Code",
+			ComposerShape: "claude",
+			Preset:        "custom",
+			Separator:     "none",
+			Left:          []string{"path", "git"},
+			Right:         []string{"model", "context_pct", "cost"},
+			ShowProvider:  boolPtr(false),
+		},
+		{
+			ID:            "claude-model-left",
+			LabelZh:       "Claude · 模型在左",
+			LabelEn:       "Claude · Model left",
+			ComposerShape: "claude",
+			Preset:        "custom",
+			Separator:     "none",
+			Left:          []string{"model", "path", "git"},
+			Right:         []string{"context_pct", "cost"},
+			ShowProvider:  boolPtr(false),
+		},
+		{
+			ID:            "omp-powerline",
+			LabelZh:       "OMP 经典 Powerline",
+			LabelEn:       "OMP Powerline",
+			ComposerShape: "box",
+			Preset:        "default",
+			Separator:     "powerline",
+		},
+		{
+			ID:            "minimal-focus",
+			LabelZh:       "极简专注",
+			LabelEn:       "Minimal focus",
+			ComposerShape: "borderless",
+			Preset:        "custom",
+			Separator:     "none",
+			Left:          []string{"model"},
+			Right:         []string{"context_pct"},
+			ShowProvider:  boolPtr(false),
+		},
+		{
+			ID:            "full-telemetry",
+			LabelZh:       "全量监控",
+			LabelEn:       "Full telemetry",
+			ComposerShape: "box",
+			Preset:        "custom",
+			Separator:     "powerline-thin",
+			Left:          []string{"pi", "model", "mode", "path", "git"},
+			Right:         []string{"token_total", "context_pct", "cost", "subagents"},
+			ShowProvider:  boolPtr(true),
+		},
+	}
+	statusSegmentDefs = []statusSegmentDef{
+		{ID: "model", LabelZh: "模型名称", LabelEn: "Model name", Sample: "DeepSeek V4.1"},
+		{ID: "path", LabelZh: "当前路径", LabelEn: "Working path", Sample: "~/omp-tabs"},
+		{ID: "git", LabelZh: "Git 分支", LabelEn: "Git status", Sample: "⎇ main"},
+		{ID: "context_pct", LabelZh: "上下文占比", LabelEn: "Context %", Sample: "11%"},
+		{ID: "cost", LabelZh: "会话花费", LabelEn: "Session cost", Sample: "$0.02"},
+		{ID: "mode", LabelZh: "思考/模式", LabelEn: "Thinking mode", Sample: "high"},
+		{ID: "token_total", LabelZh: "Token 用量", LabelEn: "Total tokens", Sample: "700K"},
+		{ID: "subagents", LabelZh: "子代理", LabelEn: "Subagents", Sample: "2 sub"},
+		{ID: "session_name", LabelZh: "会话名", LabelEn: "Session name", Sample: "theme-work"},
+	}
+)
 
 type runtimeThemeItem struct {
 	Name string `json:"name"`
@@ -92,7 +192,253 @@ func readOmpConfig(agentDir string) ompAppearanceConfig {
 	if v := lookupYAMLString(root, "symbolPreset"); v != "" {
 		cfg.SymbolPreset = v
 	}
+	if slMap, ok := lookupYAMLMap(root, "statusLine"); ok {
+		cfg.StatusLine.Preset = lookupYAMLString(slMap, "preset")
+		cfg.StatusLine.Separator = lookupYAMLString(slMap, "separator")
+		cfg.StatusLine.LeftSegments = lookupYAMLStringSlice(slMap, "leftSegments")
+		cfg.StatusLine.RightSegments = lookupYAMLStringSlice(slMap, "rightSegments")
+		if opts, ok := lookupYAMLMap(slMap, "segmentOptions"); ok {
+			if modelOpts, ok := lookupYAMLMap(opts, "model"); ok {
+				cfg.StatusLine.ShowProvider = lookupYAMLBoolPtr(modelOpts, "showProvider")
+			}
+			if pathOpts, ok := lookupYAMLMap(opts, "path"); ok {
+				cfg.StatusLine.PathAbbreviate = lookupYAMLBoolPtr(pathOpts, "abbreviate")
+			}
+		}
+	}
 	return cfg
+}
+
+func lookupYAMLStringSlice(m map[string]any, key string) []string {
+	for k, v := range m {
+		if !strings.EqualFold(k, key) {
+			continue
+		}
+		raw, ok := v.([]any)
+		if !ok {
+			return nil
+		}
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok {
+				s = strings.TrimSpace(s)
+				if s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func lookupYAMLBoolPtr(m map[string]any, key string) *bool {
+	for k, v := range m {
+		if !strings.EqualFold(k, key) {
+			continue
+		}
+		if b, ok := v.(bool); ok {
+			return boolPtr(b)
+		}
+	}
+	return nil
+}
+
+func boolOptEqual(a, b *bool) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func detectLayoutPreset(cfg ompAppearanceConfig) string {
+	sl := cfg.StatusLine
+	curShape := cmp.Or(cfg.ComposerShape, "box")
+	curPreset := cmp.Or(sl.Preset, "default")
+	curSep := cmp.Or(sl.Separator, "powerline")
+	for _, p := range ompLayoutPresets {
+		if curShape != p.ComposerShape || curPreset != p.Preset || curSep != p.Separator {
+			continue
+		}
+		if !slices.Equal(sl.LeftSegments, p.Left) || !slices.Equal(sl.RightSegments, p.Right) {
+			continue
+		}
+		if p.ShowProvider != nil && !boolOptEqual(sl.ShowProvider, p.ShowProvider) {
+			continue
+		}
+		return p.ID
+	}
+	return "custom"
+}
+
+func findLayoutPreset(id string) (ompLayoutPreset, bool) {
+	for _, p := range ompLayoutPresets {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return ompLayoutPreset{}, false
+}
+
+func effectiveSegments(sl ompStatusLineConfig) (left, right []string) {
+	if strings.EqualFold(sl.Preset, "custom") || len(sl.LeftSegments) > 0 || len(sl.RightSegments) > 0 {
+		return slices.Clone(sl.LeftSegments), slices.Clone(sl.RightSegments)
+	}
+	return []string{"model", "path", "git", "cost"}, []string{"context_pct"}
+}
+
+func segmentSlot(sl ompStatusLineConfig, segID string) (side string, pos int) {
+	left, right := effectiveSegments(sl)
+	if i := slices.Index(left, segID); i >= 0 {
+		return "left", i + 1
+	}
+	if i := slices.Index(right, segID); i >= 0 {
+		return "right", i + 1
+	}
+	return "off", 0
+}
+
+func formatYAMLInlineList(items []string) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	return "[" + strings.Join(items, ", ") + "]"
+}
+
+func saveOmpPathSetting(agentDir string, path []string, value string) error {
+	cfgPath := ompGlobalConfigPath(agentDir)
+	if cfgPath == "" {
+		return errors.New(local("未找到 OMP 配置目录", "OMP config directory not found"))
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	out, err := yamledit.SetPath(data, path, value, local)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(out, data) {
+		return nil
+	}
+	return writeFileAtomicMode(cfgPath, out, 0o600)
+}
+
+func applyOmpEdits(agentDir string, edits []struct {
+	path  []string
+	value string
+}) error {
+	cfgPath := ompGlobalConfigPath(agentDir)
+	if cfgPath == "" {
+		return errors.New(local("未找到 OMP 配置目录", "OMP config directory not found"))
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	out := data
+	for _, e := range edits {
+		next, err := yamledit.SetPath(out, e.path, e.value, local)
+		if err != nil {
+			return err
+		}
+		out = next
+	}
+	if bytes.Equal(out, data) {
+		return nil
+	}
+	return writeFileAtomicMode(cfgPath, out, 0o600)
+}
+
+func applyOmpLayoutPreset(agentDir, presetID string) (ompAppearanceConfig, error) {
+	p, ok := findLayoutPreset(presetID)
+	if !ok {
+		return readOmpConfig(agentDir), fmt.Errorf(local("未知布局预设：%s", "unknown layout preset: %s"), presetID)
+	}
+	leftVal := ""
+	rightVal := ""
+	if p.Preset == "custom" {
+		leftVal = formatYAMLInlineList(p.Left)
+		rightVal = formatYAMLInlineList(p.Right)
+	}
+	showProv := ""
+	if p.ShowProvider != nil {
+		if *p.ShowProvider {
+			showProv = "true"
+		} else {
+			showProv = "false"
+		}
+	}
+	err := applyOmpEdits(agentDir, []struct {
+		path  []string
+		value string
+	}{
+		{[]string{"composer", "shape"}, p.ComposerShape},
+		{[]string{"statusLine", "preset"}, p.Preset},
+		{[]string{"statusLine", "separator"}, p.Separator},
+		{[]string{"statusLine", "leftSegments"}, leftVal},
+		{[]string{"statusLine", "rightSegments"}, rightVal},
+		{[]string{"statusLine", "segmentOptions", "model", "showProvider"}, showProv},
+	})
+	if err != nil {
+		return readOmpConfig(agentDir), err
+	}
+	return readOmpConfig(agentDir), nil
+}
+
+func saveStatusSegments(agentDir string, left, right []string) (ompAppearanceConfig, error) {
+	err := applyOmpEdits(agentDir, []struct {
+		path  []string
+		value string
+	}{
+		{[]string{"statusLine", "preset"}, "custom"},
+		{[]string{"statusLine", "leftSegments"}, formatYAMLInlineList(left)},
+		{[]string{"statusLine", "rightSegments"}, formatYAMLInlineList(right)},
+	})
+	if err != nil {
+		return readOmpConfig(agentDir), err
+	}
+	return readOmpConfig(agentDir), nil
+}
+
+func setStatusSegmentSlot(agentDir string, cfg ompAppearanceConfig, segID, side string) (ompAppearanceConfig, error) {
+	left, right := effectiveSegments(cfg.StatusLine)
+	left = slices.DeleteFunc(left, func(s string) bool { return s == segID })
+	right = slices.DeleteFunc(right, func(s string) bool { return s == segID })
+	switch side {
+	case "left":
+		left = append(left, segID)
+	case "right":
+		right = append(right, segID)
+	}
+	return saveStatusSegments(agentDir, left, right)
+}
+
+func moveStatusSegment(agentDir string, cfg ompAppearanceConfig, segID string, delta int) (ompAppearanceConfig, error) {
+	left, right := effectiveSegments(cfg.StatusLine)
+	swapIn := func(list []string) ([]string, bool) {
+		idx := slices.Index(list, segID)
+		if idx < 0 {
+			return list, false
+		}
+		target := idx + delta
+		if target < 0 || target >= len(list) {
+			return list, false
+		}
+		list[idx], list[target] = list[target], list[idx]
+		return list, true
+	}
+	changed := false
+	if left, changed = swapIn(left); !changed {
+		right, changed = swapIn(right)
+	}
+	if !changed {
+		return cfg, nil
+	}
+	return saveStatusSegments(agentDir, left, right)
 }
 
 func lookupYAMLMap(m map[string]any, key string) (map[string]any, bool) {

@@ -173,6 +173,46 @@ func (a *app) preferences() []preference {
 		choice("sound", "chimes", local("提示音", "Chimes"), hint, onOff(!s.sound.off), "off", "on")
 		number("sound", "after", local("提示音等待时间", "Chime delay"), local("短于此时间的对话回合静音。0 秒表示不限时长。", "Mute turns shorter than this. Zero allows turns of any length."), s.sound.after, 0, 600, local(" 秒", " s"), "")
 	case settingsOmpGroup:
+		if a.ompCfg.ThemeDark == "" {
+			a.ompCfg = readOmpConfig(ompAgentDir())
+		}
+		presetOpts := make([]string, 0, len(ompLayoutPresets))
+		for _, pr := range ompLayoutPresets {
+			presetOpts = append(presetOpts, pr.ID)
+		}
+		curPreset := detectLayoutPreset(a.ompCfg)
+		if curPreset == "custom" {
+			presetOpts = append(presetOpts, "custom")
+		}
+		choice("omp-layout", "preset", local("布局预设", "Layout preset"),
+			local("一键切换 Claude Code 极简风、模型放左边、OMP 经典 Powerline 或极简专注。", "One-key switch between Claude Code, Model-left, OMP Powerline, Minimal focus, or Full telemetry."),
+			curPreset, presetOpts...)
+		curShape := cmp.Or(a.ompCfg.ComposerShape, "box")
+		shapeOpts := append([]string(nil), composerShapeOptions...)
+		if !slices.Contains(shapeOpts, curShape) {
+			shapeOpts = append(shapeOpts, curShape)
+		}
+		choice("omp-composer", "shape", local("输入框形态", "Composer shape"),
+			local("claude 为 Claude Code 横线风格；box 为圆角框；borderless 为无边框。", "claude uses Claude Code horizontal rules; box uses rounded borders; borderless has none."),
+			curShape, shapeOpts...)
+		curSep := cmp.Or(a.ompCfg.StatusLine.Separator, "powerline")
+		sepOpts := append([]string(nil), statusSeparatorOptions...)
+		if !slices.Contains(sepOpts, curSep) {
+			sepOpts = append(sepOpts, curSep)
+		}
+		choice("omp-status", "separator", local("状态栏分隔符", "Status separator"),
+			local("状态栏分段之间的分隔样式（claude 形态下自动用极简 · 分隔）。", "Separator between status line segments (claude shape renders minimal · dots)."),
+			curSep, sepOpts...)
+		showProv := a.ompCfg.StatusLine.ShowProvider == nil || *a.ompCfg.StatusLine.ShowProvider
+		choice("omp-status-opt", "showProvider", local("模型显示供应商", "Model provider"),
+			local("关闭后 model 分段只显示干净的模型名，更接近 Claude Code 简洁感。", "Hide the provider suffix so the model segment shows only the clean model name."),
+			onOff(showProv), "off", "on")
+		for _, seg := range statusSegmentDefs {
+			side, _ := segmentSlot(a.ompCfg.StatusLine, seg.ID)
+			choice("omp-status-seg", seg.ID, local(seg.LabelZh, seg.LabelEn),
+				local("←→ 切换 隐藏 / 左侧 / 右侧；按 [ / ] 或 Shift+←→ 调整同侧顺序。", "←→ cycles Hidden / Left / Right; press [ / ] or Shift+←→ to reorder within that side."),
+				side, "off", "left", "right")
+		}
 		choice("queue", "delivery", local("排队消息发送", "Queued messages"),
 			local("忙时连续回车排队的追问/纠偏消息：合并一次发送会在下个节点一次性全发给模型，逐条发送则一轮发一条。",
 				"How queued steering and follow-up messages are delivered when busy: all together at the next turn, or one at a time."),
@@ -331,8 +371,27 @@ func (r preference) display() string {
 		}
 		return r.value
 	}
-	if r.section == "omp-composer" || r.section == "omp-symbol" {
+	if r.section == "omp-composer" || r.section == "omp-symbol" || r.section == "omp-status" {
 		return r.value
+	}
+	if r.section == "omp-layout" {
+		if r.value == "custom" {
+			return local("自定义", "Custom")
+		}
+		if p, ok := findLayoutPreset(r.value); ok {
+			return local(p.LabelZh, p.LabelEn)
+		}
+		return r.value
+	}
+	if r.section == "omp-status-seg" {
+		switch r.value {
+		case "left":
+			return local("左侧", "Left")
+		case "right":
+			return local("右侧", "Right")
+		default:
+			return local("隐藏", "Hidden")
+		}
 	}
 	return map[string]string{
 		"on": local("开启", "On"), "off": local("关闭", "Off"), "auto": local("自动", "Auto"), "half": local("半页", "Half page"), "collapsed": local("折叠", "Collapsed"), "subtle": local("轻微", "Subtle"), "full": local("完整", "Full"),
@@ -403,6 +462,62 @@ func (a *app) changePreference(r preference, value string) {
 		a.applyActiveTheme()
 		a.broadcastLook(target)
 		p.message = fmt.Sprintf(local("已切换主题为 %s", "Theme switched to %s"), target)
+		return
+	case "omp-layout":
+		target := cmp.Or(value, "claude-code")
+		if target == "custom" {
+			return
+		}
+		cfg, err := applyOmpLayoutPreset(agentDir, target)
+		if err != nil {
+			p.message = clean(err.Error())
+			return
+		}
+		a.ompCfg = cfg
+		p.message = local("已应用布局预设，新会话或 /reload 生效", "Layout preset saved (new session or /reload)")
+		return
+	case "omp-status":
+		target := cmp.Or(value, "none")
+		if err := saveOmpPathSetting(agentDir, []string{"statusLine", "separator"}, target); err != nil {
+			p.message = clean(err.Error())
+			return
+		}
+		a.ompCfg.StatusLine.Separator = target
+		p.message = local("已保存分隔符，新会话或 /reload 生效", "Saved status separator (new session or /reload)")
+		return
+	case "omp-status-opt":
+		if r.name == "showProvider" {
+			val := "true"
+			if value == "off" {
+				val = "false"
+			}
+			if value == "" {
+				val = ""
+			}
+			if err := saveOmpPathSetting(agentDir, []string{"statusLine", "segmentOptions", "model", "showProvider"}, val); err != nil {
+				p.message = clean(err.Error())
+				return
+			}
+			if val == "" {
+				a.ompCfg.StatusLine.ShowProvider = nil
+			} else {
+				a.ompCfg.StatusLine.ShowProvider = boolPtr(val == "true")
+			}
+			p.message = local("已保存模型显示选项，新会话或 /reload 生效", "Saved model option (new session or /reload)")
+			return
+		}
+	case "omp-status-seg":
+		side := value
+		if side == "" {
+			side = "off"
+		}
+		cfg, err := setStatusSegmentSlot(agentDir, a.ompCfg, r.name, side)
+		if err != nil {
+			p.message = clean(err.Error())
+			return
+		}
+		a.ompCfg = cfg
+		p.message = local("已更新状态栏分段，新会话或 /reload 生效", "Updated status segment (new session or /reload)")
 		return
 	case "omp-composer":
 		target := cmp.Or(value, "box")
@@ -516,9 +631,23 @@ func (a *app) settingsKey(k press) bool {
 		*p = settingsPage{group: group}
 		if group == settingsMcpGroup {
 			a.refreshProjectMcp()
-		} else if group == settingsThemeGroup {
+		} else if group == settingsThemeGroup || group == settingsOmpGroup {
 			a.ompCfg = readOmpConfig(ompAgentDir())
-			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+			if group == settingsThemeGroup {
+				a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+			}
+		}
+	case r.section == "omp-status-seg" && ((c.mods == 0 && (c.key == '[' || c.key == ']')) || (c.mods == shiftMod && (c.key == keyLeft || c.key == keyRight))):
+		delta := -1
+		if c.key == ']' || c.key == keyRight {
+			delta = 1
+		}
+		cfg, err := moveStatusSegment(ompAgentDir(), a.ompCfg, r.name, delta)
+		if err != nil {
+			p.message = clean(err.Error())
+		} else {
+			a.ompCfg = cfg
+			p.message = local("已调整分段顺序，新会话或 /reload 生效", "Reordered segment (new session or /reload)")
 		}
 	case c.mods != 0:
 		return true
@@ -608,7 +737,9 @@ func (a *app) settingsRows() []string {
 	}
 	p.index = max(0, min(p.index, len(rows)-1))
 	availRows := h
-	showPreview := p.group == settingsThemeGroup && h >= 11
+	showThemePreview := p.group == settingsThemeGroup && h >= 11
+	showOmpPreview := p.group == settingsOmpGroup && h >= 11
+	showPreview := showThemePreview || showOmpPreview
 	if showPreview {
 		availRows = max(3, h-6)
 	}
@@ -623,6 +754,17 @@ func (a *app) settingsRows() []string {
 			style, fg, mark = selectedBG, accent, "› "
 		}
 		value := r.display()
+		if r.section == "omp-status-seg" {
+			side, pos := segmentSlot(a.ompCfg.StatusLine, r.name)
+			switch side {
+			case "left":
+				value = fmt.Sprintf(local("左侧 #%d", "Left #%d"), pos)
+			case "right":
+				value = fmt.Sprintf(local("右侧 #%d", "Right #%d"), pos)
+			default:
+				value = local("隐藏", "Hidden")
+			}
+		}
 		valueStyle := fg
 		switch r.kind {
 		case "keys":
@@ -654,7 +796,12 @@ func (a *app) settingsRows() []string {
 	if showPreview {
 		previewTop := top + (shownEnd - p.top) + 1
 		if previewTop+5 <= a.h-3 {
-			previewLines := a.themePreviewRows(w)
+			var previewLines []string
+			if showThemePreview {
+				previewLines = a.themePreviewRows(w)
+			} else {
+				previewLines = a.ompLayoutPreviewRows(w)
+			}
 			for idx, pl := range previewLines {
 				put(previewTop+idx, pl)
 			}
@@ -679,6 +826,9 @@ func (a *app) settingsRows() []string {
 	}
 	if p.group == settingsThemeGroup && rows[p.index].kind == "action" {
 		keys = local(" Tab 分组   ↑↓ 选择   Enter 导出主题   Esc 返回", " Tab Group   ↑↓ Select   Enter Save theme   Esc Close")
+	}
+	if p.group == settingsOmpGroup && rows[p.index].section == "omp-status-seg" {
+		keys = local(" Tab 分组  ↑↓ 选择  ←→ 隐藏/左/右  [ ] 调顺序  Backspace 默认", " Tab Group  ↑↓ Move  ←→ Side  [ ] Order  Backspace Reset")
 	}
 	if ansi.StringWidth(keys) > w {
 		keys = local(" Tab 分组  ↑↓ 选择  ←→ 调整", " Tab Group  ↑↓ Move  ←→ Edit")
@@ -754,6 +904,123 @@ func (a *app) themePreviewRows(w int) []string {
 	}
 	footRow := "    " + rgbANSI(borderCol) + "╰ " + copyBtn + "  " + nextBtn + "   " + muted + "1–1/7  #1.1"
 	return []string{swatches, head, cmdRow, outRow, footRow}
+}
+
+func segmentSampleText(id string, showProvider bool) string {
+	if id == "model" {
+		if showProvider {
+			return "DeepSeek V4.1 · OpenCode Go"
+		}
+		return "DeepSeek V4.1"
+	}
+	if id == "pi" {
+		return "π"
+	}
+	for _, def := range statusSegmentDefs {
+		if def.ID == id {
+			return def.Sample
+		}
+	}
+	return id
+}
+
+func statusSeparatorGlyph(sep, shape string) string {
+	if shape == "claude" {
+		return " · "
+	}
+	switch sep {
+	case "powerline", "powerline-thin":
+		return " › "
+	case "slash":
+		return " / "
+	case "pipe":
+		return " │ "
+	case "block":
+		return "  "
+	case "ascii":
+		return " | "
+	default:
+		return " · "
+	}
+}
+
+func (a *app) ompLayoutPreviewRows(w int) []string {
+	pal := activeThemePalette
+	accCol := parseHexRGB(pal.Accent, rgbBlue)
+	okCol := parseHexRGB(pal.Success, rgbGreen)
+	warnCol := parseHexRGB(pal.Warning, rgbAmber)
+	noticeCol := parseHexRGB(pal.Notice, rgbPurple)
+	borderCol := parseHexRGB(pal.Border, rgbDim)
+
+	shape := cmp.Or(a.ompCfg.ComposerShape, "box")
+	sep := cmp.Or(a.ompCfg.StatusLine.Separator, "powerline")
+	sepGlyph := statusSeparatorGlyph(sep, shape)
+	showProv := a.ompCfg.StatusLine.ShowProvider == nil || *a.ompCfg.StatusLine.ShowProvider
+	leftIDs, rightIDs := effectiveSegments(a.ompCfg.StatusLine)
+
+	paintSeg := func(id string) string {
+		text := segmentSampleText(id, showProv)
+		switch id {
+		case "model":
+			return rgbANSI(accCol) + text + reset
+		case "git":
+			return rgbANSI(okCol) + text + reset
+		case "path":
+			return rgbANSI(warnCol) + text + reset
+		case "subagents", "session_name":
+			return rgbANSI(noticeCol) + text + reset
+		case "cost", "context_pct":
+			return pale + text + reset
+		default:
+			return muted + text + reset
+		}
+	}
+	joinSegs := func(ids []string) string {
+		if len(ids) == 0 {
+			return ""
+		}
+		parts := make([]string, len(ids))
+		for i, id := range ids {
+			parts[i] = paintSeg(id)
+		}
+		return strings.Join(parts, muted+sepGlyph+reset)
+	}
+
+	presetID := detectLayoutPreset(a.ompCfg)
+	presetLabel := local("自定义", "Custom")
+	if pr, ok := findLayoutPreset(presetID); ok {
+		presetLabel = local(pr.LabelZh, pr.LabelEn)
+	}
+	header := local(" 预览  ", " Preview  ") + rgbANSI(accCol) + presetLabel + muted + "  ·  " + shape + "  ·  " + sep
+
+	innerW := max(24, min(w-4, 70))
+	leftStr := joinSegs(leftIDs)
+	rightStr := joinSegs(rightIDs)
+	gapW := innerW - ansi.StringWidth(leftStr) - ansi.StringWidth(rightStr)
+	if gapW < 2 {
+		gapW = 2
+	}
+	statusRow := "  " + leftStr + strings.Repeat(" ", gapW) + rightStr
+	rule := "  " + rgbANSI(borderCol) + strings.Repeat("─", innerW) + reset
+	promptRow := "  " + rgbANSI(accCol) + "❯ " + muted + local("输入消息…", "Ask anything…") + reset
+
+	switch shape {
+	case "claude":
+		return []string{header, rule, promptRow, rule, statusRow}
+	case "box":
+		topFill := max(1, innerW-ansi.StringWidth(leftStr)-ansi.StringWidth(rightStr)-4)
+		top := "  " + rgbANSI(borderCol) + "╭─ " + reset + leftStr + " " + rgbANSI(borderCol) + strings.Repeat("─", topFill) + reset + " " + rightStr + rgbANSI(borderCol) + " ─╮" + reset
+		midText := rgbANSI(accCol) + "❯ " + muted + local("输入消息…", "Ask anything…") + reset
+		midPad := max(0, innerW-1-ansi.StringWidth(midText))
+		mid := "  " + rgbANSI(borderCol) + "│ " + reset + midText + strings.Repeat(" ", midPad) + rgbANSI(borderCol) + "│" + reset
+		bot := "  " + rgbANSI(borderCol) + "╰" + strings.Repeat("─", max(2, innerW)) + "╯" + reset
+		return []string{header, top, mid, bot, "  " + muted + local("模型位置可在上方直接切换左/右/隐藏", "Move model/segments left, right, or hidden above")}
+	default:
+		if shape == "borderless" {
+			return []string{header, "", promptRow, "", statusRow}
+		}
+		return []string{header, rule, promptRow, statusRow, rule}
+	}
 }
 
 func (a *app) settingsMouse(m pointer) bool {
