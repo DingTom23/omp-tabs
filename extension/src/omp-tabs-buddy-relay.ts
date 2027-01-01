@@ -610,11 +610,25 @@ export async function sendSessionMessage(options = {}) {
   if (!admitted.allowed) return { ok: false, reason: admitted.reason, target, message: admitted.message };
   const path = mode === "steer" ? target.path : `${target.path}?progress`;
   const content = mode === "steer" && advisory ? wrapAdvisory(message) : message;
+  const deliveryInfo = {
+    target, mode, path, content, woke,
+    senderSessionId: String(options.excludeSessionId ?? ""),
+    senderPid: options.selfPid ?? process.pid,
+    scope: options.scope,
+  };
+  let before;
+  try { before = options.beforeDeliver?.({ ...deliveryInfo }); } catch { before = undefined; }
+  const delivered = (extra = {}) => {
+    try { options.onDelivered?.({ ...deliveryInfo, before, ...extra }); } catch {}
+  };
+  const failed = (reason, error, extra = {}) => {
+    try { options.onDeliverFailed?.({ ...deliveryInfo, before, reason, error, ...extra }); } catch {}
+  };
   const send = options.send ?? ((p, c, signal) => sendNativeWrite(options.pi, options.ctx, p, c, signal));
   try {
     const receipt = await send(path, content, options.signal);
     const text = typeof receipt === "string" ? receipt : contentText(receipt?.content) || "Delivered.";
-    try { options.onDelivered?.({ target, mode, path, woke }); } catch {}
+    delivered();
     const modeLabel = mode === "aside" ? "aside (?progress)" : advisory ? "steer advisory" : "steer";
     return {
       ok: true, target, mode, path, text, ...(woke ? { woke: true } : {}),
@@ -624,6 +638,7 @@ export async function sendSessionMessage(options = {}) {
     const detail = error instanceof Error ? error.message : String(error ?? "");
     if (guard.isWakeBudgetError(error) || guard.isWakeBudgetError(detail)) {
       guard.markWakeBlocked(target);
+      failed("wake-budget", detail);
       return {
         ok: false, reason: "wake-budget", target, mode, path,
         message: `Restricted: ${target.name} refused delivery via WakeBudget (${detail}). Stop retrying; wait for the user to engage that session.`,
@@ -634,12 +649,15 @@ export async function sendSessionMessage(options = {}) {
       try {
         const fb = await options.sendFallback(message, options.signal);
         const text = typeof fb === "string" ? fb : contentText(fb?.content) || "Delivered to the parent session.";
+        delivered({ fallback: true });
         return { ok: true, target, mode, fallback: true, text, message: text };
       } catch (fbErr) {
         const fbDetail = fbErr instanceof Error ? fbErr.message : String(fbErr ?? "");
+        failed("delivery-failed", fbDetail, { fallback: true });
         return { ok: false, reason: "delivery-failed", target, mode, path, message: `Delivery to ${target.name} failed: ${fbDetail || detail}` };
       }
     }
+    failed("delivery-failed", detail);
     return { ok: false, reason: "delivery-failed", target, mode, path, message: `Delivery to ${target.name} failed: ${detail}` };
   }
 }
@@ -777,12 +795,14 @@ export function installSessionRelay(pi, options = {}) {
         pi, ctx: c, signal, send,
         userPrompt: isBuddy ? (prompt || undefined) : undefined,
         explicitUserRequest: isBuddy && blockedWake ? false : undefined,
+        beforeDeliver: options.beforeDeliver,
         onDelivered: (info) => {
           if (routes?.parent?.pid && Number(info.target?.pid) === Number(routes.parent.pid)) {
             options.onParentIrcSent?.(info);
           }
           options.onDelivered?.(info);
         },
+        onDeliverFailed: options.onDeliverFailed,
       });
       return { content: [{ type: "text", text: result.message }], details: result };
     },

@@ -12,6 +12,7 @@ import {
 } from "./omp-tabs-buddy-memory.ts";
 import { installBuddyProactive, isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
 import { createRelayGuard, installBuddyRelay, installCreateSession, publishOpenSession } from "./omp-tabs-buddy-relay.ts";
+import { installBuddyTriggers } from "./omp-tabs-buddy-triggers.ts";
 import { installBuddySearch } from "./omp-tabs-buddy-search.ts";
 import {
   discoverProjectMcpServers,
@@ -50,6 +51,7 @@ export const BUDDY_PROMPT = [
   "- Identity: in memory, reports, assignments and cross-session references, identify a session by its stable identity — its sessionId (or the short id shown in project_overview) and/or its name/title. NEVER use the tab display number #N as a durable identity: #N is only the current window display position and renumbers when tabs close. When pointing the user to a tab right now, you may give its name/stable id plus the current display #N, but store the stable id/name. If a remembered session was closed, resolve it by stable sessionId or name (message_session wakes dormant/closed saved sessions by sessionId).",
   "- Memory notes are historical hints that may lag behind the repo. Before claiming whether a file, symbol, config, feature, branch, process, or past decision exists right now, verify with read-only tools (glob/grep/read, project_overview, search_sessions/read_session). If not found, state plainly what was checked and never invent paths, symbols, or unverified facts.",
   "- During a system-triggered proactive check: if the user need not be interrupted now, call buddy_stay_silent(reason, category) as your only action and write no reply text; otherwise give one concise useful update. Use buddy_decisions to explain past choices.",
+  "- Hook-back receipts from other sessions report the result of work you assigned; they are not new user requests and must not be echoed back as a new task. A fresh message_session call is a new assignment.",
   "- Tone: sharp, calm, familiar collaborator — natural, direct, concise, no emoji spam, no customer-service filler. Reply in the user's language.",
 ].join("\n");
 
@@ -1009,8 +1011,18 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
     },
   });
 
+  const getContext = () => latestCtx ?? options.getContext?.();
+  const triggerHandle = installBuddyTriggers(pi, {
+    ...(options.triggers ?? {}),
+    env, channel, getContext,
+    sessionDir: options.sessionDir,
+    cwd: options.cwd,
+    controlDir: channel ? dirname(channel) : options.controlDir,
+    selfPid: options.selfPid,
+    excludeSessionId: options.excludeSessionId,
+  });
+
   if (env.OMP_TABS_BUDDY === "1") {
-    const getContext = () => latestCtx ?? options.getContext?.();
     const completeOnboarding = (ctx, memoryDir) => {
       const dir = sessionDirOf(ctx ?? latestCtx, env);
       if (!dir || readBuddyOnboarded(dir)) return false;
@@ -1041,12 +1053,29 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
     });
     const relayGuard = options.guard ?? options.relay?.guard ?? options.createSession?.guard ??
       createRelayGuard(options.guardOptions ?? options.relay?.guardOptions ?? options.createSession?.guardOptions);
+    const userRelay = options.relay ?? {};
+    const userBeforeDeliver = userRelay.beforeDeliver;
+    const userRelayDelivered = userRelay.onDelivered;
+    const userRelayFailed = userRelay.onDeliverFailed;
     installBuddyRelay(pi, {
-      ...(options.relay ?? {}), env, channel, getContext, sessionDir: options.sessionDir, sessions: options.sessions,
+      ...userRelay, env, channel, getContext, sessionDir: options.sessionDir, sessions: options.sessions,
       listSessions: options.listSessions, peers: options.peers, listPeers: options.listPeers,
-      onPeers: options.onPeers ?? options.relay?.onPeers,
+      onPeers: options.onPeers ?? userRelay.onPeers,
       selfPid: options.selfPid, excludeSessionId: options.excludeSessionId,
       send: options.send, guard: relayGuard, routes: options.routes,
+      beforeDeliver: (info) => {
+        const handle = triggerHandle.beforeDeliver(info);
+        try { userBeforeDeliver?.(info); } catch {}
+        return handle;
+      },
+      onDelivered: (info) => {
+        try { triggerHandle.afterDelivered(info); } catch {}
+        userRelayDelivered?.(info);
+      },
+      onDeliverFailed: (info) => {
+        try { triggerHandle.deliveryFailed(info); } catch {}
+        userRelayFailed?.(info);
+      },
     });
     const createSessionOptions = {
       ...(options.createSession ?? {}),
@@ -1105,6 +1134,7 @@ export function installBuddy(pi, channel, env = process.env, options = {}) {
 
   return {
     poll() {
+      try { triggerHandle.poll(); } catch {}
       if (env.OMP_TABS_BUDDY !== "1" || !channel) return;
       const reqPath = channel + ".buddy-mcp";
       if (!existsSync(reqPath)) return;

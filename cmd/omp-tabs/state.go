@@ -173,11 +173,17 @@ func (a *app) applyStateBeacon(t *tab, b []byte) {
 			if a.applyStateEvent(t, entry.State) {
 				changed = true
 			}
+			if entry.State == "done" {
+				a.queueBuddyTabCompleted(t, entry.Seq)
+			}
 			t.stateSeq = max(t.stateSeq, entry.Seq)
 		}
 		if doc.Seq > t.stateSeq {
 			if a.applyStateEvent(t, doc.State) {
 				changed = true
+			}
+			if doc.State == "done" {
+				a.queueBuddyTabCompleted(t, doc.Seq)
 			}
 			t.stateSeq = doc.Seq
 		}

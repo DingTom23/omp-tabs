@@ -62,10 +62,11 @@ func TestSettingsPage(t *testing.T) {
 	if a.settings.appearance.DetailRows != 0 {
 		t.Fatal("reset didn't restore auto height")
 	}
-	press("\x1b[Z")
-	press("\x1b[Z")
-	press("\x1b[Z")
-	press("\x1b[Z")
+	// Seven groups now include the Buddy triggers page at the end; five
+	// back-tabs from group 0 still land on Shortcuts.
+	for range 5 {
+		press("\x1b[Z")
+	}
 	press("\r")
 	press("\x1bw")
 	if !a.page.capture || a.page.message == "" || len(a.tabs) != 1 {
