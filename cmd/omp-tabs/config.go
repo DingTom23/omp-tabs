@@ -185,6 +185,7 @@ type appearanceSettings struct {
 	DetailStyle       string `json:"detailStyle"`
 	DetailLineNumbers bool   `json:"detailLineNumbers"`
 	AccentOverride    string `json:"accentOverride,omitempty"`
+	StatusEffort      string `json:"statusEffort,omitempty"` // side [index] rendered by the extension
 	// Launcher-only preferences. They never reach the extension's .look.
 	TabBarHeight int    `json:"-"`
 	TabWidth     string `json:"-"`
@@ -495,6 +496,11 @@ func parseSettings(data []byte) (settings, []error) {
 				}
 				if validHexColor(v) {
 					result.appearance.AccentOverride = v
+					return
+				}
+			case "statuseffort":
+				if normalized, ok := canonicalStatusEffort(v); ok {
+					result.appearance.StatusEffort = normalized
 					return
 				}
 			default:

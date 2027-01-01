@@ -15,6 +15,7 @@ export const appearance = (() => {
     detailStyle: "gutter",
     detailLineNumbers: true,
     accentOverride: "",
+    statusEffort: "",
     chimeAfter: 5,
     nativeHint: "Esc → Ctrl+O",
     triggers: {

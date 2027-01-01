@@ -16,6 +16,8 @@ import { installProgress } from "./omp-tabs-progress.ts";
 import { canonicalModel, installSubsessions } from "./omp-tabs-subsessions.ts";
 import { installIrc } from "./omp-tabs-irc.ts";
 import { installThemeBridge } from "./omp-tabs-theme.ts";
+import { thinkingLevelOf } from "./omp-tabs-thinking.ts";
+import { installStatusEffort } from "./omp-tabs-statusline.ts";
 import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
 import { installWorkflow } from "./omp-tabs-workflow.ts";
 
@@ -656,36 +658,6 @@ function branchFallbackInfo(ctx) {
   return null;
 }
 
-function thinkingLevelOf(ctx) {
-  try {
-    for (const value of [
-      ctx?.thinkingLevel,
-      ctx?.effectiveThinkingLevel,
-      ctx?.agent?.state?.thinkingLevel,
-      typeof ctx?.sessionManager?.getState === "function" ? ctx.sessionManager.getState()?.thinkingLevel : undefined,
-    ]) {
-      if (typeof value === "string" && value.trim()) return value.trim();
-    }
-    const branch = ctx?.sessionManager?.getBranch?.();
-    if (!Array.isArray(branch)) return "";
-    let sawThinkingChange = false;
-    for (let i = branch.length - 1; i >= 0; i--) {
-      const entry = branch[i];
-      if (!entry || entry.type !== "thinking_level_change") continue;
-      sawThinkingChange = true;
-      if (typeof entry.thinkingLevel === "string" && entry.thinkingLevel.trim()) return entry.thinkingLevel.trim();
-    }
-    // OMP 19.9 records no thinking_level_change for --thinking auto (the
-    // configured mode is automatic), while unsupported levels leave an entry
-    // with a null thinkingLevel. Distinguish those so auto can be confirmed
-    // and unconfirmed explicit levels still fail closed.
-    if (!sawThinkingChange && ctx?.model?.provider && ctx?.model?.id) return "auto";
-  } catch {
-    /* fall through to unconfirmed */
-  }
-  return "";
-}
-
 export function modelReportDoc(ctx, fallbackInfo) {
   const info = fallbackInfo === undefined ? branchFallbackInfo(ctx) : fallbackInfo;
   const model = canonicalModel(ctx?.model);
@@ -901,6 +873,7 @@ export default function tabHost(pi) {
     onSync: (disabled) => buddyHandle?.syncMcp?.(disabled),
   } : undefined);
   if (!buddy) installWorkflow(pi, { env: process.env });
+  const statusEffort = installStatusEffort(pi);
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =
@@ -938,6 +911,7 @@ export default function tabHost(pi) {
           unlinkSync(look + ".read");
           const next = JSON.parse(data);
           for (const k of Object.keys(appearance)) if (typeof next[k] === typeof appearance[k]) appearance[k] = next[k];
+          statusEffort.refresh();
           if (typeof next.queueDelivery === "string") queueSync.update(next.queueDelivery, active);
           if (typeof next.ompTheme === "string" && next.ompTheme.trim()) {
             void themeBridge.applyTheme(next.ompTheme.trim(), active);

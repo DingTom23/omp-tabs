@@ -131,7 +131,7 @@ keys:
 - `appearance.themeSync` 可选 `follow`（默认，自动跟随 OMP 当前主题换色）或 `classic`（保留经典蓝灰外壳）。
 - `appearance.accentOverride` 可选填 `#RRGGBB` 十六进制色值，覆盖当前主题的主强调色与边框微光。
 - 设置页（**Alt+Shift+S**）新增 **主题设计** 分组：可实时切换 OMP `theme.dark` / `theme.light`（按 Enter 打开可搜索的全部主题列表，包含 OMP 全部内置主题、6 套原创及自定义主题，并显示每套主题的真实配色）、`composer.shape`、`symbolPreset`，实时预览色板与迷你命令详情，或将当前配色另存为自定义 JSON 主题写入 `~/.omp/agent/themes/`。内置 6 套原创主题：`neon-titanium`（霓虹钛玫）、`obsidian-amber`（黑曜琥珀）、`frost-linear`（极光霜蓝）、`matcha-ink`（墨玉抹茶）、`vapor-dusk`（落日赛博）、`paper-daylight`（纸墨浅色）。
-- 设置页 **OMP 个性化** 分组内置 **布局与状态栏设计器**：支持一键切换 `claude-code`（Claude Code 极简风）、`claude-model-left`（模型放左边）、`omp-powerline`、`minimal-focus`、`full-telemetry` 预设，可视化切换 `model`、`path`、`git`、`context_pct`、`cost`、`mode`、`token_total`、`subagents`、`session_name` 的显示位置（隐藏 / 左侧 / 右侧），按 `[` / `]` 或 **Shift+←/→** 调整同侧顺序，开关供应商名 `showProvider`，并提供底部输入框与状态栏的实时预览。改动无损写入 `~/.omp/agent/config.yml`，新会话或 `/reload` 生效。
+- 设置页 **OMP 个性化** 分组内置 **布局与状态栏设计器**：支持一键切换 `claude-code`（Claude Code 极简风）、`claude-model-left`（模型放左边）、`omp-powerline`、`minimal-focus`、`full-telemetry` 预设，可视化切换 `model`、`path`、`git`、`context_pct`、`cost`、`mode`（运行角色 Plan / Prewalk / Goal / Vibe / Precise / Loop）、独立的 `effort`（思考强度 high / max / auto 等）、`token_total`、`subagents`、`session_name` 的显示位置（隐藏 / 左侧 / 右侧），按 `[` / `]` 或 **Shift+←/→** 调整同侧顺序，开关供应商名 `showProvider`，并提供底部输入框与状态栏的实时预览。`effort` 由扩展绘制，默认放在左侧（Claude 形态即输入框下方），同时隐藏模型分段里的原生思考图标；位置与顺序保存到 `~/.omp/agent/omp-tabs.yml` 的 `appearance.statusEffort` 并立即生效。其他 OMP 状态栏字段无损写入 `~/.omp/agent/config.yml`，新会话或 `/reload` 生效。
 
 ## 快捷键
 

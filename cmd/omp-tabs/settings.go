@@ -74,6 +74,7 @@ func (s settings) sameLook(other settings) bool {
 		a.DetailStyle == b.DetailStyle &&
 		a.DetailLineNumbers == b.DetailLineNumbers &&
 		a.AccentOverride == b.AccentOverride &&
+		a.StatusEffort == b.StatusEffort &&
 		s.nativeHint() == other.nativeHint() &&
 		s.sound.after == other.sound.after &&
 		s.queueMode() == other.queueMode() &&
@@ -216,17 +217,22 @@ func (a *app) preferences() []preference {
 				sepOpts = append(sepOpts, curSep)
 			}
 			choice("omp-status", "separator", local("状态栏分隔符", "Status separator"),
-				local("状态栏分段之间的分隔样式（claude 形态下自动用极简 · 分隔）。", "Separator between status line segments (claude shape renders minimal · dots)."),
+				local("状态栏分段之间的分隔样式；claude 形态使用简洁点号或空格。", "Separator between status line segments; Claude shape uses minimal dots or spaces."),
 				curSep, sepOpts...)
 			showProv := a.ompCfg.StatusLine.ShowProvider == nil || *a.ompCfg.StatusLine.ShowProvider
 			choice("omp-status-opt", "showProvider", local("模型显示供应商", "Model provider"),
 				local("关闭后 model 分段只显示干净的模型名，更接近 Claude Code 简洁感。", "Hide the provider suffix so the model segment shows only the clean model name."),
 				onOff(showProv), "off", "on")
 			for _, seg := range statusSegmentDefs {
-				side, _ := segmentSlot(a.ompCfg.StatusLine, seg.ID)
-				choice("omp-status-seg", seg.ID, local(seg.LabelZh, seg.LabelEn),
-					local("←→ 切换 隐藏 / 左侧 / 右侧；按 [ / ] 或 Shift+←→ 调整同侧顺序。", "←→ cycles Hidden / Left / Right; press [ / ] or Shift+←→ to reorder within that side."),
-					side, "off", "left", "right")
+				side, _ := a.statusSegmentSlot(seg.ID)
+				help := local("←→ 切换 隐藏 / 左侧 / 右侧；按 [ / ] 或 Shift+←→ 调整同侧顺序。", "←→ cycles Hidden / Left / Right; press [ / ] or Shift+←→ to reorder within that side.")
+				switch seg.ID {
+				case "mode":
+					help = local("OMP 的运行角色（Plan / Prewalk / Goal / Vibe / Precise / Loop），不是思考强度。←→ 切换位置，按 [ / ] 调顺序。", "OMP run role (Plan / Prewalk / Goal / Vibe / Precise / Loop), not thinking effort. ←→ cycles side; [ / ] reorders.")
+				case "effort":
+					help = local("独立的思考强度显示（high / max / auto 等），由扩展绘制；放在左侧即输入框下方。←→ 切换位置，按 [ / ] 调顺序，立即生效。", "Dedicated thinking effort badge (high / max / auto …) drawn by the extension; Left is the bottom bar under the prompt. ←→ cycles side; [ / ] reorders. Applies immediately.")
+				}
+				choice("omp-status-seg", seg.ID, local(seg.LabelZh, seg.LabelEn), help, side, "off", "left", "right")
 			}
 			choice("queue", "delivery", local("排队消息发送", "Queued messages"),
 				local("忙时连续回车排队的追问/纠偏消息：合并一次发送会在下个节点一次性全发给模型，逐条发送则一轮发一条。",
@@ -554,6 +560,15 @@ func (a *app) changePreference(r preference, value string) {
 		side := value
 		if side == "" {
 			side = "off"
+		}
+		if r.name == "effort" {
+			if err := a.setEffortSide(side); err != nil {
+				p.message = clean(err.Error())
+				return
+			}
+			a.reloadSettings(fileStamp(a.settingsFile))
+			p.message = local("已更新 Effort 位置，立即生效", "Updated effort placement (applies immediately)")
+			return
 		}
 		cfg, err := setStatusSegmentSlot(agentDir, a.ompCfg, r.name, side)
 		if err != nil {
@@ -917,6 +932,16 @@ func (a *app) settingsKey(k press) bool {
 		if c.key == ']' || c.key == keyRight {
 			delta = 1
 		}
+		if r.name == "effort" {
+			changed, err := a.moveEffort(delta)
+			if err != nil {
+				p.message = clean(err.Error())
+			} else if changed {
+				a.reloadSettings(fileStamp(a.settingsFile))
+				p.message = local("已调整 Effort 位置，立即生效", "Moved effort placement (applies immediately)")
+			}
+			break
+		}
 		cfg, err := moveStatusSegment(ompAgentDir(), a.ompCfg, r.name, delta)
 		if err != nil {
 			p.message = clean(err.Error())
@@ -1087,7 +1112,7 @@ func (a *app) settingsRows() []string {
 		}
 		value := r.display()
 		if r.section == "omp-status-seg" {
-			side, pos := segmentSlot(a.ompCfg.StatusLine, r.name)
+			side, pos := a.statusSegmentSlot(r.name)
 			switch side {
 			case "left":
 				value = fmt.Sprintf(local("左侧 #%d", "Left #%d"), pos)
@@ -1261,7 +1286,16 @@ func segmentSampleText(id string, showProvider bool) string {
 
 func statusSeparatorGlyph(sep, shape string) string {
 	if shape == "claude" {
-		return " · "
+		switch sep {
+		case "none", "block":
+			return "  "
+		case "slash":
+			return " / "
+		case "pipe", "ascii":
+			return " | "
+		default:
+			return " · "
+		}
 	}
 	switch sep {
 	case "powerline", "powerline-thin":
@@ -1291,7 +1325,7 @@ func (a *app) ompLayoutPreviewRows(w int) []string {
 	sep := cmp.Or(a.ompCfg.StatusLine.Separator, "powerline")
 	sepGlyph := statusSeparatorGlyph(sep, shape)
 	showProv := a.ompCfg.StatusLine.ShowProvider == nil || *a.ompCfg.StatusLine.ShowProvider
-	leftIDs, rightIDs := effectiveSegments(a.ompCfg.StatusLine)
+	leftIDs, rightIDs := previewStatusSegments(a.ompCfg.StatusLine, a.settings.appearance.StatusEffort)
 
 	paintSeg := func(id string) string {
 		text := segmentSampleText(id, showProv)
@@ -1302,7 +1336,7 @@ func (a *app) ompLayoutPreviewRows(w int) []string {
 			return rgbANSI(okCol) + text + reset
 		case "path":
 			return rgbANSI(warnCol) + text + reset
-		case "subagents", "session_name":
+		case "subagents", "session_name", "effort":
 			return rgbANSI(noticeCol) + text + reset
 		case "cost", "context_pct":
 			return pale + text + reset
@@ -1341,7 +1375,21 @@ func (a *app) ompLayoutPreviewRows(w int) []string {
 
 	switch shape {
 	case "claude":
-		return []string{header, rule, promptRow, rule, statusRow}
+		// OMP 19.9's Claude shape docks right-side segments on the top rule
+		// and left-side segments below the bottom rule.
+		topRule := rule
+		if rightStr != "" {
+			rightW := ansi.StringWidth(rightStr)
+			if innerW > rightW+3 {
+				topRule = "  " + rgbANSI(borderCol) + strings.Repeat("─", innerW-rightW-2) + " " + reset +
+					rightStr + " " + rgbANSI(borderCol) + "─" + reset
+			}
+		}
+		bottomBar := ""
+		if leftStr != "" {
+			bottomBar = "  " + leftStr
+		}
+		return []string{header, topRule, promptRow, rule, bottomBar}
 	case "box":
 		topFill := max(1, innerW-ansi.StringWidth(leftStr)-ansi.StringWidth(rightStr)-4)
 		top := "  " + rgbANSI(borderCol) + "╭─ " + reset + leftStr + " " + rgbANSI(borderCol) + strings.Repeat("─", topFill) + reset + " " + rightStr + rgbANSI(borderCol) + " ─╮" + reset

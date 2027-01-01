@@ -227,3 +227,121 @@ func TestEffectiveSegmentsExpandsBundledPresetsAndCustomDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusEffortPlacementPreviewAndReorder(t *testing.T) {
+	restoreClassicTheme(t)
+	for _, def := range statusSegmentDefs {
+		switch def.ID {
+		case "mode":
+			if def.LabelZh != "角色" || def.Sample == "high" {
+				t.Fatalf("mode segment still reads as thinking effort: %+v", def)
+			}
+		case "effort":
+			if def.LabelZh != "思考强度" || def.Sample == "" {
+				t.Fatalf("effort segment definition = %+v", def)
+			}
+		}
+	}
+	agentDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	config := "composer:\n  shape: claude\nstatusLine:\n  preset: custom\n  separator: none\n  leftSegments: [path, git, token_total]\n  rightSegments: [model]\n"
+	if err := os.WriteFile(filepath.Join(agentDir, "config.yml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	settingsFile := filepath.Join(agentDir, "omp-tabs.yml")
+	if err := os.WriteFile(settingsFile, []byte("appearance:\n  statusEffort: left 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The effort setting is parsed, validated, sent to the extension, and
+	// participates in look broadcasts.
+	s, issues := parseSettings([]byte("appearance:\n  statusEffort: LEFT 2\n"))
+	if len(issues) != 0 || s.appearance.StatusEffort != "left 2" {
+		t.Fatalf("parsed statusEffort = %q, issues=%v", s.appearance.StatusEffort, issues)
+	}
+	if !strings.Contains(string(s.look()), `"statusEffort":"left 2"`) {
+		t.Fatalf("look() missing statusEffort: %s", s.look())
+	}
+	if s.sameLook(settings{}) {
+		t.Fatal("sameLook ignored statusEffort change")
+	}
+	if _, issues := parseSettings([]byte("appearance:\n  statusEffort: left nope\n")); len(issues) == 0 {
+		t.Fatal("expected invalid statusEffort error")
+	}
+
+	a := foldViewport(t, 100)
+	a.total, a.h = 100, 30
+	a.settingsFile = settingsFile
+	a.settings, _ = loadSettings(settingsFile)
+	a.toggleSettings()
+	a.page.group = settingsPersonalizeGroup
+	a.page.sub = settingsPersonalizeLayoutSub
+	a.ompCfg = readOmpConfig(agentDir)
+
+	// Effort is not written into OMP's config; the designer still reports its
+	// slot and preview places it in the bottom-left group ahead of git.
+	if slices.Contains(a.ompCfg.StatusLine.LeftSegments, "effort") || slices.Contains(a.ompCfg.StatusLine.RightSegments, "effort") {
+		t.Fatal("effort leaked into OMP statusLine config")
+	}
+	if side, pos := a.statusSegmentSlot("effort"); side != "left" || pos != 2 {
+		t.Fatalf("effort slot = %s #%d, want left #2", side, pos)
+	}
+	if side, pos := a.statusSegmentSlot("git"); side != "left" || pos != 3 {
+		t.Fatalf("git slot after effort = %s #%d, want left #3", side, pos)
+	}
+	rows := a.ompLayoutPreviewRows(100)
+	for i := range rows {
+		rows[i] = ansi.Strip(rows[i])
+	}
+	preview := strings.Join(rows, "\n")
+	bottom := rows[len(rows)-1]
+	pathAt, effortAt, gitAt := strings.Index(bottom, "~/omp-tabs"), strings.Index(bottom, "high"), strings.Index(bottom, "main")
+	if pathAt < 0 || effortAt < 0 || gitAt < 0 || !(pathAt < effortAt && effortAt < gitAt) {
+		t.Fatalf("effort should sit between path and git in bottom bar:\n%s\n%s", bottom, preview)
+	}
+	// The mode row is a role/mode indicator, never a fake thinking level.
+	if strings.Contains(preview, "Plan") {
+		t.Fatalf("unconfigured mode should not appear in preview:\n%s", preview)
+	}
+
+	// Move effort left with `[` via the same binding used by segment rows.
+	rowsPref := a.preferences()
+	effortRow := slices.IndexFunc(rowsPref, func(r preference) bool { return r.section == "omp-status-seg" && r.name == "effort" })
+	if effortRow < 0 {
+		t.Fatal("missing effort segment row")
+	}
+	a.page.index = effortRow
+	a.settingsKey(press{seq: []byte("[")})
+	if a.settings.appearance.StatusEffort != "left 0" {
+		t.Fatalf("effort after [ = %q, want left 0", a.settings.appearance.StatusEffort)
+	}
+	if side, pos := a.statusSegmentSlot("effort"); side != "left" || pos != 1 {
+		t.Fatalf("effort slot after move = %s #%d, want left #1", side, pos)
+	}
+
+	// Cycle side to right: it leaves the bottom bar and joins the top chip.
+	a.changePreference(rowsPref[effortRow], "right")
+	if a.settings.appearance.StatusEffort != "right" {
+		t.Fatalf("effort side = %q, want right", a.settings.appearance.StatusEffort)
+	}
+	rows = a.ompLayoutPreviewRows(100)
+	for i := range rows {
+		rows[i] = ansi.Strip(rows[i])
+	}
+	if strings.Contains(rows[len(rows)-1], "high") {
+		t.Fatalf("right-side effort should not be in the bottom bar:\n%s", strings.Join(rows, "\n"))
+	}
+	if !strings.Contains(rows[1], "high") {
+		t.Fatalf("right-side effort should be docked on the top rule:\n%s", strings.Join(rows, "\n"))
+	}
+
+	// Turning it off removes it from both preview groups.
+	a.changePreference(rowsPref[effortRow], "off")
+	rows = a.ompLayoutPreviewRows(100)
+	for i := range rows {
+		rows[i] = ansi.Strip(rows[i])
+	}
+	if strings.Contains(strings.Join(rows, "\n"), "high") {
+		t.Fatalf("hidden effort still rendered:\n%s", strings.Join(rows, "\n"))
+	}
+}

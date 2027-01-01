@@ -2200,7 +2200,7 @@ var launcherAssets = []string{
 	"omp-tabs-buddy.ts", "omp-tabs-buddy-observe.ts", "omp-tabs-buddy-search.ts",
 	"omp-tabs-buddy-memory.ts", "omp-tabs-buddy-relay.ts", "omp-tabs-buddy-proactive.ts",
 	"omp-tabs-buddy-triggers.ts", "omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts", "omp-tabs-mcp.ts", "omp-tabs-workflow.ts",
-	"omp-tabs-theme.ts",
+	"omp-tabs-theme.ts", "omp-tabs-thinking.ts", "omp-tabs-statusline.ts",
 }
 
 func run() error {
