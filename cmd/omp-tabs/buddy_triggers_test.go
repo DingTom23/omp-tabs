@@ -77,7 +77,11 @@ func TestTriggerSettingsLookAndLiveUI(t *testing.T) {
 		t.Fatalf("missing triggers.%s row", name)
 		return preference{}
 	}
-	if !strings.Contains(strings.Join(settingsGroups, "|"), "Buddy 触发") {
+	// settingsGroups is localized once at process init, while this test forces
+	// zh for row display; accept either init-time label so CI's English locale
+	// and a Chinese developer shell both exercise the same page.
+	groups := strings.Join(settingsGroups, "|")
+	if !strings.Contains(groups, "Buddy 触发") && !strings.Contains(groups, "Triggers") {
 		t.Fatalf("trigger group missing: %v", settingsGroups)
 	}
 	if row := findRow("hookBack"); row.value != "on" || row.display() != "开启" {
