@@ -2071,3 +2071,29 @@ test("single-pass load triggers refreshTranscript once and preserves historical 
   expect(sent).toHaveLength(0);
   events.get("session_shutdown")({}, ctx);
 });
+
+test("image read results fold into the group in order and keep a media hint in detail", () => {
+  const { fire, show, toggle } = setup("en");
+  const imageResult = (data) => ({
+    content: [
+      { type: "text", text: "Read image file [image/png]" },
+      { type: "image", data, mimeType: "image/png" },
+    ],
+    details: { mediaPath: "frame.png" },
+  });
+  fire("tool_execution_start", { toolCallId: "r1", toolName: "read", args: { path: "frame1.png" } });
+  fire("tool_execution_end", { toolCallId: "r1", result: imageResult("AAAA") });
+  fire("tool_execution_start", { toolCallId: "r2", toolName: "read", args: { path: "frame2.png" } });
+  fire("tool_execution_end", { toolCallId: "r2", result: imageResult("BBBB") });
+  const collapsed = show("read", "r1");
+  expect(labelText(collapsed)).toContain("#1");
+  toggle(1);
+  const open = bodyText(show("read", "r1"));
+  expect(open.indexOf("frame1.png")).toBeLessThan(open.indexOf("frame2.png"));
+  toggle("1.1");
+  const detail = bodyText(show("read", "r1"));
+  expect(detail).toContain("Read image file [image/png]");
+  expect(detail).toContain("[image] · " + appearance.nativeHint);
+  expect(detail).not.toContain("AAAA");
+  fire("session_shutdown");
+});

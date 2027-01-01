@@ -346,6 +346,99 @@ test("wrapPainter takes over IRC, compaction, branch and handoff cards and chain
   expect(irc.getEntries()).toHaveLength(0);
 });
 
+test("folded read result images leave assistant blocks and return with native Ctrl+O", async () => {
+  const painters = new Map();
+  const fakePaint = {
+    rolePainterRegistrations: () => new Map(),
+    defineRolePainter: (kind, role, paint) => painters.set(`${kind}|${role}`, paint),
+    painterFor: (node) => {
+      const role = node.props?.()?.role;
+      return role ? painters.get(`${node.kind}|${role}`) : undefined;
+    },
+  };
+  const wrap = (kind, role, apply, opts = {}) => wrapPainter(kind, role, apply, { ...opts, api: fakePaint });
+  fakePaint.defineRolePainter("col", "omp.assistant", (node) => {
+    const rows = [];
+    for (const child of node.children()) {
+      if (child.kind === "image") rows.push("[Image: " + (child.props().mime ?? "image") + "]");
+      else if (child.key?.() === "text") rows.push(child.props().text);
+    }
+    return { rows };
+  });
+  const signals = [];
+  const reactive = {
+    signal(initial) {
+      const state = { reads: 0, bumps: 0, value: initial };
+      const read = () => {
+        state.reads++;
+        return state.value;
+      };
+      read.peek = () => state.value;
+      read.set = (next) => {
+        state.value = next;
+        state.bumps++;
+      };
+      signals.push(state);
+      return read;
+    },
+  };
+  const handlers = new Map();
+  let expanded = false;
+  const pi = {
+    on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
+    registerCommand: () => {},
+    registerTranscriptPresenter: () => {},
+    getAllTools: () => [],
+  };
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => [] },
+    ui: {
+      setWidget() {},
+      refreshTranscript() {},
+      getToolsExpanded: () => expanded,
+      onTerminalInput: () => () => {},
+    },
+  };
+  const toggle = installFolds(pi, "en", async () => {}, async () => ({ labels: true, dispose() {} }), wrap, { reactive });
+  const fire = async (name, ev = {}) => {
+    for (const fn of handlers.get(name) ?? []) await fn({ type: name, ...ev }, ctx);
+  };
+  const nativeAssistant = fakePaint.painterFor({ kind: "col", props: () => ({ role: "omp.assistant" }) });
+  await fire("session_start");
+  for (let i = 0; i < 100 && fakePaint.painterFor({ kind: "col", props: () => ({ role: "omp.assistant" }) }) === nativeAssistant; i++)
+    await Promise.resolve();
+  await fire("tool_execution_start", { toolCallId: "read_1", toolName: "read", args: { path: "a.png" } });
+  const image = (key) => ({ kind: "image", key: () => key, props: () => ({ mime: "image/png" }) });
+  const text = (key, value) => ({ kind: "text", key: () => key, props: () => ({ text: value }) });
+  const assistant = (children) => ({
+    kind: "col",
+    key: () => undefined,
+    props: () => ({ role: "omp.assistant" }),
+    children: () => children,
+  });
+  const node = assistant([text("t0", "final reply"), image("i0"), image("rread_1:0"), image("rread_2:1"), image("runknown:0")]);
+  const painted = () => fakePaint.painterFor(node)(node, { width: 80 }).rows;
+
+  // The folded read's picture is gone; inline and unknown media stay.
+  expect(painted()).toEqual(["[Image: image/png]", "[Image: image/png]", "[Image: image/png]"]);
+  expect(painted()).not.toContain("[Image: image/png]".repeat(4));
+  // A second read joins the fold and its picture disappears too.
+  await fire("tool_execution_start", { toolCallId: "read_2", toolName: "read", args: { path: "b.png" } });
+  expect(painted()).toHaveLength(2);
+  // Native Ctrl+O shows every image again; returning to the fold hides them.
+  expanded = true;
+  toggle.syncExpanded();
+  expect(painted()).toHaveLength(4);
+  expect(signals.some((s) => s.bumps > 0)).toBe(true);
+  expanded = false;
+  toggle.syncExpanded();
+  expect(painted()).toHaveLength(2);
+  await fire("session_shutdown");
+  expect(fakePaint.painterFor(node)(node, { width: 80 }).rows).toHaveLength(4);
+});
+
 test("painted cards repaint live and trigger replay when retired", async () => {
   const signals = [];
   const reactive = {

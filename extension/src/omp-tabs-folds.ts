@@ -1035,6 +1035,9 @@ function fileDetail(entry, put, en) {
     for (const part of items) put(part, entry.error ? red : "#d0dbe7");
   };
   const read = entry.name === "read";
+  const mediaParts = read && Array.isArray(result?.content)
+    ? result.content.filter((p) => p?.type && p.type !== "text")
+    : [];
   let displayed = false;
   if (entry.error && parts.length) {
     messages();
@@ -1096,6 +1099,7 @@ function fileDetail(entry, put, en) {
         : (en ? "No recorded text · " : "没有保存文本结果 · ") + appearance.nativeHint;
     put(note, muted);
   }
+  if (displayed) for (const p of mediaParts) put("[" + clean(p.type, 24) + "] · " + appearance.nativeHint, muted);
   if (!read && !hasText(details.diff) && typeof details.newText !== "string" && hasText(a.input)) {
     put(en ? "── Requested edit" : "── 编辑请求", blue);
     put(a.input, "#c6ced8");
@@ -2190,6 +2194,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }, 20);
   }
   function wakePainted() {
+    try {
+      paintRevision?.bump?.();
+    } catch {}
     for (const item of painted.values()) {
       try {
         item.wake?.();
@@ -2332,6 +2339,80 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     return native;
   };
+  // OMP paints the image parts of read results inside the assistant message
+  // block (as `[Image: image/png]` without a graphics protocol), apart from
+  // the read call's own block. While a fold group owns a read call, remove
+  // those image children so collapsing the group hides them in order; the
+  // expanded group already lists each read call in sequence, and Ctrl+O still
+  // opens OMP's native transcript with the pictures.
+  const withChildren = (node, children) =>
+    Object.create(node, { children: { value: () => children, configurable: true } });
+  const foldedRead = (id) => {
+    if (nativeExpanded) return false;
+    const entry = calls.get(id);
+    return !!entry && entry.name === "read";
+  };
+  const readMediaKey = (key) => {
+    if (typeof key !== "string" || !key) return false;
+    const direct = /^r(.+):\d+$/.exec(key);
+    if (direct && foldedRead(direct[1])) return true;
+    const indexed = /^(.+):\d+$/.exec(key);
+    if (indexed && foldedRead(indexed[1])) return true;
+    return foldedRead(key);
+  };
+  const stripReadMedia = (node) => {
+    try {
+      if (!node) return node;
+      if (node.kind === "image" || node.kind === "media" || node.kind === "attachment")
+        return readMediaKey(node.key?.()) ? null : node;
+      if (node.kind !== "row" && node.kind !== "col") return node;
+      const children = node.children?.();
+      if (!Array.isArray(children) || !children.length) return node;
+      let changed = false;
+      const kept = [];
+      for (const child of children) {
+        const next = stripReadMedia(child);
+        if (next !== child) changed = true;
+        if (next) kept.push(next);
+      }
+      if (!changed) return node;
+      return kept.length ? withChildren(node, kept) : null;
+    } catch {
+      return node;
+    }
+  };
+  const assistantMediaChild = (child) => {
+    try {
+      if (child?.kind === "image" && readMediaKey(child.key?.())) return null;
+      const role = child?.props?.()?.role;
+      if (typeof role === "string" && role.startsWith("omp.reads")) return stripReadMedia(child);
+      return child;
+    } catch {
+      return child;
+    }
+  };
+  const assistantMediaApply = (next, node, cx) => {
+    let target = node;
+    try {
+      if (!nativeExpanded && node && typeof node.children === "function") {
+        paintRevision?.read?.();
+        const children = node.children();
+        if (Array.isArray(children) && children.length) {
+          let changed = false;
+          const kept = [];
+          for (const child of children) {
+            const nextChild = assistantMediaChild(child);
+            if (nextChild !== child) changed = true;
+            if (nextChild) kept.push(nextChild);
+          }
+          if (changed) target = withChildren(node, kept);
+        }
+      }
+    } catch {
+      /* keep the native assistant block */
+    }
+    return next(target, cx);
+  };
   async function attachPainted() {
     if (!paintRevision) {
       try {
@@ -2368,6 +2449,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     // OMP shows the compaction completion as a dock status line right below
     // the summary card. When it only repeats that card, fold it away.
     for (const kind of ["col", "toast"]) await add(() => wrap(kind, "omp.toast.status", statusPaintApply));
+    for (const role of ["omp.assistant", "omp.assistant.rewound"])
+      await add(() => wrap("col", role, assistantMediaApply));
     return () => {
       for (const undo of off.splice(0)) {
         try {
@@ -2441,6 +2524,11 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     last.items.push(item);
     indexChanged();
     calls.set(id, item);
+    if (name === "read" && !loading) {
+      try {
+        paintRevision?.bump?.();
+      } catch {}
+    }
     if (started) {
       early.add(item);
       bringUp(last);
@@ -2857,6 +2945,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     // calls (empty calls, idle): ask OMP to evaluate every rebuilt block again
     // now that its fold group is known, so no native row stays cached.
     loaded = true;
+    try {
+      paintRevision?.bump?.();
+    } catch {}
     const ids = new Set();
     for (const g of groups.values()) for (const item of g.items) ids.add(item.id);
     for (const id of fileCards) ids.add(id);
