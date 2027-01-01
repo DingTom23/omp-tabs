@@ -54,7 +54,23 @@ export function compactUserBlock(block, cx, { stripEscapes, visibleWidth, sliceC
     if (edge + 2 + visibleWidth(badge) <= width) compact[0] += " " + tag;
     else compact.push("  " + tag);
   }
-  const result = { ...block, rows: compact.concat(rows.slice(bottom + 1)) };
+  // Without an image protocol the picture under the bubble is only its alt,
+  // a lone "#1". The attachment is already the camera chip in the text, and
+  // this window cannot draw the graphics protocol, so drop that placeholder.
+  // A real image payload stays.
+  const tail = rows.slice(bottom + 1);
+  let placeholder = false;
+  for (const row of tail) {
+    const text = stripEscapes(row).trim();
+    if (!text) continue;
+    if (!/^#\d+$|^\[Image(?::[^\]]*)?\]$/.test(text)) {
+      placeholder = false;
+      break;
+    }
+    placeholder = true;
+  }
+  const kept = placeholder ? [] : tail;
+  const result = { ...block, rows: compact.concat(kept) };
   if (historyMark) result.historyMark = { ...historyMark, row: Math.max(0, historyMark.row - 1) };
   return result;
 }

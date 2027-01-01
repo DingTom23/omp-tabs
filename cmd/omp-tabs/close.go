@@ -126,6 +126,7 @@ func (a *app) handleX(p pointer) bool {
 }
 
 func (a *app) cleanup() {
+	releaseTabs(a.tabs)
 	shutdownTabs(a.tabs)
 	// Delete only control files created for this instance.
 	for _, t := range a.tabs {
@@ -137,4 +138,58 @@ func (a *app) cleanup() {
 	}
 	a.removeRoster()
 	_ = os.Remove(a.controlDir)
+}
+
+// releaseWait covers one close-channel poll (the host checks every 120ms), a
+// confirm round trip when the session is busy, and the following shutdown.
+const releaseWait = 3 * time.Second
+
+// releaseTabs asks each live session to exit through its close channel before
+// the window tears the console down. OMP records that path as a normal
+// dispose. A dispose with nothing still running is not an abandoned turn, so
+// a session that already finished (including one whose last line is a
+// successful buddy_stay_silent) is not reopened as "Previous OMP process
+// exited before completing the turn." A session that does not answer in time
+// is left for shutdownTabs.
+func releaseTabs(tabs []*tab) {
+	deadline := time.Now().Add(releaseWait)
+	pending := make([]*tab, 0, len(tabs))
+	for _, t := range tabs {
+		if t == nil || t.dormant || t.channel == "" || t.process == nil || t.done == nil {
+			continue
+		}
+		select {
+		case <-t.done:
+			continue
+		default:
+		}
+		if err := os.WriteFile(t.channel, []byte(fmt.Sprintf("close %d", time.Now().UnixMilli())), 0600); err != nil {
+			continue
+		}
+		pending = append(pending, t)
+	}
+	confirmed := make(map[*tab]bool, len(pending))
+	for len(pending) > 0 && time.Now().Before(deadline) {
+		remaining := pending[:0]
+		for _, t := range pending {
+			select {
+			case <-t.done:
+				continue
+			default:
+			}
+			if !confirmed[t] {
+				b, _ := os.ReadFile(t.channel)
+				if s := string(b); s == "working" || s == "draft" {
+					_ = os.WriteFile(t.channel, []byte(fmt.Sprintf("confirm %d", time.Now().UnixMilli())), 0600)
+					confirmed[t] = true
+				}
+			}
+			remaining = append(remaining, t)
+		}
+		pending = remaining
+		if len(pending) == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

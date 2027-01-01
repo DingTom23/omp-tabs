@@ -49,6 +49,16 @@ test("retain intentional blank lines, wide text, leading spaces and inline image
   expect(result.rows.slice(3)).toEqual(["", image]);
 });
 
+test("an undrawable image index under the bubble is dropped, a real image payload stays", () => {
+  const faded = "\x1b[38;5;245m#1\x1b[39m";
+  const dropped = draw({ rows: [pad(), pad("  看这个"), pad(), "", faded, "  #2"] });
+  expect(dropped.rows).toEqual(["▎  看这个 "]);
+  expect(dropped.rows.join("\n")).not.toContain("#");
+  const image = "\x1b_Gfake-image\x1b\\";
+  const kept = draw({ rows: [pad(), pad("  带图"), pad(), "", image] });
+  expect(kept.rows.slice(1)).toEqual(["", image]);
+});
+
 test("a reaction and steering marker keep their place without covering the last character", () => {
   const badge = " *" + " ".repeat(cx.width - 5) + "👍 ";
   const full = "x".repeat(cx.width - 2);

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode/utf16"
 
 	"github.com/aymanbagabas/go-pty"
@@ -20,7 +21,12 @@ const (
 	dropKeys   = "\x1b[?9001l"
 )
 
-var exitSignals = []os.Signal{os.Interrupt}
+// SIGTERM is CTRL_CLOSE_EVENT, the console window closing. Listening is
+// what lets cleanup ask each session to exit before Windows tears the
+// console down. Otherwise the runtime's handler returns at once, the
+// children die with the console, and the next open records the turn as
+// abandoned.
+var exitSignals = []os.Signal{os.Interrupt, syscall.SIGTERM}
 
 func executable(path string) bool {
 	f, err := os.Stat(path)
