@@ -40,12 +40,13 @@ func (a *app) reloadSettings(stamp string) {
 	a.dirty, a.barDirty = true, true
 	heightChanged := prev.appearance.TabBarHeight > 0 && s.appearance.TabBarHeight != prev.appearance.TabBarHeight
 	widthChanged := prev.appearance.TabWidth != "" && s.appearance.TabWidth != prev.appearance.TabWidth
+	scrollBarChanged := prev.scrolling.barMode() != s.scrolling.barMode()
 	if heightChanged {
 		if a.fullH <= 0 {
 			a.fullH = a.h + oldRows
 		}
 		a.fit(a.total, a.fullH-a.barRows())
-	} else if a.side.open && prev.sidebar != s.sidebar {
+	} else if (a.side.open && prev.sidebar != s.sidebar) || (scrollBarChanged && a.total > 0) {
 		a.fit(a.total, a.h)
 	}
 	if widthChanged && !heightChanged {
@@ -170,6 +171,7 @@ func (a *app) preferences() []preference {
 		number("appearance", "sidebarWidth", local("侧边栏宽度", "Sidebar width"), local("自动约为窗口的四分之一。窄窗口中侧边栏占满屏幕。", "Auto uses about a quarter of the window. Narrow windows use full screen."), s.sidebar, 20, 80, local(" 列", " cols"), "auto")
 		number("appearance", "tabBarHeight", local("顶栏行数", "Tab bar rows"), local("1 行最紧凑；2、3 行加高以显示活动标签底条。矮窗口会自动回退到 1 行。", "One row is most compact; 2 or 3 rows add an active underline rule. Short windows fall back to one row."), s.appearance.TabBarHeight, 1, 3, lines, "")
 		choice("appearance", "tabWidth", local("标签宽度", "Tab width"), local("宽裕时标签的舒适宽度：紧凑贴合标题，标准至少 24 列，宽松至少 30 列。", "Comfortable width when space allows: compact hugs titles, normal starts at 24 cells, wide at 30."), s.appearance.TabWidth, "compact", "normal", "wide")
+		choice("scroll", "bar", local("右侧滚动条", "Right scrollbar"), local("Codex 风格对话进度条：点击轨道跳转、拖动滑块翻历史。自动：滚离底部时显示；开启：有历史时始终显示。", "Codex-style transcript scrollbar: click the track to jump and drag the thumb. Auto shows it when scrolled up; On always shows it when history overflows."), s.scrolling.barMode(), "off", "auto", "on")
 	case 1:
 		choice("appearance", "motion", local("动效", "Motion"), local("控制状态点、工作指示和流光。OMP 的减少动效设置优先。", "Animate status dots and highlights. OMP reduced motion takes priority."), s.appearance.Motion, "off", "subtle", "full")
 		choice("appearance", "liveGroup", local("最新命令组", "Latest group"), local("新命令组是否自动展开。手动展开的详情保留。", "Open new groups automatically or keep them collapsed."), s.appearance.LiveGroup, "auto", "collapsed")
@@ -372,6 +374,13 @@ func (r preference) display() string {
 	if r.section == "triggers" && r.name == "scheduleMinutes" {
 		n, _ := strconv.Atoi(r.value)
 		return fmt.Sprintf(local("%d 分钟", "%d min"), n)
+	}
+	if r.section == "scroll" && r.name == "bar" {
+		return map[string]string{
+			"off":  local("关闭", "Off"),
+			"auto": local("滚离底部时", "When scrolled up"),
+			"on":   local("始终显示", "Always"),
+		}[r.value]
 	}
 	if r.section == "appearance" && r.name == "themeSync" {
 		return map[string]string{
