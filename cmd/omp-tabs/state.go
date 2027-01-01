@@ -113,7 +113,7 @@ func (a *app) applyStateMode(t *tab, mode string) bool {
 }
 
 func (a *app) applyStateEvent(t *tab, state string) bool {
-	if t == nil || t.dormant {
+	if t == nil || t.dormant || t.warming {
 		return false
 	}
 	switch state {
@@ -173,7 +173,7 @@ func (a *app) applyStateBeacon(t *tab, b []byte) {
 			if a.applyStateEvent(t, entry.State) {
 				changed = true
 			}
-			if entry.State == "done" {
+			if entry.State == "done" && !t.warming {
 				a.queueBuddyTabCompleted(t, entry.Seq)
 			}
 			t.stateSeq = max(t.stateSeq, entry.Seq)
@@ -182,7 +182,7 @@ func (a *app) applyStateBeacon(t *tab, b []byte) {
 			if a.applyStateEvent(t, doc.State) {
 				changed = true
 			}
-			if doc.State == "done" {
+			if doc.State == "done" && !t.warming {
 				a.queueBuddyTabCompleted(t, doc.Seq)
 			}
 			t.stateSeq = doc.Seq

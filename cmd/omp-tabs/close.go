@@ -140,6 +140,47 @@ func (a *app) cleanup() {
 	_ = os.Remove(a.controlDir)
 }
 
+// retireTab stops a tab that was replaced at the tab limit. It first asks the
+// extension to close normally (confirming an active turn or draft) so OMP can
+// dispose the session cleanly, and falls back to stopping the process tree if
+// the session does not exit in time. The channel and claim are released after
+// the process is gone, so a later open of the same session cannot race it.
+func retireTab(t *tab) {
+	go func() {
+		if t.channel != "" {
+			_ = os.WriteFile(t.channel, []byte(fmt.Sprintf("close %d", time.Now().UnixMilli())), 0600)
+		}
+		confirmed := false
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-t.done:
+				t.removeChannel()
+				return
+			default:
+			}
+			if !confirmed && t.channel != "" {
+				if b, err := os.ReadFile(t.channel); err == nil {
+					if s := string(b); s == "working" || s == "draft" {
+						_ = os.WriteFile(t.channel, []byte(fmt.Sprintf("confirm %d", time.Now().UnixMilli())), 0600)
+						confirmed = true
+					}
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		shutdownTabs([]*tab{t})
+		if t.process != nil {
+			_ = t.process.Kill()
+		}
+		select {
+		case <-t.done:
+		case <-time.After(500 * time.Millisecond):
+		}
+		t.removeChannel()
+	}()
+}
+
 // releaseWait covers one close-channel poll (the host checks every 120ms), a
 // confirm round trip when the session is busy, and the following shutdown.
 const releaseWait = 3 * time.Second
