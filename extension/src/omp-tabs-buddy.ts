@@ -20,6 +20,7 @@ import {
   parseProjectDisabledMcps,
   projectConfigPath,
 } from "./omp-tabs-mcp.ts";
+import { SESSION_UUID_RE } from "./omp-tabs-mesh.ts";
 import { reader } from "./omp-tabs-views.ts";
 
 export { BUDDY_MEMORY_MARKER, BUDDY_MEMORY_MAX_CHARS };
@@ -39,7 +40,6 @@ const BUDDY_FORBIDDEN_TOOLS = new Set([
   "bash", "eval", "edit", "write", "task", "admin_run", "subsession", "workflow",
   "shell_open", "shell_send", "shell_read", "shell_query", "shell_watch", "shell_close",
 ]);
-const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROACTIVITIES = ["quiet", "balanced", "active"];
 
 export const BUDDY_PROMPT = [

@@ -7,6 +7,7 @@ import { basename, join } from "node:path";
 export const ROUTES_FILE = "routes.json";
 export const PENDING_REPORT_FILE = "pending-report.json";
 export const ROSTER_FILE = "roster.json";
+export const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function routesPath(bridgeDir) {
   return join(bridgeDir, ROUTES_FILE);
@@ -197,12 +198,12 @@ export function resolveRouteTarget(routes, target, main) {
     }
     return undefined;
   }
+  const byId = SESSION_UUID_RE.test(head);
   for (const sibling of routes?.siblings ?? []) {
     if (!sibling || typeof sibling !== "object") continue;
     if (
-      head === sibling.subId ||
       head === sibling.sessionId ||
-      (sibling.name && low === String(sibling.name).toLowerCase())
+      (!byId && (head === sibling.subId || (sibling.name && low === String(sibling.name).toLowerCase())))
     ) {
       const pid = Number(sibling.pid) || 0;
       return pid > 0 ? { name: sibling.name || sibling.subId, pid } : undefined;
@@ -315,6 +316,59 @@ export function readWindowRoster(controlDir) {
     rosterCache.delete(file);
     return undefined;
   }
+}
+
+// A malformed link must never be reinterpreted as a name, PID or tab number.
+export function sessionTargetText(target) {
+  const raw = String(target ?? "").trim();
+  if (!raw.startsWith("session://")) return raw;
+  const id = raw.slice("session://".length);
+  return SESSION_UUID_RE.test(id) ? id : "";
+}
+
+// Let OMP parse the token, render the session chip and persist its URL. The
+// window position and title are only for choosing a tab, never for routing.
+export function withTabMentions(provider, controlDir) {
+  if (!provider.trySyncMentionCompletion) return provider;
+
+  function prependTab(snapshot) {
+    if (snapshot?.query?.trigger !== "#" || !/^#[1-9]\d*$/.test(snapshot.prefix)) return snapshot;
+    const number = Number(snapshot.prefix.slice(1));
+    const tab = readWindowRoster(controlDir)?.tabs.find((t) => !t.buddy && t.number === number);
+    if (!tab || !SESSION_UUID_RE.test(tab.id)) return snapshot;
+
+    const value = `session://${tab.id}`;
+    if (snapshot.items[0]?.value === value) return snapshot;
+    const label = `Tab #${number}`;
+    const detail = stripPlain(tab.name || tab.title) || tab.id.slice(0, 8);
+    const pickerItem = { id: `session:${tab.id}`, label, detail, icon: "message" };
+    const item = {
+      category: "vcs", tier: 1, value, insertText: value, appendSpace: true,
+      label, description: detail, nativeDetail: detail, icon: "◇", iconName: "message", pickerItem,
+    };
+    const { mention } = snapshot;
+    return {
+      ...snapshot,
+      items: [item, ...snapshot.items],
+      mention: { ...mention, pickerItems: [pickerItem, ...mention.pickerItems], order: [pickerItem.id, ...mention.order] },
+    };
+  }
+
+  // GitHub search can replace the initial menu several times as results arrive.
+  const sync = (...args) => prependTab(provider.trySyncMentionCompletion(...args));
+  const suggest = async (lines, line, col, signal, onPartial, lock) => {
+    const partial = onPartial && ((snapshot) => onPartial(prependTab(snapshot)));
+    return prependTab(await provider.getMentionSuggestions(lines, line, col, signal, partial, lock));
+  };
+  return new Proxy(provider, {
+    get(target, key) {
+      if (key === "trySyncMentionCompletion") return sync;
+      if (key === "getMentionSuggestions" && target.getMentionSuggestions) return suggest;
+      // Native methods access private fields on the original provider.
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 /** Extract a short project folder name from POSIX or Windows paths. */

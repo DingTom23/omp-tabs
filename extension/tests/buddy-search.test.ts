@@ -202,6 +202,9 @@ test("read_session resolves by title/PID/subId/sessionId, labels sources and scr
   expect(byId).not.toContain("private reasoning");
   expect(byId).not.toContain("largeUniqueToolOutput");
 
+  expect(await readSession(`session://${B}`, { sessions: fx.sessions })).toContain("红烧肉");
+  expect(resolveSessionTarget(`session://${B}`, [{ id: A, firstMessage: `Check session://${B}` }]).ok).toBe(false);
+  expect(resolveSessionTarget("session://Cooking", fx.sessions).ok).toBe(false);
   const byTitle = await readSession("Cooking", { sessions: fx.sessions });
   expect(byTitle).toContain(`${B}`);
   expect(byTitle).toContain("红烧肉");

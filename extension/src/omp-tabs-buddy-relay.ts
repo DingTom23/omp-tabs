@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { folderKey, folderOf, parseScopedTarget, pidOf, readRoutes, readWindowRoster, resolveRouteTarget } from "./omp-tabs-mesh.ts";
+import { SESSION_UUID_RE, folderKey, folderOf, parseScopedTarget, pidOf, readRoutes, readWindowRoster, resolveRouteTarget, sessionTargetText } from "./omp-tabs-mesh.ts";
 import { readSubsessionStates } from "./omp-tabs-tree.ts";
 import { contentText, getLastNativePeersError, readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { isProactiveWakeText } from "./omp-tabs-buddy-proactive.ts";
@@ -13,7 +13,6 @@ import { resolveSessionTarget } from "./omp-tabs-buddy-search.ts";
 import { EFFORT_NAMES, splitModelSelector } from "./omp-tabs-subsessions.ts";
 
 export const ADVISORY_GUIDANCE = "weigh, don't blindly obey";
-const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_WAKE_POLL_MS = 250;
 const DEFAULT_WAKE_TIMEOUT_MS = 12_000;
 const DEFAULT_CREATE_POLL_MS = 250;
@@ -170,7 +169,7 @@ function candidateList(candidates, empty = "(none)") {
 }
 
 export function resolveRelayTarget(target, targets, options = {}) {
-  const raw = String(target ?? "").trim();
+  const raw = sessionTargetText(target);
   if (!raw) return { ok: false, reason: "not_found", candidates: [], message: "target is required." };
   const selfPid = options.selfPid ?? process.pid;
   const all = [];
@@ -237,12 +236,14 @@ export function resolveRelayTarget(target, targets, options = {}) {
     const hit = all.find((t) => Number(t.pid) === Number(route.pid) && t.kind === "peer");
     if (hit) return { ok: true, target: hit };
   }
-  const exact = all.filter((t) =>
+  // A title (or a message quoted in it) can itself contain another session's ID.
+  const byId = SESSION_UUID_RE.test(raw);
+  const exact = byId ? all.filter((t) => t.sessionId?.toLowerCase() === low) : all.filter((t) =>
     t.path.toLowerCase() === `agent://${lowClean}` || t.path.toLowerCase() === low ||
     (t.sessionId && t.sessionId.toLowerCase() === low) || (t.subId && t.subId.toLowerCase() === low) ||
     (t.name && t.name.toLowerCase() === low) || (t.title && t.title.toLowerCase() === low));
   let hits = exact;
-  if (!hits.length) {
+  if (!byId && !hits.length) {
     hits = all.filter((t) => [t.name, t.title, t.subId, t.sessionId, t.path, `pid ${t.pid}`]
       .some((v) => v && String(v).toLowerCase().includes(low)));
   }
@@ -364,6 +365,7 @@ function resolveWindowRosterTarget(rawTarget, roster, options = {}) {
     if (!hits.length && low) {
       hits = tabs.filter((t) => String(t.id || "").trim().toLowerCase() === low);
     }
+    if (!hits.length && SESSION_UUID_RE.test(low)) return { status: "none" };
     if (!hits.length && /^[0-9a-f]{4,36}$/i.test(low)) {
       const norm = low.replace(/-/g, "");
       hits = tabs.filter((t) => {
@@ -403,7 +405,11 @@ export async function sendSessionMessage(options = {}) {
       return { ok: false, reason: "steer-not-requested", message: 'Steer mode is only allowed when the user explicitly asks for an immediate reminder. Use mode "aside" by default.' };
     }
   }
-  const rawTarget = String(options.target ?? "").trim() || String(options.defaultTarget ?? "").trim();
+  const targetText = String(options.target ?? "").trim() || options.defaultTarget;
+  const rawTarget = sessionTargetText(targetText);
+  if (targetText && !rawTarget) {
+    return { ok: false, reason: "not_found", message: "Expected session:// followed by a full session ID. Nothing was sent." };
+  }
   const mainName = options.mainName || "main";
   const isParentTarget = (t) => {
     const low = String(t ?? "").toLowerCase();
@@ -509,6 +515,9 @@ export async function sendSessionMessage(options = {}) {
         reason: "self",
         message: zh ? "目标就是当前会话自身，未发送。" : "That target is the current session itself. Nothing was sent.",
       };
+    } else if (windowMatch.status === "dormant" && windowMatch.tab.id === rawTarget) {
+      resolved.wakeSessionId = rawTarget;
+      resolved.wakeLabel = windowMatch.tab.name || windowMatch.tab.title;
     } else if (windowMatch.status === "ambiguous") {
       const list = (windowMatch.labels ?? []).slice(0, 8).map((label) => `- ${label}`).join("\n");
       return {
@@ -710,7 +719,7 @@ export function installSessionRelay(pi, options = {}) {
     : T.String({ description: values.join(" | ") }));
   const targetSchema = role === "child"
     ? opt(T.String({ description: "Target session: parent/main (default), stable sessionId (or short id), sibling name/subId (s1...), pid, or <folder>:<pid> (e.g. zzz:32912). #N is the current-window display position only and renumbers when tabs close." }))
-    : T.String({ description: "Stable target: sessionId (or short id), name, title fragment, subId (s1...), pid, or <folder>:<pid> (e.g. zzz:32912). #N (current-window display position) still works for quick addressing but renumbers when tabs close." });
+    : T.String({ description: "Stable target: session://<sessionId> from a tab mention, sessionId (or short id), name, title fragment, subId (s1...), pid, or <folder>:<pid> (e.g. zzz:32912). #N (current-window display position) still works for quick addressing but renumbers when tabs close." });
   const isBuddy = role === "buddy";
   pi.registerTool({
     name: "message_session", label: "Message session", loadMode: "essential",

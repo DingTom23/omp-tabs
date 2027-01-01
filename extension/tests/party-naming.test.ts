@@ -13,6 +13,7 @@ import {
   folderOf,
   parseScopedTarget,
   readWindowRoster,
+  withTabMentions,
 } from "../src/omp-tabs-mesh.ts";
 
 function makeTempDir(prefix: string) {
@@ -234,6 +235,86 @@ test("IRC painted cards, message_session cards and /irc reader share compact/det
   // Direct helper check for extractIrcFromMessageSession.
   const direct = extractIrcFromMessageSession(msBlock.args, msBlock.result, false, true, 1234, undefined, formatParty);
   expect(direct?.to).toBe("#3 登录鉴权");
+});
+
+test("#N keeps Tab first across Git refreshes and binds the picked session even if tabs renumber", async () => {
+  const dir = makeTempDir("omp-tabs-mentions-");
+  const a = "11111111-1111-4111-8111-111111111111";
+  const b = "22222222-2222-4222-8222-222222222222";
+  const file = join(dir, ROSTER_FILE);
+  const items = [{ value: "pr://1" }, { value: "issue://1" }];
+  const menu = {
+    prefix: "#1", query: { trigger: "#" }, items,
+    mention: { pickerItems: [{ id: "pr" }, { id: "issue" }], order: ["pr", "issue"] },
+  };
+  class NativeProvider {
+    #menu = menu;
+    trySyncMentionCompletion() { return this.#menu; }
+    async getMentionSuggestions(_lines, _line, _col, signal, partial, lock) {
+      expect(signal.aborted).toBe(false);
+      expect(lock).toBe("vcs");
+      partial(this.#menu);
+      return this.#menu;
+    }
+    applyMentionCompletion(index) { return this.#menu.items[index].value; }
+  }
+  try {
+    const provider = withTabMentions(new NativeProvider(), dir);
+    expect(provider.trySyncMentionCompletion()).toBe(menu);
+    writeFileSync(file, JSON.stringify({ tabs: [{ number: 1, id: a, name: "界面重构", title: "Old" }] }));
+    const first = provider.trySyncMentionCompletion();
+    const partials = [];
+    const final = await provider.getMentionSuggestions(["#1"], 0, 2, new AbortController().signal, (s) => partials.push(s), "vcs");
+    expect(partials).toHaveLength(1);
+    for (const frame of [first, ...partials, final]) {
+      expect(frame.items.map((v) => v.value)).toEqual([`session://${a}`, "pr://1", "issue://1"]);
+      expect(frame.items[0]).toMatchObject({ label: "Tab #1", description: "界面重构", insertText: `session://${a}` });
+      expect(frame.mention.order).toEqual([frame.items[0].pickerItem.id, "pr", "issue"]);
+      expect(frame.mention.pickerItems.map((r) => r.id)).toEqual(frame.mention.order);
+    }
+    expect(provider.applyMentionCompletion(1)).toBe("issue://1");
+    expect(menu.items).toHaveLength(2);
+
+    const tabs = [{ number: 1, id: b, title: "界面重构" }, { number: 2, id: a, title: "界面重构" }];
+    writeFileSync(file, JSON.stringify({ tabs }));
+    expect(provider.trySyncMentionCompletion().items[0].insertText).toBe(`session://${b}`);
+    const sent = [];
+    const result = await sendSessionMessage({
+      target: first.items[0].insertText, message: "hello", roster: { tabs }, selfPid: 1,
+      peers: tabs.map((t) => ({ pid: 1000 + t.number, sessionId: t.id, title: t.title })),
+      send: async (path, text) => { sent.push([path, text]); return "Delivered."; },
+    });
+    expect(result.ok).toBe(true);
+    expect(sent).toEqual([["agent://1002?progress", "hello"]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tab suggestions leave qualified Git queries, missing tabs, Buddy and other menus untouched", () => {
+  const dir = makeTempDir("omp-tabs-mentions-");
+  try {
+    const id = "11111111-1111-4111-8111-111111111111";
+    writeFileSync(join(dir, ROSTER_FILE), JSON.stringify({ tabs: [
+      { number: 1, id, title: "Project" }, { number: 2, id, buddy: true }, { number: 3, id: "" },
+      { number: 12, id, title: "\u001b[31m休眠\n会话", dormant: true },
+    ] }));
+    const provider = withTabMentions({ trySyncMentionCompletion: (s) => s }, dir);
+    for (const prefix of ["pr #1", "pull #1", "issue #1", "#2", "#3", "#9", "#", "##1", "@#1"]) {
+      const menu = { prefix, query: { trigger: "#" }, items: [] };
+      expect(provider.trySyncMentionCompletion(menu)).toBe(menu);
+    }
+    const empty = { prefix: "#12", query: { trigger: "#" }, items: [], mention: { pickerItems: [], order: [] } };
+    const frame = provider.trySyncMentionCompletion(empty);
+    expect(frame.items[0]).toMatchObject({ label: "Tab #12", description: "休眠 会话" });
+    expect(provider.trySyncMentionCompletion(frame).items).toHaveLength(1);
+    expect(provider.trySyncMentionCompletion(null)).toBeNull();
+    expect(provider.getMentionSuggestions).toBeUndefined();
+    const older = { getSuggestions: () => null };
+    expect(withTabMentions(older, dir)).toBe(older);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("message_session resolves #N live/dormant/self/invalid and folder:pid with project guard", async () => {

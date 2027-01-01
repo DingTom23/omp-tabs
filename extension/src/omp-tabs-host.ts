@@ -5,7 +5,7 @@ import { installAdmin } from "./omp-tabs-admin.ts";
 import { installBuddy } from "./omp-tabs-buddy.ts";
 import { readNativePeers } from "./omp-tabs-buddy-observe.ts";
 import { installSessionRelay } from "./omp-tabs-buddy-relay.ts";
-import { createPartyFormatter, writeJsonAtomic } from "./omp-tabs-mesh.ts";
+import { createPartyFormatter, withTabMentions, writeJsonAtomic } from "./omp-tabs-mesh.ts";
 import { installProjectMemory } from "./omp-tabs-memory.ts";
 import { installProjectMcp } from "./omp-tabs-mcp.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
@@ -921,6 +921,7 @@ export default function tabHost(pi) {
     queueSync.apply(ctx);
     refreshPeers(ctx);
     if (timer) return;
+    ctx.ui?.addAutocompleteProvider?.((provider) => withTabMentions(provider, dirname(channel)));
     timer = setInterval(() => {
       progress();
       workspace?.();

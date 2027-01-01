@@ -143,6 +143,32 @@ test("stable session ids keep resolving after a closed tab renumbers #N display 
   expect(sent).toEqual([["agent://1002?progress", "follow up"]]);
 });
 
+test("session links wake the exact dormant tab and never fall back to names or the parent", async () => {
+  const sent = [], woke = [];
+  const peers = [{ pid: 2002, sessionId: B, title: `Discuss session://${A}` }];
+  const options = {
+    selfPid: 1, message: "ping", peers, sessions: [{ id: B, firstMessage: `Discuss session://${A}` }],
+    wakeSession: async (id) => { woke.push(id); return true; },
+    wakePollMs: 10, wakeTimeoutMs: 100,
+    pollPeers: async () => [...peers, { pid: 2001, sessionId: A, title: "Restored" }],
+    send: async (path) => { sent.push(path); return "Delivered."; },
+  };
+  for (const target of [`session://${A}`, "session://2002", "session://#1", "session://"]) {
+    const result = await sendSessionMessage({ ...options, target, defaultTarget: "parent",
+      routes: { parent: { pid: 2002 }, siblings: [{ name: A, sessionId: B, pid: 2002 }] },
+    });
+    expect(result.ok).toBe(false);
+  }
+  expect(woke).toEqual([]);
+  expect(sent).toEqual([]);
+  const result = await sendSessionMessage({ ...options, target: `session://${A}`,
+    roster: { tabs: [{ number: 4, id: A, title: "Restored", dormant: true }] },
+  });
+  expect(result).toMatchObject({ ok: true, woke: true });
+  expect(woke).toEqual([A]);
+  expect(sent).toEqual(["agent://2001?progress"]);
+});
+
 test("message_session resolves a short stable session id for a closed saved session and wakes it", async () => {
   const closedId = "55555555-5555-4555-8555-555555555555";
   const woke = [];

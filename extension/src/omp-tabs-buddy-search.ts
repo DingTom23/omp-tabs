@@ -3,6 +3,7 @@ import { readFileSync, statSync } from "node:fs";
 import { readSubsessionStates } from "./omp-tabs-tree.ts";
 import { parseSessionJsonl, readSessionFileWindow, sessionBranch } from "./omp-tabs-views.ts";
 import { readNativePeers } from "./omp-tabs-buddy-observe.ts";
+import { SESSION_UUID_RE, sessionTargetText } from "./omp-tabs-mesh.ts";
 const MAX_MESSAGE_CHARS = 1800, MAX_EXCERPT = 220;
 const SEARCH_FULL_BYTES = 16 * 1024 * 1024;
 const SEARCH_TAIL_BYTES = 8 * 1024 * 1024;
@@ -270,7 +271,7 @@ function uniqueSessions(list) {
   return list.filter((s) => { const key = s.id || s.path || s.title; return key && !seen.has(key) && seen.add(key); });
 }
 export function resolveSessionTarget(target, catalog, options = {}) {
-  const raw = String(target ?? "").trim();
+  const raw = sessionTargetText(target);
   if (!raw) return { ok: false, reason: "not_found", candidates: [] };
   const low = raw.toLowerCase(), list = (catalog ?? []).map((s) => ({ ...s, sessionId: s.id }));
   const subs = options.subsessions ?? (options.sessionDir ? readSubsessionStates(options.sessionDir) : new Map());
@@ -280,6 +281,10 @@ export function resolveSessionTarget(target, catalog, options = {}) {
       if (!entry) { entry = { id: sid, sessionId: sid, path: "", title: state.name || sid }; list.push(entry); }
       entry.subId = entry.subId || state.subId; entry.name = entry.name || state.name; entry.parentId = state.parentId;
     }
+  }
+  if (SESSION_UUID_RE.test(raw)) {
+    const session = list.find((s) => s.id.toLowerCase() === low);
+    return session ? { ok: true, session } : { ok: false, reason: "not_found", candidates: list.slice(0, 8) };
   }
   const peers = Array.isArray(options.peers) ? options.peers : [];
   const cleaned = raw.replace(/^agent:\/\//i, "").split(/[?#]/, 1)[0];
