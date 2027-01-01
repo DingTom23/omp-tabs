@@ -129,6 +129,8 @@ macOS 使用系统的 `pbcopy` 和 `afplay`。若终端把 Option 当作特殊�
 
 常用命令：`/buddy [open|memory|settings|mcp [list|on <name...>|off <name...>|only <name...>|all|none]|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。Buddy 默认继续禁用 `bash`、`eval`、`edit`、`write`、`task` 且不加载任何 MCP；若某项目需要 Buddy 直接调用指定直出 MCP（例如 `cairn`），可用 `/buddy mcp on <名称...>`（或在 `/buddy settings` → **Buddy MCP** 中勾选）按项目白名单放行，同时仍受项目 `/pmcp` 黑名单约束。
 
+**Buddy 触发器** 位于 **设置 → Buddy 触发**（`omp-tabs.yml` 的 `triggers:`）。默认只开启 **派活完成回调**：其他会话完成 Buddy 通过 `message_session` 派出的任务时，会通过现有入站卡片把紧凑回执送回 Buddy 并自动唤醒 Buddy。环境型的 **新 commit**、**定时扫描** 和 **后台标签完成** 默认关闭，可按需分别开启。详见[Buddy 触发器与派活完成回调](docs/configuration.zh-CN.md#buddy-触发器与派活完成回调)。
+
 普通编程标签配有独立轻量的 **项目记忆（`MEMORY.md`）**，位于 `<sessionDir>/memory/MEMORY.md`（主题文件同目录）。会话启动时按 Claude Code 口径（去除 YAML frontmatter 和 HTML 注释后）只读取前 **200 行或 25 KB**（先到为准），并在本会话内冻结该块以保护 Prompt Cache；若 `write`/`edit` 使 `MEMORY.md` 超出限制，会收到拆分为主题文件的轻量提示。Buddy 可只读查阅 `MEMORY.md`，但与自身的五本账本物理隔离。
 
 ## Workflows（动态工作流）
@@ -268,6 +270,7 @@ OMP 提示词里没有的标题：加在最后。标题下面什么都不写，�
 ## 设置
 
 - 快捷键、终端转发和管理员模式写在 `~/.omp/agent/omp-tabs.yml`。全部选项和默认值见[设置文档](docs/configuration.zh-CN.md)。
+- Buddy 触发规则（`triggers:`）在 **设置 → Buddy 触发** 中配置：派活完成回调默认开启（其他会话完成/失败/中止时通过现有入站卡片自动把紧凑回执送回 Buddy）；新 commit、定时扫描和后台标签完成默认关闭。详见[Buddy 触发器与派活完成回调](docs/configuration.zh-CN.md#buddy-触发器与派活完成回调)。
 - 输入法或多行文本上屏附带的裸回车不再拆句误发：`keys.imeEnter` 默认 `smart`，文本换行先留在输入框里，等按一次物理回车再把整段作为一条消息提交；也可设为 `strict` 或 `off`（`strict` 档上屏后立刻按的第一下回车可能只是换行，需要再按一下）。详见[输入法回车保护](docs/configuration.zh-CN.md#输入法回车保护)。
 - 主会话的实时计数显示本轮耗时和输出 token 数。思考、正文和工具调用参数跨请求累积，不计入提示词、历史、工具返回值和其他代理。请求进行中显示本地估算和模型回报中较大的一个，正常结束后以模型回报的用量为准，**≈** 表示本地估算，费用以服务商为准。开始新一轮、压缩上下文或重试时重新计数。
 - 首次收到输出前只显示等待时间。收到输出后，连续 8 秒没有新数据会显示等待时长，工具执行期间除外。上翻历史时，若有模型输出或工具状态变化，底部会显示返回提示。动画和计时变化不会触发提示。
