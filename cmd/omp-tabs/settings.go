@@ -73,7 +73,8 @@ func (s settings) sameLook(other settings) bool {
 		a.AccentOverride == b.AccentOverride &&
 		s.nativeHint() == other.nativeHint() &&
 		s.sound.after == other.sound.after &&
-		s.queueMode() == other.queueMode()
+		s.queueMode() == other.queueMode() &&
+		s.triggers == other.triggers
 }
 
 type themePickerState struct {
@@ -288,6 +289,32 @@ func (a *app) preferences() []preference {
 			value:   local("Enter 导出 JSON", "Enter to save"),
 			help:    local("基于当前主题与强调色微调生成 OMP 标准 JSON，写入 ~/.omp/agent/themes/ 并立即启用。", "Save the active theme + accent tint as an OMP JSON file in ~/.omp/agent/themes/ and activate it."),
 		})
+	case settingsTriggerGroup:
+		choice("triggers", "hookBack", local("派活完成回调", "Hook-back receipts"),
+			local("Buddy 通过 message_session 派出的任务完成、失败或中止时，自动把回执送回 Buddy；仅响应显式派活，不增加日常打扰。",
+				"Send a compact receipt back to Buddy when a message_session assignment finishes, fails or is aborted. Only follows explicit delegations."),
+			onOff(s.triggers.HookBack), "off", "on")
+		choice("triggers", "newCommit", local("新 commit 扫描", "New commits"),
+			local("项目仓库出现新 commit 时唤醒 Buddy 做一次轻量项目检查（默认关闭）。",
+				"Wake Buddy for a light project check when the current repository gets new commits (off by default)."),
+			onOff(s.triggers.NewCommit), "off", "on")
+		choice("triggers", "schedule", local("定时扫描", "Scheduled scan"),
+			local("按间隔定时唤醒 Buddy 检查进度、未决事项和记忆（默认关闭）。",
+				"Wake Buddy on an interval to review progress, open threads and memory (off by default)."),
+			onOff(s.triggers.Schedule), "off", "on")
+		minuteOpts := []string{"15", "30", "60", "120", "240", "480", "720", "1440"}
+		curMinutes := strconv.Itoa(s.triggers.ScheduleMinutes)
+		if !slices.Contains(minuteOpts, curMinutes) {
+			minuteOpts = append(minuteOpts, curMinutes)
+		}
+		choice("triggers", "scheduleMinutes", local("扫描间隔", "Scan interval"),
+			local("仅在开启定时扫描时生效，可选 15 分钟到 24 小时，默认 60 分钟。",
+				"Used when scheduled scan is on. Choose 15 minutes to 24 hours; default 60 minutes."),
+			curMinutes, minuteOpts...)
+		choice("triggers", "tabCompleted", local("后台标签完成", "Background tab completion"),
+			local("其他后台标签完成任务时让 Buddy 做一次轻量检查；当前正在看的标签不会触发，默认关闭。",
+				"Let Buddy take a light look when another background tab finishes. The focused tab never triggers; off by default."),
+			onOff(s.triggers.TabCompleted), "off", "on")
 	case settingsMcpGroup:
 		rows = a.mcpPreferences()
 	case settingsShortcutGroup:
@@ -341,6 +368,10 @@ func (r preference) display() string {
 			"all":           local("合并一次发送", "Send all at once"),
 			"one-at-a-time": local("逐条发送", "One at a time"),
 		}[r.value]
+	}
+	if r.section == "triggers" && r.name == "scheduleMinutes" {
+		n, _ := strconv.Atoi(r.value)
+		return fmt.Sprintf(local("%d 分钟", "%d min"), n)
 	}
 	if r.section == "appearance" && r.name == "themeSync" {
 		return map[string]string{
@@ -908,10 +939,11 @@ func (a *app) settingsKey(k press) bool {
 }
 
 const settingsShortcutGroup = 2
+const settingsTriggerGroup = 6
 const settingsOmpGroup = 4
 const settingsThemeGroup = 5
 
-var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP"), local("OMP 个性化", "OMP Behavior"), local("主题设计", "Themes")}
+var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP"), local("OMP 个性化", "OMP Behavior"), local("主题设计", "Themes"), local("Buddy 触发", "Triggers")}
 
 func (a *app) settingsLayout() (left, width, top, height int) {
 	width = min(78, a.w)

@@ -8,6 +8,8 @@
 
 项目 MCP 分组（或输入 `/pmcp`，普通标签与 Project Buddy 标签均可用；`/workflow`、`/session` 仅在普通标签可用）用方框勾选/取消勾选当前项目可用的 MCP 服务器（按 **Space**、**Enter**、**←→** 或鼠标点击）。仅将禁用的项作为 `mcp:<name>` 写入项目 `.omp/config.yml` 的 `disabledExtensions` 黑名单，保留已有注释和其他非 `mcp:` 条目。禁用会立即隐藏当前会话中的工具；重新启用未在启动时加载的 MCP 需新开标签页或运行 `/reload`。按 **Backspace** 清空本项目 MCP 黑名单。`/pmcp` 也支持 `list`、`off <name...>`、`on <name...>`、`only <name...>` 和 `reset`。Project Buddy 默认不启用任何 MCP 工具；若需在当前项目里允许 Buddy 调用指定直出 MCP，可用 `/buddy mcp on <名称...>`（或在 `/buddy settings` → **Buddy MCP** 中勾选，保存于 `buddy.json`），同时继续禁用 `bash`/`eval` 并受项目 `/pmcp` 黑名单约束。
 
+**Buddy 触发** 分组（或 `omp-tabs.yml` 的 `triggers:`）用于选择哪些事件可以唤醒 Project Buddy。设置通过启动器 `.look` 实时热更新到运行中的标签，默认保守：派活完成回调默认开启（只响应明确派给其他会话的 Buddy 任务），新 commit、定时和后台标签完成默认关闭。
+
 改动自动保存到下面的用户配置文件。没有这个文件时使用默认值，第一次改动时创建。
 
 | 系统 | 位置 |
@@ -76,6 +78,13 @@ forward:
   progress: off
   clipboard: off
   cursor: off
+
+triggers:
+  hookBack: true
+  newCommit: false
+  schedule: false
+  scheduleMinutes: 60
+  tabCompleted: false
 
 admin:
   mode: off
@@ -221,6 +230,28 @@ Project Buddy 的配置、主动监控状态和五本记忆账本都保存在 `<
 Buddy 采用紧凑上下文：系统提示、约 2,400 字符的记忆摘要（最近的项目条目、决定/未决线索以及截断的只读 `MEMORY.md` 视图）和一个小型实时快照，总计不超过 6,000 字符。Buddy 会话名为 `buddy`，只启用精简的只读工具集；主动检查会静默唤醒，没有值得汇报的内容时调用 `buddy_stay_silent`，不产生可见消息、通知或注意力标记。在 `/compact`、自动压缩与后台预压缩时，Buddy 通过 `session.compacting` 使用专属压缩提示词，保留“接着想”、已确认决定/已否决方向、未决问题与已落盘条目索引。
 
 子命令：`/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`。
+
+### Buddy 触发器与派活完成回调
+
+在 **设置 → Buddy 触发** 或 `~/.omp/agent/omp-tabs.yml` 的 `triggers:` 下修改。缺少分组时沿用下列默认值；非法值与其他设置错误一样提示，不会破坏运行中的标签。
+
+| 键 | 默认值 | 行为 |
+| --- | --- | --- |
+| `triggers.hookBack` | `true` | 追踪 Buddy 通过 `message_session` 成功发给主会话目标的任务（`?progress` aside 与 steer），完成时自动送回执。 |
+| `triggers.newCommit` | `false` | 在 Buddy 内轮询当前项目仓库的新 commit。 |
+| `triggers.schedule` | `false` | 按固定间隔触发 Buddy 扫描。 |
+| `triggers.scheduleMinutes` | `60` | 定时扫描间隔，5–1440 分钟。 |
+| `triggers.tabCompleted` | `false` | 同一窗口的后台标签完成回合时让 Buddy 做一次轻量检查。 |
+
+**派活完成回调（hook-back）**：Buddy 在追踪的 `message_session` 投递前，在 `~/.omp/agent/cache/omp-tabs-triggers/tasks/`（设置 `$OMP_TABS_TRIGGER_DIR` 时改用它，并遵循 `PI_CODING_AGENT_DIR`）记录任务；关联只用投递正文哈希，不改派活正文和原生 IRC 卡片。接收标签识别原生 `irc:incoming` 消息后，会等待真正开始执行（`agent_start`）并结束回合并（`agent_end` 且 `willContinue=false`），不会在自身空闲或消息刚到尚未开始时误触发。完成、失败、中止或会话关闭时，通过原生 AgentMesh `write` 把一条紧凑回执送回 Buddy，复用现有入站卡片与唤醒通道，不另造通知体系。回执以 `[omp-tabs hook-back]` 开头，包含任务 id、状态、目标稳定标识/名称、模式、结束时间和单行摘要（最多 500 字符）；回执带固定前缀会被识别并忽略，不能再触发下一层回调；只有新的 `message_session` 调用才会创建新任务。任务 30 分钟超时；目标进程消失或目标 `session_shutdown` 会中止任务；回执发送失败或目标消失时，Buddy 会收到一条隐藏的内部唤醒（缺少回执约 5 秒后降级）。关闭 `triggers.hookBack` 后不再追踪新任务，并抑制在途任务的回执。
+
+**新 commit**：Buddy 运行期间，开启 `triggers.newCommit` 后约每 10 秒轮询当前仓库。首次观察只建立静默基线；后续新 commit 合并为一次触发（最多列出 8 条并附剩余数量），支持 detached HEAD 并附带分支名。切回旧分支上的历史提交不会触发；非 git 目录静默降级、不报错。触发按 30 秒节流，节流窗口内待发 commit 会保留到下一次发送。Buddy 关闭时不轮询，重启后重新建立基线，不补发旧提交。
+
+**定时扫描**：`triggers.schedule` 把最近扫描时间保存在 `<sessionDir>/.omp-tabs-buddy/trigger-state.json`。首次开启只建立基线、不会立即触发；重启时若已超过间隔最多补触发一次；关闭后停止扫描，再次开启会重新建立基线。`triggers.scheduleMinutes` 范围 5–1440 分钟，默认 60。
+
+**后台标签完成**：启动器知道哪个标签在前台，因此 `triggers.tabCompleted` 使用 `.state` beacon：同一窗口里非当前焦点、非 Buddy 的后台标签出现 `done` 事件时，事件写入 `<sessionDir>/.omp-tabs-buddy/triggers-inbox.jsonl`，并在后台唤醒休眠/已关闭的 Buddy。当前正在看的标签和 Buddy 自身标签不会触发；超过 10 分钟的陈旧事件、重复事件、关闭的触发类型和重复状态序号会被忽略。第一版仅覆盖同一启动器窗口内的标签。
+
+所有触发器决策（触发、因关闭/重复/节流跳过、超时、回执成功/失败、降级唤醒）都会尽力追加到 `<sessionDir>/.omp-tabs-buddy/trigger-log.jsonl`，约 256 KB 时轮转。任务文件一小时后清理；任何失败都会静默降级，不改变现有消息与会话行为。
 
 普通编程标签使用独立的 **项目记忆** `<sessionDir>/memory/MEMORY.md`（同目录放主题 `.md` 文件）。会话启动时去除开头 YAML frontmatter 与 HTML 注释后，加载前 **200 行或 25 KB**（UTF-8，先到为准），并在整个会话内冻结该块，避免跨标签修改破坏 Prompt Cache；当 `write`/`edit` 使 `MEMORY.md` 超限时会通过 `tool_result` 轻量提醒拆分到主题文件。
 

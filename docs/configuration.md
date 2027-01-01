@@ -8,6 +8,8 @@ Under Shortcuts, press **Enter** or click a row, then press the new shortcut. Th
 
 Under Project MCP (or via `/pmcp`, available in both ordinary and Project Buddy tabs; `/workflow` and `/session` remain ordinary-tab only), toggle discovered MCP servers with **Space**, **Enter**, **←→** or click. Unchecked servers are saved as `mcp:<name>` entries under `disabledExtensions` in `<project>/.omp/config.yml` (blacklist only, preserving comments and non-`mcp:` items). Disabling hides tools immediately in running tabs; re-enabling a server that was not loaded at startup takes effect after a new tab or `/reload`. **Backspace** clears the project MCP blacklist. `/pmcp` also accepts `list`, `off <name...>`, `on <name...>`, `only <name...>` and `reset`. Project Buddy starts with no MCP tools active even when enabled for the project; use `/buddy mcp on <name...>` (or `/buddy settings` → **Buddy MCP**) to opt in direct MCP servers per project (stored in `buddy.json`), while keeping `bash`/`eval` blocked and still honoring the project `/pmcp` blacklist.
 
+Under **Triggers** (or `triggers:` in `omp-tabs.yml`), choose which events may wake Project Buddy. Settings are hot-reloaded to running tabs through the launcher `.look` payload. Defaults are conservative: hook-back receipts are on because they only report on explicit Buddy assignments; commit, scheduled and background-tab triggers default off.
+
 Changes save automatically to the user file below. If it doesn't exist, the defaults apply until you make your first change.
 
 | System | Location |
@@ -76,6 +78,13 @@ forward:
   progress: off
   clipboard: off
   cursor: off
+
+triggers:
+  hookBack: true
+  newCommit: false
+  schedule: false
+  scheduleMinutes: 60
+  tabCompleted: false
 
 admin:
   mode: off
@@ -221,6 +230,28 @@ Project Buddy stores its config, proactive state and five memory ledgers inside 
 Buddy keeps a compact context: its prompt, a ~2,400-character memory summary (latest project entries, decisions/open threads and a clipped read-only `MEMORY.md` view) and a small live snapshot, capped at 6,000 characters total. Sessions run under the name `buddy` with a slim read-only tool set; proactive checks wake invisibly and call `buddy_stay_silent` with no visible message, notification or attention badge when there is nothing worth surfacing. During `/compact`, auto-compaction or speculative compaction, Buddy uses a custom `session.compacting` prompt tailored for human thought continuity and appends an index of persisted ledger IDs.
 
 Subcommands: `/buddy [open|memory|settings|pause|resume|reset|rename <name>|jump <sessionId[#turn]>|delete [--purge]|status]`.
+
+### Buddy triggers and hook-back receipts
+
+Configure under **Settings → Triggers** or under `triggers:` in `~/.omp/agent/omp-tabs.yml`. Missing sections keep the defaults below; malformed values are reported like other setting errors and never break running tabs.
+
+| Key | Default | Behavior |
+| --- | --- | --- |
+| `triggers.hookBack` | `true` | Track Buddy's successful `message_session` deliveries (aside `?progress` and steer) to main-session targets and return a completion receipt. |
+| `triggers.newCommit` | `false` | Poll the current project repository in Buddy for new commits. |
+| `triggers.schedule` | `false` | Run a Buddy scan on a fixed interval. |
+| `triggers.scheduleMinutes` | `60` | Interval for scheduled scans, from 5 to 1440 minutes. |
+| `triggers.tabCompleted` | `false` | Let Buddy take a light look when a background tab in this window finishes a turn. |
+
+**Hook-back receipts.** Before a tracked `message_session` write, Buddy records a task under `~/.omp/agent/cache/omp-tabs-triggers/tasks/` (or `$OMP_TABS_TRIGGER_DIR` when set; `PI_CODING_AGENT_DIR` is respected). Correlation uses the delivered content hash only, so the outgoing message body and native IRC card are unchanged. The receiving tab matches the native `irc:incoming` message, waits for real work to start (`agent_start`) and settle (`agent_end` with `willContinue=false`), and never fires on an idle end or a message that was merely delivered. Completion, failure, abort and session close produce a compact incoming receipt sent through native AgentMesh `write` back to Buddy, reusing the existing incoming card and wake path. Receipts start with `[omp-tabs hook-back]` and include task id, status, target stable id/name, mode, finish time and a single-line summary capped at 500 characters; they are ignored as new tasks, so a receipt cannot trigger another hook-back. A new explicit `message_session` call creates a new task. Tasks time out after 30 minutes; a disappeared target process or target `session_shutdown` aborts active work; if the receipt write fails or the target disappears, Buddy gets a hidden internal wake (after about 5 seconds for a missing receipt). Turning `triggers.hookBack` off stops tracking new work and suppresses receipts for in-flight tasks.
+
+**New commits.** While Buddy is running, `triggers.newCommit` polls the current repository every ~10 seconds. The first observation is a silent baseline; later new commits are merged into one trigger (up to 8 shown, plus a count), including detached HEAD and branch names. Branch switches to old commits do not fire; non-git directories stay silent and never throw. Triggers are throttled for 30 seconds and pending commits are retained across a throttle window. If Buddy is closed, ambient polling stops and restarting establishes a fresh baseline (no backlog).
+
+**Scheduled scans.** `triggers.schedule` stores its last scan time in `<sessionDir>/.omp-tabs-buddy/trigger-state.json`. First enable establishes a baseline instead of firing immediately. A restart after the interval has elapsed fires at most one catch-up; disabling stops scans, and re-enabling starts a fresh baseline. `triggers.scheduleMinutes` accepts 5–1440 minutes (default 60).
+
+**Background tab completion.** The launcher knows which tab is focused, so `triggers.tabCompleted` uses its `.state` beacon: a `done` event from a non-focused, non-Buddy tab in the same window is queued in `<sessionDir>/.omp-tabs-buddy/triggers-inbox.jsonl` and wakes dormant/closed Buddy in the background. The active tab and Buddy's own tab never trigger; stale inbox events older than 10 minutes, duplicates, disabled triggers and repeated state sequences are ignored. This first version covers tabs in the same launcher window only.
+
+All trigger decisions (fired, disabled, duplicate, throttled, timeout, receipt sent/failed, fallback wake) are appended best-effort to `<sessionDir>/.omp-tabs-buddy/trigger-log.jsonl` and rotated after about 256 KB. Task files are cleaned after one hour; failures degrade quietly without changing normal messaging or session behavior.
 
 Ordinary coding tabs use a separate **Project Memory** at `<sessionDir>/memory/MEMORY.md` (with topic `.md` files in the same directory). At session start it loads the first **200 lines or 25 KB** (UTF-8, after stripping leading YAML frontmatter and HTML comments) and freezes that block for the entire session so edits from any tab never invalidate prompt cache. Editing or writing `MEMORY.md` past the cap triggers a concise `tool_result` reminder to move details into topic files.
 

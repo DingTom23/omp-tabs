@@ -17,6 +17,13 @@ export const appearance = (() => {
     accentOverride: "",
     chimeAfter: 5,
     nativeHint: "Esc → Ctrl+O",
+    triggers: {
+      hookBack: true,
+      newCommit: false,
+      schedule: false,
+      scheduleMinutes: 60,
+      tabCompleted: false,
+    },
   };
   try {
     return { ...defaults, ...JSON.parse(process.env.OMP_TABS_APPEARANCE || "{}") };
