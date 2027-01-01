@@ -418,7 +418,7 @@ func (a *app) maybeRestoreBuddy() {
 			}
 		}
 		a.renumberTabs()
-		a.hits = nil
+		a.clearBarHits()
 		a.syncPanelCursor()
 		a.barDirty, a.dirty = true, true
 		a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
@@ -451,7 +451,7 @@ func (a *app) openBuddyTab(selectIt bool) *tab {
 			}
 		}
 		a.renumberTabs()
-		a.hits = nil
+		a.clearBarHits()
 		a.syncPanelCursor()
 		a.barDirty, a.dirty = true, true
 		a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
@@ -672,7 +672,7 @@ func (a *app) deleteBuddy(purge bool) {
 		a.buddyReturn = nil
 	}
 	a.checkpoint()
-	a.hits = nil
+	a.clearBarHits()
 	a.barDirty, a.dirty = true, true
 	if purge {
 		a.flashNotice(local("已彻底清除 Buddy", "Buddy purged"), accent)

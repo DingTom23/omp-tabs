@@ -350,7 +350,7 @@ func TestRuntimeThemesReuseRealCatalogAndPicker(t *testing.T) {
 	a.ompCfg = readOmpConfig(agentDir)
 	a.runtimeTheme = runtime
 	a.themes = discoverThemes(agentDir, a.cwd, runtime)
-	a.page = &settingsPage{group: settingsThemeGroup}
+	a.page = &settingsPage{group: settingsPersonalizeGroup, sub: settingsPersonalizeThemeSub}
 
 	// Enter on the dark theme row opens the searchable picker.
 	if !a.settingsKey(press{seq: []byte("\r")}) || a.page.themePicker == nil {
@@ -398,13 +398,14 @@ func TestSettingsThemeGroupAndLivePreview(t *testing.T) {
 	a.settingsFile = filepath.Join(agentDir, "omp-tabs.yml")
 	a.settings, _ = parseSettings(nil)
 	a.toggleSettings()
-	a.page.group = settingsThemeGroup
+	a.page.group = settingsPersonalizeGroup
+	a.page.sub = settingsPersonalizeThemeSub
 	a.ompCfg = readOmpConfig(agentDir)
 	a.themes = discoverThemes(agentDir, a.cwd, a.runtimeTheme)
 
 	rows := a.preferences()
-	if len(rows) < 9 {
-		t.Fatalf("expected 9 theme group rows, got %d", len(rows))
+	if len(rows) < 8 {
+		t.Fatalf("expected at least 8 theme group rows, got %d", len(rows))
 	}
 
 	// Live preview renders color swatches and mini detail rows.
@@ -439,15 +440,14 @@ func TestSettingsThemeGroupAndLivePreview(t *testing.T) {
 	assertOmpThemeComplete(t, draculaRaw)
 	a.changePreference(rows[0], "neon-titanium")
 
-	// Composer shape & symbolPreset persist without dropping comments.
-	a.changePreference(rows[6], "claude")
-	a.changePreference(rows[7], "nerd")
+	// symbolPreset persists without dropping comments (composer.shape lives in Layout & status sub-tab).
+	a.changePreference(rows[6], "nerd")
 	cfgRaw, err := os.ReadFile(configFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfgText := string(cfgRaw)
-	for _, want := range []string{"# keep comment", "dark: neon-titanium", "shape: claude", "symbolPreset: nerd"} {
+	for _, want := range []string{"# keep comment", "dark: neon-titanium", "shape: box", "symbolPreset: nerd"} {
 		if !strings.Contains(cfgText, want) {
 			t.Fatalf("config.yml missing %q:\n%s", want, cfgText)
 		}
@@ -462,7 +462,7 @@ func TestSettingsThemeGroupAndLivePreview(t *testing.T) {
 	}
 
 	// Save custom theme action creates a JSON file and activates it.
-	a.changePreference(rows[8], "save")
+	a.changePreference(rows[7], "save")
 	if !strings.HasPrefix(a.ompCfg.ThemeDark, "neon-titanium-") {
 		t.Fatalf("custom theme not activated: %q", a.ompCfg.ThemeDark)
 	}

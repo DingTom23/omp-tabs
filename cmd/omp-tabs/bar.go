@@ -548,6 +548,14 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 	tabs = normalizeTabNumbers(tabs)
 	cur = min(max(0, cur), len(tabs)-1)
 	window := layout(tabs, cur, cols, previous, mode)
+	line, hits := barStripRow(tabs, window, 0, window.start, cur, cols, multi, true, v)
+	return line, hits, window.start
+}
+
+func barStripRow(tabs []label, window strip, baseIdx, leftOverflow, cur, cols int, multi, showAdd bool, v barView) (string, []hit) {
+	if cols < 1 || len(tabs) == 0 {
+		return "", nil
+	}
 	activeText := activeStyle
 	if multi {
 		activeText = activePlain
@@ -583,24 +591,27 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 		used += w
 	}
 
-	if !window.compact && window.start > 0 {
-		style := overflowStyle(tabs, 0, window.start)
+	if !window.compact && leftOverflow > 0 {
+		style := overflowStyle(tabs, 0, leftOverflow)
 		if v.hoverValid && v.hoverAction == overflowPrev {
 			if style == muted || style == stateDim {
 				style = pale
 			}
 			style += "\x1b[1m"
 		}
-		write(overflowPrev, style, fmt.Sprintf("‹%d ", window.start))
+		write(overflowPrev, style, fmt.Sprintf("‹%d ", leftOverflow))
 	}
 
 	if window.compact {
-		i := window.start
+		i := baseIdx + window.start
+		if i < 0 || i >= len(tabs) {
+			i = 0
+		}
 		t := tabs[i]
 		cw := window.widths[0]
 		if t.buddy {
 			hovered := v.hoverValid && v.hoverAction == i
-			body, bodyW := buddyBodyStyled(t, true, cw, multi, hovered)
+			body, bodyW := buddyBodyStyled(t, i == cur, cw, multi, hovered)
 			writeBody(i, body, bodyW)
 			if bodyW < cw {
 				write(ignore, stateDim, " │")
@@ -610,16 +621,22 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 			markW := ansi.StringWidth(mark)
 			num := tabNumber(t, i)
 			hint := t.closeHint != ""
-			prefixStyle := activeText
+			prefixStyle := barText
+			if i == cur {
+				prefixStyle = activeText
+			}
 			if hint {
 				prefixStyle = hintStyle
 			}
-			if rank == 8 && mark == "·" {
+			if i == cur && rank == 8 && mark == "·" {
 				color = muted
 			}
-			iconStyle := activeBar + color + "\x1b[1m"
-			if !multi {
-				iconStyle += "\x1b[4m"
+			iconStyle := color
+			if i == cur {
+				iconStyle = activeBar + color + "\x1b[1m"
+				if !multi {
+					iconStyle += "\x1b[4m"
+				}
 			}
 			if hint {
 				iconStyle = highlight + color + "\x1b[1m"
@@ -662,11 +679,18 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 				bodyW := mpw + avail
 				writeBody(i, tb.String(), bodyW)
 				if showClose {
-					closeStyle := activeText
+					closeStyle := stateDim
+					if i == cur {
+						closeStyle = activeText
+					}
 					if v.hoverValid && v.hoverAction == closeBase-i {
-						closeStyle = activeBar + stateRed + "\x1b[1m"
-						if !multi {
-							closeStyle += "\x1b[4m"
+						if i == cur {
+							closeStyle = activeBar + stateRed + "\x1b[1m"
+							if !multi {
+								closeStyle += "\x1b[4m"
+							}
+						} else {
+							closeStyle = stateRed + "\x1b[1m"
 						}
 					}
 					if hint {
@@ -685,12 +709,12 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 			if !v.dragging || v.dragTo < 0 || v.dragTo == v.dragFrom {
 				return false
 			}
-			curIdx := window.start + j
+			curIdx := baseIdx + window.start + j
 			nextIdx := curIdx + 1
 			return (v.dragTo == curIdx && v.dragTo > v.dragFrom) || (v.dragTo == nextIdx && v.dragTo < v.dragFrom)
 		}
 		for j, w := range window.widths {
-			i := window.start + j
+			i := baseIdx + window.start + j
 			t := tabs[i]
 			showClose := j < len(window.close) && window.close[j]
 			hovered := v.hoverValid && (v.hoverAction == i || v.hoverAction == closeBase-i)
@@ -757,7 +781,7 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 			rightW = marker(window.after)
 		}
 		avail := cols - used - rightW
-		if avail >= 3 {
+		if showAdd && avail >= 3 {
 			addStyle := pale
 			if v.hoverValid && v.hoverAction == addTab {
 				addStyle = accent + "\x1b[1m"
@@ -768,7 +792,7 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 			if pad := cols - used - rightW; pad > 0 {
 				write(ignore, "", strings.Repeat(" ", pad))
 			}
-			style := overflowStyle(tabs, window.start+len(window.widths), len(tabs))
+			style := overflowStyle(tabs, baseIdx+window.start+len(window.widths), len(tabs))
 			if v.hoverValid && v.hoverAction == overflowNext {
 				if style == muted || style == stateDim {
 					style = pale
@@ -779,7 +803,7 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 		} else if pad := cols - used; pad > 0 {
 			write(ignore, "", strings.Repeat(" ", pad))
 		}
-	} else if cols >= 4 {
+	} else if showAdd && cols >= 4 {
 		addStyle := pale
 		if v.hoverValid && v.hoverAction == addTab {
 			addStyle = accent + "\x1b[1m"
@@ -793,7 +817,7 @@ func barStripStyled(tabs []label, cur, cols, previous int, mode string, multi bo
 		write(ignore, "", strings.Repeat(" ", pad))
 	}
 	b.WriteString(reset)
-	return b.String(), hits, window.start
+	return b.String(), hits
 }
 
 // bar renders the single-row adaptive tab strip. Optional width mode defaults
@@ -811,6 +835,7 @@ func bar(tabs []label, cur, cols, previous int, widthMode ...string) (string, []
 type barView struct {
 	mode         string
 	rows         int
+	wrap         bool
 	flash        string
 	flashStyle   string
 	flashFade    float64
@@ -917,9 +942,13 @@ func barTopLine(cols, from, to int) string {
 }
 
 // renderBarView builds a 1, 2 or 3 row bar frame. All rows are cols cells wide
-// (notice and rename lines keep their historical shorter form). The same
-// horizontal hits apply across every bar row.
+// (notice and rename lines keep their historical shorter form).
 func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, []hit, int) {
+	lines, hits, _, first := renderBarViewRows(tabs, cur, cols, previous, v)
+	return lines, hits, first
+}
+
+func renderBarViewRows(tabs []label, cur, cols, previous int, v barView) ([]string, []hit, [][]hit, int) {
 	rows := v.rows
 	if rows < 1 {
 		rows = 1
@@ -928,8 +957,9 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 		rows = 3
 	}
 	if cols < 1 || len(tabs) == 0 {
-		return make([]string, rows), nil, 0
+		return make([]string, rows), nil, nil, 0
 	}
+	tabs = normalizeTabNumbers(tabs)
 	cur = min(max(0, cur), len(tabs)-1)
 	mode := normalizeTabWidth(v.mode)
 	button := ""
@@ -941,11 +971,10 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 			bw = 1
 		}
 	}
-	line, hits, first := barStripStyled(tabs, cur, bw, previous, mode, rows > 1, v)
-	if v.rename != "" {
-		line = v.rename
-		hits = nil
-	} else {
+	applyRow0Overlays := func(line string, hits []hit) (string, []hit) {
+		if v.rename != "" {
+			return v.rename, nil
+		}
 		if v.copied != "" && len(hits) > 0 {
 			cw := ansi.StringWidth(v.copied)
 			if bw-hits[len(hits)-1].to >= cw {
@@ -975,7 +1004,36 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 			line = "\x1b[33m" + text + reset + strings.Repeat(" ", max(0, cols-ansi.StringWidth(text)))
 			hits = nil
 		}
+		return line, hits
 	}
+	if v.wrap && rows >= 2 && len(tabs) > 1 && cols >= 20 && v.rename == "" && v.notice == "" && shouldWrapTabs(tabs, bw, mode) {
+		ms := layoutTwoRows(tabs, cur, bw, cols, previous, mode)
+		line0, hits0 := barStripRow(tabs, ms.rows[0], ms.offsets[0], ms.first, cur, bw, true, false, v)
+		line0, hits0 = applyRow0Overlays(line0, hits0)
+		line1, hits1 := barStripRow(tabs, ms.rows[1], ms.offsets[1], 0, cur, cols, true, true, v)
+		rowHits := [][]hit{hits0, hits1}
+		flatHits := make([]hit, 0, len(hits0)+len(hits1))
+		flatHits = append(flatHits, hits0...)
+		flatHits = append(flatHits, hits1...)
+		out := make([]string, rows)
+		out[0] = line0
+		out[1] = line1
+		if rows >= 3 {
+			from, to, ok := activeColumns(hits1, cur)
+			if ok {
+				ruleFrom, ruleTo := from, to
+				if v.ruleOverride {
+					ruleFrom, ruleTo = v.ruleFrom, v.ruleTo
+				}
+				out[rows-1] = barRuleLineStyled(cols, ruleFrom, ruleTo, tabs[cur].closeHint != "", v.ruleGlow)
+			} else {
+				out[rows-1] = barRuleLine(cols, 0, 0, false)
+			}
+		}
+		return out, flatHits, rowHits, ms.first
+	}
+	line, hits, first := barStripStyled(tabs, cur, bw, previous, mode, rows > 1, v)
+	line, hits = applyRow0Overlays(line, hits)
 	from, to, _ := activeColumns(hits, cur)
 	ruleFrom, ruleTo := from, to
 	if v.ruleOverride {
@@ -999,7 +1057,7 @@ func renderBarView(tabs []label, cur, cols, previous int, v barView) ([]string, 
 			out[r] = reset + bg + strings.Repeat(" ", cols) + reset
 		}
 	}
-	return out, hits, first
+	return out, hits, [][]hit{hits}, first
 }
 
 // barLines renders a bar frame without launcher overlays, for tests and
@@ -1010,12 +1068,13 @@ func barLines(tabs []label, cur, cols, previous int, mode string, rows int) ([]s
 
 // barFrame renders the launcher bar, including flash, copied marker, sidebar
 // toggle, notice, rename overlays and smooth active-indicator glide.
-func (a *app) barFrame(labels []label) ([]string, []hit, int) {
+func (a *app) barFrame(labels []label) ([]string, []hit, [][]hit, int) {
 	now := a.animNow
 	motionOn := !now.IsZero() && subMotionMode(a.settings.appearance.Motion) != "off"
 	v := barView{
 		mode:       a.settings.appearance.TabWidth,
 		rows:       a.barRows(),
+		wrap:       a.settings.appearance.tabWrapEnabled(),
 		flash:      a.flash,
 		flashStyle: a.flashStyle,
 		notice:     a.notice,
@@ -1059,14 +1118,21 @@ func (a *app) barFrame(labels []label) ([]string, []hit, int) {
 	if a.rename != nil {
 		v.rename = a.renameBar(a.total)
 	}
-	rows, hits, first := renderBarView(labels, a.current, a.total, a.first, v)
-	targetFrom, targetTo, ok := activeColumns(hits, a.current)
-	if !ok || v.rows <= 1 || !motionOn {
+	rows, hits, rowHits, first := renderBarViewRows(labels, a.current, a.total, a.first, v)
+	ruleHits := hits
+	if len(rowHits) > 1 {
+		ruleHits = rowHits[len(rowHits)-1]
+	}
+	targetFrom, targetTo, ok := activeColumns(ruleHits, a.current)
+	hasRule := (len(rowHits) <= 1 && v.rows > 1) || (len(rowHits) > 1 && v.rows >= 3)
+	if !ok || !hasRule || !motionOn {
 		a.barGlideActive = false
-		if ok {
+		if ok && hasRule {
 			a.lastRuleFrom, a.lastRuleTo, a.lastRuleValid = targetFrom, targetTo, true
+		} else {
+			a.lastRuleValid = false
 		}
-		return rows, hits, first
+		return rows, hits, rowHits, first
 	}
 	if a.barGlideActive {
 		p := float64(now.Sub(a.barGlideStart)) / float64(barGlideDuration)
@@ -1087,13 +1153,64 @@ func (a *app) barFrame(labels []label) ([]string, []hit, int) {
 	} else {
 		a.lastRuleFrom, a.lastRuleTo, a.lastRuleValid = targetFrom, targetTo, true
 	}
-	return rows, hits, first
+	return rows, hits, rowHits, first
+}
+
+func (a *app) barTabRows() int {
+	if !a.settings.appearance.tabWrapEnabled() || len(a.tabs) <= 1 {
+		return 1
+	}
+	cols := a.total
+	if cols <= 0 {
+		cols = a.w
+	}
+	if cols < 20 {
+		return 1
+	}
+	bw := cols
+	if button := a.panelButton(); button != "" && cols >= 52 {
+		bw -= ansi.StringWidth(button)
+		if bw < 1 {
+			bw = 1
+		}
+	}
+	labels := make([]label, len(a.tabs))
+	for i, t := range a.tabs {
+		labels[i] = a.tabLabel(t)
+	}
+	if !shouldWrapTabs(labels, bw, a.settings.appearance.TabWidth) {
+		return 1
+	}
+	full := a.fullH
+	if full <= 0 {
+		full = a.h + 2
+	}
+	if full-2 < 4 {
+		return 1
+	}
+	return 2
 }
 
 // barRows is the number of terminal rows the top bar currently occupies.
-// Multi-row bars fall back to one row on very short windows so the content
-// pane always keeps at least three rows.
+// Multi-row bars fall back on very short windows so the content pane stays usable.
 func (a *app) barRows() int {
+	if a.barTabRows() == 2 {
+		rows := 2
+		if a.settings.appearance.TabBarHeight >= 2 {
+			rows = 3
+		}
+		full := a.fullH
+		if full <= 0 {
+			full = a.h + rows
+		}
+		if full-rows < 4 {
+			rows = 2
+		}
+		if full-rows < 4 {
+			return 1
+		}
+		return rows
+	}
 	rows := a.settings.appearance.TabBarHeight
 	if rows < 1 {
 		rows = 1
@@ -1111,6 +1228,40 @@ func (a *app) barRows() int {
 		return 1
 	}
 	return rows
+}
+
+func (a *app) clearBarHits() {
+	a.hits = nil
+	a.barRowHits = nil
+}
+
+func (a *app) barActionAt(p pointer) int {
+	if len(a.barRowHits) > 1 {
+		row := min(max(0, p.y-1), len(a.barRowHits)-1)
+		return tabAt(a.barRowHits[row], p.x-1)
+	}
+	return tabAt(a.hits, p.x-1)
+}
+
+func (a *app) tabIndexAt(p pointer) int {
+	action := a.barActionAt(p)
+	if action >= 0 && action < len(a.tabs) {
+		return action
+	}
+	if i := closeBase - action; i >= 0 && i < len(a.tabs) {
+		return i
+	}
+	return -1
+}
+
+func (a *app) syncBarHeight() {
+	if a.fullH <= 0 || a.total <= 0 {
+		return
+	}
+	wantH := max(1, a.fullH-a.barRows())
+	if wantH != a.h {
+		a.fit(a.total, wantH)
+	}
 }
 
 // onBar reports whether a 1-based terminal row belongs to the top bar.

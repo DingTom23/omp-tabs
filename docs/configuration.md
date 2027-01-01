@@ -71,6 +71,7 @@ appearance:
   sidebarWidth: auto
   tabBarHeight: 1
   tabWidth: normal
+  tabWrap: auto
   themeSync: follow
 
 forward:
@@ -101,6 +102,7 @@ admin:
 - `appearance.sidebarWidth` accepts `auto` or 20–80 columns. Chat keeps at least 40 columns when shown alongside the sidebar. Below 82 columns the sidebar uses the whole screen.
 - `appearance.tabBarHeight` accepts `1`, `2` or `3` rows (default `1`). Two rows add a full-width rule with a bold blue bar under the active tab; three rows add an extra active fill row above the tab strip. Very short windows fall back to one row so the content keeps at least three rows. All bar rows share the same click targets.
 - `appearance.tabWidth` accepts `compact`, `normal` (default) or `wide`. Compact hugs titles; normal gives regular tabs a comfortable minimum of 24 cells (soft cap 38); wide uses 30 cells (soft cap 44). When space tightens, padding shrinks back to natural title widths before close buttons are hidden.
+- `appearance.tabWrap` accepts `auto` (default) or `off`. In `auto` mode, both the top session tab bar and the settings tab bar wrap into up to 2 rows when tabs would drop below readable width or overflow; `off` keeps a single row. Short windows fall back automatically so the conversation pane stays usable.
 - `sound.chimes` accepts `on` or `off`. Set `sound.after` to 0–600 seconds to mute shorter turns. Zero allows turns of any length. The environment variables `OMP_TABS_SOUND=off` and `PI_NOTIFICATIONS=off` take priority.
 
 ## IME Enter guard

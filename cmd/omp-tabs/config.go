@@ -188,7 +188,19 @@ type appearanceSettings struct {
 	// Launcher-only preferences. They never reach the extension's .look.
 	TabBarHeight int    `json:"-"`
 	TabWidth     string `json:"-"`
+	TabWrap      string `json:"-"`
 	ThemeSync    string `json:"-"`
+}
+
+func (a appearanceSettings) tabWrapMode() string {
+	if strings.EqualFold(strings.TrimSpace(a.TabWrap), "off") {
+		return "off"
+	}
+	return "auto"
+}
+
+func (a appearanceSettings) tabWrapEnabled() bool {
+	return a.tabWrapMode() != "off"
 }
 
 func (s settings) nativeHint() string {
@@ -227,7 +239,7 @@ func parseSettings(data []byte) (settings, []error) {
 	chosen := map[int][]chord{}
 	where := map[int]*yaml.Node{}
 	var result settings
-	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, DetailStyle: "gutter", DetailLineNumbers: true, AccentOverride: "", TabBarHeight: 1, TabWidth: "normal", ThemeSync: "follow"}
+	result.appearance = appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, DetailStyle: "gutter", DetailLineNumbers: true, AccentOverride: "", TabBarHeight: 1, TabWidth: "normal", TabWrap: "auto", ThemeSync: "follow"}
 	result.scrolling.bar = "auto"
 	result.sound.after = 5
 	result.imeEnter = "smart"
@@ -449,6 +461,15 @@ func parseSettings(data []byte) (settings, []error) {
 			case "tabwidth":
 				if v == "compact" || v == "normal" || v == "wide" {
 					result.appearance.TabWidth = v
+					return
+				}
+			case "tabwrap":
+				switch v {
+				case "auto", "on", "true":
+					result.appearance.TabWrap = "auto"
+					return
+				case "off", "false":
+					result.appearance.TabWrap = "off"
 					return
 				}
 			case "themesync":

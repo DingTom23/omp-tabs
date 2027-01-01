@@ -62,9 +62,9 @@ func TestSettingsPage(t *testing.T) {
 	if a.settings.appearance.DetailRows != 0 {
 		t.Fatal("reset didn't restore auto height")
 	}
-	// Seven groups now include the Buddy triggers page at the end; five
-	// back-tabs from group 0 still land on Shortcuts.
-	for range 5 {
+	// Six groups include Personalize (with two sub-tabs) and Triggers at the end;
+	// four back-tabs from group 0 land on Shortcuts.
+	for range 4 {
 		press("\x1b[Z")
 	}
 	press("\r")
@@ -114,7 +114,8 @@ func TestSettingsLayoutAndMouse(t *testing.T) {
 	if a.settings.scrolling.lines() != 4 {
 		t.Fatal("missed wheel setting")
 	}
-	click(left+w/len(settingsGroups)+2, 3)
+	_, split, _ := a.settingsTabGeometry(w)
+	click(left+w/split+2, a.screenY(1))
 	if a.page.group != 1 {
 		t.Fatal("missed category")
 	}
@@ -276,11 +277,11 @@ func TestQueueDeliverySettingOverlayAndUI(t *testing.T) {
 	if slices.ContainsFunc(a.preferences(), func(r preference) bool { return r.section == "queue" && r.name == "delivery" }) {
 		t.Fatal("queue.delivery should not appear in Display & sound group")
 	}
-	a.page = &settingsPage{group: settingsOmpGroup}
+	a.page = &settingsPage{group: settingsPersonalizeGroup, sub: settingsPersonalizeLayoutSub}
 	prefs := a.preferences()
 	idx := slices.IndexFunc(prefs, func(r preference) bool { return r.section == "queue" && r.name == "delivery" })
 	if idx < 0 {
-		t.Fatal("queue.delivery missing from settings OMP customization group")
+		t.Fatal("queue.delivery missing from settings Personalize layout sub-tab")
 	}
 	if prefs[idx].display() != "跟随 OMP" {
 		t.Fatalf("default display = %q", prefs[idx].display())
@@ -318,5 +319,96 @@ func TestTabCommandOverlayEnvMatchesConfig(t *testing.T) {
 	}
 	if want := "OMP_TABS_OVERLAY=" + args[i+1]; overlayEnv != want {
 		t.Fatalf("OMP_TABS_OVERLAY = %q, want %q", overlayEnv, want)
+	}
+}
+
+func TestSettingsPersonalizeSubTabsAndNoDuplicateComposer(t *testing.T) {
+	restoreClassicTheme(t)
+	agentDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	if err := os.WriteFile(filepath.Join(agentDir, "config.yml"), []byte("theme:\n  dark: titanium\ncomposer:\n  shape: box\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := foldViewport(t, 80)
+	a.total, a.h = 80, 26
+	a.settingsFile = filepath.Join(agentDir, "omp-tabs.yml")
+	a.settings, _ = parseSettings(nil)
+	a.toggleSettings()
+	a.page.group = settingsPersonalizeGroup
+	a.ompCfg = readOmpConfig(agentDir)
+	a.themes = discoverThemes(agentDir, a.cwd, a.runtimeTheme)
+
+	// Sub-tab 0 (theme & style) must not duplicate composer.shape.
+	themeRows := a.preferences()
+	if slices.ContainsFunc(themeRows, func(r preference) bool { return r.section == "omp-composer" && r.name == "shape" }) {
+		t.Fatal("composer.shape duplicated in Theme & style sub-tab")
+	}
+	themeScreen := ansi.Strip(strings.Join(a.settingsRows(), "\n"))
+	if !strings.Contains(themeScreen, "omp config list --json") {
+		t.Fatalf("expected theme preview on sub-tab 0:\n%s", themeScreen)
+	}
+
+	// Key '2' switches to Layout & status sub-tab (which owns composer.shape and layout preview).
+	a.settingsKey(press{seq: []byte("2")})
+	if a.page.sub != settingsPersonalizeLayoutSub {
+		t.Fatalf("key '2' sub = %d, want %d", a.page.sub, settingsPersonalizeLayoutSub)
+	}
+	layoutRows := a.preferences()
+	if !slices.ContainsFunc(layoutRows, func(r preference) bool { return r.section == "omp-composer" && r.name == "shape" }) {
+		t.Fatal("composer.shape missing from Layout & status sub-tab")
+	}
+	layoutScreen := ansi.Strip(strings.Join(a.settingsRows(), "\n"))
+	if !strings.Contains(layoutScreen, "❯") {
+		t.Fatalf("expected layout preview on sub-tab 1:\n%s", layoutScreen)
+	}
+
+	// Ctrl+Left toggles back to sub-tab 0, '1' keeps it there, mouse click switches to sub-tab 1.
+	a.settingsKey(press{seq: []byte("\x1b[1;5D")})
+	if a.page.sub != settingsPersonalizeThemeSub {
+		t.Fatalf("Ctrl+Left sub = %d, want %d", a.page.sub, settingsPersonalizeThemeSub)
+	}
+	left, w, _, _ := a.settingsLayout()
+	_, _, subRow := a.settingsTabGeometry(w)
+	if subRow < 0 {
+		t.Fatal("expected visible sub-tab row")
+	}
+	a.settingsMouse(pointer{code: 0, x: left + w/2 + 2, y: a.screenY(subRow)})
+	if a.page.sub != settingsPersonalizeLayoutSub {
+		t.Fatalf("clicking right sub-tab gave %d, want %d", a.page.sub, settingsPersonalizeLayoutSub)
+	}
+	a.settingsKey(press{seq: []byte("1")})
+	if a.page.sub != settingsPersonalizeThemeSub {
+		t.Fatalf("key '1' sub = %d, want %d", a.page.sub, settingsPersonalizeThemeSub)
+	}
+}
+
+func TestSettingsTabWrapAtNarrowWidthAndMouseHits(t *testing.T) {
+	a := foldViewport(t, 45)
+	a.total, a.w, a.h = 45, 45, 22
+	a.settingsFile = filepath.Join(t.TempDir(), "omp-tabs.yml")
+	a.settings, _ = parseSettings(nil)
+	a.toggleSettings()
+
+	left, w, _, _ := a.settingsLayout()
+	tabRows, split, _ := a.settingsTabGeometry(w)
+	if tabRows != 2 || split != 3 {
+		t.Fatalf("narrow auto wrap geometry = (%d, %d), want (2, 3)", tabRows, split)
+	}
+	// Click middle item on row 2 (index split + 1 == settingsPersonalizeGroup).
+	a.settingsMouse(pointer{code: 0, x: left + w/2, y: a.screenY(2)})
+	if a.page.group != settingsPersonalizeGroup {
+		t.Fatalf("row 2 middle click selected group %d, want %d", a.page.group, settingsPersonalizeGroup)
+	}
+	// Click right item on row 1 (index split - 1 == settingsShortcutGroup).
+	a.settingsMouse(pointer{code: 0, x: left + w - 2, y: a.screenY(1)})
+	if a.page.group != settingsShortcutGroup {
+		t.Fatalf("row 1 right click selected group %d, want %d", a.page.group, settingsShortcutGroup)
+	}
+
+	// Turning tabWrap off forces a single settings tab row.
+	a.settings.appearance.TabWrap = "off"
+	tabRows, _, _ = a.settingsTabGeometry(w)
+	if tabRows != 1 {
+		t.Fatalf("tabWrap=off tabRows = %d, want 1", tabRows)
 	}
 }

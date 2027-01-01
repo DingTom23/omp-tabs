@@ -755,3 +755,124 @@ func TestPromptMouseMapsBelowTallBar(t *testing.T) {
 		t.Fatal("promptMouse consumed the last bar-row click")
 	}
 }
+
+func TestTabWrapConfigParsing(t *testing.T) {
+	s, issues := parseSettings(nil)
+	if len(issues) != 0 || s.appearance.TabWrap != "auto" || !s.appearance.tabWrapEnabled() {
+		t.Fatalf("default tabWrap = %q, issues=%v", s.appearance.TabWrap, issues)
+	}
+	for _, tc := range []struct {
+		yaml string
+		want string
+	}{
+		{"appearance:\n  tabWrap: off\n", "off"},
+		{"appearance:\n  tabWrap: false\n", "off"},
+		{"appearance:\n  tabWrap: auto\n", "auto"},
+		{"appearance:\n  tabWrap: on\n", "auto"},
+		{"appearance:\n  tabWrap: true\n", "auto"},
+	} {
+		got, errs := parseSettings([]byte(tc.yaml))
+		if len(errs) != 0 || got.appearance.TabWrap != tc.want {
+			t.Fatalf("%q => %q, errs=%v", tc.yaml, got.appearance.TabWrap, errs)
+		}
+	}
+	if bad, errs := parseSettings([]byte("appearance:\n  tabWrap: three\n")); len(errs) == 0 || bad.appearance.TabWrap != "auto" {
+		t.Fatalf("invalid tabWrap accepted: %+v errs=%v", bad.appearance, errs)
+	}
+	if strings.Contains(string(s.look()), "tabWrap") {
+		t.Fatalf("look leaked launcher-only tabWrap: %s", s.look())
+	}
+}
+
+func TestTwoRowTabWrapLayoutRuleAndOverflow(t *testing.T) {
+	tabs := func(n int) []label {
+		out := make([]label, n)
+		for i := range n {
+			out[i] = label{number: i + 1, name: fmt.Sprintf("session-tab-%d", i+1)}
+		}
+		return out
+	}
+	// Few tabs stay on a single row.
+	if shouldWrapTabs(tabs(2), 100, "normal") {
+		t.Fatal("2 tabs on 100 cols should stay 1 row")
+	}
+	// Crowded tabs wrap to 2 rows (max 2).
+	many := tabs(7)
+	if !shouldWrapTabs(many, 80, "normal") {
+		t.Fatal("7 tabs on 80 cols should wrap to 2 rows")
+	}
+	lines, flat, rowHits, _ := renderBarViewRows(many, 0, 80, 0, barView{mode: "normal", rows: 2, wrap: true})
+	if len(lines) != 2 || len(rowHits) != 2 || len(flat) == 0 {
+		t.Fatalf("wrapped frame shape: lines=%d rowHits=%d flat=%d", len(lines), len(rowHits), len(flat))
+	}
+	for i, line := range lines {
+		if ansi.StringWidth(line) != 80 {
+			t.Fatalf("row %d width = %d, want 80", i, ansi.StringWidth(line))
+		}
+	}
+	// tabWrap off keeps a single row even when crowded.
+	singleLines, _, singleRowHits, _ := renderBarViewRows(many, 0, 80, 0, barView{mode: "normal", rows: 1, wrap: false})
+	if len(singleLines) != 1 || len(singleRowHits) != 1 {
+		t.Fatalf("wrap=false produced %d lines, %d rowHits", len(singleLines), len(singleRowHits))
+	}
+	// Greedy Row 0 stability: adding an 8th tab does not move Row 0 tabs when Row 1 still fits.
+	ms7 := layoutTwoRows(many, 0, 80, 80, 0, "normal")
+	ms8 := layoutTwoRows(tabs(8), 0, 80, 80, 0, "normal")
+	if ms7.offsets[1] != ms8.offsets[1] {
+		t.Fatalf("Row 0 split drifted on append: %d -> %d", ms7.offsets[1], ms8.offsets[1])
+	}
+	// With TabBarHeight >= 2 (3 rows total): bottom rule stays dim when active tab is on Row 0,
+	// and highlights active tab columns only when active tab is on Row 1.
+	onRow0, _, _, _ := renderBarViewRows(many, 0, 80, 0, barView{mode: "normal", rows: 3, wrap: true})
+	if strings.Contains(onRow0[2], "━") {
+		t.Fatalf("bottom rule should not highlight when active tab is on Row 0: %q", onRow0[2])
+	}
+	onRow1, _, _, _ := renderBarViewRows(many, len(many)-1, 80, 0, barView{mode: "normal", rows: 3, wrap: true})
+	if !strings.Contains(onRow1[2], "━") {
+		t.Fatalf("bottom rule should highlight active tab on Row 1: %q", onRow1[2])
+	}
+}
+
+func TestTwoRowTabBarMouseClicksAndSyncBarHeight(t *testing.T) {
+	a := foldViewport(t, 80)
+	a.total, a.w, a.fullH, a.h = 80, 80, 24, 23
+	a.settings, _ = parseSettings(nil)
+	a.tabs = nil
+	for i := range 7 {
+		a.tabs = append(a.tabs, &tab{id: fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1), label: label{number: i + 1, name: fmt.Sprintf("long-session-%d", i+1)}})
+	}
+	a.active = a.tabs[0]
+	a.current = 0
+	if a.barTabRows() != 2 || a.barRows() != 2 {
+		t.Fatalf("expected 2-row wrapped bar: tabRows=%d barRows=%d", a.barTabRows(), a.barRows())
+	}
+	a.syncBarHeight()
+	if a.h != 22 {
+		t.Fatalf("syncBarHeight gave h=%d, want 22", a.h)
+	}
+	labels := make([]label, len(a.tabs))
+	for i, tb := range a.tabs {
+		labels[i] = a.tabLabel(tb)
+	}
+	_, a.hits, a.barRowHits, a.first = a.barFrame(labels)
+	if len(a.barRowHits) != 2 || len(a.barRowHits[1]) == 0 {
+		t.Fatalf("expected hits on both rows: %+v", a.barRowHits)
+	}
+	// Click first tab on Row 1 (y=2) and verify row-aware action lookup hits Row 1, not Row 0.
+	var row1Tab hit
+	for _, h := range a.barRowHits[1] {
+		if h.action >= 0 && h.action < len(a.tabs) {
+			row1Tab = h
+			break
+		}
+	}
+	got := a.barActionAt(pointer{code: 0, x: row1Tab.from + 1, y: 2})
+	if got != row1Tab.action {
+		t.Fatalf("row 2 click returned %d, want %d", got, row1Tab.action)
+	}
+	// Short window falls back to 1 row so chat pane keeps usable height.
+	a.fullH = 5
+	if a.barRows() != 1 {
+		t.Fatalf("short window fallback barRows = %d, want 1", a.barRows())
+	}
+}

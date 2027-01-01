@@ -98,7 +98,8 @@ func TestSettingsOmpGroupLivePreviewAndReorderKeys(t *testing.T) {
 	a.settingsFile = filepath.Join(agentDir, "omp-tabs.yml")
 	a.settings, _ = parseSettings(nil)
 	a.toggleSettings()
-	a.page.group = settingsOmpGroup
+	a.page.group = settingsPersonalizeGroup
+	a.page.sub = settingsPersonalizeLayoutSub
 	a.ompCfg = readOmpConfig(agentDir)
 
 	rows := a.preferences()

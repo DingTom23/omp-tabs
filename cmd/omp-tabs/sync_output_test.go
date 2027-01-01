@@ -146,7 +146,7 @@ func TestTopBarGlideBreathingFlashAndFadeEffects(t *testing.T) {
 	t0 := time.Now()
 	a.animNow = t0
 	labels := []label{a.tabLabel(a.tabs[0]), a.tabLabel(a.tabs[1])}
-	_, hits, _ := a.barFrame(labels)
+	_, hits, _, _ := a.barFrame(labels)
 	from0, to0, ok0 := activeColumns(hits, 0)
 	from1, to1, ok1 := activeColumns(hits, 1)
 	if !ok0 || !ok1 || from1 <= from0 {
@@ -159,7 +159,7 @@ func TestTopBarGlideBreathingFlashAndFadeEffects(t *testing.T) {
 	// Mid-flight (~halfway) indicator sits between start and target with glow active.
 	a.barGlideStart = t0
 	a.animNow = t0.Add(barGlideDuration / 3)
-	midRows, _, _ := a.barFrame([]label{a.tabLabel(a.tabs[0]), a.tabLabel(a.tabs[1])})
+	midRows, _, _, _ := a.barFrame([]label{a.tabLabel(a.tabs[0]), a.tabLabel(a.tabs[1])})
 	if !a.barGlideActive {
 		t.Fatal("glide ended too early")
 	}
@@ -213,7 +213,7 @@ func TestTopBarGlideBreathingFlashAndFadeEffects(t *testing.T) {
 	if d := a.barAnimationCadence(t0); d == 0 {
 		t.Fatal("expected active cadence during copied fade-out")
 	}
-	fadeRows, _, _ := a.barFrame([]label{a.tabLabel(a.tabs[0]), a.tabLabel(a.tabs[1])})
+	fadeRows, _, _, _ := a.barFrame([]label{a.tabLabel(a.tabs[0]), a.tabLabel(a.tabs[1])})
 	if strings.Contains(fadeRows[0], stateGreen) {
 		t.Fatalf("expected copied text to fade from full stateGreen: %q", fadeRows[0])
 	}

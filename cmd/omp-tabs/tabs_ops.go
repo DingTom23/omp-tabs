@@ -111,7 +111,7 @@ func (a *app) evictTab(victim *tab) int {
 	}
 	a.tabs = slices.Delete(a.tabs, idx, idx+1)
 	a.cycle = nil
-	a.hits = nil
+	a.clearBarHits()
 	a.renumberTabs()
 	a.barDirty = true
 	if a.switcher != nil {
@@ -134,7 +134,7 @@ func (a *app) placeNewTab(t, victim *tab) int {
 		a.tabs = slices.Insert(a.tabs, pos, t)
 	}
 	a.renumberTabs()
-	a.hits = nil
+	a.clearBarHits()
 	a.selectTab(pos)
 	return pos
 }
@@ -306,7 +306,8 @@ func (a *app) tabsChanged() {
 	}
 	a.syncPanelCursor()
 	a.cycle = nil
-	a.hits = nil
+	a.clearBarHits()
+	a.syncBarHeight()
 	a.checkpoint()
 	a.dirty, a.barDirty = true, true
 }
@@ -387,18 +388,13 @@ func (a *app) ensureBarHits() {
 	if total <= 0 {
 		return
 	}
-	bw := total
-	if button := a.panelButton(); button != "" && total >= 52 {
-		bw -= ansi.StringWidth(button)
-		if bw < 1 {
-			bw = 1
-		}
-	}
-	_, a.hits, _ = bar(labels, a.current, bw, a.first, a.settings.appearance.TabWidth)
-	a.hits = visibleBarHits(a.hits, bw, a.flash)
-	if a.panelButton() != "" && total >= 52 {
-		a.hits = append(a.hits, hit{bw, total, toggleSidebar})
-	}
+	_, a.hits, a.barRowHits, _ = renderBarViewRows(labels, a.current, total, a.first, barView{
+		mode:   a.settings.appearance.TabWidth,
+		rows:   a.barRows(),
+		wrap:   a.settings.appearance.tabWrapEnabled(),
+		flash:  a.flash,
+		button: a.panelButton(),
+	})
 }
 
 func (a *app) startRename(t *tab) bool {

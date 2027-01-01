@@ -134,6 +134,7 @@ type app struct {
 	find                      *findState
 	pendingSub                *pendingSubOpen
 	hits                      []hit
+	barRowHits                [][]hit
 	current, w, h, first      int
 	frames                    []string
 	barFrames                 []string
@@ -170,7 +171,7 @@ type app struct {
 	modelPick                 *modelPickerState
 	menu                      *tabMenuState
 	barClick                  *tab
-	barClickX                 int
+	barClickX, barClickY      int
 	barClickAt                time.Time
 	scrollCols                int            // right-hand scrollbar strip reserved columns
 	scrollDrag                *scrollBarDrag // active pointer capture while dragging the thumb
@@ -317,7 +318,7 @@ func (a *app) openTabInBackground(id, model, effort string) error {
 	a.tabs = append(a.tabs, t)
 	a.renumberTabs()
 	a.checkpoint()
-	a.hits = nil
+	a.clearBarHits()
 	a.barDirty, a.dirty = true, true
 	return nil
 }
@@ -536,7 +537,7 @@ func (a *app) selectTab(i int) {
 	a.active.scrollEsc = time.Time{}
 	a.activity = activityBar{}
 	a.current = i
-	a.hits = nil
+	a.clearBarHits()
 	a.active.unread = false
 	a.active.stateError = false
 	a.active.stateMessage = false
@@ -1228,7 +1229,7 @@ func (a *app) pointer(p pointer) {
 				a.setCardHover(a.active, "")
 			}
 			a.ensureBarHits()
-			a.setBarHover(tabAt(a.hits, p.x-1))
+			a.setBarHover(a.barActionAt(p))
 			return
 		}
 		a.setBarHover(ignore)
@@ -1329,8 +1330,8 @@ func (a *app) pointer(p pointer) {
 	// Selecting a compressed tab can put its newly visible close button
 	// under the pointer. Resolve the stationary double click first.
 	if a.onBar(p.y) && p.code == 0 && !p.release && a.barClick != nil &&
-		a.barClick == a.active && !a.active.buddy && p.x == a.barClickX && time.Since(a.barClickAt) <= doubleClickWindow &&
-		a.tabIndexAtHit(p.x-1) == a.current {
+		a.barClick == a.active && !a.active.buddy && p.x == a.barClickX && p.y == a.barClickY && time.Since(a.barClickAt) <= doubleClickWindow &&
+		a.tabIndexAt(p) == a.current {
 		a.barClick = nil
 		a.startRename(a.active)
 		return
@@ -1340,7 +1341,7 @@ func (a *app) pointer(p pointer) {
 	}
 	if a.onBar(p.y) && !p.release && p.code == 1 {
 		a.barClick = nil
-		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
+		if i := a.tabIndexAt(p); i >= 0 {
 			a.requestClose(i)
 		}
 		return
@@ -1351,7 +1352,7 @@ func (a *app) pointer(p pointer) {
 		a.dragSource = nil
 		a.dragMoved = false
 		a.setDragTarget(-1)
-		if i := a.tabIndexAtHit(p.x - 1); i >= 0 {
+		if i := a.tabIndexAt(p); i >= 0 {
 			a.openTabMenu(i, p.x)
 		}
 		return
@@ -1359,7 +1360,7 @@ func (a *app) pointer(p pointer) {
 	if a.onBar(p.y) && p.code == 32 && a.dragSource != nil {
 		a.barClick = nil
 		a.dragMoved = true
-		dst := a.tabIndexAtHit(p.x - 1)
+		dst := a.tabIndexAt(p)
 		from := slices.Index(a.tabs, a.dragSource)
 		if dst >= 0 && dst < len(a.tabs) && from >= 0 && dst != from &&
 			!a.tabs[from].buddy && !a.tabs[dst].buddy &&
@@ -1372,7 +1373,7 @@ func (a *app) pointer(p pointer) {
 	}
 	if p.release && a.clickBar {
 		if a.onBar(p.y) && a.dragSource != nil && a.dragMoved {
-			dst := tabAt(a.hits, p.x-1)
+			dst := a.barActionAt(p)
 			from := slices.Index(a.tabs, a.dragSource)
 			if dst >= 0 && dst < len(a.tabs) && from >= 0 && dst != from &&
 				!a.tabs[from].buddy && !a.tabs[dst].buddy &&
@@ -1389,12 +1390,12 @@ func (a *app) pointer(p pointer) {
 	if a.onBar(p.y) {
 		if !p.release && p.code == 0 {
 			a.clickBar = true
-			id := tabAt(a.hits, p.x-1)
+			id := a.barActionAt(p)
 			a.dragSource = nil
 			a.dragMoved = false
 			a.setDragTarget(-1)
 			if id >= 0 && id < len(a.tabs) {
-				a.barClickX = p.x
+				a.barClickX, a.barClickY = p.x, p.y
 				// A second click on Buddy returns to the previous tab instead of
 				// starting an in-place rename; rename lives in its context menu.
 				if !a.tabs[id].buddy && a.noteBarClick(a.tabs[id], time.Now()) {
@@ -1521,7 +1522,7 @@ func (a *app) exited(t *tab, err error) {
 		a.dirty, a.barDirty = true, true
 	}
 	a.cycle = nil
-	a.hits = nil
+	a.clearBarHits()
 	a.barDirty = true
 	if a.switcher != nil {
 		a.dirty = true
@@ -1597,7 +1598,7 @@ func (a *app) remove(t *tab, err error) {
 	if a.buddyReturn == t {
 		a.buddyReturn = nil
 	}
-	a.hits = nil
+	a.clearBarHits()
 	a.barDirty = true
 	if a.switcher != nil {
 		a.dirty = true
@@ -1667,7 +1668,7 @@ func (a *app) fit(w, h int) {
 	a.side.frames = nil
 	a.side.top = 0
 	a.h = h
-	a.hits = nil
+	a.clearBarHits()
 	a.frames = nil
 	a.barFrames = nil
 	a.cursorValid = false
@@ -1870,13 +1871,18 @@ func (a *app) paint() {
 	}
 	drawPanel := a.barDirty || a.side.frames == nil
 	if a.barDirty || fullRedraw {
+		a.syncBarHeight()
+		if a.frames == nil {
+			fullRedraw = true
+		}
 		labels := make([]label, len(a.tabs))
 		for i, s := range a.tabs {
 			labels[i] = a.tabLabel(s)
 		}
-		rows, hits, first := a.barFrame(labels)
+		rows, hits, rowHits, first := a.barFrame(labels)
 		a.first = first
 		a.hits = hits
+		a.barRowHits = rowHits
 		if len(a.barFrames) != len(rows) {
 			a.barFrames = make([]string, len(rows))
 			for i := range a.barFrames {

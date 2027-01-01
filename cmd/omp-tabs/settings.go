@@ -40,8 +40,10 @@ func (a *app) reloadSettings(stamp string) {
 	a.dirty, a.barDirty = true, true
 	heightChanged := prev.appearance.TabBarHeight > 0 && s.appearance.TabBarHeight != prev.appearance.TabBarHeight
 	widthChanged := prev.appearance.TabWidth != "" && s.appearance.TabWidth != prev.appearance.TabWidth
+	wrapChanged := prev.appearance.tabWrapMode() != s.appearance.tabWrapMode()
 	scrollBarChanged := prev.scrolling.barMode() != s.scrolling.barMode()
-	if heightChanged {
+	barHeightChanged := heightChanged || oldRows != a.barRows()
+	if barHeightChanged {
 		if a.fullH <= 0 {
 			a.fullH = a.h + oldRows
 		}
@@ -49,9 +51,9 @@ func (a *app) reloadSettings(stamp string) {
 	} else if (a.side.open && prev.sidebar != s.sidebar) || (scrollBarChanged && a.total > 0) {
 		a.fit(a.total, a.h)
 	}
-	if widthChanged && !heightChanged {
+	if (widthChanged || wrapChanged) && !barHeightChanged {
 		a.barDirty = true
-		a.hits = nil
+		a.clearBarHits()
 	}
 	a.applyActiveTheme()
 	if prev.sameLook(s) {
@@ -86,12 +88,12 @@ type themePickerState struct {
 }
 
 type settingsPage struct {
-	group, index, top int
-	capture           bool
-	message           string
-	mcpItems          []mcpServerItem
-	mcpErr            string
-	themePicker       *themePickerState
+	group, sub, index, top int
+	capture                bool
+	message                string
+	mcpItems               []mcpServerItem
+	mcpErr                 string
+	themePicker            *themePickerState
 }
 
 func (a *app) closeSettings() {
@@ -171,6 +173,7 @@ func (a *app) preferences() []preference {
 		number("appearance", "sidebarWidth", local("侧边栏宽度", "Sidebar width"), local("自动约为窗口的四分之一。窄窗口中侧边栏占满屏幕。", "Auto uses about a quarter of the window. Narrow windows use full screen."), s.sidebar, 20, 80, local(" 列", " cols"), "auto")
 		number("appearance", "tabBarHeight", local("顶栏行数", "Tab bar rows"), local("1 行最紧凑；2、3 行加高以显示活动标签底条。矮窗口会自动回退到 1 行。", "One row is most compact; 2 or 3 rows add an active underline rule. Short windows fall back to one row."), s.appearance.TabBarHeight, 1, 3, lines, "")
 		choice("appearance", "tabWidth", local("标签宽度", "Tab width"), local("宽裕时标签的舒适宽度：紧凑贴合标题，标准至少 24 列，宽松至少 30 列。", "Comfortable width when space allows: compact hugs titles, normal starts at 24 cells, wide at 30."), s.appearance.TabWidth, "compact", "normal", "wide")
+		choice("appearance", "tabWrap", local("多行标签", "Multi-row tabs"), local("标签挤到低于可读宽度或溢出时自动折成最多 2 层（顶栏与设置页同步）；关闭后始终保持单行。", "Automatically wrap tabs into up to 2 rows when below readable width or overflowing (top bar and settings); Off keeps one row."), s.appearance.tabWrapMode(), "off", "auto")
 		choice("scroll", "bar", local("右侧滚动条", "Right scrollbar"), local("Codex 风格对话进度条：点击轨道跳转、拖动滑块翻历史。自动：滚离底部时显示；开启：有历史时始终显示。", "Codex-style transcript scrollbar: click the track to jump and drag the thumb. Auto shows it when scrolled up; On always shows it when history overflows."), s.scrolling.barMode(), "off", "auto", "on")
 	case 1:
 		choice("appearance", "motion", local("动效", "Motion"), local("控制状态点、工作指示和流光。OMP 的减少动效设置优先。", "Animate status dots and highlights. OMP reduced motion takes priority."), s.appearance.Motion, "off", "subtle", "full")
@@ -183,114 +186,108 @@ func (a *app) preferences() []preference {
 		}
 		choice("sound", "chimes", local("提示音", "Chimes"), hint, onOff(!s.sound.off), "off", "on")
 		number("sound", "after", local("提示音等待时间", "Chime delay"), local("短于此时间的对话回合静音。0 秒表示不限时长。", "Mute turns shorter than this. Zero allows turns of any length."), s.sound.after, 0, 600, local(" 秒", " s"), "")
-	case settingsOmpGroup:
+	case settingsPersonalizeGroup:
 		if a.ompCfg.ThemeDark == "" {
 			a.ompCfg = readOmpConfig(ompAgentDir())
 		}
-		presetOpts := make([]string, 0, len(ompLayoutPresets))
-		for _, pr := range ompLayoutPresets {
-			presetOpts = append(presetOpts, pr.ID)
+		if a.page.sub == settingsPersonalizeLayoutSub {
+			presetOpts := make([]string, 0, len(ompLayoutPresets))
+			for _, pr := range ompLayoutPresets {
+				presetOpts = append(presetOpts, pr.ID)
+			}
+			curPreset := detectLayoutPreset(a.ompCfg)
+			if curPreset == "custom" {
+				presetOpts = append(presetOpts, "custom")
+			}
+			choice("omp-layout", "preset", local("布局预设", "Layout preset"),
+				local("一键切换 Claude Code 极简风、模型放左边、OMP 经典 Powerline 或极简专注。", "One-key switch between Claude Code, Model-left, OMP Powerline, Minimal focus, or Full telemetry."),
+				curPreset, presetOpts...)
+			curShape := cmp.Or(a.ompCfg.ComposerShape, "box")
+			shapeOpts := append([]string(nil), composerShapeOptions...)
+			if !slices.Contains(shapeOpts, curShape) {
+				shapeOpts = append(shapeOpts, curShape)
+			}
+			choice("omp-composer", "shape", local("输入框形态", "Composer shape"),
+				local("claude 为 Claude Code 横线风格；box 为圆角框；borderless 为无边框。", "claude uses Claude Code horizontal rules; box uses rounded borders; borderless has none."),
+				curShape, shapeOpts...)
+			curSep := cmp.Or(a.ompCfg.StatusLine.Separator, "powerline")
+			sepOpts := append([]string(nil), statusSeparatorOptions...)
+			if !slices.Contains(sepOpts, curSep) {
+				sepOpts = append(sepOpts, curSep)
+			}
+			choice("omp-status", "separator", local("状态栏分隔符", "Status separator"),
+				local("状态栏分段之间的分隔样式（claude 形态下自动用极简 · 分隔）。", "Separator between status line segments (claude shape renders minimal · dots)."),
+				curSep, sepOpts...)
+			showProv := a.ompCfg.StatusLine.ShowProvider == nil || *a.ompCfg.StatusLine.ShowProvider
+			choice("omp-status-opt", "showProvider", local("模型显示供应商", "Model provider"),
+				local("关闭后 model 分段只显示干净的模型名，更接近 Claude Code 简洁感。", "Hide the provider suffix so the model segment shows only the clean model name."),
+				onOff(showProv), "off", "on")
+			for _, seg := range statusSegmentDefs {
+				side, _ := segmentSlot(a.ompCfg.StatusLine, seg.ID)
+				choice("omp-status-seg", seg.ID, local(seg.LabelZh, seg.LabelEn),
+					local("←→ 切换 隐藏 / 左侧 / 右侧；按 [ / ] 或 Shift+←→ 调整同侧顺序。", "←→ cycles Hidden / Left / Right; press [ / ] or Shift+←→ to reorder within that side."),
+					side, "off", "left", "right")
+			}
+			choice("queue", "delivery", local("排队消息发送", "Queued messages"),
+				local("忙时连续回车排队的追问/纠偏消息：合并一次发送会在下个节点一次性全发给模型，逐条发送则一轮发一条。",
+					"How queued steering and follow-up messages are delivered when busy: all together at the next turn, or one at a time."),
+				s.queueMode(), "default", "all", "one-at-a-time")
+		} else {
+			if len(a.themes) == 0 {
+				a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+			}
+			var darkOpts, lightOpts []string
+			for _, th := range a.themeOptions("dark") {
+				darkOpts = append(darkOpts, th.ID)
+			}
+			for _, th := range a.themeOptions("light") {
+				lightOpts = append(lightOpts, th.ID)
+			}
+			curDark := cmp.Or(a.ompCfg.ThemeDark, "titanium")
+			curLight := cmp.Or(a.ompCfg.ThemeLight, "light")
+			choice("omp-theme", "dark", local("深色主题", "Dark theme"),
+				local("切换 OMP 深色主题并同步外壳配色。Enter 打开可搜索的全部主题列表，←→ 逐个切换。", "Switch OMP dark theme and sync shell colors. Enter opens a searchable list of every theme; ←→ cycles."),
+				curDark, darkOpts...)
+			choice("omp-theme", "light", local("浅色主题", "Light theme"),
+				local("切换 OMP 浅色主题（浅色终端背景时自动启用）。Enter 打开可搜索列表。", "Switch OMP light theme (used on light terminal backgrounds). Enter opens a searchable list."),
+				curLight, lightOpts...)
+			choice("appearance", "themeSync", local("外壳配色", "Shell theme"),
+				local("跟随 OMP 当前主题自动换色，或保持 OMP Tabs 经典蓝灰。", "Follow the active OMP theme or keep classic OMP Tabs slate blue."),
+				cmp.Or(s.appearance.ThemeSync, "follow"), "follow", "classic")
+			choice("appearance", "detailStyle", local("命令详情样式", "Detail style"),
+				local("细槽微面：发丝行号槽 + 命令微色面；纯净微面：无行号清爽面；极简呼吸：零底色。", "Gutter: hairline rail + numbers + subtle command bar; Surface: clean tint without numbers; Minimal: borderless."),
+				cmp.Or(s.appearance.DetailStyle, "gutter"), "gutter", "surface", "minimal")
+			choice("appearance", "detailLineNumbers", local("详情行号", "Detail line numbers"),
+				local("在细槽微面样式下显示行号，报错行自动高亮叹号。", "Show line numbers in gutter detail style, highlighting error lines."),
+				onOff(s.appearance.DetailLineNumbers), "off", "on")
+			var accOpts []string
+			for _, p := range accentPresets {
+				accOpts = append(accOpts, p.Hex)
+			}
+			curAcc := strings.ToLower(strings.TrimSpace(s.appearance.AccentOverride))
+			if !slices.Contains(accOpts, curAcc) {
+				accOpts = append(accOpts, curAcc)
+			}
+			choice("appearance", "accentOverride", local("强调色微调", "Accent tint"),
+				local("临时覆盖当前主题的主强调色与边框微光，可再另存为自定义主题。", "Override accent and border tint over the current theme; save as a custom theme below."),
+				curAcc, accOpts...)
+			curSym := cmp.Or(a.ompCfg.SymbolPreset, "unicode")
+			symOpts := append([]string(nil), symbolPresetOptions...)
+			if !slices.Contains(symOpts, curSym) {
+				symOpts = append(symOpts, curSym)
+			}
+			choice("omp-symbol", "symbolPreset", local("OMP 图标集", "Symbol preset"),
+				local("保存到 ~/.omp/agent/config.yml 的 symbolPreset（新会话或 /reload 生效）。", "Saved to symbolPreset in ~/.omp/agent/config.yml (applies on new session or /reload)."),
+				curSym, symOpts...)
+			rows = append(rows, preference{
+				section: "omp-theme-save",
+				name:    "save",
+				kind:    "action",
+				label:   local("另存为自定义主题", "Save as custom theme"),
+				value:   local("Enter 导出 JSON", "Enter to save"),
+				help:    local("基于当前主题与强调色微调生成 OMP 标准 JSON，写入 ~/.omp/agent/themes/ 并立即启用。", "Save the active theme + accent tint as an OMP JSON file in ~/.omp/agent/themes/ and activate it."),
+			})
 		}
-		curPreset := detectLayoutPreset(a.ompCfg)
-		if curPreset == "custom" {
-			presetOpts = append(presetOpts, "custom")
-		}
-		choice("omp-layout", "preset", local("布局预设", "Layout preset"),
-			local("一键切换 Claude Code 极简风、模型放左边、OMP 经典 Powerline 或极简专注。", "One-key switch between Claude Code, Model-left, OMP Powerline, Minimal focus, or Full telemetry."),
-			curPreset, presetOpts...)
-		curShape := cmp.Or(a.ompCfg.ComposerShape, "box")
-		shapeOpts := append([]string(nil), composerShapeOptions...)
-		if !slices.Contains(shapeOpts, curShape) {
-			shapeOpts = append(shapeOpts, curShape)
-		}
-		choice("omp-composer", "shape", local("输入框形态", "Composer shape"),
-			local("claude 为 Claude Code 横线风格；box 为圆角框；borderless 为无边框。", "claude uses Claude Code horizontal rules; box uses rounded borders; borderless has none."),
-			curShape, shapeOpts...)
-		curSep := cmp.Or(a.ompCfg.StatusLine.Separator, "powerline")
-		sepOpts := append([]string(nil), statusSeparatorOptions...)
-		if !slices.Contains(sepOpts, curSep) {
-			sepOpts = append(sepOpts, curSep)
-		}
-		choice("omp-status", "separator", local("状态栏分隔符", "Status separator"),
-			local("状态栏分段之间的分隔样式（claude 形态下自动用极简 · 分隔）。", "Separator between status line segments (claude shape renders minimal · dots)."),
-			curSep, sepOpts...)
-		showProv := a.ompCfg.StatusLine.ShowProvider == nil || *a.ompCfg.StatusLine.ShowProvider
-		choice("omp-status-opt", "showProvider", local("模型显示供应商", "Model provider"),
-			local("关闭后 model 分段只显示干净的模型名，更接近 Claude Code 简洁感。", "Hide the provider suffix so the model segment shows only the clean model name."),
-			onOff(showProv), "off", "on")
-		for _, seg := range statusSegmentDefs {
-			side, _ := segmentSlot(a.ompCfg.StatusLine, seg.ID)
-			choice("omp-status-seg", seg.ID, local(seg.LabelZh, seg.LabelEn),
-				local("←→ 切换 隐藏 / 左侧 / 右侧；按 [ / ] 或 Shift+←→ 调整同侧顺序。", "←→ cycles Hidden / Left / Right; press [ / ] or Shift+←→ to reorder within that side."),
-				side, "off", "left", "right")
-		}
-		choice("queue", "delivery", local("排队消息发送", "Queued messages"),
-			local("忙时连续回车排队的追问/纠偏消息：合并一次发送会在下个节点一次性全发给模型，逐条发送则一轮发一条。",
-				"How queued steering and follow-up messages are delivered when busy: all together at the next turn, or one at a time."),
-			s.queueMode(), "default", "all", "one-at-a-time")
-	case settingsThemeGroup:
-		if len(a.themes) == 0 {
-			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
-		}
-		var darkOpts, lightOpts []string
-		for _, th := range a.themeOptions("dark") {
-			darkOpts = append(darkOpts, th.ID)
-		}
-		for _, th := range a.themeOptions("light") {
-			lightOpts = append(lightOpts, th.ID)
-		}
-		curDark := cmp.Or(a.ompCfg.ThemeDark, "titanium")
-		curLight := cmp.Or(a.ompCfg.ThemeLight, "light")
-		choice("omp-theme", "dark", local("深色主题", "Dark theme"),
-			local("切换 OMP 深色主题并同步外壳配色。Enter 打开可搜索的全部主题列表，←→ 逐个切换。", "Switch OMP dark theme and sync shell colors. Enter opens a searchable list of every theme; ←→ cycles."),
-			curDark, darkOpts...)
-		choice("omp-theme", "light", local("浅色主题", "Light theme"),
-			local("切换 OMP 浅色主题（浅色终端背景时自动启用）。Enter 打开可搜索列表。", "Switch OMP light theme (used on light terminal backgrounds). Enter opens a searchable list."),
-			curLight, lightOpts...)
-		choice("appearance", "themeSync", local("外壳配色", "Shell theme"),
-			local("跟随 OMP 当前主题自动换色，或保持 OMP Tabs 经典蓝灰。", "Follow the active OMP theme or keep classic OMP Tabs slate blue."),
-			cmp.Or(s.appearance.ThemeSync, "follow"), "follow", "classic")
-		choice("appearance", "detailStyle", local("命令详情样式", "Detail style"),
-			local("细槽微面：发丝行号槽 + 命令微色面；纯净微面：无行号清爽面；极简呼吸：零底色。", "Gutter: hairline rail + numbers + subtle command bar; Surface: clean tint without numbers; Minimal: borderless."),
-			cmp.Or(s.appearance.DetailStyle, "gutter"), "gutter", "surface", "minimal")
-		choice("appearance", "detailLineNumbers", local("详情行号", "Detail line numbers"),
-			local("在细槽微面样式下显示行号，报错行自动高亮叹号。", "Show line numbers in gutter detail style, highlighting error lines."),
-			onOff(s.appearance.DetailLineNumbers), "off", "on")
-		var accOpts []string
-		for _, p := range accentPresets {
-			accOpts = append(accOpts, p.Hex)
-		}
-		curAcc := strings.ToLower(strings.TrimSpace(s.appearance.AccentOverride))
-		if !slices.Contains(accOpts, curAcc) {
-			accOpts = append(accOpts, curAcc)
-		}
-		choice("appearance", "accentOverride", local("强调色微调", "Accent tint"),
-			local("临时覆盖当前主题的主强调色与边框微光，可再另存为自定义主题。", "Override accent and border tint over the current theme; save as a custom theme below."),
-			curAcc, accOpts...)
-		curShape := cmp.Or(a.ompCfg.ComposerShape, "box")
-		shapeOpts := append([]string(nil), composerShapeOptions...)
-		if !slices.Contains(shapeOpts, curShape) {
-			shapeOpts = append(shapeOpts, curShape)
-		}
-		choice("omp-composer", "shape", local("OMP 输入框", "Composer shape"),
-			local("保存到 ~/.omp/agent/config.yml 的 composer.shape（新会话或 /reload 生效）。", "Saved to composer.shape in ~/.omp/agent/config.yml (applies on new session or /reload)."),
-			curShape, shapeOpts...)
-		curSym := cmp.Or(a.ompCfg.SymbolPreset, "unicode")
-		symOpts := append([]string(nil), symbolPresetOptions...)
-		if !slices.Contains(symOpts, curSym) {
-			symOpts = append(symOpts, curSym)
-		}
-		choice("omp-symbol", "symbolPreset", local("OMP 图标集", "Symbol preset"),
-			local("保存到 ~/.omp/agent/config.yml 的 symbolPreset（新会话或 /reload 生效）。", "Saved to symbolPreset in ~/.omp/agent/config.yml (applies on new session or /reload)."),
-			curSym, symOpts...)
-		rows = append(rows, preference{
-			section: "omp-theme-save",
-			name:    "save",
-			kind:    "action",
-			label:   local("另存为自定义主题", "Save as custom theme"),
-			value:   local("Enter 导出 JSON", "Enter to save"),
-			help:    local("基于当前主题与强调色微调生成 OMP 标准 JSON，写入 ~/.omp/agent/themes/ 并立即启用。", "Save the active theme + accent tint as an OMP JSON file in ~/.omp/agent/themes/ and activate it."),
-		})
 	case settingsTriggerGroup:
 		choice("triggers", "hookBack", local("派活完成回调", "Hook-back receipts"),
 			local("Buddy 通过 message_session 派出的任务完成、失败或中止时，自动把回执送回 Buddy；仅响应显式派活，不增加日常打扰。",
@@ -381,6 +378,12 @@ func (r preference) display() string {
 			"auto": local("滚离底部时", "When scrolled up"),
 			"on":   local("始终显示", "Always"),
 		}[r.value]
+	}
+	if r.section == "appearance" && r.name == "tabWrap" {
+		if r.value == "off" {
+			return local("关闭", "Off")
+		}
+		return local("自动 · 2 层", "Auto (2 rows)")
 	}
 	if r.section == "appearance" && r.name == "themeSync" {
 		return map[string]string{
@@ -889,9 +892,23 @@ func (a *app) settingsKey(k press) bool {
 		*p = settingsPage{group: group}
 		if group == settingsMcpGroup {
 			a.refreshProjectMcp()
-		} else if group == settingsThemeGroup || group == settingsOmpGroup {
+		} else if group == settingsPersonalizeGroup {
 			a.ompCfg = readOmpConfig(ompAgentDir())
-			if group == settingsThemeGroup {
+			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+		}
+	case p.group == settingsPersonalizeGroup && ((c.mods == 0 && (c.key == '1' || c.key == '2')) || (c.mods == ctrlMod && (c.key == keyLeft || c.key == keyRight))):
+		nextSub := p.sub
+		if c.key == '1' {
+			nextSub = settingsPersonalizeThemeSub
+		} else if c.key == '2' {
+			nextSub = settingsPersonalizeLayoutSub
+		} else {
+			nextSub = (p.sub + 1) % len(personalizeSubGroups)
+		}
+		if nextSub != p.sub {
+			p.sub, p.index, p.top = nextSub, 0, 0
+			a.ompCfg = readOmpConfig(ompAgentDir())
+			if p.sub == settingsPersonalizeThemeSub {
 				a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
 			}
 		}
@@ -948,18 +965,45 @@ func (a *app) settingsKey(k press) bool {
 }
 
 const settingsShortcutGroup = 2
-const settingsTriggerGroup = 6
-const settingsOmpGroup = 4
-const settingsThemeGroup = 5
+const settingsPersonalizeGroup = 4
+const settingsPersonalizeThemeSub = 0
+const settingsPersonalizeLayoutSub = 1
+const settingsTriggerGroup = 5
 
-var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP"), local("OMP 个性化", "OMP Behavior"), local("主题设计", "Themes"), local("Buddy 触发", "Triggers")}
+var settingsGroups = []string{local("滚动与布局", "Scrolling"), local("显示与声音", "Display & sound"), local("快捷键", "Shortcuts"), local("项目 MCP", "Project MCP"), local("个性化", "Personalize"), local("Buddy 触发", "Triggers")}
+var personalizeSubGroups = []string{local("1 主题与样式", "1 Theme & style"), local("2 布局与状态栏", "2 Layout & status")}
+
+func (a *app) settingsTabGeometry(w int) (tabRows, split, subRow int) {
+	tabRows = 1
+	split = len(settingsGroups)
+	if a.settings.appearance.tabWrapEnabled() && a.h >= 10 && len(settingsGroups) > 1 {
+		slotW := w / len(settingsGroups)
+		for _, name := range settingsGroups {
+			if ansi.StringWidth(" "+name) > slotW {
+				tabRows = 2
+				split = (len(settingsGroups) + 1) / 2
+				break
+			}
+		}
+	}
+	subRow = -1
+	if a.page != nil && a.page.group == settingsPersonalizeGroup && a.h >= 7 {
+		subRow = 1 + tabRows
+	}
+	return tabRows, split, subRow
+}
 
 func (a *app) settingsLayout() (left, width, top, height int) {
 	width = min(78, a.w)
 	left = (a.w - width) / 2
-	top = 3
-	if a.h < 12 {
-		top = 2
+	tabRows, _, subRow := a.settingsTabGeometry(width)
+	header := 1 + tabRows
+	if subRow >= 0 {
+		header++
+	}
+	top = header
+	if a.h >= 12 {
+		top++
 	}
 	height = max(1, a.h-top-3)
 	return
@@ -986,23 +1030,47 @@ func (a *app) settingsRows() []string {
 		return lines
 	}
 	put(0, pale+"\x1b[1m"+fillLine(" OMP Tabs  /  "+local("设置", "Settings"), w-8)+reset+muted+"Esc  ×")
-	var tabs string
-	for i, name := range settingsGroups {
-		style := muted
-		if i == p.group {
-			style = selectedBG + accent
+	tabRows, split, subRow := a.settingsTabGeometry(w)
+	paintGroupRow := func(y, from, to int) {
+		count := to - from
+		var tabs string
+		for j := range count {
+			i := from + j
+			style := muted
+			if i == p.group {
+				style = selectedBG + accent
+			}
+			cellW := (j+1)*w/count - j*w/count
+			tabs += style + fillLine(" "+settingsGroups[i], cellW) + reset
 		}
-		tabs += style + fillLine(" "+name, (i+1)*w/len(settingsGroups)-i*w/len(settingsGroups)) + reset
+		put(y, tabs)
 	}
-	put(1, tabs)
+	if tabRows == 2 {
+		paintGroupRow(1, 0, split)
+		paintGroupRow(2, split, len(settingsGroups))
+	} else {
+		paintGroupRow(1, 0, len(settingsGroups))
+	}
+	if subRow >= 0 {
+		var subTabs string
+		for i, name := range personalizeSubGroups {
+			style := panelBG + muted
+			if i == p.sub {
+				style = selectedBG + accent + "\x1b[1m"
+			}
+			cellW := (i+1)*w/len(personalizeSubGroups) - i*w/len(personalizeSubGroups)
+			subTabs += style + fillLine("  "+name, cellW) + reset
+		}
+		put(subRow, subTabs)
+	}
 	rows := a.preferences()
 	if len(rows) == 0 {
 		return lines
 	}
 	p.index = max(0, min(p.index, len(rows)-1))
 	availRows := h
-	showThemePreview := p.group == settingsThemeGroup && h >= 11
-	showOmpPreview := p.group == settingsOmpGroup && h >= 11
+	showThemePreview := p.group == settingsPersonalizeGroup && p.sub == settingsPersonalizeThemeSub && h >= 11
+	showOmpPreview := p.group == settingsPersonalizeGroup && p.sub == settingsPersonalizeLayoutSub && h >= 11
 	showPreview := showThemePreview || showOmpPreview
 	if showPreview {
 		availRows = max(3, h-6)
@@ -1088,14 +1156,14 @@ func (a *app) settingsRows() []string {
 	if p.group == settingsMcpGroup {
 		keys = local(" Tab 分组   ↑↓ 选择   Space/Enter 开关   Backspace 全部启用", " Tab Group   ↑↓ Select   Space/Enter Toggle   Backspace Enable all")
 	}
-	if p.group == settingsThemeGroup && rows[p.index].kind == "action" {
-		keys = local(" Tab 分组   ↑↓ 选择   Enter 导出主题   Esc 返回", " Tab Group   ↑↓ Select   Enter Save theme   Esc Close")
-	}
-	if p.group == settingsThemeGroup && rows[p.index].section == "omp-theme" {
-		keys = local(" Tab 分组   ↑↓ 选择   ←→ 切换   Enter 搜索主题   Esc 返回", " Tab Group   ↑↓ Select   ←→ Cycle   Enter Search themes   Esc Close")
-	}
-	if p.group == settingsOmpGroup && rows[p.index].section == "omp-status-seg" {
-		keys = local(" Tab 分组  ↑↓ 选择  ←→ 隐藏/左/右  [ ] 调顺序  Backspace 默认", " Tab Group  ↑↓ Move  ←→ Side  [ ] Order  Backspace Reset")
+	if p.group == settingsPersonalizeGroup && p.sub == settingsPersonalizeThemeSub && rows[p.index].kind == "action" {
+		keys = local(" Tab 分组  1/2 子页  ↑↓ 选择  Enter 导出主题  Esc 返回", " Tab Group  1/2 Sub-tab  ↑↓ Select  Enter Save  Esc Close")
+	} else if p.group == settingsPersonalizeGroup && p.sub == settingsPersonalizeThemeSub && rows[p.index].section == "omp-theme" {
+		keys = local(" Tab 分组  1/2 子页  ↑↓ 选择  ←→ 切换  Enter 搜索主题", " Tab Group  1/2 Sub-tab  ↑↓ Select  ←→ Cycle  Enter Search")
+	} else if p.group == settingsPersonalizeGroup && p.sub == settingsPersonalizeLayoutSub && rows[p.index].section == "omp-status-seg" {
+		keys = local(" Tab 分组  1/2 子页  ↑↓ 选择  ←→ 位置  [ ] 调顺序", " Tab Group  1/2 Sub-tab  ↑↓ Move  ←→ Side  [ ] Order")
+	} else if p.group == settingsPersonalizeGroup {
+		keys = local(" Tab 分组  1/2 子页  ↑↓ 选择  ←→ 调整  Backspace 默认", " Tab Group  1/2 Sub-tab  ↑↓ Select  ←→ Edit  Backspace Reset")
 	}
 	if ansi.StringWidth(keys) > w {
 		keys = local(" Tab 分组  ↑↓ 选择  ←→ 调整", " Tab Group  ↑↓ Move  ←→ Edit")
@@ -1325,6 +1393,7 @@ func (a *app) settingsMouse(m pointer) bool {
 	}
 	a.dirty = true
 	p.message = ""
+	tabRows, split, subRow := a.settingsTabGeometry(w)
 	switch {
 	case m.code == 64:
 		p.index = max(0, p.index-1)
@@ -1332,14 +1401,31 @@ func (a *app) settingsMouse(m pointer) bool {
 		p.index = min(len(rows)-1, p.index+1)
 	case m.code != 0 || x < 0 || x >= w:
 		return true
-	case y == 1:
-		group := max(0, min(len(settingsGroups)-1, x*len(settingsGroups)/w))
+	case y >= 1 && y <= tabRows:
+		from, to := 0, split
+		if y == 2 {
+			from, to = split, len(settingsGroups)
+		}
+		count := to - from
+		group := from + max(0, min(count-1, x*count/w))
 		*p = settingsPage{group: group}
 		if group == settingsMcpGroup {
 			a.refreshProjectMcp()
-		} else if group == settingsThemeGroup {
+		} else if group == settingsPersonalizeGroup {
 			a.ompCfg = readOmpConfig(ompAgentDir())
 			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+		}
+	case subRow >= 0 && y == subRow:
+		sub := 0
+		if x >= w/2 {
+			sub = 1
+		}
+		if sub != p.sub {
+			p.sub, p.index, p.top = sub, 0, 0
+			a.ompCfg = readOmpConfig(ompAgentDir())
+			if p.sub == settingsPersonalizeThemeSub {
+				a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+			}
 		}
 	case y >= top && y < top+h && p.top+y-top < len(rows):
 		p.index = p.top + y - top

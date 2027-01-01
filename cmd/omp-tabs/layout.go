@@ -45,12 +45,30 @@ func normalizeTabWidth(mode string) string {
 	}
 }
 
+func readableTabMin(mode string) int {
+	switch normalizeTabWidth(mode) {
+	case tabWidthCompact:
+		return 14
+	case tabWidthWide:
+		return 22
+	default:
+		return 18
+	}
+}
+
 type strip struct {
 	start, after int
 	widths       []int
 	close        []bool
 	compact      bool
 	gap          bool // one ignore-action cell between adjacent visible tabs
+}
+
+type multiStrip struct {
+	rows    [2]strip
+	offsets [2]int
+	count   int
+	first   int
 }
 
 func marker(n int) int {
@@ -162,6 +180,10 @@ func closeReserve(nonPinned, hints int) int {
 // comfortable widths do not fit, breathing room shrinks smoothly back to the
 // natural title widths before the tight close-hiding flow takes over.
 func layout(tabs []label, cur, available, previous int, widthMode ...string) strip {
+	return layoutWithAdd(tabs, cur, available, previous, true, widthMode...)
+}
+
+func layoutWithAdd(tabs []label, cur, available, previous int, showAdd bool, widthMode ...string) strip {
 	tabs = normalizeTabNumbers(tabs)
 	mode := tabWidthNormal
 	if len(widthMode) > 0 && widthMode[0] != "" {
@@ -171,8 +193,14 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 	if n == 0 || available <= 0 {
 		return strip{}
 	}
-	cur = min(max(0, cur), n-1)
-	const addWidth = 3
+	followCur := cur >= 0
+	if followCur {
+		cur = min(cur, n-1)
+	}
+	addWidth := 0
+	if showAdd {
+		addWidth = 3
+	}
 	const closeWidth = 3
 	const gapWidth = 1
 	sizes := make([]tabSize, n)
@@ -237,7 +265,7 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 		start = 0
 	}
 	end := fitEnd(start)
-	if cur < start || cur >= end {
+	if followCur && (cur < start || cur >= end) {
 		if cur >= end {
 			// Move the window right just far enough to include cur instead of
 			// leaving cur as a lone tab at the right edge.
@@ -249,7 +277,7 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 		}
 		end = fitEnd(start)
 	}
-	if end == n && start > 0 {
+	if followCur && end == n && start > 0 {
 		// At the right edge, pull the window left as far as it still fits
 		// every remaining tab.
 		for start > 0 && fitEnd(start-1) == n {
@@ -260,11 +288,15 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 	if end <= start {
 		// Even one full tab does not fit: keep only the active tab, leaving
 		// the minimal add button room on all but the tiniest consoles.
+		focus := start
+		if followCur {
+			focus = cur
+		}
 		w := available
-		if available >= addWidth+1 {
+		if addWidth > 0 && available >= addWidth+1 {
 			w = available - addWidth
 		}
-		return strip{start: cur, widths: []int{max(0, w)}, close: []bool{false}, compact: true}
+		return strip{start: focus, widths: []int{max(0, w)}, close: []bool{false}, compact: true}
 	}
 	left, right := 0, 0
 	if start > 0 {
@@ -462,4 +494,165 @@ func layout(tabs []label, cur, available, previous int, widthMode ...string) str
 		widths[j] = w
 	}
 	return strip{start: start, after: n - end, widths: widths, close: shown}
+}
+
+func shouldWrapTabs(tabs []label, available int, mode string) bool {
+	if len(tabs) <= 1 || available < 20 {
+		return false
+	}
+	tabs = normalizeTabNumbers(tabs)
+	st := layoutWithAdd(tabs, 0, available, 0, true, mode)
+	if st.compact || st.start > 0 || st.after > 0 || len(st.widths) < len(tabs) {
+		return true
+	}
+	floor := readableTabMin(mode)
+	for j, w := range st.widths {
+		idx := st.start + j
+		s := sizeTab(tabs[idx], idx)
+		if s.buddy || s.pinned {
+			continue
+		}
+		want := min(floor, s.core+s.title+3)
+		if w < want {
+			return true
+		}
+	}
+	return false
+}
+
+func layoutTwoRows(tabs []label, cur, row0W, row1W, previous int, mode string) multiStrip {
+	tabs = normalizeTabNumbers(tabs)
+	n := len(tabs)
+	if n == 0 || row0W <= 0 {
+		return multiStrip{}
+	}
+	if row1W <= 0 {
+		row1W = row0W
+	}
+	cur = min(max(0, cur), n-1)
+	floor := readableTabMin(mode)
+	rowFits := func(sub []label, w int, showAdd bool) bool {
+		if len(sub) == 0 || w <= 0 {
+			return false
+		}
+		st := layoutWithAdd(sub, -1, w, 0, showAdd, mode)
+		return !st.compact && st.start == 0 && st.after == 0 && len(st.widths) == len(sub)
+	}
+	rowReadable := func(sub []label, w int, showAdd bool) bool {
+		if len(sub) == 0 || w <= 0 {
+			return false
+		}
+		st := layoutWithAdd(sub, -1, w, 0, showAdd, mode)
+		if st.compact || st.start > 0 || st.after > 0 || len(st.widths) < len(sub) {
+			return false
+		}
+		for j, tw := range st.widths {
+			s := sizeTab(sub[j], j)
+			if s.buddy || s.pinned {
+				continue
+			}
+			want := min(floor, s.core+s.title+3)
+			if tw < want {
+				return false
+			}
+		}
+		return true
+	}
+
+	if n >= 2 {
+		k := 1
+		for try := 1; try < n; try++ {
+			if rowReadable(tabs[:try], row0W, false) {
+				k = try
+			} else {
+				break
+			}
+		}
+		if !rowFits(tabs[k:], row1W, true) {
+			for try := k + 1; try < n; try++ {
+				if !rowFits(tabs[:try], row0W, false) {
+					break
+				}
+				k = try
+				if rowFits(tabs[k:], row1W, true) {
+					break
+				}
+			}
+		}
+		if rowFits(tabs[:k], row0W, false) && rowFits(tabs[k:], row1W, true) {
+			cur0, cur1 := -1, -1
+			if cur < k {
+				cur0 = cur
+			} else {
+				cur1 = cur - k
+			}
+			st0 := layoutWithAdd(tabs[:k], cur0, row0W, 0, false, mode)
+			st1 := layoutWithAdd(tabs[k:], cur1, row1W, 0, true, mode)
+			return multiStrip{
+				rows:    [2]strip{st0, st1},
+				offsets: [2]int{0, k},
+				count:   2,
+				first:   0,
+			}
+		}
+	}
+
+	// Overflow path: two contiguous rows sliding together across tabs.
+	packAt := func(start int) (mid, end int) {
+		leftPad := marker(start)
+		avail0 := max(1, row0W-leftPad)
+		mid = min(n, start+1)
+		for try := start + 2; try < n; try++ {
+			if !rowFits(tabs[start:try], avail0, false) {
+				break
+			}
+			mid = try
+		}
+		st1 := layoutWithAdd(tabs[mid:], -1, row1W, 0, true, mode)
+		end = mid + len(st1.widths)
+		if end > n {
+			end = n
+		}
+		return mid, end
+	}
+	winStart := previous
+	if winStart < 0 || winStart >= n {
+		winStart = 0
+	}
+	mid, end1 := packAt(winStart)
+	if cur < winStart {
+		winStart = cur
+		mid, end1 = packAt(winStart)
+	} else if cur >= end1 {
+		for winStart < cur && cur >= end1 {
+			winStart++
+			mid, end1 = packAt(winStart)
+		}
+	}
+	if end1 == n && winStart > 0 {
+		for winStart > 0 {
+			mPrev, ePrev := packAt(winStart - 1)
+			if ePrev < n {
+				break
+			}
+			winStart--
+			mid, end1 = mPrev, ePrev
+		}
+	}
+	cur0, cur1 := -1, -1
+	if cur >= winStart && cur < mid {
+		cur0 = cur - winStart
+	} else if cur >= mid && cur < end1 {
+		cur1 = cur - mid
+	}
+	leftPad := marker(winStart)
+	st0 := layoutWithAdd(tabs[winStart:mid], cur0, max(1, row0W-leftPad), 0, false, mode)
+	st0.after = 0
+	st1 := layoutWithAdd(tabs[mid:], cur1, row1W, 0, true, mode)
+	return multiStrip{
+		rows:    [2]strip{st0, st1},
+		offsets: [2]int{winStart, mid},
+		count:   2,
+		first:   winStart,
+	}
 }

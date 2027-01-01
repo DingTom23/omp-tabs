@@ -71,6 +71,7 @@ appearance:
   sidebarWidth: auto
   tabBarHeight: 1
   tabWidth: normal
+  tabWrap: auto
   themeSync: follow
 
 forward:
@@ -101,6 +102,7 @@ admin:
 - `appearance.sidebarWidth` 默认 `auto`，也可以设置 20 到 80 列。并排显示时至少给对话留 40 列，窗口窄于 82 列时侧边栏全屏显示。
 - `appearance.tabBarHeight` 可选 `1`、`2` 或 `3` 行（默认 `1`）。2 行会在标签下方加一条细分隔线，并在当前标签列范围显示粗蓝条；3 行再在标签上方增加一行当前标签底色填充。窗口过矮时自动回退到 1 行，确保内容区至少保留三行。所有顶栏行的点击目标一致。
 - `appearance.tabWidth` 可选 `compact`、`normal`（默认）或 `wide`。紧凑贴合标题；标准给普通标签 24 列舒适最小宽度（软上限 38）；宽松为 30 列（软上限 44）。空间变紧时先平滑收回留白回到自然标题宽度，再隐藏关闭按钮。
+- `appearance.tabWrap` 可选 `auto`（默认）或 `off`。设为 `auto` 时，顶层会话标签栏与设置页分组标签栏在低于可读宽度或溢出时自动折成最多 2 层；设为 `off` 时始终保持单行。窗口过矮时自动回退以保证内容区可用。
 - `sound.chimes` 可选 `on` 或 `off`。`sound.after` 设置最短回合时长，范围 0 到 600 秒，设为 0 时短回合也会响。环境变量 `OMP_TABS_SOUND=off` 或 `PI_NOTIFICATIONS=off` 优先。
 
 ## 输入法回车保护
