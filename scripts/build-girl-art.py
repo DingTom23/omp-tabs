@@ -27,6 +27,7 @@ FRAMES_DIR = ASSET_DIR / "frames"
 PREVIEW_DIR = ASSET_DIR / "art-preview"
 COMPILED_PREVIEW_PATH = ASSET_DIR / "compiled-preview.json.gz"
 RUNTIME_TS_PATH = ROOT / "extension" / "src" / "omp-tabs-girl-art.ts"
+GO_EMBED_PATH = ROOT / "cmd" / "omp-tabs" / "girl_art.json.gz"
 
 QUAD_CHARS = [
     " ", "▘", "▝", "▀",
@@ -582,6 +583,18 @@ def main() -> None:
 
     RUNTIME_TS_PATH.write_text("\n".join(ts_lines), encoding="utf-8")
 
+    # 2b. Emit compact gzipped JSON for Go //go:embed in cmd/omp-tabs/girl_art.json.gz
+    go_payload = {
+        "entrance": manifest["entrance"],
+        "ambient": manifest.get("ambient", {"frames": ["side_3q"], "stepMs": 320}),
+        "idle": manifest["idle"],
+        "keyPoses": key_poses,
+        "tiers": runtime_tiers,
+    }
+    GO_EMBED_PATH.write_bytes(
+        gzip.compress(json.dumps(go_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), compresslevel=9)
+    )
+
     # 3. Save quantized runtime QA contact sheet (2 rows x 4 cols)
     if qa_tiles:
         pad = 12
@@ -597,7 +610,8 @@ def main() -> None:
     dt = time.perf_counter() - t0
     prev_kb = COMPILED_PREVIEW_PATH.stat().st_size / 1024
     rt_kb = RUNTIME_TS_PATH.stat().st_size / 1024
-    print(f"Built preview ({prev_kb:.1f} KB) + runtime TS ({rt_kb:.1f} KB) in {dt:.2f}s")
+    go_kb = GO_EMBED_PATH.stat().st_size / 1024
+    print(f"Built preview ({prev_kb:.1f} KB) + runtime TS ({rt_kb:.1f} KB) + Go embed ({go_kb:.1f} KB) in {dt:.2f}s")
     for tier_id, t_obj in runtime_tiers.items():
         diff_counts = {k: len(v["p"]) for k, v in t_obj["frames"].items() if "p" in v}
         print(f"  runtime {tier_id}: {t_obj['cols']}x{t_obj['rows']} ({len(t_obj['palette'])} colors) diffs={diff_counts}")

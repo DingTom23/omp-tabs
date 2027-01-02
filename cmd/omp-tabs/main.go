@@ -75,6 +75,7 @@ type tab struct {
 	scrollEsc                             time.Time
 	watch                                 string
 	fresh                                 bool
+	girlChatted                           bool
 	closeSent, confirm                    time.Time
 	draft                                 bool // extension reports unsent composer text
 	label
@@ -226,6 +227,7 @@ type app struct {
 	rosterLast        string
 	barLayout         barLayoutCache
 	barLayoutGen      uint64
+	girl              girlStage
 	ompCfg            ompAppearanceConfig
 	runtimeTheme      *runtimeThemeReport
 	themes            []themeEntry
@@ -2131,6 +2133,9 @@ func (a *app) paint() {
 		a.barDirty = true
 		a.lastBarAnim = now
 	}
+	if hint == "" {
+		a.tickGirl(now, subview)
+	}
 	if subview {
 		interval := 500 * time.Millisecond
 		sub := subByID(a.active.subs.data, a.active.subs.view)
@@ -2305,6 +2310,8 @@ func (a *app) paint() {
 				hoverRows = a.cardHoverMask(t, lines, visibleHistory)
 			}
 		}
+		paneLines := make([]string, a.h)
+		paneLineW := make([]int, a.h)
 		for y := 0; y < a.h; y++ {
 			line := ""
 			// lineW tracks the row's display width when it is known without
@@ -2383,6 +2390,25 @@ func (a *app) paint() {
 			}
 			if findOn && y == 0 {
 				if v := a.findBar(); v != line {
+					line, lineW = v, -1
+				}
+			}
+			paneLines[y] = line
+			paneLineW[y] = lineW
+		}
+		var girl *girlLayer
+		if subRows == nil && page == nil && len(overlay) == 0 && hint == "" {
+			girl = a.buildGirlLayer(t, paneLines, subview)
+		}
+		girlRewrotePane := girl != nil && a.girl.activeKind == "welcome"
+		for y := 0; y < a.h; y++ {
+			line := paneLines[y]
+			lineW := paneLineW[y]
+			if girlRewrotePane {
+				lineW = -1
+			}
+			if girl != nil {
+				if v := girl.apply(y, line, a.w); v != line {
 					line, lineW = v, -1
 				}
 			}
@@ -2728,6 +2754,7 @@ func (a *app) processTimer(now time.Time, last *time.Time) {
 	a.prewarm(now)
 	a.pollSettings(now)
 	a.pollTheme()
+	a.pollGirlChannel()
 	a.reportSendOverflow()
 	*last = now
 	if a.trace != nil {
@@ -2767,6 +2794,7 @@ var launcherAssets = []string{
 	"omp-tabs-buddy-memory.ts", "omp-tabs-buddy-relay.ts", "omp-tabs-buddy-proactive.ts",
 	"omp-tabs-buddy-triggers.ts", "omp-tabs-buddy-compact.ts", "omp-tabs-memory.ts", "omp-tabs-mcp.ts", "omp-tabs-workflow.ts", "omp-tabs-ultra.ts",
 	"omp-tabs-theme.ts", "omp-tabs-thinking.ts", "omp-tabs-statusline.ts",
+	"omp-tabs-girl.ts", "omp-tabs-girl-art.ts", "omp-tabs-girl-pet.ts", "omp-tabs-girl-pet-art.ts",
 }
 
 func run() error {
@@ -2816,7 +2844,7 @@ func run() error {
 	settingsFile := settingsPath()
 	stamp := fileStamp(settingsFile)
 	preferences, problems := loadSettings(settingsFile)
-	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, self: self, admin: preferences.admin, w: w, h: h - 1, fullH: h, events: make(chan event, 128)}
+	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, self: self, admin: preferences.admin, w: w, h: h - 1, fullH: h, events: make(chan event, 128), girl: newGirlStage(os.Getenv("OMP_TABS_GIRL"))}
 	a.trace = tracerFromEnv()
 	if a.trace != nil {
 		activeTracer.Store(a.trace)

@@ -1,0 +1,161 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"charm.land/cvt"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func TestGirlAtlasEmbedsDecodeCleanly(t *testing.T) {
+	atlas := loadGirlAtlas()
+	if atlas.loadErr != nil {
+		t.Fatalf("loadGirlAtlas failed: %v", atlas.loadErr)
+	}
+	for _, tier := range []string{"sm", "md", "lg", "xl"} {
+		sp := atlas.portraitSprite(tier, "side_3q")
+		if sp == nil || sp.cols <= 0 || sp.rows <= 0 {
+			t.Fatalf("tier %s missing side_3q sprite", tier)
+		}
+		w0 := atlas.portraitSprite(tier, "side_3q_wave0")
+		w3 := atlas.portraitSprite(tier, "side_3q_wave3")
+		if w0 == nil || w3 == nil {
+			t.Fatalf("tier %s missing wave frames", tier)
+		}
+	}
+	if atlas.petW != 16 || atlas.petRows != 7 {
+		t.Fatalf("unexpected pet geometry: %dx%d", atlas.petW, atlas.petRows)
+	}
+	for _, name := range []string{"idle", "walk1", "walk2", "read1", "sleep1", "jump", "peek", "alert", "busy1"} {
+		if atlas.petRight[name] == nil || atlas.petLeft[name] == nil {
+			t.Fatalf("missing pet sprite %q", name)
+		}
+	}
+}
+
+func TestCompositeTransparentRunsPreservesUncoveredText(t *testing.T) {
+	base := "LEFT-CHAT-TEXT      MIDDLE      RIGHT-CHAT-TEXT"
+	runs := []girlSpan{
+		{start: 2, width: 3, ansi: "\x1b[38;2;255;0;0m███\x1b[39;49m"},
+		{start: 14, width: 2, ansi: "\x1b[38;2;0;255;0m▀▄\x1b[39;49m"},
+	}
+	out := compositeTransparentRuns(base, 14, runs, len(base))
+	plain := ansi.Strip(out)
+	if !strings.HasPrefix(plain, "LEFT-CHAT-TEXT") {
+		t.Fatalf("left text clobbered: %q", plain)
+	}
+	if !strings.Contains(plain, "███") || !strings.Contains(plain, "▀▄") {
+		t.Fatalf("sprite spans missing: %q", plain)
+	}
+	if !strings.Contains(plain, "MIDDLE") {
+		t.Fatalf("interior transparent gap text clobbered: %q", plain)
+	}
+	if !strings.HasSuffix(plain, "RIGHT-CHAT-TEXT") {
+		t.Fatalf("right text clobbered: %q", plain)
+	}
+}
+
+func TestDetectEditorTopRowHandlesSingleAndMultiLineEditors(t *testing.T) {
+	w := 100
+	rule := strings.Repeat("─", w)
+	single := make([]string, 40)
+	single[36] = strings.Repeat("─", 50) + " DeepSeek V4.1 Flash " + strings.Repeat("─", 29)
+	single[37] = "> "
+	single[38] = rule
+	single[39] = " D:\\repo  main"
+	if got := detectEditorTopRow(single, w); got != 36 {
+		t.Fatalf("single-line editorTopRow = %d, want 36", got)
+	}
+
+	multi := make([]string, 40)
+	multi[33] = strings.Repeat("─", 50) + " DeepSeek V4.1 Flash " + strings.Repeat("─", 29)
+	multi[34] = "> line 1"
+	multi[35] = "  line 2"
+	multi[36] = "  line 3"
+	multi[37] = "  line 4"
+	multi[38] = rule
+	multi[39] = " D:\\repo  main"
+	if got := detectEditorTopRow(multi, w); got != 33 {
+		t.Fatalf("multi-line editorTopRow = %d, want 33", got)
+	}
+}
+
+func TestGirlStageAutoTransitionsFromWelcomeToChibiPet(t *testing.T) {
+	a := &app{w: 180, h: 40, girl: newGirlStage(girlModeAuto)}
+	tab := &tab{vt: cvt.NewEmulator(180, 40), painted: true}
+	a.active = tab
+
+	pane := make([]string, 40)
+	pane[1] = strings.Repeat(" ", 78) + "omp v19.9.2"
+	pane[6] = "Connected to MCP server."
+	pane[36] = strings.Repeat("─", 180)
+	pane[37] = "> "
+	pane[38] = strings.Repeat("─", 180)
+	pane[39] = " D:\\repo  main"
+
+	// 1. Fresh empty tab -> large welcome portrait on right half, ahoge never clipped!
+	a.tickGirl(time.Now(), false)
+	layer := a.buildGirlLayer(tab, pane, false)
+	if layer == nil || layer.sprite == nil {
+		t.Fatal("expected welcome portrait on fresh empty tab")
+	}
+	if layer.sprite.rows != 34 {
+		t.Fatalf("expected lg 34-row tier for 36-row space above editor, got %d rows", layer.sprite.rows)
+	}
+	if layer.top < 0 || layer.top+layer.sprite.rows != 36 {
+		t.Fatalf("portrait misaligned: top=%d rows=%d editorTop=36", layer.top, layer.sprite.rows)
+	}
+	if layer.left < 90 {
+		t.Fatalf("expected portrait on right half, got left=%d", layer.left)
+	}
+
+	// 2. Once tab becomes busy / chatted -> switches seamlessly to 16x7 chibi rooftop pet!
+	tab.working = true
+	a.tickGirl(time.Now().Add(300*time.Millisecond), false)
+	if !tab.girlChatted {
+		t.Fatal("expected tab.girlChatted = true once working")
+	}
+	petLayer := a.buildGirlLayer(tab, pane, false)
+	if petLayer == nil || petLayer.sprite == nil {
+		t.Fatal("expected mini chibi pet layer after tab chatted")
+	}
+	if petLayer.sprite.cols != 16 || petLayer.sprite.rows != 7 {
+		t.Fatalf("expected 16x7 chibi pet, got %dx%d", petLayer.sprite.cols, petLayer.sprite.rows)
+	}
+	if petLayer.top != 36-7 {
+		t.Fatalf("pet feet should stand flush on editorTop=36 (top=29), got top=%d", petLayer.top)
+	}
+
+	// 3. Scrollback or off mode hides cleanly
+	tab.scroll = 3
+	if a.buildGirlLayer(tab, pane, false) != nil {
+		t.Fatal("expected girl layer hidden while scrolled into history")
+	}
+	tab.scroll = 0
+	a.girl.mode = girlModeOff
+	if a.buildGirlLayer(tab, pane, false) != nil {
+		t.Fatal("expected girl layer hidden in off mode")
+	}
+}
+
+func TestPollGirlChannelSwitchesModes(t *testing.T) {
+	dir := t.TempDir()
+	ch := filepath.Join(dir, "tab1")
+	tab := &tab{channel: ch, girlChatted: true}
+	a := &app{active: tab, girl: newGirlStage(girlModeAuto)}
+
+	if err := os.WriteFile(ch+".girl", []byte("pet\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.pollGirlChannel()
+	if a.girl.mode != girlModePet || !a.dirty {
+		t.Fatalf("got mode=%q dirty=%v, want pet/true", a.girl.mode, a.dirty)
+	}
+	if _, err := os.Stat(ch + ".girl"); !os.IsNotExist(err) {
+		t.Fatal("expected .girl signal file to be removed after read")
+	}
+}

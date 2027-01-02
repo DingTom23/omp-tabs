@@ -6,6 +6,7 @@
 //     paired with left-side OMP-TABS title & info, sitting cleanly above the
 //     bottom prompt area.
 //   - "icon": calm medium static portrait for lightweight / compact display.
+import { renameSync, writeFileSync } from "node:fs";
 import { GIRL_AMBIENT, GIRL_ART, GIRL_ENTRANCE, GIRL_IDLE, GIRL_KEY_POSES } from "./omp-tabs-girl-art.ts";
 import { createGirlPetController, type GirlPetController, type PetSessionState } from "./omp-tabs-girl-pet.ts";
 
@@ -366,18 +367,58 @@ export function installGirl(pi: any, options: any = {}) {
   if (typeof pi?.registerCommand !== "function") return false;
   const readEnv = () => options.env ?? process.env;
   const rand = options.random ?? Math.random;
+  const channel: string = options.channel ?? "";
   const pet: GirlPetController = options.pet ?? createGirlPetController({
     enabled: readEnv().OMP_TABS_GIRL_PET === "1",
     rand,
   });
 
+  const sendGoGirlCmd = (cmd: string) => {
+    if (!channel) return false;
+    try {
+      const tmp = channel + ".girl.tmp";
+      writeFileSync(tmp, cmd, { mode: 0o600 });
+      renameSync(tmp, channel + ".girl");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   pi.registerCommand("girl", {
     description: readEnv().OMP_TABS_LANG === "zh"
-      ? "彩蛋：像素书虫少女（/girl [icon | pet]）"
-      : "Easter egg: pixel bookworm girl (/girl [icon | pet])",
+      ? "像素书虫少女：/girl [auto | welcome | pet | off | replay | icon]"
+      : "Pixel bookworm girl: /girl [auto | welcome | pet | off | replay | icon]",
     handler: async (args: any, ctx: any) => {
       const tokens = String(args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
       const en = tokens.includes("en") ? true : (tokens.includes("zh") || tokens.includes("中文")) ? false : readEnv().OMP_TABS_LANG !== "zh";
+
+      // When running inside the Go omp-tabs compositor, route live mode toggles
+      // straight to Go's zero-flicker transparent overlay engine!
+      if (channel && tokens.length > 0 && !tokens.includes("overlay") && !tokens.includes("icon") && !tokens.includes("static")) {
+        const goCmd = tokens.find((t) => ["auto", "welcome", "pet", "chibi", "off", "replay"].includes(t));
+        if (goCmd && sendGoGirlCmd(goCmd === "chibi" ? "pet" : goCmd)) {
+          const labelsZh: Record<string, string> = {
+            auto: "已切回自动模式：空会话右侧大立绘，聊天后变身屋顶 Q 版小人！",
+            welcome: "已切到欢迎大立绘模式（空会话右侧透明展示）",
+            pet: "Q 版书虫小人已跳上输入框屋顶透明巡逻！",
+            chibi: "Q 版书虫小人已跳上输入框屋顶透明巡逻！",
+            off: "已隐藏像素书虫少女（随时 /girl auto 召回）",
+            replay: "重播书虫少女入场演出！",
+          };
+          const labelsEn: Record<string, string> = {
+            auto: "Girl mode: auto (welcome portrait on empty tab, chibi rooftop pet while chatting).",
+            welcome: "Girl mode: welcome portrait on empty right pane.",
+            pet: "Girl mode: mini chibi pet roaming transparently on the Prompt roof!",
+            chibi: "Girl mode: mini chibi pet roaming transparently on the Prompt roof!",
+            off: "Pixel bookworm girl hidden (/girl auto to summon back).",
+            replay: "Replaying bookworm girl entrance!",
+          };
+          ctx?.ui?.notify?.(en ? labelsEn[goCmd] : labelsZh[goCmd], "info");
+          return;
+        }
+      }
+
       if (tokens.includes("pet") || tokens.includes("chibi")) {
         const next = tokens.includes("off") ? false : tokens.includes("on") ? true : !pet.isEnabled();
         pet.setEnabled(next, ctx);

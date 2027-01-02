@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPRITES_PATH = ROOT / "assets" / "girl" / "pet" / "sprites.json"
 PREVIEW_DIR = ROOT / "assets" / "girl" / "art-preview"
 RUNTIME_TS_PATH = ROOT / "extension" / "src" / "omp-tabs-girl-pet-art.ts"
+GO_EMBED_PATH = ROOT / "cmd" / "omp-tabs" / "girl_pet.json"
 
 
 def hex_to_rgb(h: str) -> tuple[int, int, int]:
@@ -86,8 +87,13 @@ def main() -> None:
         "",
     ]
     RUNTIME_TS_PATH.write_text("\n".join(ts), encoding="utf-8")
+    GO_EMBED_PATH.write_text(
+        json.dumps({"width": w, "height": h, "palette": palette, "sprites": sprites}, separators=(",", ":")),
+        encoding="utf-8",
+    )
     size_kb = RUNTIME_TS_PATH.stat().st_size / 1024
-    print(f"Built {RUNTIME_TS_PATH.relative_to(ROOT)} ({size_kb:.1f} KB, {len(sprites)} sprites {w}x{h})")
+    go_kb = GO_EMBED_PATH.stat().st_size / 1024
+    print(f"Built {RUNTIME_TS_PATH.relative_to(ROOT)} ({size_kb:.1f} KB) + Go embed ({go_kb:.1f} KB, {len(sprites)} sprites {w}x{h})")
     print(f"Saved QA sheet: {sheet_path.relative_to(ROOT)}")
 
 

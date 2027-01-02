@@ -916,7 +916,7 @@ export default function tabHost(pi) {
     installUltra(pi, { env: process.env });
   }
   const statusEffort = installStatusEffort(pi);
-  const girlPet = installGirl(pi, { env: process.env });
+  const girlPet = installGirl(pi, { channel, env: process.env });
   let prevGirlBusy = false;
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
