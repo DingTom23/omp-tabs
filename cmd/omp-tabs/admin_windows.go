@@ -46,26 +46,36 @@ var (
 // ---- MCP side: start the broker once, then one pipe connection per request.
 
 type brokerClient struct {
-	mu      sync.Mutex
-	bypass  bool
-	private bool
-	self    string // this program, locked against replacement
-	selfErr error
-	pipe    string
-	proc    windows.Handle
-	pid     uint32
+	mu         sync.Mutex
+	bypass     bool
+	private    bool
+	self       string // this program, locked against replacement
+	selfHandle windows.Handle
+	selfErr    error
+	pipe       string
+	proc       windows.Handle
+	pid        uint32
 }
 
 func adminClient(bypass, private bool) (adminCaller, func()) {
 	c := &brokerClient{bypass: bypass, private: private}
-	c.self, c.selfErr = lockSelf()
-	return c.call, func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.proc != 0 {
-			_ = windows.CloseHandle(c.proc)
-			c.proc = 0
-		}
+	c.self, c.selfHandle, c.selfErr = lockSelf()
+	return c.call, c.close
+}
+
+// close releases the helper process handle and the self-lock handle. Closing
+// the self lock is safe here because an admin-mcp server has stopped serving
+// requests before its deferred stop runs.
+func (c *brokerClient) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.proc != 0 {
+		_ = windows.CloseHandle(c.proc)
+		c.proc = 0
+	}
+	if c.selfHandle != 0 {
+		_ = windows.CloseHandle(c.selfHandle)
+		c.selfHandle = 0
 	}
 }
 
@@ -296,13 +306,16 @@ func shellExecute(verb, file, params string) (windows.Handle, error) {
 // its name, and the folder OMP Tabs is extracted to belongs to the user, so
 // an agent could otherwise have its own program elevated in place of the
 // helper. It returns the locked file's path, with links resolved, to elevate.
-func lockSelf() (string, error) {
+func lockSelf() (string, windows.Handle, error) {
 	self, err := os.Executable()
 	if err != nil {
-		return "", fmt.Errorf("could not find this program to lock it against replacement: %w", err)
+		return "", 0, fmt.Errorf("could not find this program to lock it against replacement: %w", err)
 	}
-	path, _, err := lockImage(self) // never closed: the lock lasts as long as the process
-	return path, err
+	path, h, err := lockImage(self)
+	if err != nil {
+		return "", 0, err
+	}
+	return path, h, nil
 }
 
 // lockImage opens path so that it can't be written, renamed or deleted, nor

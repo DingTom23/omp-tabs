@@ -55,10 +55,19 @@ type elevateHeader struct {
 func adminElevate(mode string, command []string) error {
 	// Hold this program's file from the start, so that what gets elevated is
 	// the program that is running now.
-	self, err := lockSelf()
+	self, selfHandle, err := lockSelf()
 	if err != nil {
 		return fmt.Errorf("%v, so nothing was elevated", err)
 	}
+	// The lock covers finding and launching the program. Release it on every
+	// return path; os.Exit below skips defers, so close manually.
+	closeSelf := func() {
+		if selfHandle != 0 {
+			_ = windows.CloseHandle(selfHandle)
+			selfHandle = 0
+		}
+	}
+	defer closeSelf()
 	exe, err := exec.LookPath(command[0])
 	if err != nil {
 		return err
@@ -130,6 +139,7 @@ func adminElevate(mode string, command []string) error {
 	if err = windows.GetExitCodeProcess(proc, &code); err != nil {
 		return err
 	}
+	closeSelf()
 	os.Exit(int(code))
 	return nil
 }

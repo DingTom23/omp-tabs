@@ -28,13 +28,18 @@ import (
 // asks the user, so neither the password nor an approval passes the agent.
 
 type adminGate struct {
-	app    *app
-	bypass bool
-	image  *os.File // this program as it was started, whatever happens to its path
-	sum    [sha256.Size]byte
-	listen net.Listener
-	mu     sync.Mutex
-	open   map[*adminConversation]bool
+	app        *app
+	bypass     bool
+	image      *os.File // this program as it was started, whatever happens to its path
+	sum        [sha256.Size]byte
+	listen     net.Listener
+	mu         sync.Mutex
+	open       map[*adminConversation]bool
+	stopped    bool
+	done       chan struct{}
+	acceptDone chan struct{}
+	stopOnce   sync.Once
+	wg         sync.WaitGroup
 }
 
 // startAdminGate opens the socket that a tab's admin-mcp connects to.
@@ -61,25 +66,78 @@ func (a *app) startAdminGate() (func(), error) {
 	if err != nil {
 		return nothing, errors.Join(err, image.Close())
 	}
-	g := &adminGate{app: a, bypass: a.admin == "bypass", image: image, listen: ln, open: map[*adminConversation]bool{}}
+	g := &adminGate{app: a, bypass: a.admin == "bypass", image: image, listen: ln, open: map[*adminConversation]bool{}, done: make(chan struct{}), acceptDone: make(chan struct{})}
 	hash.Sum(g.sum[:0])
 	a.adminSocket = socket
 	go g.accept()
 	return g.stop, nil
 }
 
+// closed reports whether stop has begun. A nil done channel only arises in
+// hand-built tests, where the gate is not considered closed yet.
+func (g *adminGate) closed() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	stopped := g.stopped
+	g.mu.Unlock()
+	if stopped {
+		return true
+	}
+	if g.done == nil {
+		return false
+	}
+	select {
+	case <-g.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// goTracked starts work that must finish before stop returns. Add and the
+// stopped check share g.mu so no goroutine can slip in after Wait begins.
+func (g *adminGate) goTracked(fn func()) bool {
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return false
+	}
+	g.wg.Add(1)
+	g.mu.Unlock()
+	go func() {
+		defer g.wg.Done()
+		fn()
+	}()
+	return true
+}
+
 func (g *adminGate) accept() {
+	if g.acceptDone != nil {
+		defer close(g.acceptDone)
+	}
 	for {
 		conn, err := g.listen.Accept()
 		if err != nil {
 			return
 		}
-		go func() {
-			defer conn.Close()
-			c := &adminConversation{gate: g, link: newLink(conn), requests: map[string]context.CancelFunc{}}
-			g.mu.Lock()
-			g.open[c] = true
+		c := &adminConversation{gate: g, conn: conn, link: newLink(conn), requests: map[string]context.CancelFunc{}}
+		g.mu.Lock()
+		if g.stopped {
 			g.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		if g.open == nil {
+			g.open = map[*adminConversation]bool{}
+		}
+		g.open[c] = true
+		g.wg.Add(1)
+		g.mu.Unlock()
+		go func() {
+			defer g.wg.Done()
+			defer conn.Close()
 			c.link.read(conn, c.handle)
 			g.mu.Lock()
 			delete(g.open, c)
@@ -89,25 +147,63 @@ func (g *adminGate) accept() {
 	}
 }
 
-// stop ends every broker. They clean up once their input ends, even if this
-// process is gone by then.
+// stop ends every conversation and broker: listener and accepted connections
+// close, pending requests and helper starts are cancelled, helper pipes, PTYs
+// and prompts are released, then the image descriptor used to start root
+// helpers is closed. It is idempotent and never blocks the UI teardown: after
+// done is closed, ui/tab calls return instead of enqueueing work nobody reads.
 func (g *adminGate) stop() {
-	_ = g.listen.Close()
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for c := range g.open {
-		c.mu.Lock()
-		if c.helper != nil {
-			_ = c.helper.in.Close()
+	if g == nil {
+		return
+	}
+	g.stopOnce.Do(func() {
+		g.mu.Lock()
+		g.stopped = true
+		convs := make([]*adminConversation, 0, len(g.open))
+		for c := range g.open {
+			convs = append(convs, c)
 		}
-		c.mu.Unlock()
+		g.mu.Unlock()
+		if g.done != nil {
+			close(g.done)
+		}
+		if g.listen != nil {
+			_ = g.listen.Close()
+		}
+		if g.acceptDone != nil {
+			select {
+			case <-g.acceptDone:
+			case <-time.After(time.Second):
+			}
+		}
+		for _, c := range convs {
+			if c.conn != nil {
+				_ = c.conn.Close()
+			}
+			c.end(true)
+		}
+		g.wg.Wait()
+		if g.image != nil {
+			_ = g.image.Close()
+		}
+	})
+}
+
+func (g *adminGate) ui(f func()) {
+	if g == nil || g.closed() {
+		return
+	}
+	select {
+	case g.app.events <- event{call: f}:
+	case <-g.done:
 	}
 }
 
-func (g *adminGate) ui(f func()) { g.app.events <- event{call: f} }
-
 // tab finds the tab whose OMP was given this channel.
 func (g *adminGate) tab(channel string) *tab {
+	if g == nil || g.closed() {
+		return nil
+	}
 	found := make(chan *tab, 1)
 	g.ui(func() {
 		i := slices.IndexFunc(g.app.tabs, func(t *tab) bool { return channel != "" && t.channel == channel && !t.dormant })
@@ -117,12 +213,18 @@ func (g *adminGate) tab(channel string) *tab {
 		}
 		found <- g.app.tabs[i]
 	})
-	return <-found
+	select {
+	case t := <-found:
+		return t
+	case <-g.done:
+		return nil
+	}
 }
 
 // adminConversation is one admin-mcp with the broker it asked for.
 type adminConversation struct {
 	gate     *adminGate
+	conn     net.Conn
 	link     *link
 	mu       sync.Mutex
 	hello    adminHello
@@ -154,12 +256,12 @@ func (c *adminConversation) handle(f frame) {
 	reply := func(out adminReply) { _ = c.link.send(frame{N: f.N, Reply: &out}) }
 	switch r.Op {
 	case "status":
-		go func() { reply(c.status()) }()
+		c.gate.goTracked(func() { reply(c.status()) })
 	case "revoke":
-		go func() {
+		c.gate.goTracked(func() {
 			c.end(false)
 			reply(adminReply{Text: "revoked"})
-		}()
+		})
 	case "cancel":
 		c.mu.Lock()
 		if cancel := c.requests[r.ID]; cancel != nil {
@@ -171,14 +273,19 @@ func (c *adminConversation) handle(f frame) {
 		h := c.helper
 		c.mu.Unlock()
 		if h == nil || !h.link.alive() {
-			go func() { reply(adminReply{}) }()
+			c.gate.goTracked(func() { reply(adminReply{}) })
 			return
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		c.mu.Lock()
+		if c.ended {
+			c.mu.Unlock()
+			cancel()
+			return
+		}
 		c.requests[r.ID] = cancel
 		c.mu.Unlock()
-		go func() {
+		if !c.gate.goTracked(func() {
 			defer func() {
 				cancel()
 				c.mu.Lock()
@@ -195,13 +302,23 @@ func (c *adminConversation) handle(f frame) {
 				return
 			}
 			reply(out)
-		}()
+		}) {
+			cancel()
+			c.mu.Lock()
+			delete(c.requests, r.ID)
+			c.mu.Unlock()
+		}
 	case "run", "open", "send", "read", "query", "watch", "close":
 		ctx, cancel := context.WithCancel(context.Background())
 		c.mu.Lock()
+		if c.ended {
+			c.mu.Unlock()
+			cancel()
+			return
+		}
 		c.requests[r.ID] = cancel
 		c.mu.Unlock()
-		go func() {
+		if !c.gate.goTracked(func() {
 			defer func() {
 				cancel()
 				c.mu.Lock()
@@ -209,7 +326,12 @@ func (c *adminConversation) handle(f frame) {
 				c.mu.Unlock()
 			}()
 			reply(c.forward(ctx, r))
-		}()
+		}) {
+			cancel()
+			c.mu.Lock()
+			delete(c.requests, r.ID)
+			c.mu.Unlock()
+		}
 	default:
 		reply(failed("unknown operation %q", r.Op))
 	}
@@ -258,6 +380,7 @@ func (c *adminConversation) end(gone bool) {
 		for _, cancel := range c.requests {
 			cancel()
 		}
+		c.requests = nil
 	}
 	c.mu.Unlock()
 	if s != nil {
@@ -286,12 +409,13 @@ func (c *adminConversation) ensure(ctx context.Context, r adminRequest) (*rootHe
 		s = &helperStart{done: make(chan struct{}), cancel: cancel}
 		c.starting = s
 		hello := c.hello
-		go func() {
+		startFn := func() {
 			defer cancel()
 			h, err := c.gate.elevate(start, hello, r)
+			var orphan *rootHelper
 			c.mu.Lock()
 			if err == nil && c.starting != s {
-				go h.close(false)
+				orphan = h
 				h, err = nil, errors.New("the request was withdrawn, so nothing ran as root")
 			}
 			if c.starting == s {
@@ -301,7 +425,21 @@ func (c *adminConversation) ensure(ctx context.Context, r adminRequest) (*rootHe
 			s.helper, s.err = h, err
 			c.mu.Unlock()
 			close(s.done)
-		}()
+			if orphan != nil {
+				// The conversation ended while elevation was finishing. Closing
+				// is tracked unless stop already owns the wait, in which case it
+				// runs before this tracked function returns.
+				if !c.gate.goTracked(func() { orphan.close(false) }) {
+					orphan.close(false)
+				}
+			}
+		}
+		if !c.gate.goTracked(startFn) {
+			c.starting = nil
+			c.mu.Unlock()
+			cancel()
+			return nil, errors.New("the conversation ended")
+		}
 	}
 	s.waiting++
 	c.mu.Unlock()
@@ -326,11 +464,13 @@ type rootHelper struct {
 	gate   *adminGate
 	tab    *tab
 	in     *os.File
+	out    *os.File
 	link   *link
 	term   pty.Pty // sudo's terminal
 	ready  chan struct{}
 	exited chan struct{}
 	once   sync.Once
+	ioWG   sync.WaitGroup
 }
 
 // loadHelper runs as root and starts the broker from a copy of the launcher
@@ -414,8 +554,16 @@ func (g *adminGate) elevate(ctx context.Context, hello adminHello, r adminReques
 	if err != nil {
 		return nil, fmt.Errorf("could not start sudo: %w", err)
 	}
-	go func() { _, _ = h.in.Write(image) }() // read once sudo lets the script run
-	go h.link.read(out, h.handle)
+	h.ioWG.Add(2)
+	go func() { // read once sudo lets the script run
+		defer h.ioWG.Done()
+		_, _ = h.in.Write(image)
+	}()
+	go func() {
+		defer h.ioWG.Done()
+		defer out.Close()
+		h.link.read(out, h.handle)
+	}()
 
 	dismissed := make(chan struct{})
 	question, screen := h.showSudo(r, func() { close(dismissed) })
@@ -432,10 +580,10 @@ func (g *adminGate) elevate(ctx context.Context, hello adminHello, r adminReques
 			problem = errors.New("nobody answered the sudo password prompt, so nothing ran as root")
 		}
 	}
-	g.ui(func() {
-		g.app.dropPrompts(func(p *prompt) bool { return p == question })
-		_ = question.term.Close()
-	})
+	// Close the terminal outside the UI callback: during shutdown the UI
+	// loop may already be gone and must not leave the prompt PTY open.
+	_ = question.term.Close()
+	g.ui(func() { g.app.dropPrompts(func(p *prompt) bool { return p == question }) })
 	if problem != nil {
 		h.close(false)
 		return nil, problem
@@ -482,7 +630,7 @@ func (h *rootHelper) start(args []string) (*os.File, error) {
 		return fail(errors.Join(err, p.Close()))
 	}
 	_ = slave.Close()
-	h.in, h.term, h.link = inW, p, newLink(inW)
+	h.in, h.out, h.term, h.link = inW, outR, p, newLink(inW)
 	go func() {
 		_ = cmd.Wait()
 		close(h.exited)
@@ -653,7 +801,15 @@ func (h *rootHelper) close(quit bool) {
 			}
 		default: // still at the password: hanging up ends sudo, which this user can't kill
 		}
-		_ = closePty(h.term)
-		h.gate.ui(func() { h.gate.app.dropPrompts(func(p *prompt) bool { return p.owner == h }) })
+		if h.term != nil {
+			_ = closePty(h.term)
+		}
+		if h.out != nil {
+			_ = h.out.Close()
+		}
+		h.ioWG.Wait()
+		if h.gate != nil {
+			h.gate.ui(func() { h.gate.app.dropPrompts(func(p *prompt) bool { return p.owner == h }) })
+		}
 	})
 }
