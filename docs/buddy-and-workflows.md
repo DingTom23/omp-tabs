@@ -61,7 +61,9 @@ return await pipeline(
 ```
 
 - **Commands**: `/workflow` or `/workflow list`, `/workflow <name> [args]`, `/workflow help`.
-- **Prelude API**: `agent(prompt, { label, phase, schema, model, agent, agentType, isolated, apply, merge })`, `parallel(thunks)` (failures become `null`), `pipeline(items, ...stages)` (streaming; failed stages yield `null` and skip remaining stages for that item), `phase`, `log`, `budget`, `args`, `meta`.
+- **Prelude API**: `agent(prompt, { label, phase, schema, model, agent, agentType, reasoning_effort, timeout, isolated, apply, merge })`, `parallel(thunks)` (failures become `null`), `parallelSettled(thunks)` (returns `{ ok, value }` or `{ ok, error }` per item), `pipeline(items, ...stages)` (streaming; failed stages yield `null` and skip remaining stages for that item), `workflowStats()` (`{ total, running, completed, failed, phases, errors }`), `phase`, `log`, `budget`, `args`, `meta`. Default-exported functions (`export default async (args) => ...`) are invoked with `args`.
+- **Observability & backgrounding**: Live progress streams through `onUpdate`, custom `renderCall`/`renderResult` views, and `/workflow` status text. Auto-backgrounded `eval` cells preserve the pending result file and return a backgrounded status instead of failing; when any agent fails, a compact `[workflow stats: ...]` summary is appended to the report.
+- **Default orchestration hint**: Ordinary coding tabs append a concise multi-agent orchestration hint (`<!-- omp-tabs-workflow -->`) distinguishing `task`, `subsession`, and `workflow`; Ultra mode and FMTBM replace it without duplication.
 - **Limits**: 16 concurrent agents, 1,000 agent calls, 4,096 pipeline items.
 - **Model selection**: Accepts exact OMP `provider/model` selectors or Claude's `haiku` tier (mapped to `sonic`); `sonnet`/`opus` use OMP's default subagent config (role aliases such as `@smol` are not accepted).
 - **Trust model**: Scripts run locally with Bun and filesystem access (`workflow` tool is `exec`-tier under OMP approval; `/workflow` is explicit user invocation). Static imports are hoisted; checkpoint/resume caching is not yet implemented.
@@ -73,6 +75,14 @@ Session-scoped orchestration policy inspired by Claude Code's `ultracode` (does 
 - Toggle with `/ultra on`, `/ultra off`, `/ultra`, or `/ultra status`. Persisted on the conversation branch, surviving `/clear`, resume, and fork; `/new` starts off.
 - Prefix any single prompt with `ultracode` to opt that turn in (occurrences inside backticks or code fences are ignored).
 - Status bar shows `⚡ Ultra mode`. Turn off for routine small edits to save tokens.
+
+### Fuck My Token Budget Mode (beta)
+
+Intentionally oversized session-scoped orchestration mode (does not alter reasoning effort). Runs real 3-stage orchestration — orthogonal **Fan-out**, hierarchical chunked **Reduce** (`chunkSize = 8`), and adversarial **Verify** — inside a single `workflow` call using `parallelSettled` to saturate the 16 concurrent `agent()` slots (at least 8 seats for trivial requests, 64 by default for substantive work, or a user-specified headcount; split >1,000 into sequential waves).
+
+- Toggle with `/waste on`, `/waste off`, `/waste`, or `/waste status` (`/waste fmtbm` enables). Stored on the conversation branch as `omp-tabs-waste`, surviving `/clear`, resume, and fork; `/new` starts off; subagents do not inherit it.
+- Include standalone `fmtbm`, `fwtm`, or `wastemode` (case-insensitive, outside inline code and fenced blocks) in a prompt to opt a single turn in.
+- Ends every reply with a compact factual **Run receipt** with real `workflowStats()` counts, the verified answer, and any notable dissent or uncertainty. Status bar shows `💸 Fuck My Token Budget Mode`. Keep it off for ordinary work.
 
 ---
 

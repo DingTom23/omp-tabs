@@ -380,6 +380,7 @@ test("Buddy tabHost installs /pmcp, publishes .mcp-state and syncs only Buddy-al
     expect(t.commands.has("pmcp")).toBe(true);
     expect(t.commands.has("workflow")).toBe(false);
     expect(t.commands.has("ultra")).toBe(false);
+    expect(t.commands.has("waste")).toBe(false);
     expect(t.commands.has("session")).toBe(false);
     expect(t.tools.has("create_session")).toBe(true);
 
@@ -435,6 +436,7 @@ test("ordinary tabHost keeps /pmcp, /workflow, /session and original .mcp sync b
     expect(t.commands.has("pmcp")).toBe(true);
     expect(t.commands.has("workflow")).toBe(true);
     expect(t.commands.has("ultra")).toBe(true);
+    expect(t.commands.has("waste")).toBe(true);
     expect(t.commands.has("session")).toBe(true);
     expect(t.tools.has("create_session")).toBe(false);
 

@@ -283,7 +283,7 @@ Buddy 采用紧凑上下文：系统提示、约 2,400 字符的记忆摘要（�
 
 `workflow` 工具属于 `exec` 审批等级的扩展工具（受 OMP 审批控制），参数支持 `name`、`path`、`script`、JSON 编码的 `args` 和 `timeout`（秒，默认 1800，最大 3600）。它把执行委托给 OMP 的 `eval` 工具，因此需要启用 eval 工具。脚本是拥有 Bun 与文件系统权限的本地可信 JavaScript；静态 import 会被提升到顶部，声明前的 `export` 会被移除，`export const meta` 提供用于列表与标签的 `name`、`description` 与 `phases`。返回结果格式化为文本/JSON，超过 64 KB 会截断。
 
-兼容全局量：`agent(prompt, opts)` 返回子代理文本或经 schema 校验的数据；`parallel(thunks)` 与 `pipeline(items, ...stages)` 将失败项/阶段映射为 `null`（pipeline 会跳过失败项的后续阶段）；另可使用 OMP eval 的 `phase`、`log`、`budget`、`wait` 等辅助函数。限制为 16 个并发 agent、1,000 次 `agent()` 调用和 4,096 个 pipeline 项。`opts.model` 接受精确的 `provider/model` 选择器或 `haiku`（映射到内置 `sonic` agent）；`sonnet`/`opus` 使用默认子代理模型，OMP eval 桥不接受角色别名。脚本可通过 `opts.phase` 标记进度；`opts.schema`/`opts.schemaMode`、`opts.label`、`opts.agent`/`opts.agentType`、`opts.isolated`、`opts.apply`、`opts.merge`、`opts.tools` 会在提供时转发。当前尚无断点续跑缓存。
+兼容全局量：`agent(prompt, opts)` 返回子代理文本或经 schema 校验的数据（兼容 `handle.wait()` 与 `globalThis.wait([handle])`）；`parallel(thunks)` 与 `pipeline(items, ...stages)` 将失败项/阶段映射为 `null`（pipeline 会跳过失败项的后续阶段）；`parallelSettled(thunks)` 逐项返回 `{ ok, value }` 或 `{ ok, error }`；`workflowStats()` 返回 `{ total, running, completed, failed, phases, errors }`；另可使用 OMP eval 的 `phase`、`log`、`budget`、`wait` 等辅助函数。`export default` 导出的函数会自动传入 `args` 调用。限制为 16 个并发 agent、1,000 次 `agent()` 调用和 4,096 个 pipeline 项。`opts.model` 接受精确的 `provider/model` 选择器或 `haiku`（映射到内置 `sonic` agent）；`sonnet`/`opus` 使用默认子代理模型，OMP eval 桥不接受角色别名。提供时会转发 `opts.phase`、`opts.schema`/`opts.schemaMode`、`opts.label`、`opts.agent`/`opts.agentType`、`opts.reasoning_effort`（或 `reasoningEffort`/`thinkingLevel`）、`opts.timeout`、`opts.isolated`、`opts.apply`、`opts.merge` 与 `opts.tools`。运行进度通过 `onUpdate`、`renderCall`/`renderResult` 以及 `/workflow` 状态栏实时更新；若 `eval` 自动转后台，会保留结果文件并返回后台任务状态而不误判失败；存在失败项时会在报告末尾附加 `[workflow stats: ...]` 摘要。普通标签默认附加简短的 `<!-- omp-tabs-workflow -->` 编排提示（Ultra/FMTBM 开启时会自动替换）。当前尚无断点续跑缓存。
 
 ## Ultra 模式
 
@@ -295,6 +295,15 @@ Ultra 模式是仿照 Claude Code `ultracode` 的会话级编排策略，和思�
 - 状态提示：开启时通过 `ctx.ui.setStatus("ultra", "⚡ Ultra mode")` 在状态栏显示 `⚡ Ultra mode`；子代理不继承该模式。
 - 与 `workflow` 工具的关系：Ultra 模式只是提高模型主动使用编排的概率；`workflow` 工具描述本身也写明了适用场景，并且不带 `name`/`script`/`path` 调用时会列出已保存的 workflow。
 - 消耗：Ultra 模式会增加 token 与代理调用，日常小改动建议关闭。
+
+## Fuck My Token Budget Mode（beta）
+
+Fuck My Token Budget Mode（FMTBM）是一个故意把编排规模拉满的会话级模式（独立于思考强度），用正经的三阶段多 Agent 编排——正交扇出（Fan-out）、分层归约（Reduce）、对抗验证（Verify）——跑远超普通任务所需的人数规模。
+
+- `/waste [on | off | status]`：无参数切换开关，`on`/`off` 显式设置，`fmtbm` 直接开启，`status` 查看当前状态。以 `omp-tabs-waste` 自定义会话 entry 记录在会话分支上：`/clear`、恢复和分叉都会保留，`/new` 从关闭开始。
+- 提示词关键词：单条消息里的独立词 `fmtbm`、`fwtm` 或 `wastemode`（不区分大小写，反引号内联代码和 fenced 代码块除外）仅对该条请求生效，不改变会话开关。
+- 行为：附加 `# Fuck My Token Budget Mode（FMTBM，beta）` 指令，要求每个请求（包括简单问答）都在单次 `workflow` 调用里用 `parallelSettled` 走完三阶段：正交切分**扇出**（简单请求至少 8 席，实质任务默认 64 席，或用户指定人数；超过 1,000 人拆成串行波次）、按 `chunkSize = 8` 分层**归约**（让每个席位都进入综合结果），以及独立**验证**小组复核，复用 16 个并发 `agent()` 槽位而不是给每个席位开一个 `subsession`。回复末尾附简洁的**运行回执**（真实 `workflowStats()` 统计、核验后的答案、显著异议或未决项）。
+- 状态提示：`ctx.ui.setStatus("waste", "💸 Fuck My Token Budget Mode")`；子代理不继承。日常工作请保持关闭。
 
 ## 终端转发
 

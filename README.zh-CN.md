@@ -218,6 +218,7 @@ omp-tabs --version
 | **/pmcp** | 打开 **设置 → 项目 MCP**（写入 `.omp/config.yml` 的 `disabledExtensions: [mcp:<name>]`），亦支持 `list` / `off` / `on` / `only` / `reset` |
 | **/workflow** | 列出或运行 `.omp/workflows/`、`.claude/workflows/`、`~/.omp/workflows/`、`~/.claude/workflows/` 中的动态 JS 工作流 |
 | **/ultra [on\|off\|status]** | 开关会话级 Ultra 编排策略（`/clear`、恢复与分叉均保留） |
+| **/waste [on\|off\|status]** | 开关 Fuck My Token Budget Mode（beta）：大规模三阶段扇出/归约/验证 `workflow` 模式（`/waste fmtbm` 开启；`/clear`、恢复与分叉均保留） |
 | **/buddy [...]** | 打开或管理常驻 `◇ Buddy`（`open`、`memory`、`settings`、`mcp`、`pause`、`resume`、`reset`、`rename`、`jump`、`delete`、`status`） |
 | **/session move \| promote** | 调整会话树父子层级（侧边栏 **M**）或把受管子会话提升为顶级标签（侧边栏 **P**） |
 | **/irc** / **/watches** / **/admin** | 打开全屏 AgentMesh IRC 阅读器 · 终端监控阅读器 · 管理员授权与撤销菜单 |
@@ -254,7 +255,7 @@ omp-tabs --version
 | 文档 | 内容概览 |
 | --- | --- |
 | [**核心功能、提示词与偏好设置**](docs/features.zh-CN.md) | 折叠命令卡与动效、Shiori 透明合成器、会话恢复与自适应预热、只读查看器、角色与系统提示词覆盖、环境变量与边界 |
-| [**Project Buddy、工作流与子会话**](docs/buddy-and-workflows.zh-CN.md) | `◇ Buddy` 五本账本与触发器、`#1` 标签引用、项目记忆、`/workflow` 脚本 API、`/ultra` 模式、子会话、AgentMesh IRC 与会话树 |
+| [**Project Buddy、工作流与子会话**](docs/buddy-and-workflows.zh-CN.md) | `◇ Buddy` 五本账本与触发器、`#1` 标签引用、项目记忆、`/workflow` 脚本 API、`/ultra` 与 `/waste` 模式、子会话、AgentMesh IRC 与会话树 |
 | [**交互式终端与管理员命令**](docs/terminals-and-admin.zh-CN.md) | `shell_open/send/query/watch/resize`、`screen` 快照、`shell-mcp`、Windows UAC 与 Linux `sudo` 按对话提权、`elevate` 与审计日志 |
 | [**配置参考手册**](docs/configuration.zh-CN.md) | `~/.omp/agent/omp-tabs.yml` 完整选项——动效、音效、顶栏布局、快捷键、终端转发、输入法回车保护、排队策略与触发器 |
 

@@ -7,7 +7,7 @@
 // Enable it with `/ultra on` (persisted as a custom session entry), toggle
 // with `/ultra`, or prefix a single prompt with the `ultracode` keyword.
 import { homedir } from "node:os";
-import { listWorkflowScripts } from "./omp-tabs-workflow.ts";
+import { WORKFLOW_HINT_MARKER, listWorkflowScripts } from "./omp-tabs-workflow.ts";
 
 export const ULTRA_ENTRY = "omp-tabs-ultra";
 export const ULTRA_MARKER = "<!-- omp-tabs-ultra -->";
@@ -78,7 +78,7 @@ export function ultraPrompt(options = {}) {
     "",
     "## Workflow script cheatsheet",
     "- Start with `export const meta = { name, description, phases: [{ title }] }` and `return` a final report.",
-    "- Globals: `agent(prompt, { label, phase, schema, model, agent, agentType, isolated, apply, merge })` returns text or schema-validated data; `parallel(thunks)` maps failed items to `null`; `pipeline(items, ...stages)` runs stages per item and skips later stages for a failed item; `phase(title)`, `log(message)`, `args`, `meta`, `budget`.",
+    "- Globals: `agent(prompt, { label, phase, schema, model, agent, agentType, reasoning_effort, timeout, isolated, apply, merge })` returns text or schema-validated data; `parallel(thunks)` maps failed items to `null`; `parallelSettled(thunks)` returns `{ ok, value }` or `{ ok, error }`; `pipeline(items, ...stages)` runs stages per item and skips later stages for a failed item; `workflowStats()` returns `{ total, running, completed, failed, phases, errors }`; `phase(title)`, `log(message)`, `args`, `meta`, `budget`.",
     "- `model` accepts an exact `provider/model` selector or `haiku`; omit it to inherit. Limits: 16 concurrent agents, 1,000 agent() calls, 4,096 pipeline items, 1800s default timeout.",
     "- Example:",
     "```js",
@@ -176,7 +176,9 @@ export function installUltra(pi, options = {}) {
     if (ctx?.agent?.kind && ctx.agent.kind !== "main") return;
     const c = ctx ?? options.getContext?.();
     const active = ultraEnabled(c?.sessionManager) || promptWantsUltra(ev?.prompt);
-    const stripped = ev.systemPrompt.filter((block) => !(typeof block === "string" && block.includes(ULTRA_MARKER)));
+    const stripped = ev.systemPrompt.filter(
+      (block) => !(typeof block === "string" && (block.includes(ULTRA_MARKER) || (active && block.includes(WORKFLOW_HINT_MARKER)))),
+    );
     if (!active) {
       if (stripped.length !== ev.systemPrompt.length) return { systemPrompt: stripped };
       return;

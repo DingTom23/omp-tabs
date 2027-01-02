@@ -10,6 +10,7 @@ import {
   ultraEnabled,
   ultraPrompt,
 } from "../src/omp-tabs-ultra.ts";
+import { WORKFLOW_HINT_MARKER } from "../src/omp-tabs-workflow.ts";
 
 const temp = new Set<string>();
 afterEach(() => {
@@ -164,6 +165,17 @@ test("before_agent_start appends the Ultra block only while active, without dupl
     systemPrompt: ["base"],
   });
   expect(h.fire("before_agent_start", { systemPrompt: ["base"], prompt: "hello" })).toBeUndefined();
+
+  // Turning Ultra on strips the default lightweight workflow hint so there is no duplication.
+  h.branch.push({ type: "custom", customType: ULTRA_ENTRY, data: { on: true } });
+  const replaced = h.fire("before_agent_start", {
+    systemPrompt: ["base", `${WORKFLOW_HINT_MARKER}\n# Multi-agent orchestration`],
+    prompt: "hello",
+  });
+  expect(replaced.systemPrompt.length).toBe(2);
+  expect(replaced.systemPrompt[1]).toContain(ULTRA_MARKER);
+  expect(replaced.systemPrompt[1]).toContain("parallelSettled");
+  expect(replaced.systemPrompt[1]).toContain("workflowStats()");
 });
 
 test("ultracode keyword opts one prompt in and ignores code spans and fences", () => {

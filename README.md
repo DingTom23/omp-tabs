@@ -218,6 +218,7 @@ omp-tabs --version
 | **/pmcp** | Open **Settings → Project MCP** (persisted as `disabledExtensions: [mcp:<name>]` in `.omp/config.yml`); also supports `list`, `off`, `on`, `only`, `reset` |
 | **/workflow** | List or run Claude-style workflow scripts in `.omp/workflows/`, `.claude/workflows/`, `~/.omp/workflows/`, or `~/.claude/workflows/` |
 | **/ultra [on\|off\|status]** | Toggle session-scoped Ultra workflow orchestration (survives `/clear`, resume, fork) |
+| **/waste [on\|off\|status]** | Toggle Fuck My Token Budget Mode (beta): oversized 3-stage fan-out/reduce/verify `workflow` mode (`/waste fmtbm` enables; survives `/clear`, resume, fork) |
 | **/buddy [...]** | Open or manage the pinned `◇ Buddy` tab (`open`, `memory`, `settings`, `mcp`, `pause`, `resume`, `reset`, `rename`, `jump`, `delete`, `status`) |
 | **/session move \| promote** | Reparent a session in the tree (`M` in sidebar) or promote a subsession to a top-level tab (`P` in sidebar) |
 | **/irc** / **/watches** / **/admin** | Open full-screen AgentMesh IRC reader · interactive terminal watch reader · Administrator mode & revocation menu |
@@ -254,7 +255,7 @@ Deep-dive reference guides (available in both English and 简体中文):
 | Guide | What's Inside |
 | --- | --- |
 | [**Core Features, Prompts & Preferences**](docs/features.md) | Foldable command cards, Shiori compositor, workspace restore & prewarm, read-only viewer, roles & system prompt overrides, env vars, boundaries |
-| [**Project Buddy, Workflows & Subsessions**](docs/buddy-and-workflows.md) | `◇ Buddy` ledgers & triggers, `#1` tab mentions, Project Memory, `/workflow` JS prelude, `/ultra` mode, Subsessions, AgentMesh IRC & Session Tree |
+| [**Project Buddy, Workflows & Subsessions**](docs/buddy-and-workflows.md) | `◇ Buddy` ledgers & triggers, `#1` tab mentions, Project Memory, `/workflow` JS prelude, `/ultra` & `/waste` modes, Subsessions, AgentMesh IRC & Session Tree |
 | [**Interactive Terminals & Admin Elevation**](docs/terminals-and-admin.md) | `shell_open/send/query/watch/resize`, `screen` snapshots, `shell-mcp`, Windows UAC & Linux `sudo` per-conversation elevation, `elevate`, audit logs |
 | [**Configuration Reference**](docs/configuration.md) | Complete `~/.omp/agent/omp-tabs.yml` schema — motion, chimes, tab bar layout, keybindings, forwarding, IME Enter guard, queue delivery, Buddy triggers |
 

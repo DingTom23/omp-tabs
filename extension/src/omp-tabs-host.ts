@@ -21,6 +21,7 @@ import { installStatusEffort } from "./omp-tabs-statusline.ts";
 import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
 import { installWorkflow } from "./omp-tabs-workflow.ts";
 import { installUltra } from "./omp-tabs-ultra.ts";
+import { installWaste } from "./omp-tabs-waste.ts";
 import { installGirl } from "./omp-tabs-girl.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
@@ -914,6 +915,7 @@ export default function tabHost(pi) {
   if (!buddy) {
     installWorkflow(pi, { env: process.env });
     installUltra(pi, { env: process.env });
+    installWaste(pi, { env: process.env });
   }
   const statusEffort = installStatusEffort(pi);
   const girlPet = installGirl(pi, { channel, env: process.env });

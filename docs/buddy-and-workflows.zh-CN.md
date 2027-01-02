@@ -61,7 +61,9 @@ return await pipeline(
 ```
 
 - **命令**：`/workflow` 或 `/workflow list`、`/workflow <名称> [参数]`、`/workflow help`。
-- **预置 API**：`agent(prompt, { label, phase, schema, model, agent, agentType, isolated, apply, merge })`、`parallel(thunks)`（失败项变为 `null`）、`pipeline(items, ...stages)`（流式执行，失败返回 `null` 并跳过该项后续阶段）、`phase`、`log`、`budget`、`args`、`meta`。
+- **预置 API**：`agent(prompt, { label, phase, schema, model, agent, agentType, reasoning_effort, timeout, isolated, apply, merge })`、`parallel(thunks)`（失败项变为 `null`）、`parallelSettled(thunks)`（逐项返回 `{ ok, value }` 或 `{ ok, error }`）、`pipeline(items, ...stages)`（流式执行，失败返回 `null` 并跳过该项后续阶段）、`workflowStats()`（`{ total, running, completed, failed, phases, errors }`）、`phase`、`log`、`budget`、`args`、`meta`；`export default` 函数会自动传入 `args` 调用。
+- **可观测性与后台保护**：运行进度通过 `onUpdate`、自定义 `renderCall`/`renderResult` 与 `/workflow` 状态栏实时更新。OMP 自动将长 `eval` 转后台时保留结果文件并返回后台任务状态而不误判失败；存在失败项时会在报告末尾附加 `[workflow stats: ...]` 摘要。
+- **默认编排提示**：普通编程标签附加简短的多代理编排提示（`<!-- omp-tabs-workflow -->`），区分 `task`、`subsession` 与 `workflow`；开启 Ultra 或 FMTBM 时自动替换而不重复。
 - **上限**：16 个并发 agent、1,000 次 agent 调用、4,096 个 pipeline 项。
 - **模型选择**：支持精确 OMP `provider/model` 或 Claude `haiku` 档（映射至 `sonic`）；`sonnet`/`opus` 沿用 OMP 默认子代理配置（不接受 `@smol` 等角色别名）。
 - **权限说明**：脚本拥有 Bun 与本地文件系统权限（`workflow` 工具属 `exec` 审批等级；`/workflow` 为用户显式触发）；静态 import 会被提升，暂不支持断点续跑缓存。
@@ -73,6 +75,14 @@ return await pipeline(
 - 使用 `/ultra on`、`/ultra off`、`/ultra`（切换）、`/ultra status` 控制；记录在会话分支上，`/clear`、恢复与分叉均保留，`/new` 从关闭开始。
 - 单条提示前写 `ultracode` 关键词可仅对本轮生效（反引号与代码块内不触发）。
 - 状态栏显示 `⚡ Ultra mode`；日常小改动建议关闭以节省 token。
+
+### Fuck My Token Budget Mode（beta）
+
+故意把编排规模拉满的会话级模式（不改变思考强度）：在单次 `workflow` 调用里用 `parallelSettled` 走完正交**扇出**（Fan-out）、按 `chunkSize = 8` 分层**归约**（Reduce）与对抗**验证**（Verify），填满 16 个并发 `agent()` 槽位（简单请求至少 8 席，实质任务默认 64 席，或用户指定人数；超过 1,000 人拆成串行波次）。
+
+- 使用 `/waste on`、`/waste off`、`/waste`（切换）、`/waste status` 控制（`/waste fmtbm` 直接开启）；记录在会话分支 `omp-tabs-waste` 上，`/clear`、恢复与分叉均保留，`/new` 从关闭开始；子代理不继承。
+- 单条提示含独立词 `fmtbm`、`fwtm` 或 `wastemode`（不区分大小写，忽略反引号与代码块）可仅对本轮生效。
+- 最终回复末尾附简洁的**运行回执**（真实 `workflowStats()` 统计、核验后的答案、显著异议或未决项）；状态栏显示 `💸 Fuck My Token Budget Mode`。日常工作请保持关闭。
 
 ---
 

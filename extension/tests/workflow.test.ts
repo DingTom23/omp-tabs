@@ -1,13 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_WORKFLOW_TIMEOUT_SECONDS, MAX_WORKFLOW_AGENTS, MAX_WORKFLOW_CONCURRENCY,
-  MAX_WORKFLOW_RESULT_CHARS, MAX_WORKFLOW_TIMEOUT_SECONDS, buildWorkflowEvalCode,
-  findWorkflowScript, installWorkflow, listWorkflowScripts, parseWorkflowCommandArgs,
-  parseWorkflowMeta, parseWorkflowToolArgs, prepareWorkflowBody, readWorkflowSource,
-  runWorkflow, workflowSearchDirs,
+  MAX_WORKFLOW_RESULT_CHARS, MAX_WORKFLOW_TIMEOUT_SECONDS, WORKFLOW_HINT_MARKER,
+  buildWorkflowEvalCode, findEvalTool, findWorkflowScript, installWorkflow,
+  listWorkflowScripts, parseWorkflowCommandArgs, parseWorkflowMeta,
+  parseWorkflowToolArgs, prepareWorkflowBody, readWorkflowSource,
+  runWorkflow, workflowHint, workflowSearchDirs,
 } from "../src/omp-tabs-workflow.ts";
 
 const temp = new Set<string>();
@@ -102,7 +103,7 @@ function host({ cwd = dir(), env = {}, evalTool, evalAvailable = () => true, hom
     },
   };
   installWorkflow(pi, { env, home, cwd });
-  return { pi, ctx, tools, commands, notices, views, statuses };
+  return { pi, ctx, tools, commands, notices, views, statuses, handlers };
 }
 
 test("meta parsing is literal-only and body preparation strips module syntax", () => {
@@ -538,4 +539,201 @@ test("workflow tool lists saved workflows when called without a source and steer
   const empty = host({ cwd: dir(), home: dir() });
   const none = await empty.tools.get("workflow").execute("call-empty", {}, undefined, undefined, empty.ctx);
   expect(none.content[0].text).toContain("No saved workflows");
+});
+
+test("export default functions are invoked with args instead of returning the function", async () => {
+  const asyncDefault = await runWorkflow(
+    { script: `export default async function (input) { return { doubled: (input?.n ?? 0) * 2 }; }` },
+    { cwd: dir(), env: {}, args: { n: 21 }, evalTool: fakeEval() },
+  );
+  expect(asyncDefault.ok).toBe(true);
+  expect(asyncDefault.value).toEqual({ doubled: 42 });
+
+  const syncArrow = await runWorkflow(
+    { script: `export default (input) => ({ msg: "hi " + input?.who });` },
+    { cwd: dir(), env: {}, args: { who: "world" }, evalTool: fakeEval() },
+  );
+  expect(syncArrow.ok).toBe(true);
+  expect(syncArrow.value).toEqual({ msg: "hi world" });
+});
+
+test("parallelSettled and workflowStats expose failures without breaking parallel() compatibility", async () => {
+  const onAgent = (prompt) => {
+    if (String(prompt).includes("BAD")) throw new Error("boom: rate limit");
+    return "ok:" + prompt;
+  };
+  const settled = await runWorkflow(
+    {
+      script: `const res = await parallelSettled([
+  () => agent("GOOD", { label: "seat-1", phase: "Review" }),
+  () => agent("BAD", { label: "seat-2", phase: "Review" }),
+  () => { throw new Error("plain failure"); },
+]);
+return { res, stats: workflowStats() };`,
+    },
+    { cwd: dir(), env: {}, evalTool: fakeEval({ onAgent }) },
+  );
+  expect(settled.ok).toBe(true);
+  expect(settled.value.res).toEqual([
+    { ok: true, value: "ok:GOOD" },
+    { ok: false, error: "boom: rate limit" },
+    { ok: false, error: "plain failure" },
+  ]);
+  expect(settled.value.stats).toMatchObject({ total: 2, running: 0, completed: 1, failed: 1, phases: ["Review"] });
+  expect(settled.value.stats.errors).toHaveLength(2);
+  expect(settled.text).toContain("[workflow stats: 1/2 agents succeeded, 1 failed");
+  expect(settled.text).toContain("boom: rate limit");
+
+  const clean = await runWorkflow(
+    { script: `return await parallel([() => agent("A")]);` },
+    { cwd: dir(), env: {}, evalTool: fakeEval() },
+  );
+  expect(clean.ok).toBe(true);
+  expect(clean.stats).toMatchObject({ total: 1, completed: 1, failed: 0 });
+  expect(clean.text).not.toContain("[workflow stats:");
+});
+
+test("auto-backgrounded eval preserves resultPath and reports backgrounded status", async () => {
+  const byDetails = {
+    async execute() {
+      return { content: [{ type: "text", text: "Still running." }], details: { backgrounded: true, jobId: "j1" } };
+    },
+  };
+  const r1 = await runWorkflow({ script: `return 1;` }, { cwd: dir(), env: {}, evalTool: byDetails });
+  expect(r1.ok).toBe(true);
+  expect(r1.backgrounded).toBe(true);
+  expect(r1.jobId).toBe("j1");
+  expect(r1.text).toContain("Result will be written to:");
+  expect(r1.resultPath).toBeTruthy();
+
+  const byText = {
+    async execute() {
+      return { content: [{ type: "text", text: "[backgrounded as j2]" }] };
+    },
+  };
+  const r2 = await runWorkflow({ script: `return 1;` }, { cwd: dir(), env: {}, evalTool: byText });
+  expect(r2.ok).toBe(true);
+  expect(r2.backgrounded).toBe(true);
+  expect(r2.text).toContain("[backgrounded as j2]");
+  expect(existsSync(r2.resultPath)).toBe(false); // eval mock never wrote it, but runWorkflow didn't error out
+});
+
+test("agent() bridge supports globalThis.wait fallback, direct values, reasoning_effort and timeout", async () => {
+  const seen = [];
+  const evalTool = {
+    async execute(_callId, params) {
+      const prev = { agent: globalThis.agent, wait: globalThis.wait };
+      globalThis.agent = (prompt, opts) => {
+        seen.push({ prompt, opts });
+        if (prompt === "direct") return "inline-value";
+        return { id: "h-" + prompt }; // no .wait() method
+      };
+      globalThis.wait = async (handles) => handles.map((h) => "waited:" + h.id);
+      try {
+        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        const ret = await new AsyncFunction(params.code)();
+        return { content: [{ type: "text", text: String(ret ?? "") }] };
+      } finally {
+        for (const k of ["agent", "wait"]) {
+          if (prev[k] === undefined) delete globalThis[k];
+          else globalThis[k] = prev[k];
+        }
+      }
+    },
+  };
+  const result = await runWorkflow(
+    {
+      script: `const a = await agent("one", { reasoning_effort: "low", timeout: 45 });
+const b = await agent("direct", { thinkingLevel: "high" });
+return { a, b };`,
+    },
+    { cwd: dir(), env: {}, evalTool },
+  );
+  expect(result.ok).toBe(true);
+  expect(result.value).toEqual({ a: "waited:h-one", b: "inline-value" });
+  expect(seen).toEqual([
+    { prompt: "one", opts: { reasoning_effort: "low", timeout: 45 } },
+    { prompt: "direct", opts: { reasoning_effort: "high" } },
+  ]);
+});
+
+test("live progress polling updates onUpdate, /workflow status, and renderCall/renderResult", async () => {
+  const evalTool = fakeEval({
+    onAgent: async (prompt) => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return "done:" + prompt;
+    },
+  });
+  const updates = [];
+  const cwd = dir();
+  mkdirSync(join(cwd, ".omp", "workflows"), { recursive: true });
+  writeFileSync(
+    join(cwd, ".omp", "workflows", "prog.js"),
+    `export const meta = { name: "prog", description: "Progress demo", phases: [{ title: "Scan" }] };\nreturn await parallel(["a", "b"].map((x) => () => agent(x, { label: x, phase: "Scan" })));`,
+  );
+  const h = host({ cwd, evalTool });
+  const tool = h.tools.get("workflow");
+  const res = await tool.execute(
+    "call-prog",
+    { name: "prog" },
+    undefined,
+    (u) => updates.push(u),
+    h.ctx,
+  );
+  expect(res.isError).toBeUndefined();
+  expect(res.details.stats).toMatchObject({ total: 2, completed: 2, failed: 0 });
+  expect(updates.length).toBeGreaterThan(0);
+  expect(updates.at(-1).details.running).toBe(true);
+
+  const callView = tool.renderCall({ name: "prog", args: '{"x":1}' }, { expanded: false }).render(80).join("\n");
+  expect(callView).toContain("workflow prog");
+  const inlineCall = tool.renderCall({ script: 'export const meta = { name: "x" };\nreturn 1;' }, { expanded: true }).render(80).join("\n");
+  expect(inlineCall).toContain("workflow x");
+  expect(inlineCall).toContain("return 1;");
+  const listCall = tool.renderCall({}, { expanded: false }).render(80).join("\n");
+  expect(listCall).toContain("workflow list");
+
+  const runningView = tool.renderResult(updates.at(-1), { expanded: false }).render(80).join("\n");
+  expect(runningView).toContain("agents");
+  const doneView = tool.renderResult(res, { expanded: false }).render(80).join("\n");
+  expect(doneView).toContain("2/2 agents");
+  const bgView = tool.renderResult({ content: [{ type: "text", text: "bg" }], details: { backgrounded: true, jobId: "j9" } }, { expanded: true }).render(80).join("\n");
+  expect(bgView).toContain("backgrounded (j9)");
+  const errView = tool.renderResult({ isError: true, content: [{ type: "text", text: "boom" }], details: {} }, { expanded: false }).render(80).join("\n");
+  expect(errView).toContain("boom");
+
+  await h.commands.get("workflow").handler("prog", h.ctx);
+  expect(h.statuses.some(([k, v]) => k === "workflow" && typeof v === "string" && v.includes("agents"))).toBe(true);
+});
+
+test("findEvalTool prefers ctx.session and matching agent id before Main", () => {
+  const ctxTool = { id: "ctx" };
+  const agentTool = { id: "agent" };
+  const mainTool = { id: "main" };
+  const pi = {
+    pi: {
+      AgentRegistry: {
+        global: () => ({
+          get: (id) => (id === "worker-1" ? { session: { getToolByName: () => agentTool } } : undefined),
+          list: () => [{ id: "Main", session: { getToolByName: () => mainTool } }],
+        }),
+      },
+    },
+  };
+  expect(findEvalTool(pi, { session: { getToolByName: () => ctxTool }, agent: { id: "worker-1" } })).toBe(ctxTool);
+  expect(findEvalTool(pi, { agent: { id: "worker-1" } })).toBe(agentTool);
+  expect(findEvalTool(pi, { agent: { id: "other" } })).toBe(mainTool);
+});
+
+test("before_agent_start appends the concise workflow hint once and yields to Ultra/Waste", () => {
+  const h = host();
+  const [handler] = h.handlers.get("before_agent_start");
+  expect(handler).toBeTruthy();
+  const first = handler({ systemPrompt: ["base"] }, h.ctx);
+  expect(first.systemPrompt).toEqual(["base", workflowHint()]);
+  expect(first.systemPrompt[1]).toContain(WORKFLOW_HINT_MARKER);
+  expect(handler(first, h.ctx)).toBeUndefined();
+  expect(handler({ systemPrompt: ["base"] }, { ...h.ctx, agent: { kind: "sub" } })).toBeUndefined();
+  expect(handler({ systemPrompt: ["base", "<!-- omp-tabs-ultra -->\n# Ultra mode"] }, h.ctx)).toBeUndefined();
+  expect(handler({ systemPrompt: ["base", "<!-- omp-tabs-waste -->\n# FMTBM"] }, h.ctx)).toBeUndefined();
 });

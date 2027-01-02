@@ -13,7 +13,21 @@ export const MAX_WORKFLOW_TIMEOUT_SECONDS = 3600;
 export const MAX_WORKFLOW_CONCURRENCY = 16;
 export const MAX_WORKFLOW_AGENTS = 1000;
 export const MAX_WORKFLOW_ITEMS = 4096;
+export const WORKFLOW_HINT_MARKER = "<!-- omp-tabs-workflow -->";
+const ULTRA_HINT_MARKER = "<!-- omp-tabs-ultra -->";
+const WASTE_HINT_MARKER = "<!-- omp-tabs-waste -->";
 const MAX_SCRIPT_BYTES = 512 * 1024;
+const PROGRESS_POLL_MS = 250;
+
+export function workflowHint() {
+  return [
+    WORKFLOW_HINT_MARKER,
+    "# Multi-agent orchestration",
+    "- 1–4 quick one-shot scouts/workers: use `task`.",
+    "- Long-running, steerable, or sidebar-visible workers: use `subsession`.",
+    "- Wide fan-out (5+ files/items/angles), multi-stage pipelines (`scan → verify → synthesize`), or keeping intermediate outputs out of main context: use `workflow` with an inline `script` directly (no saved file required).",
+  ].join("\n");
+}
 
 function contextCwd(ctx, options = {}) {
   const value = ctx?.cwd ?? ctx?.sessionManager?.getCwd?.() ?? options.cwd;
@@ -256,7 +270,7 @@ function jsLiteral(value) {
   return json === undefined ? "undefined" : json.replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 }
 
-export function buildWorkflowEvalCode({ source, args, resultPath, meta, limits = {} }) {
+export function buildWorkflowEvalCode({ source, args, resultPath, progressPath = "", meta, limits = {} }) {
   const { imports, body } = prepareWorkflowBody(source);
   const metaData = meta && typeof meta === "object"
     ? { name: meta.name || "", description: meta.description || "", phases: Array.isArray(meta.phases) ? meta.phases : [] }
@@ -267,13 +281,15 @@ export function buildWorkflowEvalCode({ source, args, resultPath, meta, limits =
   const lines = [];
   if (imports) lines.push(imports, "");
   lines.push(
-    "await (async () => {",
+    "return await (async () => {",
     `  const __resultPath = ${jsLiteral(resultPath)};`,
+    `  const __progressPath = ${jsLiteral(progressPath || "")};`,
     `  const args = ${args === undefined ? "undefined" : jsLiteral(args)};`,
     `  const meta = ${jsLiteral(metaData)};`,
     `  const __maxConcurrent = ${maxConcurrent};`,
     `  const __maxAgents = ${maxAgents};`,
     `  const __maxItems = ${maxItems};`,
+    `  const __maxResultChars = ${MAX_WORKFLOW_RESULT_CHARS};`,
     `  const __ompAgent = globalThis.agent;`,
     "  let __active = 0;",
     "  const __queue = [];",
@@ -287,6 +303,57 @@ export function buildWorkflowEvalCode({ source, args, resultPath, meta, limits =
     "  };",
     "  let __agentCalls = 0;",
     "  let __lastPhase = \"\";",
+    "  const __stats = { total: 0, running: 0, completed: 0, failed: 0, phases: [], errors: [] };",
+    "  const __recordedErrors = new WeakSet();",
+    "  let __progressSeq = 0;",
+    "  let __lastProgressWrite = 0;",
+    "  let __progressChain = Promise.resolve();",
+    "  const __clipError = (err) => {",
+    "    let msg = \"\";",
+    "    try { msg = err && typeof err === \"object\" ? String(err.message || err) : String(err); } catch { msg = \"Unknown error\"; }",
+    "    return msg.replace(/[\\u0000-\\u001f\\u007f]/g, \" \").replace(/\\s+/g, \" \").trim().slice(0, 240) || \"Unknown error\";",
+    "  };",
+    "  const __recordError = (err, info = {}) => {",
+    "    if (err && typeof err === \"object\") {",
+    "      if (__recordedErrors.has(err)) return __clipError(err);",
+    "      __recordedErrors.add(err);",
+    "    }",
+    "    const message = __clipError(err);",
+    "    if (__stats.errors.length < 25) {",
+    "      __stats.errors.push({ label: String(info.label || \"\"), phase: String(info.phase || __lastPhase || \"\"), message });",
+    "    }",
+    "    return message;",
+    "  };",
+    "  const workflowStats = () => ({",
+    "    ...__stats,",
+    "    phases: [...__stats.phases],",
+    "    errors: __stats.errors.map((e) => ({ ...e })),",
+    "  });",
+    "  const __emitProgress = (lastLabel = \"\", force = false) => {",
+    "    if (!__progressPath || typeof Bun === \"undefined\" || typeof Bun.write !== \"function\") return;",
+    "    const now = Date.now();",
+    "    if (!force && now - __lastProgressWrite < 100 && __stats.running > 0) return;",
+    "    __lastProgressWrite = now;",
+    "    const snap = JSON.stringify({",
+    "      seq: ++__progressSeq,",
+    "      phase: __lastPhase,",
+    "      total: __stats.total,",
+    "      running: __stats.running,",
+    "      completed: __stats.completed,",
+    "      failed: __stats.failed,",
+    "      lastLabel: String(lastLabel || \"\").slice(0, 120),",
+    "      updatedAt: now,",
+    "    });",
+    "    __progressChain = __progressChain.then(() => Bun.write(__progressPath, snap)).catch(() => {});",
+    "  };",
+    "  const __trackPhase = (title) => {",
+    "    if (typeof title === \"string\" && title && title !== __lastPhase) {",
+    "      __lastPhase = title;",
+    "      if (!__stats.phases.includes(title)) __stats.phases.push(title);",
+    "      if (typeof globalThis.phase === \"function\") globalThis.phase(title);",
+    "      __emitProgress(title, true);",
+    "    }",
+    "  };",
     "  const __mapModel = (model) => {",
     "    if (typeof model !== \"string\") return {};",
     "    const trimmed = model.trim();",
@@ -296,17 +363,24 @@ export function buildWorkflowEvalCode({ source, args, resultPath, meta, limits =
     "    return {};",
     "  };",
     "  const agent = async (prompt, opts = {}) => {",
-    "    if (typeof prompt !== \"string\" || !prompt.trim()) throw new Error(\"agent() requires a non-empty prompt string\");",
-    "    if (__agentCalls >= __maxAgents) throw new Error(\"workflow exceeded \" + __maxAgents + \" agent() calls\");",
-    "    __agentCalls++;",
-    "    if (typeof __ompAgent !== \"function\") throw new Error(\"OMP eval agent() bridge is unavailable.\");",
     "    const o = opts && typeof opts === \"object\" ? opts : {};",
-    "    if (typeof o.phase === \"string\" && o.phase && o.phase !== __lastPhase) {",
-    "      __lastPhase = o.phase;",
-    "      if (typeof globalThis.phase === \"function\") globalThis.phase(o.phase);",
-    "    }",
+    "    const label = typeof o.label === \"string\" ? o.label.trim().slice(0, 160) : \"\";",
+    "    const phaseName = typeof o.phase === \"string\" && o.phase ? o.phase : __lastPhase;",
+    "    __stats.total++;",
+    "    const __fail = (err) => {",
+    "      const wrapped = err && typeof err === \"object\" ? err : new Error(String(err));",
+    "      __stats.failed++;",
+    "      __recordError(wrapped, { label, phase: phaseName });",
+    "      __emitProgress(label || phaseName, true);",
+    "      throw wrapped;",
+    "    };",
+    "    if (typeof prompt !== \"string\" || !prompt.trim()) __fail(new Error(\"agent() requires a non-empty prompt string\"));",
+    "    if (__agentCalls >= __maxAgents) __fail(new Error(\"workflow exceeded \" + __maxAgents + \" agent() calls\"));",
+    "    __agentCalls++;",
+    "    if (typeof __ompAgent !== \"function\") __fail(new Error(\"OMP eval agent() bridge is unavailable.\"));",
+    "    if (typeof o.phase === \"string\" && o.phase) __trackPhase(o.phase);",
     "    const out = {};",
-    "    if (typeof o.label === \"string\" && o.label.trim()) out.label = o.label.trim().slice(0, 160);",
+    "    if (label) out.label = label;",
     "    if (o.schema !== undefined) out.schema = o.schema;",
     "    if (o.schemaMode === \"permissive\" || o.schemaMode === \"strict\") out.schemaMode = o.schemaMode;",
     "    const agentName = o.agent ?? o.agentType;",
@@ -314,33 +388,69 @@ export function buildWorkflowEvalCode({ source, args, resultPath, meta, limits =
     "    const mapped = __mapModel(o.model);",
     "    if (mapped.model) out.model = mapped.model;",
     "    else if (mapped.agent && !out.agent) out.agent = mapped.agent;",
+    "    const effort = o.reasoning_effort ?? o.reasoningEffort ?? o.thinkingLevel;",
+    "    if (typeof effort === \"string\" && effort.trim()) out.reasoning_effort = effort.trim();",
+    "    if (typeof o.timeout === \"number\" && Number.isFinite(o.timeout) && o.timeout > 0) out.timeout = o.timeout;",
     "    if (typeof o.isolated === \"boolean\") out.isolated = o.isolated;",
     "    if (typeof o.apply === \"boolean\") out.apply = o.apply;",
     "    if (typeof o.merge === \"boolean\") out.merge = o.merge;",
     "    if (Array.isArray(o.tools)) out.tools = o.tools;",
     "    await __acquire();",
+    "    __stats.running++;",
+    "    __emitProgress(label || phaseName);",
+    "    let __ok = false;",
     "    try {",
     "      const handle = await __ompAgent(prompt, out);",
-    "      return await handle.wait();",
+    "      let res;",
+    "      if (handle && typeof handle.wait === \"function\") res = await handle.wait();",
+    "      else if (typeof globalThis.wait === \"function\" && handle && typeof handle === \"object\") {",
+    "        const waited = await globalThis.wait([handle]);",
+    "        res = Array.isArray(waited) ? waited[0] : waited;",
+    "      } else {",
+    "        res = handle;",
+    "      }",
+    "      __ok = true;",
+    "      __stats.completed++;",
+    "      return res;",
+    "    } catch (err) {",
+    "      __fail(err);",
     "    } finally {",
+    "      __stats.running--;",
     "      __release();",
+    "      if (__ok) __emitProgress(label || phaseName);",
     "    }",
     "  };",
-    "  const __runTask = (task) => Promise.resolve().then(() => (typeof task === \"function\" ? task() : task)).catch(() => null);",
+    "  const __runTask = (task, label = \"\") => Promise.resolve().then(() => (typeof task === \"function\" ? task() : task)).catch((err) => { __recordError(err, { label }); return null; });",
+    "  const __runTaskSettled = (task, label = \"\") => Promise.resolve().then(() => (typeof task === \"function\" ? task() : task)).then((value) => ({ ok: true, value }), (err) => ({ ok: false, error: __recordError(err, { label }) }));",
     "  const parallel = async (tasks, ...more) => {",
     "    const list = more.length ? [tasks, ...more] : tasks;",
-    "    if (Array.isArray(list)) return await Promise.all(list.map(__runTask));",
+    "    if (Array.isArray(list)) return await Promise.all(list.map((t, i) => __runTask(t, String(i))));",
     "    if (list && typeof list === \"object\" && typeof list[Symbol.iterator] !== \"function\") {",
     "      const keys = Object.keys(list);",
-    "      const values = await Promise.all(keys.map((key) => __runTask(list[key])));",
+    "      const values = await Promise.all(keys.map((key) => __runTask(list[key], key)));",
     "      const out = {};",
     "      for (let i = 0; i < keys.length; i++) out[keys[i]] = values[i];",
     "      return out;",
     "    }",
     "    if (list && typeof list !== \"string\" && typeof list[Symbol.iterator] === \"function\") {",
-    "      return await Promise.all(Array.from(list, __runTask));",
+    "      return await Promise.all(Array.from(list, (t, i) => __runTask(t, String(i))));",
     "    }",
     "    throw new TypeError(\"parallel(tasks) expects an array of thunks or promises\");",
+    "  };",
+    "  const parallelSettled = async (tasks, ...more) => {",
+    "    const list = more.length ? [tasks, ...more] : tasks;",
+    "    if (Array.isArray(list)) return await Promise.all(list.map((t, i) => __runTaskSettled(t, String(i))));",
+    "    if (list && typeof list === \"object\" && typeof list[Symbol.iterator] !== \"function\") {",
+    "      const keys = Object.keys(list);",
+    "      const values = await Promise.all(keys.map((key) => __runTaskSettled(list[key], key)));",
+    "      const out = {};",
+    "      for (let i = 0; i < keys.length; i++) out[keys[i]] = values[i];",
+    "      return out;",
+    "    }",
+    "    if (list && typeof list !== \"string\" && typeof list[Symbol.iterator] === \"function\") {",
+    "      return await Promise.all(Array.from(list, (t, i) => __runTaskSettled(t, String(i))));",
+    "    }",
+    "    throw new TypeError(\"parallelSettled(tasks) expects an array of thunks or promises\");",
     "  };",
     "  const pipeline = async (items, ...stageArgs) => {",
     "    if (!items || typeof items === \"string\" || typeof items[Symbol.iterator] !== \"function\")",
@@ -356,26 +466,49 @@ export function buildWorkflowEvalCode({ source, args, resultPath, meta, limits =
     "        if (value === null || value === undefined) return value;",
     "        try {",
     "          value = await stage(value, index);",
-    "        } catch {",
+    "        } catch (err) {",
+    "          __recordError(err, { label: `item-${index}` });",
     "          return null;",
     "        }",
     "      }",
     "      return value;",
     "    }));",
     "  };",
+    "  const __formatReturn = (val, stats) => {",
+    "    let text;",
+    "    if (val === null || val === undefined) text = \"(workflow returned no value)\";",
+    "    else if (typeof val === \"string\") text = val.trim() ? val : \"(workflow returned an empty string)\";",
+    "    else { try { text = JSON.stringify(val, null, 2) ?? String(val); } catch { text = String(val); } }",
+    "    if (stats && stats.failed > 0) {",
+    "      const firstErr = stats.errors && stats.errors[0] ? stats.errors[0].message : \"\";",
+    "      text += `\\n\\n[workflow stats: ${stats.completed}/${stats.total} agents succeeded, ${stats.failed} failed${firstErr ? ` — first error: ${firstErr}` : \"\"}]`;",
+    "    }",
+    "    if (text.length > __maxResultChars) {",
+    "      const omitted = text.length - __maxResultChars;",
+    "      text = `${text.slice(0, __maxResultChars)}\\n\\n… (truncated ${omitted} of ${text.length} characters; return a shorter report or write details to a file)`;",
+    "    }",
+    "    return text;",
+    "  };",
     "  const __main = async function () {",
     body,
     "  };",
     "  try {",
-    "    const value = await __main();",
-    "    await Bun.write(__resultPath, JSON.stringify({ ok: true, value: typeof value === \"undefined\" ? null : value }));",
+    "    const __raw = await __main();",
+    "    const value = typeof __raw === \"function\" ? await __raw(args) : __raw;",
+    "    const __out = typeof value === \"undefined\" ? null : value;",
+    "    const __finalStats = workflowStats();",
+    "    await __progressChain.catch(() => {});",
+    "    await Bun.write(__resultPath, JSON.stringify({ ok: true, value: __out, stats: __finalStats }));",
+    "    return __formatReturn(__out, __finalStats);",
     "  } catch (error) {",
     "    let message = String(error);",
     "    try { if (error && typeof error === \"object\" && typeof error.stack === \"string\") message = error.stack; } catch {}",
-    "    try { await Bun.write(__resultPath, JSON.stringify({ ok: false, error: message })); } catch {}",
+    "    const __finalStats = workflowStats();",
+    "    await __progressChain.catch(() => {});",
+    "    try { await Bun.write(__resultPath, JSON.stringify({ ok: false, error: message, stats: __finalStats })); } catch {}",
+    "    return `Workflow failed:\\n${message}`;",
     "  }",
     "})();",
-    "{}",
   );
   return lines.join("\n") + "\n";
 }
@@ -429,8 +562,15 @@ export function readWorkflowSource(params = {}, options = {}) {
   return readWorkflowText(found.path, found.scope);
 }
 
-export function findEvalTool(pi) {
-  const entries = pi?.pi?.AgentRegistry?.global?.()?.list?.() ?? [];
+export function findEvalTool(pi, ctx) {
+  const direct = ctx?.session?.getToolByName?.("eval");
+  if (direct) return direct;
+  const registry = pi?.pi?.AgentRegistry?.global?.();
+  if (ctx?.agent?.id) {
+    const own = registry?.get?.(ctx.agent.id)?.session?.getToolByName?.("eval");
+    if (own) return own;
+  }
+  const entries = registry?.list?.() ?? [];
   const me = entries.find((entry) => entry?.id === "Main" && entry?.session) ?? entries.find((entry) => entry?.session);
   return me?.session?.getToolByName?.("eval") ?? null;
 }
@@ -484,6 +624,34 @@ function workflowCallId() {
   return `omp-tabs-workflow-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function formatStatsFooter(stats) {
+  if (!stats || !(stats.failed > 0)) return "";
+  const firstError = stats.errors?.[0]?.message ? ` — first error: ${stats.errors[0].message}` : "";
+  return `\n\n[workflow stats: ${stats.completed ?? 0}/${stats.total ?? 0} agents succeeded, ${stats.failed} failed${firstError}]`;
+}
+
+function formatProgressLine(progress) {
+  if (!progress || typeof progress !== "object") return "running…";
+  const phase = cleanName(progress.phase);
+  const done = Number(progress.completed) || 0;
+  const total = Number(progress.total) || 0;
+  const failed = Number(progress.failed) || 0;
+  const running = Number(progress.running) || 0;
+  const parts = [];
+  if (phase) parts.push(phase);
+  parts.push(`${done}/${total} agents`);
+  if (running > 0) parts.push(`${running} running`);
+  if (failed > 0) parts.push(`${failed} failed`);
+  return parts.join(" · ");
+}
+
+function isAutoBackgrounded(evalResult, raw) {
+  if (evalResult?.isError) return false;
+  if (evalResult?.details?.backgrounded === true) return true;
+  if (evalResult?.details?.jobId) return true;
+  return /\[?backgrounded\b|background job\b/i.test(raw);
+}
+
 export async function runWorkflow(params = {}, options = {}) {
   const env = options.env ?? process.env;
   const ctx = options.ctx;
@@ -492,20 +660,44 @@ export async function runWorkflow(params = {}, options = {}) {
   const source = readWorkflowSource(params, { cwd, env, home });
   if (!source.ok) return { ok: false, error: source.error, text: source.error };
   const meta = source.meta;
-  const evalTool = options.evalTool ?? findEvalTool(options.pi);
+  const evalTool = options.evalTool ?? findEvalTool(options.pi, ctx);
   if (!evalTool || typeof evalTool.execute !== "function") {
     const text = "OMP eval tool is unavailable. Enable OMP's eval tool to run workflows.";
     return { ok: false, error: text, text, name: source.name, meta, path: source.path, scope: source.scope };
   }
-  const resultPath = join(tmpdir(), `omp-tabs-workflow-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}.json`);
+  const stamp = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const resultPath = join(tmpdir(), `omp-tabs-workflow-${stamp}.json`);
+  const progressPath = join(tmpdir(), `omp-tabs-workflow-${stamp}.progress.json`);
   const startedAt = Date.now();
   let code;
   try {
-    code = buildWorkflowEvalCode({ source: source.source, args: options.args, resultPath, meta, limits: options.limits });
+    code = buildWorkflowEvalCode({ source: source.source, args: options.args, resultPath, progressPath, meta, limits: options.limits });
   } catch (error) {
     const message = errorMessage(error);
     return { ok: false, error: message, text: `Workflow failed to prepare: ${message}`, name: source.name, meta, path: source.path, scope: source.scope };
   }
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : undefined;
+  let lastProgress = null;
+  let lastProgressKey = "";
+  const readProgress = () => {
+    try {
+      const snap = JSON.parse(readFileSync(progressPath, "utf8"));
+      if (!snap || typeof snap !== "object") return;
+      const key = `${snap.seq ?? ""}:${snap.updatedAt ?? ""}`;
+      if (key === lastProgressKey) return;
+      lastProgressKey = key;
+      lastProgress = snap;
+      onProgress?.(snap);
+    } catch {
+      /* progress file may not exist yet or be mid-write */
+    }
+  };
+  const pollTimer = onProgress ? setInterval(readProgress, PROGRESS_POLL_MS) : undefined;
+  pollTimer?.unref?.();
+  const stopPolling = () => {
+    if (pollTimer) clearInterval(pollTimer);
+    if (onProgress) readProgress();
+  };
   const timeout = clampWorkflowTimeout(params.timeout);
   let evalResult;
   try {
@@ -513,34 +705,47 @@ export async function runWorkflow(params = {}, options = {}) {
       options.callId || workflowCallId(),
       { language: "js", code, title: `workflow ${source.name}`.slice(0, 80), timeout },
       options.signal,
-      undefined,
+      options.evalOnUpdate,
       ctx,
     );
   } catch (error) {
+    stopPolling();
     cleanupFile(resultPath);
+    cleanupFile(progressPath);
     const message = errorMessage(error);
     return { ok: false, error: message, text: `Workflow failed to start: ${message}`, name: source.name, meta, path: source.path, scope: source.scope, durationMs: Date.now() - startedAt };
   }
+  stopPolling();
   let payload = null;
   try {
     payload = JSON.parse(readFileSync(resultPath, "utf8"));
   } catch {
     payload = null;
   }
-  cleanupFile(resultPath);
+  cleanupFile(progressPath);
   const durationMs = Date.now() - startedAt;
   const base = { name: source.name, meta, path: source.path, scope: source.scope, durationMs };
   if (!payload) {
     const raw = resultText(evalResult?.content).trim();
+    if (isAutoBackgrounded(evalResult, raw)) {
+      const jobId = evalResult?.details?.jobId ?? null;
+      const progressLine = lastProgress ? `\nCurrent progress: ${formatProgressLine(lastProgress)}` : "";
+      const head = raw || (jobId ? `Workflow auto-backgrounded as job ${jobId}.` : "Workflow auto-backgrounded.");
+      const text = `${head}${progressLine}\nResult will be written to: ${resultPath}\nWait for the background eval job to complete instead of assuming failure or re-running it.`;
+      return { ok: true, backgrounded: true, ...base, jobId, resultPath, progress: lastProgress, text };
+    }
+    cleanupFile(resultPath);
     const text = raw || (evalResult?.isError ? "Workflow evaluation failed without output." : "Workflow finished without a result.");
     return { ok: false, ...base, error: text, text };
   }
+  cleanupFile(resultPath);
   if (!payload.ok) {
     const text = `Workflow failed:\n${String(payload.error || "Unknown error")}`;
-    return { ok: false, ...base, error: String(payload.error || "Unknown error"), text };
+    return { ok: false, ...base, stats: payload.stats ?? null, error: String(payload.error || "Unknown error"), text };
   }
-  const text = truncateWorkflowText(formatWorkflowValue(payload.value));
-  return { ok: true, ...base, value: payload.value, text };
+  const formatted = formatWorkflowValue(payload.value) + formatStatsFooter(payload.stats);
+  const text = truncateWorkflowText(formatted);
+  return { ok: true, ...base, value: payload.value, stats: payload.stats ?? null, text };
 }
 
 function workflowErrorResult(text) {
@@ -572,6 +777,36 @@ function workflowListLines(entries, en) {
   });
 }
 
+const WF_C = {
+  reset: "\x1b[0m",
+  dim: "\x1b[2m",
+  accent: "\x1b[38;5;75m",
+  green: "\x1b[38;5;71m",
+  amber: "\x1b[38;5;214m",
+  red: "\x1b[38;5;203m",
+};
+
+function cleanDisplay(value, max = 120) {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function cutWidth(text, max) {
+  const s = String(text ?? "");
+  if (max <= 0) return "";
+  const widthOf = typeof Bun?.stringWidth === "function" ? (v) => Bun.stringWidth(v) : (v) => v.length;
+  if (widthOf(s) <= max) return s;
+  if (max === 1) return "…";
+  let out = "";
+  let used = 0;
+  for (const ch of s) {
+    const cw = widthOf(ch);
+    if (used + cw > max - 1) break;
+    out += ch;
+    used += cw;
+  }
+  return out + "…";
+}
+
 export function installWorkflow(pi, options = {}) {
   const T = pi?.typebox?.Type;
   if (!pi?.registerTool || !T) return false;
@@ -579,13 +814,27 @@ export function installWorkflow(pi, options = {}) {
   const en = env.OMP_TABS_LANG !== "zh";
   const context = (ctx) => ctx ?? options.getContext?.();
 
+  pi.on?.("before_agent_start", (ev, ctx) => {
+    if (!Array.isArray(ev?.systemPrompt)) return;
+    if (ctx?.agent?.kind && ctx.agent.kind !== "main") return;
+    if (
+      ev.systemPrompt.some(
+        (block) =>
+          typeof block === "string" &&
+          (block.includes(WORKFLOW_HINT_MARKER) || block.includes(ULTRA_HINT_MARKER) || block.includes(WASTE_HINT_MARKER)),
+      )
+    )
+      return;
+    return { systemPrompt: [...ev.systemPrompt, workflowHint()] };
+  });
+
   pi.registerTool({
     name: "workflow",
     label: "Workflow",
     loadMode: "essential",
     approval: "exec",
     description:
-      "Use for substantive multi-step work that benefits from many parallel agents: codebase-wide audits, large migrations, cross-checked research, multi-angle design, or generate→verify loops. Prefer `workflow` for wide fan-out or multi-stage scripts (intermediate results stay in script variables, not your context); use `subsession`/`task` for a few conversational or long-running workers. Run a Claude-style workflow script on OMP's eval kernel. JS scripts use `export const meta = {name, description, phases}` and return a final report; available globals: `agent(prompt, {label, phase, schema, model, agent, agentType, isolated, apply, merge})`, `parallel(thunks)`, `pipeline(items, ...stages)`, `phase(title)`, `log(message)`, `args`, `meta`, `budget`. Saved workflows live in `.omp/workflows/<name>.js` or `.claude/workflows/<name>.js` (project) and `~/.omp/workflows/` or `~/.claude/workflows/` (user). Call with no `name`/`script`/`path` to list saved workflows. Pass `name`, or `script`/`path` for inline or arbitrary files.",
+      "Use for substantive multi-step work that benefits from many parallel agents: wide fan-out (5+ files/items/angles), codebase-wide audits, large migrations, cross-checked research, or generate→verify loops. Choose `task` for 1–4 quick one-shot workers, `subsession` for long-running or steerable sidebar workers, and `workflow` when intermediate outputs should stay in script variables instead of your context. Inline example: `const out = await parallel(items.map(x => () => agent(\`Inspect ${x}\`, { label: x }))); return out;`. Optional `export const meta = {name, description, phases}` annotates saved or inline scripts. Globals: `agent(prompt, {label, phase, schema, model, agent, agentType, reasoning_effort, timeout, isolated, apply, merge})`, `parallel(thunks)` (failures→null), `parallelSettled(thunks)` ({ok,value}|{ok,error}), `pipeline(items, ...stages)`, `workflowStats()`, `phase(title)`, `log(message)`, `args`, `meta`, `budget`. Saved workflows live in `.omp/workflows/<name>.js` or `.claude/workflows/<name>.js` (project) and `~/.omp/workflows/` or `~/.claude/workflows/` (user). Call with no `name`/`script`/`path` to list saved workflows.",
     parameters: T.Object({
       name: T.Optional(T.String({ description: "Saved workflow name (file name without .js)." })),
       script: T.Optional(T.String({ description: "Inline workflow JS source for this task (trusted code)." })),
@@ -593,7 +842,7 @@ export function installWorkflow(pi, options = {}) {
       args: T.Optional(T.String({ description: "JSON-encoded value passed to the script as the global args." })),
       timeout: T.Optional(T.Number({ description: "Timeout in seconds (default 1800, max 3600)." })),
     }),
-    async execute(callId, params, signal, _onUpdate, ctx) {
+    async execute(callId, params, signal, onUpdate, ctx) {
       const c = context(ctx);
       const p = params ?? {};
       let args;
@@ -621,6 +870,7 @@ export function installWorkflow(pi, options = {}) {
           details: { ok: true, workflows: entries.map((entry) => entry.name) },
         };
       }
+      const labelName = p.name || (p.path ? cleanName(p.path) : "inline");
       const result = await runWorkflow(
         { name: p.name, script: p.script, path: p.path, timeout: p.timeout },
         {
@@ -633,18 +883,123 @@ export function installWorkflow(pi, options = {}) {
           args,
           signal,
           callId,
+          onProgress: (progress) => {
+            if (typeof onUpdate !== "function") return;
+            const summary = formatProgressLine(progress);
+            try {
+              onUpdate({
+                content: [{ type: "text", text: summary }],
+                details: { ok: true, running: true, workflow: { name: labelName }, progress },
+              });
+            } catch {
+              /* ignore UI callback errors */
+            }
+          },
         },
       );
       const details = {
         ok: result.ok,
+        backgrounded: Boolean(result.backgrounded),
         workflow: result.meta ?? null,
         source: result.path ? { path: result.path, scope: result.scope } : { scope: result.scope ?? "inline" },
         durationMs: result.durationMs ?? 0,
+        stats: result.stats ?? null,
+        ...(result.jobId ? { jobId: result.jobId } : {}),
       };
       return {
         content: [{ type: "text", text: result.text }],
         details,
         ...(result.ok ? {} : { isError: true }),
+      };
+    },
+    renderCall(args, opts) {
+      const expanded = Boolean(opts?.expanded);
+      const p = args ?? {};
+      let title;
+      let suffix = "";
+      if (p.name) {
+        title = `◇ workflow ${cleanDisplay(p.name, 48)}`;
+        if (p.args) suffix = `  ${cleanDisplay(typeof p.args === "string" ? p.args : JSON.stringify(p.args), 48)}`;
+      } else if (p.path) {
+        title = `◇ workflow ${cleanDisplay(p.path, 60)}`;
+      } else if (p.script) {
+        const meta = parseWorkflowMeta(p.script);
+        title = `◇ workflow ${cleanDisplay(meta.name || "(inline)", 48)}`;
+        suffix = meta.description ? `  ${cleanDisplay(meta.description, 48)}` : "  inline";
+      } else {
+        title = "◇ workflow list";
+      }
+      const rows = [{ text: title, suffix, color: WF_C.accent }];
+      if (expanded && p.script) {
+        for (const line of String(p.script).replace(/\r\n?/g, "\n").split("\n").slice(0, 20)) {
+          rows.push({ text: "  " + line.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "), suffix: "", color: WF_C.dim });
+        }
+      }
+      return {
+        render(width) {
+          const w = Math.max(10, Number(width) || 80);
+          return rows.map((row) => {
+            const head = cutWidth(row.text, w);
+            if (!row.suffix) return `${row.color}${head}${WF_C.reset}`;
+            const widthOf = typeof Bun?.stringWidth === "function" ? (v) => Bun.stringWidth(v) : (v) => v.length;
+            const left = Math.max(0, w - widthOf(head));
+            const tail = left > 2 ? cutWidth(row.suffix, left) : "";
+            return `${row.color}${head}${WF_C.reset}${tail ? `${WF_C.dim}${tail}${WF_C.reset}` : ""}`;
+          });
+        },
+        invalidate() {},
+      };
+    },
+    renderResult(result, opts) {
+      const expanded = Boolean(opts?.expanded);
+      const details = result?.details ?? {};
+      const isError = Boolean(result?.isError);
+      const running = Boolean(details.running);
+      const backgrounded = Boolean(details.backgrounded);
+      const text = resultText(result?.content).trim();
+      const lines = [];
+      let color = WF_C.dim;
+      if (running) {
+        color = WF_C.accent;
+        lines.push(`  ⋯ ${cleanDisplay(formatProgressLine(details.progress), 140)}`);
+      } else if (backgrounded) {
+        color = WF_C.amber;
+        const job = details.jobId ? ` (${cleanDisplay(details.jobId, 32)})` : "";
+        lines.push(`  ↗ backgrounded${job}`);
+        if (expanded && text) {
+          for (const line of text.replace(/\r\n?/g, "\n").split("\n").slice(0, 12)) {
+            lines.push("  " + line.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "));
+          }
+        }
+      } else if (isError) {
+        color = WF_C.red;
+        for (const line of (text || "Workflow failed.").replace(/\r\n?/g, "\n").split("\n").slice(0, expanded ? 24 : 6)) {
+          lines.push("  " + line.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "));
+        }
+      } else if (details.stats && typeof details.stats === "object") {
+        const s = details.stats;
+        const secs = `${((Number(details.durationMs) || 0) / 1000).toFixed(1)}s`;
+        const failed = Number(s.failed) || 0;
+        color = failed > 0 ? WF_C.amber : WF_C.green;
+        lines.push(`  ${failed > 0 ? "!" : "✓"} ${Number(s.completed) || 0}/${Number(s.total) || 0} agents${failed > 0 ? ` (${failed} failed)` : ""} · ${secs}`);
+        if (expanded && text) {
+          for (const line of text.replace(/\r\n?/g, "\n").split("\n").slice(0, 24)) {
+            lines.push("  " + line.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "));
+          }
+        }
+      } else if (expanded && text) {
+        for (const line of text.replace(/\r\n?/g, "\n").split("\n").slice(0, 24)) {
+          lines.push("  " + line.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "));
+        }
+      } else {
+        return { render: () => [], invalidate() {} };
+      }
+      return {
+        render(width) {
+          const w = Math.max(10, Number(width) || 80);
+          return lines.map((line) => `${color}${cutWidth(line, w)}${WF_C.reset}`);
+        },
+        invalidate() {},
       };
     },
   });
@@ -717,6 +1072,14 @@ export function installWorkflow(pi, options = {}) {
               cwd,
               home: homeDir(commandEnv, options.home),
               args: parseWorkflowCommandArgs(rest),
+              onProgress: (progress) => {
+                if (!statusSet) return;
+                try {
+                  c.ui.setStatus("workflow", `${name} · ${formatProgressLine(progress)}`);
+                } catch {
+                  /* ignore */
+                }
+              },
             },
           );
           const title = result.ok
