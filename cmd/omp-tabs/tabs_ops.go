@@ -101,9 +101,7 @@ func (a *app) evictTab(victim *tab, confirmed bool) int {
 	if a.pendingSub != nil && a.pendingSub.tab == victim {
 		a.pendingSub = nil
 	}
-	if a.prewarmTab == victim {
-		a.prewarmTab = nil
-	}
+	a.stopWarming(victim)
 	if !victim.dormant {
 		if victim.vt != nil {
 			_ = victim.vt.Close()

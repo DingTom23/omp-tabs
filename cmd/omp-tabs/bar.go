@@ -283,7 +283,9 @@ func statusOf(t label) (mark, color string, rank int) {
 		return "◉", animatedStatusColor(stateBlue, t.pulse, 0), 5
 	case t.unread:
 		return "●", animatedStatusColor(stateGreen, 0, t.flash), 6
-	case t.dormant || t.warming:
+	case t.warming:
+		return "◌", stateDim, 7
+	case t.dormant:
 		return "○", stateDim, 7
 	default:
 		return "·", stateDim, 8

@@ -181,9 +181,19 @@ type app struct {
 	flashStyle                string
 	flashUntil                time.Time
 	closed                    []closedTab
-	prewarmSince              time.Time // first tick after the current tab painted
-	prewarmAt                 time.Time // next time the slow loader may start a restored tab
-	prewarmTab                *tab      // restored tab currently loading in the background
+	prewarmSince              time.Time               // first tick after the current tab painted
+	prewarmAt                 time.Time               // next time the slow loader may start a restored tab
+	prewarmTabs               []*tab                  // restored tabs currently warming in the background
+	prewarmWide               bool                    // a warming tab reached readiness, allowing two at once
+	prewarmRetries            map[string]prewarmRetry // ownership-scan backoff per restored tab
+	buddyPending              bool                    // cached Buddy launch deferred past the first frame
+	buddyRetryAt              time.Time               // next background Buddy start retry
+	buddyStartFailures        int                     // consecutive background Buddy start failures
+	checkpointDue             time.Time               // debounced selectTab checkpoint deadline
+	consoleGate               *eventGate              // buffers tab output until the terminal answers its keyboard query
+	themeLoadStarted          bool                    // background initial OMP config/theme load was scheduled
+	themeLoadPending          bool
+	themeLoadSeq              uint64
 	rename                    *renameState
 	switcher                  *switcherState
 	modelPick                 *modelPickerState
@@ -212,6 +222,15 @@ type app struct {
 	themes            []themeEntry
 	themeStamp        string
 	appliedThemeKey   string
+}
+
+// eventGate holds restored tab events until the outer terminal answers the
+// launcher's startup keyboard query (or the short reply window expires). Console
+// bytes are still parsed immediately so the reply reaches the outer terminal.
+type eventGate struct {
+	deadline time.Time
+	seen     []byte
+	pending  []event
 }
 
 // Keep both sides of each PTY serviced even when another tab has focus.
@@ -721,7 +740,27 @@ func (a *app) selectTab(i int) {
 	a.dirty = true
 	a.barDirty = true
 	a.focus(true)
-	a.checkpoint()
+	a.scheduleCheckpoint()
+}
+
+// scheduleCheckpoint debounces layout writes triggered by tab selection. The
+// checkpoint is flushed by the UI tick, by saveLayout/cleanup, so a burst of
+// switches costs one write and a busy Windows rename cannot stall the switch.
+func (a *app) scheduleCheckpoint() {
+	if a.storage == nil || a.booting {
+		return
+	}
+	a.checkpointDue = time.Now().Add(200 * time.Millisecond)
+}
+
+// flushCheckpoint writes a pending debounced checkpoint once its deadline has
+// passed, or immediately when force is set.
+func (a *app) flushCheckpoint(now time.Time, force bool) {
+	if a.checkpointDue.IsZero() || (!force && now.Before(a.checkpointDue)) {
+		return
+	}
+	a.checkpointDue = time.Time{}
+	a.saveLayout(a.active)
 }
 func (a *app) action(i int) {
 	if i <= jumpTabBase && i >= jumpTabBase-8 {
@@ -2401,6 +2440,143 @@ func (a *app) handleEventBatch(first event, keys *parser) (bool, error) {
 	return false, nil
 }
 
+// processEvent handles one already-dequeued event (used when replaying the
+// startup gate's buffer in order).
+func (a *app) processEvent(e event, keys *parser) (bool, error) {
+	keys.keys = a.keys
+	keys.imeEnter = a.settings.imeEnter
+	if e.call != nil {
+		e.call()
+		return false, nil
+	}
+	if e.t == nil {
+		if e.ended {
+			return true, e.err
+		}
+		keys.feed(a, e.data)
+		return false, nil
+	}
+	if e.ended {
+		a.exited(e.t, e.err)
+		if len(a.tabs) == 0 {
+			return true, e.err
+		}
+		if a.active == nil {
+			return true, cmp.Or(e.err, errors.New("could not start another OMP session"))
+		}
+		return false, nil
+	}
+	return false, a.flushTabOutput(e.t, e.data, time.Now())
+}
+
+// dispatchStartupEvent feeds outer-terminal replies immediately while holding
+// restored-tab output until the keyboard query is answered or the short reply
+// window closes. This lets the first frame paint without waiting for the
+// terminal while still negotiating the keyboard before OMP's startup query.
+func (a *app) dispatchStartupEvent(e event, keys *parser) (bool, error) {
+	g := a.consoleGate
+	if g == nil {
+		return a.handleEventBatch(e, keys)
+	}
+	if now := time.Now(); now.Before(g.deadline) {
+		if e.call == nil && e.t == nil && !e.ended {
+			keys.keys = a.keys
+			keys.imeEnter = a.settings.imeEnter
+			keys.feed(a, e.data)
+			if len(g.seen) < 256 {
+				g.seen = append(g.seen, e.data...)
+			}
+			if a.outer.kitty || a.outer.dropKeys != "" || keyReply.Match(g.seen) {
+				return a.flushConsoleGate(keys)
+			}
+			return false, nil
+		}
+		g.pending = append(g.pending, e)
+		return false, nil
+	}
+	if stop, err := a.flushConsoleGate(keys); stop {
+		return true, err
+	}
+	return a.handleEventBatch(e, keys)
+}
+
+// startupTick releases buffered tab output once the keyboard reply window
+// expires, so a terminal that never answers cannot hold OMP's output forever.
+func (a *app) startupTick(now time.Time, keys *parser) (bool, error) {
+	if g := a.consoleGate; g != nil && !now.Before(g.deadline) {
+		return a.flushConsoleGate(keys)
+	}
+	return false, nil
+}
+
+// flushConsoleGate replays held tab events in order, coalescing consecutive
+// PTY chunks for the same tab into one emulator write.
+func (a *app) flushConsoleGate(keys *parser) (bool, error) {
+	g := a.consoleGate
+	if g == nil {
+		return false, nil
+	}
+	a.consoleGate = nil
+	pending := g.pending
+	var batchTab *tab
+	var batchData []byte
+	now := time.Now()
+	flush := func() error {
+		if batchTab == nil {
+			return nil
+		}
+		err := a.flushTabOutput(batchTab, batchData, now)
+		batchTab = nil
+		batchData = batchData[:0]
+		return err
+	}
+	for _, e := range pending {
+		if e.call == nil && e.t != nil && !e.ended {
+			if batchTab == e.t {
+				batchData = append(batchData, e.data...)
+				continue
+			}
+			if err := flush(); err != nil {
+				return true, err
+			}
+			batchTab = e.t
+			batchData = append(batchData[:0], e.data...)
+			continue
+		}
+		if err := flush(); err != nil {
+			return true, err
+		}
+		if stop, err := a.processEvent(e, keys); stop {
+			return true, err
+		}
+	}
+	if err := flush(); err != nil {
+		return true, err
+	}
+	return false, nil
+}
+
+// processTimer runs the periodic work on its own cadences. Deferred startup
+// work (debounced checkpoint, cached Buddy launch) runs on every tick; the
+// heavier directory polls and prewarm stay at ~120ms.
+func (a *app) processTimer(now time.Time, last *time.Time) {
+	a.flushCheckpoint(now, false)
+	a.retryCachedBuddy(now)
+	if now.Sub(*last) <= 120*time.Millisecond {
+		return
+	}
+	a.resize()
+	a.checkClose(now)
+	a.pollStaleSerialFiles(now)
+	a.checkSounds()
+	a.pollPresence(now)
+	a.pollPanel()
+	a.prewarm(now)
+	a.pollSettings(now)
+	a.pollTheme()
+	*last = now
+}
+
 // Prefer a pinned OMP installation. Never pick up omp from the project
 // being worked on through a relative PATH component.
 func resolveOMP(dir string) (string, error) {
@@ -2493,9 +2669,9 @@ func run() error {
 	}
 	a.settings = preferences
 	a.settingsFile, a.settingsStamp = settingsFile, stamp
-	a.ompCfg = readOmpConfig(ompAgentDir())
-	ensureConfiguredThemesInstalled(ompAgentDir(), a.ompCfg, nil)
-	a.themes = discoverThemes(ompAgentDir(), cwd, nil)
+	// Paint the first frame with the built-in theme; the OMP config read,
+	// bundled-theme install and theme discovery run after that in the
+	// background (startThemeLoad) and apply when they arrive.
 	a.applyActiveTheme()
 	a.clipboard = writeSelectedText
 	a.controlDir, err = os.MkdirTemp("", "omp-tabs-ctrl-")
@@ -2532,9 +2708,11 @@ func run() error {
 	a.fullH = h
 	a.fit(w, h-a.barRows())
 	go readConsole(a.events)
-	early := awaitReplies(a.events, 300*time.Millisecond)
 	if err = a.restore(saved); err != nil {
 		return err
+	}
+	if !keyRecords {
+		a.consoleGate = &eventGate{deadline: time.Now().Add(300 * time.Millisecond)}
 	}
 	if a.side.open || len(a.tabs) > 1 {
 		a.requestHistory()
@@ -2543,35 +2721,29 @@ func run() error {
 	defer timer.Stop()
 	keys := parser{keys: a.keys, records: keyRecords, imeEnter: a.settings.imeEnter}
 	last := time.Now()
-	if early.ended {
-		return early.err
-	}
-	keys.feed(a, early.data)
+	a.paint()
+	a.relay()
+	// Slow appearance discovery begins only after the first frame is on screen.
+	a.startThemeLoad()
 	for len(a.tabs) > 0 {
 		select {
 		case <-quit:
 			return nil
 		case e := <-a.events:
-			if stop, err := a.handleEventBatch(e, &keys); stop {
+			if stop, err := a.dispatchStartupEvent(e, &keys); stop {
 				return err
 			}
 		case now := <-timer.C:
+			if stop, err := a.startupTick(now, &keys); stop {
+				return err
+			}
 			keys.keys = a.keys
 			keys.imeEnter = a.settings.imeEnter
 			keys.flush(a)
 			a.selectionTick(now)
-			if now.Sub(last) > 120*time.Millisecond {
-				a.resize()
-				a.checkClose(now)
-				a.pollStaleSerialFiles(now)
-				a.checkSounds()
-				a.pollPresence(now)
-				a.pollPanel()
-				a.prewarm(now)
-				a.pollSettings(now)
-				a.pollTheme()
-				last = now
-			}
+			// The clock only repaints; slow polls, prewarm and writes run on
+			// their own cadences so input stays responsive.
+			a.processTimer(now, &last)
 			a.paint()
 			a.relay()
 		}

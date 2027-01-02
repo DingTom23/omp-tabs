@@ -130,6 +130,8 @@ func (a *app) handleX(p pointer) bool {
 }
 
 func (a *app) cleanup() {
+	// A debounced tab-switch checkpoint must reach disk before teardown.
+	a.flushCheckpoint(time.Now(), true)
 	visible := make([]*tab, 0, len(a.tabs))
 	for _, t := range a.tabs {
 		if t != nil && !a.isRetiring(t) {

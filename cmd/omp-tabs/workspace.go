@@ -291,14 +291,21 @@ func (a *app) saveLayout(active *tab) {
 	if a.storage == nil || a.booting {
 		return
 	}
+	a.checkpointDue = time.Time{}
 	s := checkpoint{Version: 1, Sidebar: a.side.open, Tabs: []string{}}
 	if root := strings.TrimSpace(a.buddySessionRoot()); root != "" && filepath.IsAbs(root) {
 		s.SessionDir = filepath.Clean(root)
 	}
-	if a.buddyLoaded && a.buddy.Enabled && sessionUUID.MatchString(a.buddy.SessionID) {
-		// A dormant placeholder belongs to another live window; this window
-		// only claims Buddy ownership once it actually runs the process.
-		if t := a.buddyTab(); t == nil || !t.dormant {
+	if a.buddyLoaded && a.buddy.Enabled && sessionUUID.MatchString(a.buddy.SessionID) && !a.buddyPending {
+		// A dormant placeholder belongs to another live window and a pending
+		// cached launch has not started yet; this window only claims Buddy
+		// ownership once it actually runs the process (or before any failed
+		// background start left it unowned).
+		if t := a.buddyTab(); t == nil {
+			if a.buddyStartFailures == 0 {
+				s.Buddy = a.buddy.SessionID
+			}
+		} else if !t.dormant {
 			s.Buddy = a.buddy.SessionID
 		}
 	}
@@ -471,9 +478,10 @@ func (a *app) restore(saved checkpoint) (err error) {
 			order = append(order, i)
 		}
 	}
-	// The checkpoint already knows where Buddy lives, so start it in the
-	// background right after the selected ordinary tab instead of waiting for
-	// the extension's .tree report.
+	// The checkpoint already knows where Buddy lives. Restore records the
+	// launch here and the UI starts it after the first frame (so restore and
+	// the first paint never pay for the Buddy process), retrying after a
+	// failure or when the extension reports the session directory.
 	startCachedBuddy := func() {
 		if !buddyCached || wantBuddyActive || a.buddyTab() != nil {
 			return
@@ -482,10 +490,10 @@ func (a *app) restore(saved checkpoint) (err error) {
 		a.buddyDir = buddyStateDirFor(saved.SessionDir)
 		a.buddy = buddyCfg
 		a.buddyLoaded = true
-		a.buddyBootstrapped = true
-		if b := a.openBuddyTab(false); b != nil {
-			b.cachedBuddy = true
-		}
+		a.buddyPending = true
+		a.buddyBootstrapped = false
+		a.buddyRetryAt = time.Time{}
+		a.buddyStartFailures = 0
 	}
 	for _, i := range order {
 		t := a.tabs[i]

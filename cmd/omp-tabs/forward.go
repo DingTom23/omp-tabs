@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
@@ -55,30 +54,9 @@ func (o *outerTerminal) restore() string {
 	return s + o.dropKeys + dropKeys
 }
 
-var lastReply = regexp.MustCompile(`\x1b\[\?[0-9;]*c`)
-
-// awaitReplies gives the terminal a moment to describe its keyboard before
-// the first tab starts. OMP asks once, early, and keeps the answer. Whatever
-// else arrives meanwhile is returned too.
-func awaitReplies(events <-chan event, limit time.Duration) (early event) {
-	if keyRecords {
-		return early
-	}
-	timeout := time.After(limit)
-	for !lastReply.Match(early.data) {
-		select {
-		case e := <-events:
-			early.data = append(early.data, e.data...)
-			if e.ended {
-				early.ended, early.err = true, e.err
-				return early
-			}
-		case <-timeout:
-			return early
-		}
-	}
-	return early
-}
+// keyReply matches the terminal's answer to the startup keyboard query (kitty
+// flags or primary device attributes), possibly split across reads.
+var keyReply = regexp.MustCompile(`\x1b\[\?[0-9;]*[uc]`)
 
 // reply handles an answer from the outer terminal. None is ever typed.
 func (a *app) reply(seq string) {

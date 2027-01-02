@@ -1190,6 +1190,49 @@ func (a *app) broadcastLook(ompTheme string) {
 	}
 }
 
+// startThemeLoad runs the cold-start OMP config read, theme installation and
+// theme discovery once, in the background after the first frame. The UI keeps
+// the built-in titanium fallback until the result arrives; if a poll or a
+// settings edit already refreshed themes in the meantime, the stale result is
+// discarded instead of overwriting newer state.
+func (a *app) startThemeLoad() {
+	if a.themeLoadStarted {
+		return
+	}
+	a.themeLoadStarted = true
+	a.themeLoadSeq++
+	seq := a.themeLoadSeq
+	a.themeLoadPending = true
+	events, cwd := a.events, a.cwd
+	go func() {
+		agentDir := ompAgentDir()
+		cfg := readOmpConfig(agentDir)
+		ensureConfiguredThemesInstalled(agentDir, cfg, nil)
+		themes := discoverThemes(agentDir, cwd, nil)
+		if events == nil {
+			return
+		}
+		events <- event{call: func() {
+			if seq != a.themeLoadSeq || !a.themeLoadPending {
+				return
+			}
+			a.themeLoadPending = false
+			a.ompCfg = cfg
+			a.themes = themes
+			a.applyActiveTheme()
+		}}
+	}()
+}
+
+// cancelThemeLoad makes an in-flight cold theme load stale; called when the
+// live theme report or a settings edit supplies newer appearance data.
+func (a *app) cancelThemeLoad() {
+	if a.themeLoadPending {
+		a.themeLoadSeq++
+		a.themeLoadPending = false
+	}
+}
+
 func (a *app) pollTheme() {
 	t := a.active
 	if t == nil || t.dormant || t.channel == "" {
@@ -1210,6 +1253,7 @@ func (a *app) pollTheme() {
 		return
 	}
 	a.runtimeTheme = &report
+	a.cancelThemeLoad()
 	a.ompCfg = readOmpConfig(ompAgentDir())
 	ensureConfiguredThemesInstalled(ompAgentDir(), a.ompCfg, a.runtimeTheme)
 	a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
