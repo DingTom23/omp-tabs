@@ -21,6 +21,7 @@ import { installStatusEffort } from "./omp-tabs-statusline.ts";
 import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
 import { installWorkflow } from "./omp-tabs-workflow.ts";
 import { installUltra } from "./omp-tabs-ultra.ts";
+import { installGirl } from "./omp-tabs-girl.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
 // wrapping have been painted. Keep the transcript and editor untouched.
@@ -915,6 +916,7 @@ export default function tabHost(pi) {
     installUltra(pi, { env: process.env });
   }
   const statusEffort = installStatusEffort(pi);
+  installGirl(pi, { env: process.env });
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =

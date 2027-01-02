@@ -1,0 +1,147 @@
+import { expect, test } from "bun:test";
+import girlExtension, {
+  GIRL_ART,
+  GIRL_ENTRANCE,
+  GIRL_FRAMES,
+  GIRL_IDLE,
+  GIRL_KEY_POSES,
+  GIRL_QUAD_CHARS,
+  installGirl,
+  pickGirlTier,
+  plainGirlArt,
+  renderGirlArt,
+  renderGirlScreen,
+} from "../src/omp-tabs-girl.ts";
+
+const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
+const truecolor = { depth: "truecolor", fg: (_token: string, text: string) => text };
+
+function fakeClock() {
+  let next = 1;
+  const items = new Map<number, { fn: () => void; ms: number }>();
+  return {
+    schedule(fn: () => void, ms: number) {
+      const id = next++;
+      items.set(id, { fn, ms });
+      return id;
+    },
+    cancel(id: number) {
+      items.delete(id);
+    },
+    pending() {
+      return [...items.values()];
+    },
+    fireNext() {
+      const first = items.entries().next().value;
+      if (!first) throw new Error("no scheduled timer");
+      const [id, item] = first;
+      items.delete(id);
+      item.fn();
+      return item.ms;
+    },
+  };
+}
+
+test("all four size tiers decode cleanly with sparse-diff animation frames", () => {
+  expect(Object.keys(GIRL_ART)).toEqual(["sm", "md", "lg", "xl"]);
+  expect(GIRL_FRAMES).toContain("front");
+  expect(GIRL_FRAMES).toContain("front_push");
+  expect(GIRL_FRAMES).toContain("front_glint2");
+  expect(GIRL_FRAMES).toContain("tilt");
+  expect(GIRL_FRAMES).toContain("side_3q");
+  expect(GIRL_FRAMES).toContain("side_3q_blink");
+  expect(GIRL_FRAMES).toContain("side_3q_sway");
+
+  for (const tier of ["sm", "md", "lg", "xl"] as const) {
+    const art = GIRL_ART[tier];
+    const open = renderGirlArt(tier, "side_3q", truecolor);
+    const blink = renderGirlArt(tier, "side_3q_blink", truecolor);
+    expect(open.length).toBe(art.rows);
+    expect(blink.length).toBe(art.rows);
+    expect(stripAnsi(open[Math.floor(art.rows / 2)]).length).toBe(art.cols);
+    // Blink must differ from open eyes while keeping frame dimensions locked
+    expect(blink.join("\n")).not.toBe(open.join("\n"));
+    // Uses Unicode quadrant block characters
+    expect(stripAnsi(open.join("")).split("").some((ch) => GIRL_QUAD_CHARS.includes(ch) && ch !== " ")).toBe(true);
+  }
+});
+
+test("tier selection picks XL/LG for wide welcome stage and MD/SM for static icon", () => {
+  expect(pickGirlTier(200, 50, "welcome")).toBe("xl");
+  expect(pickGirlTier(140, 42, "welcome")).toBe("lg");
+  expect(pickGirlTier(80, 34, "welcome")).toBe("md");
+  expect(pickGirlTier(50, 24, "welcome")).toBe("sm");
+  expect(pickGirlTier(200, 50, "icon")).toBe("md");
+  expect(pickGirlTier(45, 24, "icon")).toBe("sm");
+});
+
+test("welcome layout places title on left, XL girl on right, with no dialogue captions", () => {
+  const lines = renderGirlScreen("side_3q", { layout: "welcome", width: 180, height: 48, en: false, theme: truecolor });
+  expect(lines.length).toBe(48);
+  const plain = lines.map(stripAnsi).join("\n");
+  expect(plain).toContain("多标签 AI 终端工作台");
+  expect(plain).not.toContain("陪我读完这一页");
+  expect(plain).not.toContain("正看到精彩的地方");
+});
+
+test("icon layout renders medium static portrait cleanly without welcome banner", () => {
+  const lines = renderGirlScreen("side_3q", { layout: "icon", width: 140, height: 40, en: false, theme: truecolor });
+  expect(lines.length).toBe(40);
+  const plain = lines.map(stripAnsi).join("\n");
+  expect(plain).not.toContain("多标签 AI 终端工作台");
+  expect(plainGirlArt("side_3q", "sm").length).toBe(GIRL_ART.sm.rows);
+});
+
+test("/girl command plays entrance into living idle loop and toggles welcome/icon mode", async () => {
+  const clock = fakeClock();
+  const commands = new Map<string, any>();
+  const pi = { registerCommand: (name: string, def: any) => commands.set(name, def) };
+  expect(installGirl(pi, { schedule: clock.schedule, cancel: clock.cancel, random: () => 0.1, env: { OMP_TABS_LANG: "zh" } })).toBe(true);
+  expect(commands.has("girl")).toBe(true);
+
+  let closed = false;
+  let renders = 0;
+  let component: any;
+  const ctx = {
+    mode: "tui",
+    ui: {
+      custom: async (factory: any) => {
+        component = factory({ size: () => ({ cols: 180, rows: 48 }), requestRender: () => { renders++; } }, truecolor, null, () => { closed = true; });
+      },
+    },
+  };
+
+  await commands.get("girl").handler("", ctx);
+  expect(component).toBeDefined();
+  expect(clock.pending().length).toBe(1);
+
+  // Step through all entrance frames -> transitions into idle timer
+  for (let i = 0; i < GIRL_ENTRANCE.length - 1; i++) {
+    clock.fireNext();
+  }
+  // Idle wait timer is now scheduled!
+  expect(clock.pending().length).toBe(1);
+  expect(clock.pending()[0].ms).toBeGreaterThanOrEqual(GIRL_IDLE.minIntervalMs);
+
+  // Fire idle wait -> triggers first idle animation frame (blink)
+  clock.fireNext();
+  expect(renders).toBeGreaterThan(GIRL_ENTRANCE.length - 1);
+
+  // Press M to switch to static icon mode -> cancels idle timers
+  component.handleInput("m");
+  expect(clock.pending().length).toBe(0);
+  const iconScreen = component.render(180).map(stripAnsi).join("\n");
+  expect(iconScreen).not.toContain("多标签 AI 终端工作台");
+
+  // Press Esc to close cleanly
+  component.handleInput("\x1b");
+  expect(closed).toBe(true);
+  expect(clock.pending().length).toBe(0);
+});
+
+test("default export installs /girl for standalone extension usage", () => {
+  const registered: string[] = [];
+  expect(girlExtension({ registerCommand: (name: string) => registered.push(name) })).toBe(true);
+  expect(registered).toEqual(["girl"]);
+  expect(GIRL_KEY_POSES).toEqual(["front", "tilt", "side_3q"]);
+});
