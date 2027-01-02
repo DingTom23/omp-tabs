@@ -31,6 +31,13 @@ func TestMain(m *testing.M) {
 		serveFixtureMCP()
 		return
 	}
+	// The launcher starts tabs with --session-id=<uuid>. A test binary used
+	// as a stand-in OMP process would otherwise print its usage and exit
+	// immediately, so roster/ownership assertions would race a dead child.
+	if ompStubArgs(os.Args[1:]) {
+		ompStubMain()
+		return
+	}
 	if os.Getenv("OMP_TABS_RECORD_TEST") == "1" {
 		if len(os.Args) > 1 && (os.Args[1] == "tool-catalog" || os.Args[1] == "shell-mcp") {
 			main()

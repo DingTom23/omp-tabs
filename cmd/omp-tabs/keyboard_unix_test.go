@@ -25,6 +25,10 @@ func TestMain(m *testing.M) {
 	switch {
 	case len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "admin-"):
 		main() // the server beside the agent, and the helper that runs as root
+	case ompStubArgs(os.Args[1:]):
+		// The launcher starts tabs with --session-id=<uuid>; stay alive like
+		// OMP so roster/ownership assertions do not race an instant exit.
+		ompStubMain()
 	case os.Getenv("OMP_TABS_TEST_INSIDE") == "agent":
 		if os.Getenv("OMP_TABS_ACTIVE") == "" {
 			main()
