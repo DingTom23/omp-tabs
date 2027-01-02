@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { createStateBeacon, installStateBeacon } from "../src/omp-tabs-host.ts";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import tabHost, { createStateBeacon, installStateBeacon } from "../src/omp-tabs-host.ts";
 import { installIrc } from "../src/omp-tabs-irc.ts";
 
 test("state beacon dedupes live modes and preserves one-shot events in a recent log", () => {
@@ -28,6 +31,115 @@ test("state beacon dedupes live modes and preserves one-shot events in a recent 
   for (let i = 0; i < 30; i++) beacon.sync(i % 2 ? "idle" : "working");
   expect(emitted.at(-1).recent).toHaveLength(24);
   expect(emitted.at(-1).seq).toBe(36);
+});
+
+test("state beacon publishes drafts without advancing turn events", () => {
+  const emitted = [];
+  const beacon = createStateBeacon((doc) => emitted.push(JSON.parse(doc)));
+  beacon.sync("idle");
+  expect(emitted.at(-1)).toMatchObject({ seq: 1, state: "idle", mode: "idle", draft: false });
+  beacon.setDraft(false);
+  expect(emitted).toHaveLength(1);
+  beacon.setDraft(true);
+  expect(emitted.at(-1)).toMatchObject({ seq: 1, state: "idle", mode: "idle", draft: true });
+  beacon.setDraft(true);
+  expect(emitted).toHaveLength(2);
+  beacon.sync("working");
+  expect(emitted.at(-1)).toMatchObject({ seq: 2, state: "working", mode: "working", draft: true });
+
+  beacon.setDraft(false);
+  expect(emitted.at(-1)).toMatchObject({ seq: 2, state: "working", mode: "working", draft: false });
+  expect(emitted.at(-1).recent.map((entry) => entry.state)).toEqual(["idle", "working"]);
+  beacon.reset();
+  expect(emitted.at(-1)).toMatchObject({ seq: 3, state: "idle", mode: "idle", draft: false });
+});
+
+test("state beacon mirrors the composer draft option", () => {
+  const handlers = new Map();
+  const emitted = [];
+  const pi = { on(name, fn) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); } };
+  let draft = "";
+  let mode = "idle";
+  const state = installStateBeacon(pi, (doc) => emitted.push(JSON.parse(doc)), {
+    runtime: () => mode,
+    draft: () => draft.length > 0,
+  });
+  const fire = (name) => {
+    for (const fn of handlers.get(name) ?? []) fn({ type: name }, { mode: "tui", agent: { kind: "main" }, ui: {} });
+  };
+  fire("session_start");
+  expect(emitted.at(-1)).toMatchObject({ state: "idle", mode: "idle", draft: false });
+  draft = "unsent";
+  state.sync();
+  expect(emitted.at(-1)).toMatchObject({ state: "idle", mode: "idle", draft: true });
+  fire("agent_start");
+  expect(emitted.at(-1)).toMatchObject({ state: "working", mode: "working", draft: true });
+  draft = "";
+  mode = "working";
+  state.sync();
+  expect(emitted.at(-1)).toMatchObject({ state: "working", mode: "working", draft: false });
+});
+
+test("tab host reports the composer draft in its state beacon", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-tabs-state-"));
+  const channel = join(dir, "1.close");
+  const env = { ...process.env };
+  Object.assign(process.env, {
+    OMP_TABS_CHANNEL: channel,
+    OMP_TABS_ACTIVE: "1",
+    OMP_TABS_WORKSPACE: "1",
+    OMP_TABS_MESSAGES: "classic",
+  });
+  for (const name of ["OMP_TABS_FOLDS", "OMP_TABS_CHIMES", "OMP_TABS_EXE", "OMP_TABS_ADMIN", "OMP_TABS_BUDDY"]) delete process.env[name];
+  const handlers = new Map();
+  const pi = {
+    on(event, fn) {
+      handlers.set(event, [...(handlers.get(event) ?? []), fn]);
+    },
+    registerCommand() {},
+    registerTool() {},
+    pi: { SessionManager: { listForPicker: async () => ({ complete: Promise.resolve([]) }) } },
+  };
+  try {
+    tabHost(pi);
+  } finally {
+    for (const name of Object.keys(process.env)) if (!(name in env)) delete process.env[name];
+    Object.assign(process.env, env);
+  }
+  let draft = "";
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main", id: "Main" },
+    isIdle: () => true,
+    abort() {},
+    shutdown() {},
+    hasPendingMessages: () => false,
+    getAsyncJobSnapshot: () => ({ running: [] }),
+    getPendingToolApprovals: () => [],
+    getPendingPlanReview: () => undefined,
+    ui: { getEditorText: () => draft, notify() {} },
+    sessionManager: {
+      getSessionId: () => "11111111-1111-4111-8111-111111111111",
+      getCwd: () => process.cwd(),
+      getSessionDir: () => dir,
+    },
+  };
+  const fire = (event, ev = {}) => (handlers.get(event) ?? []).forEach((fn) => fn({ type: event, ...ev }, ctx));
+  const read = () => (existsSync(channel + ".state") ? JSON.parse(readFileSync(channel + ".state", "utf8")) : null);
+  try {
+    fire("session_start");
+    for (const end = Date.now() + 3000; Date.now() < end && !read(); await Bun.sleep(20));
+    expect(read()).toMatchObject({ state: "idle", mode: "idle", draft: false });
+    draft = "unsent text";
+    for (const end = Date.now() + 3000; Date.now() < end && !read()?.draft; await Bun.sleep(20));
+    expect(read()).toMatchObject({ state: "idle", mode: "idle", draft: true });
+    draft = "";
+    for (const end = Date.now() + 3000; Date.now() < end && read()?.draft; await Bun.sleep(20));
+    expect(read()).toMatchObject({ state: "idle", mode: "idle", draft: false });
+  } finally {
+    fire("session_shutdown");
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("state transitions cover working, waiting, done, error, message and cancellation", () => {
