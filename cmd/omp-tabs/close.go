@@ -163,16 +163,39 @@ func (a *app) cleanup() {
 		}
 	}
 	a.retiring = nil
-	// Delete only control files created for this instance.
+	a.removeStaleSerialFiles()
+	// Delete only control files created for this instance. A tab whose
+	// process tree could not be stopped keeps its control surface so the
+	// live process is never left with files another window removed.
+	live := false
+	owned := a.controlDir != ""
 	for _, t := range a.tabs {
-		if filepath.Dir(t.channel) == a.controlDir {
-			t.removeChannel()
-			_ = os.Remove(t.channel + ".buddy")
-			_ = os.Remove(t.channel + ".buddy.tmp")
+		if t == nil || t.channel == "" || !a.controlDirOwned(filepath.Dir(t.channel)) {
+			continue
+		}
+		if t.process != nil && !tabProcessDone(t) && !processTreeStopped(t) {
+			live = true
+			continue
+		}
+		a.removeOwnedChannel(t.channel)
+	}
+	for _, t := range pending {
+		if t != nil && t.process != nil && !tabProcessDone(t) && !processTreeStopped(t) {
+			live = true
 		}
 	}
-	a.removeRoster()
-	_ = os.Remove(a.controlDir)
+	if live {
+		// A process that could not be stopped still needs its control
+		// directory. Keep its roster entry live so the next launcher treats
+		// the directory as in use instead of reclaiming it as stale.
+		a.publishLivePendingRoster(pending)
+	} else {
+		a.removeRoster()
+	}
+	a.releaseControlLock()
+	if owned && !live && a.controlDir != "" && a.controlDirOwned(a.controlDir) {
+		cleanupOwnedControlDir(a.controlDir)
+	}
 }
 
 // Tab-limit and Buddy retirement live in terminate.go. A replacement only
