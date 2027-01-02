@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"regexp"
 	"sort"
 	"strings"
@@ -60,7 +59,6 @@ type findMatcher struct {
 	// Scratch buffers reused across rows of one scan.
 	rs  []rune
 	ats []int
-	low []byte
 }
 
 func newFindMatcher(query string, caseSensitive, isRegex bool) (*findMatcher, error) {
@@ -178,34 +176,12 @@ func (m *findMatcher) folded(text string) [][2]int {
 		return found
 	}
 	if m.ascii != nil {
-		low := true
-		for i := 0; i < len(text); i++ {
-			if text[i] >= utf8.RuneSelf {
-				low = false
-				break
-			}
-		}
-		if low {
-			// Pure ASCII row and needle: fold into a reusable byte buffer
-			// and search by bytes. Offsets are unchanged by ASCII case folding.
-			m.low = append(m.low[:0], text...)
-			for i, b := range m.low {
-				if b >= 'A' && b <= 'Z' {
-					m.low[i] = b + ('a' - 'A')
-				}
-			}
-			for from := 0; from+len(m.ascii) <= len(m.low); {
-				i := bytes.Index(m.low[from:], m.ascii)
-				if i < 0 {
-					break
-				}
-				start := from + i
-				end := start + len(m.ascii)
-				found = append(found, [2]int{start, end})
-				from = end
-			}
-			return found
-		}
+		// An ASCII needle can only match ASCII letters or the few non-ASCII
+		// runes in their simple-folding orbits (for example the Kelvin sign
+		// for k and long s for s). Scan runes directly instead of building a
+		// full rune slice and calling SimpleFold for every character, which
+		// matters on styled rows full of box drawing and status glyphs.
+		return m.foldedASCII(text)
 	}
 	m.rs, m.ats = m.rs[:0], m.ats[:0]
 	for i, r := range text {
@@ -231,6 +207,112 @@ func (m *findMatcher) folded(text string) [][2]int {
 		}
 		found = append(found, [2]int{ats[i], end})
 		i += len(m.lit)
+	}
+	return found
+}
+
+// foldASCII maps each rune in an ASCII letter's simple-folding orbit to its
+// lowercase ASCII letter. Runes absent from the table cannot match any ASCII
+// query byte.
+var foldASCII = func() map[rune]byte {
+	m := make(map[rune]byte, 96)
+	for b := byte('a'); b <= 'z'; b++ {
+		start := rune(b)
+		for r := start; ; {
+			m[r] = b
+			r = unicode.SimpleFold(r)
+			if r == start {
+				break
+			}
+		}
+	}
+	return m
+}()
+
+type foldSeq struct {
+	enc string
+	b   byte
+}
+
+// foldLead indexes the UTF-8 encodings of non-ASCII runes that fold to an
+// ASCII letter by their leading byte. Only two runes qualify (long s and the
+// Kelvin sign), so the common path never decodes UTF-8.
+var foldLead = func() [256][]foldSeq {
+	var table [256][]foldSeq
+	for r, b := range foldASCII {
+		if r < utf8.RuneSelf {
+			continue
+		}
+		enc := string(r)
+		table[enc[0]] = append(table[enc[0]], foldSeq{enc, b})
+	}
+	return table
+}()
+
+// foldMatchASCII matches an ASCII needle at text[at:] under simple case
+// folding and returns the byte offset just past the match.
+func foldMatchASCII(text string, at int, needle []byte) (int, bool) {
+	i := at
+	for _, want := range needle {
+		if i >= len(text) {
+			return 0, false
+		}
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != want {
+				return 0, false
+			}
+			i++
+			continue
+		}
+		seqs := foldLead[b]
+		if len(seqs) == 0 {
+			return 0, false
+		}
+		matched := false
+		for _, seq := range seqs {
+			if seq.b == want && len(text)-i >= len(seq.enc) && text[i:i+len(seq.enc)] == seq.enc {
+				i += len(seq.enc)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return 0, false
+		}
+	}
+	return i, true
+}
+
+// foldedASCII scans text for an ASCII needle using simple case folding while
+// keeping byte offsets. Matches do not overlap, like the other literal paths.
+func (m *findMatcher) foldedASCII(text string) [][2]int {
+	var found [][2]int
+	needle := m.ascii
+	first, n := needle[0], len(text)
+	for i := 0; i < n; {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != first {
+				i++
+				continue
+			}
+		} else if len(foldLead[b]) == 0 {
+			i++
+			continue
+		}
+		if end, ok := foldMatchASCII(text, i, needle); ok {
+			found = append(found, [2]int{i, end})
+			i = end
+			continue
+		}
+		i++
 	}
 	return found
 }
@@ -588,12 +670,22 @@ func (a *app) findUpdate(f *findState, pick bool) {
 	if f == nil || f.tab == nil || f.tab.vt == nil {
 		return
 	}
+	// Output and resize mark the search stale. Typing or toggling options
+	// without new output keeps the same rows, so skip rendering the screen
+	// again for every keystroke.
+	rescan := f.stale || len(f.cache.rows) == 0
 	f.stale = false
 	old := f.cache
-	rows, shift, shiftKnown := f.cache.refresh(f.tab)
-	base := f.cache.base
-	if !shiftKnown {
-		shift = old.rowShift(rows, base, f.tab)
+	var rows []string
+	var shift int
+	shiftKnown := true
+	if rescan {
+		rows, shift, shiftKnown = f.cache.refresh(f.tab)
+		if !shiftKnown {
+			shift = old.rowShift(rows, f.cache.base, f.tab)
+		}
+	} else {
+		rows = f.cache.rows
 	}
 	previous := f.current
 	prev := findMatch{}
