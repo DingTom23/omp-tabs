@@ -61,11 +61,20 @@ func (a *app) tabLimitTarget() (*tab, error) {
 }
 
 // evictTab removes a tab to free its slot for a new one and returns its index.
+// confirmed reports that the user explicitly approved replacing a tab that is
+// working, waiting for approval or holding a draft; without it such a tab is
+// refused (-1) so a bypassing caller cannot interrupt work or discard a draft.
 // The old session goes to the reopen stack; its process is stopped without
 // stealing focus or disturbing the remaining tabs.
-func (a *app) evictTab(victim *tab) int {
+func (a *app) evictTab(victim *tab, confirmed bool) int {
+	if victim == nil || victim.buddy || victim.pinned {
+		return -1
+	}
 	idx := slices.Index(a.tabs, victim)
 	if idx < 0 {
+		return -1
+	}
+	if !confirmed && a.tabReplaceRiskOf(victim, false).any() {
 		return -1
 	}
 	a.rememberClosed(victim, idx)
@@ -100,7 +109,7 @@ func (a *app) evictTab(victim *tab) int {
 			_ = victim.vt.Close()
 		}
 		if victim.process != nil {
-			retireTab(victim)
+			retireTab(victim, confirmed)
 		} else {
 			victim.removeChannel()
 		}
@@ -121,11 +130,16 @@ func (a *app) evictTab(victim *tab) int {
 }
 
 // placeNewTab inserts an already started tab, replacing victim when the limit
-// forced one, and selects it.
-func (a *app) placeNewTab(t, victim *tab) int {
+// forced one, and selects it. When a victim was required but evictTab refused
+// it, the layout is left untouched and -1 is returned so the caller can
+// discard the started tab instead of exceeding the limit.
+func (a *app) placeNewTab(t, victim *tab, confirmed bool) int {
 	pos := -1
 	if victim != nil {
-		pos = a.evictTab(victim)
+		pos = a.evictTab(victim, confirmed)
+		if pos < 0 {
+			return -1
+		}
 	}
 	if pos < 0 {
 		a.tabs = append(a.tabs, t)
@@ -238,9 +252,15 @@ func (a *app) reopenClosedAt(ci int) {
 		a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
 		return
 	}
-	victim, err := a.tabLimitTarget()
+	victim, confirmed, pending, err := a.guardTabLimit(func() error {
+		a.reopenClosedID(entry.ID)
+		return nil
+	})
 	if err != nil {
 		a.alert(err.Error())
+		return
+	}
+	if pending {
 		return
 	}
 	t := &tab{id: entry.ID, label: label{number: a.ordinaryTabCount() + 1, pinned: entry.Pinned, customName: entry.CustomName}}
@@ -248,11 +268,18 @@ func (a *app) reopenClosedAt(ci int) {
 		a.alert(err.Error())
 		return
 	}
-	a.closed = slices.Delete(a.closed, ci, ci+1)
 	if victim != nil {
-		a.placeNewTab(t, victim)
+		if a.placeNewTab(t, victim, confirmed) < 0 {
+			a.discardStartedTab(t)
+			a.alert(local("无法替换标签，请重试", "Could not replace the tab. Try again."))
+			return
+		}
+		// Evicting the victim prepended it to the reopen stack, shifting the
+		// entry we are reopening; drop it by ID now.
+		a.closed = slices.DeleteFunc(a.closed, func(c closedTab) bool { return c.ID == entry.ID })
 		return
 	}
+	a.closed = slices.Delete(a.closed, ci, ci+1)
 	lead := 0
 	for _, x := range a.tabs {
 		if x.buddy {

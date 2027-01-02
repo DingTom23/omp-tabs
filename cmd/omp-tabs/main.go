@@ -74,6 +74,7 @@ type tab struct {
 	watch                                 string
 	fresh                                 bool
 	closeSent, confirm                    time.Time
+	draft                                 bool // extension reports unsent composer text
 	label
 	process *os.Process
 	p       pty.Pty
@@ -170,6 +171,8 @@ type app struct {
 	switcher                  *switcherState
 	modelPick                 *modelPickerState
 	menu                      *tabMenuState
+	replace                   *tabReplaceConfirm
+	replaceApproved           *tab // victim the user explicitly approved replacing
 	barClick                  *tab
 	barClickX, barClickY      int
 	barClickAt                time.Time
@@ -266,15 +269,18 @@ func (a *app) openTab(id string) error {
 	if a.storage.ownedElsewhere(id) {
 		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
 	}
-	victim, err := a.tabLimitTarget()
-	if err != nil {
+	victim, confirmed, pending, err := a.guardTabLimit(func() error { return a.openTab(id) })
+	if err != nil || pending {
 		return err
 	}
 	t := &tab{id: id, label: label{number: a.ordinaryTabCount() + 1}}
 	if err := a.startTab(t); err != nil {
 		return err
 	}
-	a.placeNewTab(t, victim)
+	if a.placeNewTab(t, victim, confirmed) < 0 {
+		a.discardStartedTab(t)
+		return errors.New(local("无法替换标签，请重试", "Could not replace the tab. Try again."))
+	}
 	return nil
 }
 
@@ -430,6 +436,7 @@ func (a *app) startTab(t *tab) error {
 	t.stateRaw, t.stateSeq = "", 0
 	t.attentionSeq = 0
 	t.working, t.stateWaiting = false, false
+	t.draft = false
 	t.stateError, t.stateMessage, t.unread = false, false, false
 	t.vt.SetScrollbackSize(4096)
 	t.vt.SetCallbacks(cvt.Callbacks{
@@ -714,7 +721,7 @@ func (a *app) scrollKey(seq []byte) int {
 // Alt+Up and Alt+Down have no default binding and always stay OMP's (Alt+↑
 // restores a queued message in chat and moves turns on /tree).
 func (a *app) owns(c chord) bool {
-	if a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil {
+	if a.replace != nil || a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil {
 		return true
 	}
 	if a.find != nil {
@@ -747,6 +754,9 @@ func (a *app) typeKey(k press) {
 		if _, ok := findTyped(k.seq); !ok {
 			return
 		}
+	}
+	if a.replaceKey(k) {
+		return
 	}
 	if a.renameKey(k) {
 		return
@@ -915,7 +925,7 @@ func (a *app) imeTextComposer(t *tab) bool {
 	if t == nil || t.vt == nil || t.vt.IsAltScreen() || a.pasting {
 		return false
 	}
-	if a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil || a.find != nil || a.page != nil || a.shown != nil {
+	if a.replace != nil || a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil || a.find != nil || a.page != nil || a.shown != nil {
 		return false
 	}
 	if a.frontPrompt() != nil || a.activePrompt() != nil {
@@ -1081,7 +1091,7 @@ func (a *app) scrollTo(t *tab, target int) {
 	a.dirty = true
 }
 func (a *app) pasteMode(on bool) {
-	if a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil {
+	if a.replace != nil || a.rename != nil || a.switcher != nil || a.modelPick != nil || a.menu != nil {
 		// Local editors consume pasted input themselves; never send paste
 		// markers to the program in the active tab while they are open.
 		a.pasting = on
@@ -1184,6 +1194,10 @@ func (a *app) pointer(p pointer) {
 	}
 	if hover {
 		a.setScrollBarHover(a.scrollBarTrackAt(p))
+		if a.replace != nil {
+			a.clearAllHovers()
+			return
+		}
 		if a.modelPick != nil {
 			a.setBarHover(ignore)
 			a.clearPanelHover()
@@ -1272,6 +1286,10 @@ func (a *app) pointer(p pointer) {
 			}
 			t.send(p.sequence(a.barRows()))
 		}
+		return
+	}
+	if a.replace != nil {
+		a.replaceMouse(p)
 		return
 	}
 	if a.rename != nil {
@@ -1499,6 +1517,7 @@ func (a *app) exited(t *tab, err error) {
 	parked := &tab{id: t.id, dormant: true, failed: true, missingModel: missingModel, visited: t.visited, caption: t.caption, role: t.role, label: t.label}
 	parked.busy, parked.waiting, parked.asking = false, false, false
 	parked.working, parked.stateWaiting = false, false
+	parked.draft = false
 	parked.unread, parked.stateMessage = false, false
 	// A crash parks the session as a failed error tab instead of dropping it.
 	// A background prewarm failure stays quiet and dormant for a manual retry.
@@ -1570,6 +1589,10 @@ func (a *app) remove(t *tab, err error) {
 	}
 	wasActive := t == a.active
 	wasBuddy := t.buddy
+	if a.replace != nil && a.replace.victim == t {
+		a.replace = nil
+		a.dirty, a.barDirty = true, true
+	}
 	if a.attentionAnchor == t {
 		a.clearAttentionTour()
 	}
@@ -1923,13 +1946,16 @@ func (a *app) paint() {
 		}
 		overlay := a.promptOverlay()
 		page := a.settingsRows()
-		var mpBox, swBox, menuBox *overlayBox
+		var mpBox, swBox, menuBox, replaceBox *overlayBox
 		if a.modelPick != nil {
 			mpBox = a.modelPickerBox()
 		} else if a.switcher != nil {
 			swBox = a.switcherBox()
 		} else if a.menu != nil {
 			menuBox = a.tabMenuBox()
+		}
+		if a.replace != nil {
+			replaceBox = a.replaceBox()
 		}
 		var subRows []string
 		if subview && page == nil {
@@ -2020,6 +2046,9 @@ func (a *app) paint() {
 			if menuBox != nil {
 				line = menuBox.apply(y, line, a.w)
 			}
+			if replaceBox != nil {
+				line = replaceBox.apply(y, line, a.w)
+			}
 			if a.scrollCols > 0 {
 				line = a.withScrollBar(line, y, sbGeom, sbOn)
 			}
@@ -2036,7 +2065,7 @@ func (a *app) paint() {
 		a.dirty = false
 	}
 	if subview {
-		vis := t.subs.cursorValid && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.modelPick == nil && a.switcher == nil && a.menu == nil
+		vis := t.subs.cursorValid && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.replace == nil && a.rename == nil && a.modelPick == nil && a.switcher == nil && a.menu == nil
 		row, col := 0, 0
 		if vis {
 			row = max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(t.subs.cursorRow)))
@@ -2057,7 +2086,7 @@ func (a *app) paint() {
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
 	row := max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(pos.Y)))
 	col := offset + max(1, min(a.w, pos.X+1))
-	vis := !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.rename == nil && a.modelPick == nil && a.switcher == nil && a.menu == nil
+	vis := !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.replace == nil && a.rename == nil && a.modelPick == nil && a.switcher == nil && a.menu == nil
 	if out.Len() == 0 && a.cursorValid && a.cursorRow == row && a.cursorCol == col && a.cursorVis == vis {
 		return
 	}

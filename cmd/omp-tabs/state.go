@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"time"
 )
@@ -12,8 +13,9 @@ import (
 //	 "recent":[{"seq":11,"state":"message"},{"seq":12,"state":"working"}]}
 //
 // "mode" is the live idle/working/waiting state; "state" is the latest state
-// or one-shot event. Recent keeps a short ordered log so events such as
-// "message" followed quickly by "working" are not lost between 120ms polls.
+// or one-shot event; "draft" reports unsent composer text. Recent keeps a
+// short ordered log so events such as "message" followed quickly by "working"
+// are not lost between 120ms polls.
 type tabStateEntry struct {
 	Seq   uint64 `json:"seq"`
 	State string `json:"state"`
@@ -24,6 +26,7 @@ type tabStateDoc struct {
 	Seq    uint64          `json:"seq"`
 	State  string          `json:"state"`
 	Mode   string          `json:"mode"`
+	Draft  bool            `json:"draft"`
 	Recent []tabStateEntry `json:"recent"`
 }
 
@@ -194,6 +197,7 @@ func (a *app) applyStateBeacon(t *tab, b []byte) {
 		if a.applyStateMode(t, mode) {
 			changed = true
 		}
+		t.draft = doc.Draft
 	} else {
 		state := strings.TrimSpace(raw)
 		if a.applyStateEvent(t, state) {
@@ -202,6 +206,7 @@ func (a *app) applyStateBeacon(t *tab, b []byte) {
 		if a.applyStateMode(t, stateModeOf(state)) {
 			changed = true
 		}
+		t.draft = false
 	}
 	if changed {
 		a.barDirty = true
@@ -209,4 +214,27 @@ func (a *app) applyStateBeacon(t *tab, b []byte) {
 			a.dirty = true
 		}
 	}
+}
+
+// refreshTabState reads a tab's beacon immediately before a replacement
+// decision so it does not act on the last 120ms poll. Only the live mode and
+// draft are refreshed here; event bookkeeping stays with the normal poll.
+func (a *app) refreshTabState(t *tab) {
+	if t == nil || t.dormant || t.channel == "" {
+		return
+	}
+	b, err := os.ReadFile(t.channel + ".state")
+	if err != nil || string(b) == t.stateRaw {
+		return
+	}
+	var doc tabStateDoc
+	if json.Unmarshal(b, &doc) != nil || doc.V != 1 {
+		return
+	}
+	mode := doc.Mode
+	if mode == "" {
+		mode = stateModeOf(doc.State)
+	}
+	a.applyStateMode(t, mode)
+	t.draft = doc.Draft
 }
