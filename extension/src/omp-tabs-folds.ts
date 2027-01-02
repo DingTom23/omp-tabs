@@ -2071,6 +2071,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     historicalIncoming = new Set(),
     // Calls that started before their reply's message_end confirmed them.
     early = new Set(),
+    // Standalone cards already placed by message_end in this run.
+    standalone = new Set(),
     noticeKeys = new WeakMap();
   let last,
     lastCompaction = "",
@@ -2085,6 +2087,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     front, // the newest group: open by itself until something follows it
     busy = false, // a run is under way
     replied, // timestamp of the last reply that ended
+    replyState: "streaming" | "ruleAfterReply" | undefined,
     timer,
     nativeExpanded = false,
     loaded = false, // load() rebuilt the calls for this session
@@ -2587,11 +2590,15 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     // A hidden call never enters a group, splits a run or buries the live group.
     if (hiddenTools[name]) return;
     if (!id || !supported(name, args)) {
+      // A late start for a card such as Todo must not split the commands
+      // that followed that card in the same assistant message a second time.
+      if (started && standalone.has(id)) return;
+      if (id && !started && !loading) standalone.add(id);
       if (id) detachDraft(id, true);
       pendingGroup = undefined;
       last = undefined;
       // Its card goes below the newest group.
-      if (started && front && !front.buried) {
+      if (front && !front.buried) {
         front.buried = true;
         refresh(front);
       }
@@ -2866,6 +2873,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     for (const g of dirty) if (typeof g.seq === "number") dirty.delete(g);
     calls.clear();
     early.clear();
+    standalone.clear();
+    replyState = undefined;
     fileCards.clear();
     groups.clear();
     serial = 0;
@@ -3058,7 +3067,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
           }
           if (entry.id) seenIds.add(entry.id);
           last = undefined;
-        } else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") last = undefined;
+        } else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary" || entry.type === "ttsr_injection") last = undefined;
         else if (entry.type === "custom" && entry.data && typeof entry.data === "object" && entry.data.marker) last = undefined;
       }
     } finally {
@@ -3148,6 +3157,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     settleFront();
     busy = true;
   });
+  on("message_start", (ev) => {
+    if (ev.message?.role === "assistant") replyState = "streaming";
+  });
   on("message_end", (ev, ctx) => {
     if (ev?.message?.role === "custom") {
       const d = ev.message.details && typeof ev.message.details === "object" ? ev.message.details : {};
@@ -3160,6 +3172,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (ev.message?.role === "assistant") replied = ev.message.timestamp;
     message(ev.message);
     if (ev.message?.role !== "assistant") return;
+    if (replyState === "ruleAfterReply") last = undefined;
+    replyState = undefined;
     streamingText = false;
     clearDrafts(true);
     if (last) bringUp(last);
@@ -3214,6 +3228,8 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   on("agent_end", () => {
     last = undefined;
     early.clear();
+    standalone.clear();
+    replyState = undefined;
     streamingText = false;
     busy = false;
     clearDrafts(true);
@@ -3226,7 +3242,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   on("irc_message", (ev, ctx) => {
     persistIncoming(ev?.message, ctx);
   });
-  for (const event of ["ttsr_triggered", "todo_reminder"]) on(event, () => { last = undefined; });
+  // OMP announces a rule while the triggering reply is still streaming,
+  // but draws its notice below that reply's calls.
+  on("ttsr_triggered", () => {
+    if (replyState) replyState = "ruleAfterReply";
+    else last = undefined;
+  });
+  on("todo_reminder", () => { last = undefined; });
   pi.on("agent_view_changed", () => {
     if (!owner?.ui?.getToolsExpanded) return;
     const next = Boolean(owner.ui.getToolsExpanded());

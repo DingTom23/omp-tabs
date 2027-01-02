@@ -729,6 +729,55 @@ const restore = (messages) =>
       ),
   });
 
+test("starting a standalone card does not split the commands already placed after it", () => {
+  for (const name of ["todo", "task", "ask"]) {
+    const card = { type: "toolCall", id: "card", name, arguments: {} };
+    const batch = run(["a", "b"]);
+    batch.content.unshift(card);
+    const messages = [run(["before"]), batch, run(["c"])];
+    const ids = ["before", "a", "b", "c"];
+    const expected = ["▸ #1.1 ·", "▸ 3 commands #2", "-", "-"];
+    for (const early of [false, true]) {
+      const live = setup("en");
+      live.fire("message_end", { message: messages[0] });
+      const start = () => {
+        for (const part of batch.content) live.call(part.name, part.id);
+      };
+      if (early) start();
+      live.fire("message_end", { message: batch });
+      if (!early) start();
+      live.fire("message_end", { message: messages[2] });
+      expect(heads(live.show, ids)).toEqual(expected);
+      live.fire("session_shutdown");
+    }
+    expect(heads(restore(messages).show, ids)).toEqual(expected);
+  }
+});
+
+test("a rule raised during a reply separates the following commands from the triggering edit", () => {
+  const before = run(["before"]);
+  const edit = { role: "assistant", content: [{ type: "toolCall", id: "edit", name: "edit", arguments: { path: "sample.ts" } }] };
+  const after = run(["after"]);
+  const live = setup("en");
+  live.fire("message_end", { message: before });
+  live.fire("message_start", { message: edit });
+  live.fire("ttsr_triggered", { rules: [{ name: "sample" }] });
+  live.fire("message_end", { message: edit });
+  live.call("edit", "edit");
+  live.fire("message_end", { message: after });
+  const history = [
+    { type: "message", message: before }, { type: "message", message: edit },
+    { type: "ttsr_injection", injectedRules: ["sample"] }, { type: "message", message: after },
+  ];
+  const restored = setup("en", { getBranch: () => history });
+  for (const s of [live, restored]) {
+    expect(labelText(s.show("bash", "before"))).toContain("2 actions  #1");
+    expect(s.show("edit", "edit")).toBe("hidden");
+    expect(labelText(s.show("bash", "after"))).toContain("#2.1");
+    s.fire("session_shutdown");
+  }
+});
+
 // OMP draws nothing for a hidden custom message (a mid-run todo nudge, an
 // injected rule), so the commands around it stay one run, live and restored.
 test("a hidden custom message never splits a run, live or restored, while a visible one does", () => {
