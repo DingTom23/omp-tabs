@@ -1027,8 +1027,8 @@ func TestFindCacheReusesHistoryAndResetsOnSplitReplay(t *testing.T) {
 	f.stale = true
 	a.findUpdate(f, false)
 	same()
-	// Append straight to the emulator: tab.evicted does not move, but the
-	// tail search still maps the cached rows.
+	// Append straight to the emulator: the scrollback sink tap still counts
+	// the push and eviction while tracking is installed.
 	if _, err := tab.vt.Write([]byte("\r\nL16 needle")); err != nil {
 		t.Fatal(err)
 	}

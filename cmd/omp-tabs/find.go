@@ -8,6 +8,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"charm.land/cvt"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -372,10 +374,57 @@ func findScanLines(t *tab) []string {
 			}
 		}
 	}
-	for _, line := range strings.Split(t.vt.Render(), "\n") {
-		rows = append(rows, strings.TrimRight(ansi.Strip(strings.TrimSuffix(line, "\r")), " "))
+	w, h := t.vt.Width(), t.vt.Height()
+	buf := make([]byte, 0, w*4+16)
+	for y := 0; y < h; y++ {
+		rows = append(rows, scanScreenRow(t.vt, w, y, &buf))
 	}
 	return rows
+}
+
+// findScanScreen returns the current screen rows as searchable plain text.
+// Reading cells directly mirrors Render() without building and stripping a
+// styled snapshot of the whole screen.
+func findScanScreen(t *tab) []string {
+	if t == nil || t.vt == nil {
+		return nil
+	}
+	w, h := t.vt.Width(), t.vt.Height()
+	rows := make([]string, h)
+	buf := make([]byte, 0, w*4+16)
+	for y := 0; y < h; y++ {
+		rows[y] = scanScreenRow(t.vt, w, y, &buf)
+	}
+	return rows
+}
+
+// scanScreenRow is the plain text of one screen row, matching the old
+// ansi.Strip(strings.TrimSuffix(Render line, "\r")) with trailing blanks
+// trimmed. uv.Line.String keeps interior empty cells as single spaces while
+// wide cells are followed by a zero-width placeholder.
+func scanScreenRow(vt *cvt.Emulator, w, y int, buf *[]byte) string {
+	b := (*buf)[:0]
+	pending := 0
+	for x := 0; x < w; x++ {
+		c := vt.CellAt(x, y)
+		if c == nil || c.IsZero() {
+			continue
+		}
+		if c.Equal(&uv.EmptyCell) {
+			pending++
+			continue
+		}
+		for pending > 0 {
+			b = append(b, ' ')
+			pending--
+		}
+		b = append(b, c.Content...)
+	}
+	for len(b) > 0 && b[len(b)-1] == ' ' {
+		b = b[:len(b)-1]
+	}
+	*buf = b
+	return string(b)
 }
 
 // findBase is the absolute row where screen rows begin: the scrollback
@@ -545,43 +594,29 @@ func (c *scanCache) rowShift(rows []string, base int, t *tab) int {
 	if oldBase == 0 {
 		return 0
 	}
-	if delta := t.evicted - c.evicted; delta > 0 && base >= oldBase {
-		return delta
+	// Trust the exact eviction count only for the same untouched ring.
+	if c.sb != nil && c.sb == t.vt.Scrollback() && c.gen == t.hist.gen && c.epoch == t.hist.epoch && c.maxLines == c.sb.MaxLines() {
+		if delta := t.evicted - c.evicted; delta > 0 && base >= oldBase {
+			return delta
+		}
 	}
 	oldHist := c.rows[:min(oldBase, len(c.rows))]
 	newHist := rows[:min(base, len(rows))]
 	return max(0, len(oldHist)-overlapRows(oldHist, newHist))
 }
 
-// findScanScreen returns the current screen rows as searchable plain text.
-func findScanScreen(t *tab) []string {
-	var rows []string
-	for _, line := range strings.Split(t.vt.Render(), "\n") {
-		rows = append(rows, strings.TrimRight(ansi.Strip(strings.TrimSuffix(line, "\r")), " "))
-	}
-	return rows
-}
-
-const findTailMark = 4
-
 // refresh returns the rows findScanLines would produce, reusing the history
 // rows of the previous scan that still sit in the scrollback. It updates the
 // cache and reports how many old history rows were dropped when that is known.
-func (c *scanCache) refresh(t *tab) (rows []string, shift int, known bool) {
+func (c *scanCache) refresh(t *tab) (rows []string, shift int, known bool) { // known: shift is exact
+	t.trackHistory()
+	t.syncHistory()
 	screen := findScanScreen(t)
 	base := findBase(t)
 	oldBase := c.base
 	oldRows := c.rows
 	oldEvicted, oldEpoch, oldW, oldH := c.evicted, c.epoch, c.w, c.h
-	store := func() {
-		c.rows, c.base, c.evicted = rows, base, t.evicted
-		c.epoch, c.w, c.h = t.histEpoch, t.vt.Width(), t.vt.Height()
-	}
-	if t.vt.IsAltScreen() {
-		rows = screen
-		store()
-		return rows, 0, false
-	}
+	oldPushes, oldGen, oldMax, oldSB := c.pushes, c.gen, c.maxLines, c.sb
 	n := t.vt.ScrollbackLen()
 	sb := t.vt.Scrollback()
 	plain := func(i int) string {
@@ -593,23 +628,32 @@ func (c *scanCache) refresh(t *tab) (rows []string, shift int, known bool) {
 		}
 		return ""
 	}
+	h := &t.hist
+	store := func() {
+		c.rows, c.base, c.evicted = rows, base, t.evicted
+		c.epoch, c.w, c.h = h.epoch, t.vt.Width(), t.vt.Height()
+		c.pushes, c.gen, c.maxLines, c.sb = h.pushes, h.gen, 0, nil
+		if sb != nil {
+			c.maxLines, c.sb = sb.MaxLines(), sb
+		}
+	}
+	if t.vt.IsAltScreen() {
+		rows = screen
+		store()
+		return rows, 0, false
+	}
 	resized := oldW != 0 && (oldW != t.vt.Width() || oldH != t.vt.Height())
-	if oldBase > 0 && len(oldRows) >= oldBase && !resized && oldEpoch == t.histEpoch {
+	sameRing := oldSB != nil && oldSB == sb
+	if oldBase > 0 && len(oldRows) >= oldBase && !resized && oldEpoch == h.epoch {
 		oldHist := oldRows[:oldBase]
+		// verify checks every row, so repeated text can never hide a
+		// rewritten or shifted history from the cache.
 		verify := func(k int) bool {
 			plen := oldBase - k
 			if k < 0 || plen < 0 || plen > n || plen > len(oldHist) {
 				return false
 			}
-			if plen == 0 {
-				return true
-			}
-			for _, j := range [3]int{0, plen / 2, plen - 1} {
-				if plain(j) != oldHist[k+j] {
-					return false
-				}
-			}
-			for j := max(0, plen-findTailMark); j < plen; j++ {
+			for j := 0; j < plen; j++ {
 				if plain(j) != oldHist[k+j] {
 					return false
 				}
@@ -617,16 +661,28 @@ func (c *scanCache) refresh(t *tab) (rows []string, shift int, known bool) {
 			return true
 		}
 		k, ok := -1, false
-		if d := t.evicted - oldEvicted; d >= 0 && d <= oldBase && oldBase-d <= n && verify(d) {
-			k, ok = d, true
+		if sameRing && oldGen == h.gen && oldMax == sb.MaxLines() && base >= oldBase {
+			// The ring only changes through the push tap between scans on
+			// this tab, so pushes and evictions give the exact shift.
+			pushed := int(h.pushes - oldPushes)
+			evicted := t.evicted - oldEvicted
+			// Every push and eviction went through the tap on this ring and
+			// no clear/resize happened since, so this shift is exact.
+			if pushed >= 0 && evicted >= 0 && evicted <= oldBase && oldBase-evicted+pushed == n {
+				k, ok = evicted, true
+			}
 		}
-		if !ok && n >= oldBase && verify(0) {
+		if !ok && verify(0) {
 			k, ok = 0, true
 		}
 		if !ok {
-			// Writes straight to the emulator do not update tab.evicted.
-			// Find where the old tail landed, looking only near the end so
-			// a cleared or rewritten history falls back to a full scan.
+			if evicted := t.evicted - oldEvicted; evicted >= 0 && evicted <= oldBase && verify(evicted) {
+				k, ok = evicted, true
+			}
+		}
+		if !ok {
+			// Writes straight to the emulator bypass the tap. Find where
+			// the old tail landed near the end, then verify every row.
 			last := oldHist[oldBase-1]
 			for i := n - 1; i >= 0 && n-1-i <= 256; i-- {
 				if plain(i) != last {
@@ -675,6 +731,10 @@ func (a *app) findUpdate(f *findState, pick bool) {
 	rescan := f.stale || len(f.cache.rows) == 0
 	f.stale = false
 	old := f.cache
+	var oldMatches []findMatch
+	if rescan {
+		oldMatches = f.matches
+	}
 	var rows []string
 	var shift int
 	shiftKnown := true
@@ -686,6 +746,8 @@ func (a *app) findUpdate(f *findState, pick bool) {
 	} else {
 		rows = f.cache.rows
 	}
+	sameMatcher := f.matcherReady && f.matcherCase == f.caseSensitive && f.matcherRegex == f.regex &&
+		f.matcher != nil && f.matcher.query == f.query
 	previous := f.current
 	prev := findMatch{}
 	hasPrev := previous >= 0 && previous < len(f.matches)
@@ -705,8 +767,14 @@ func (a *app) findUpdate(f *findState, pick bool) {
 			anchorRow, anchorStart, hasAnchor = a.findTopRow(f.tab), 0, true
 		}
 	}
-	m, err := newFindMatcher(f.query, f.caseSensitive, f.regex)
-	f.matcher = m
+	m := f.matcher
+	var err error
+	if !sameMatcher {
+		m, err = newFindMatcher(f.query, f.caseSensitive, f.regex)
+		f.matcher = m
+		f.matcherReady = true
+		f.matcherCase, f.matcherRegex = f.caseSensitive, f.regex
+	}
 	f.err = ""
 	// Keep card focus on the card owning the focused match (or clear it when
 	// the match sits in ordinary conversation text).
@@ -723,9 +791,35 @@ func (a *app) findUpdate(f *findState, pick bool) {
 		return
 	}
 	var matches []findMatch
-	for row, text := range rows {
-		for _, sp := range m.spans(text) {
-			matches = append(matches, findMatch{row: row, start: sp.start, end: sp.end, col: sp.col, width: sp.width})
+	switch {
+	case !rescan && sameMatcher:
+		// The cached rows did not change; the existing matches still hold.
+		matches = f.matches
+	case rescan && sameMatcher && shiftKnown:
+		// Shift the surviving old matches in place and only scan rows that
+		// are new since the previous scan. Evicted and old-screen matches
+		// drop out here.
+		matches = oldMatches[:0]
+		oldBase := old.base
+		for _, mm := range oldMatches {
+			if mm.row >= shift && mm.row < oldBase {
+				mm.row -= shift
+				matches = append(matches, mm)
+			}
+		}
+		// History rows at oldBase-shift and beyond are new rows (or were
+		// screen rows before), so scan them fresh.
+		for row := max(0, oldBase-shift); row < len(rows); row++ {
+			for _, sp := range m.spans(rows[row]) {
+				matches = append(matches, findMatch{row: row, start: sp.start, end: sp.end, col: sp.col, width: sp.width})
+			}
+		}
+	default:
+		matches = make([]findMatch, 0, len(f.matches))
+		for row, text := range rows {
+			for _, sp := range m.spans(text) {
+				matches = append(matches, findMatch{row: row, start: sp.start, end: sp.end, col: sp.col, width: sp.width})
+			}
 		}
 	}
 	f.matches = matches
@@ -751,7 +845,7 @@ func (a *app) findUpdate(f *findState, pick bool) {
 		// overlap. A still-present card is a stronger anchor than row shift.
 		if ref := f.tab.cardFocus; ref != "" {
 			anchor := prev.row - shift
-			best, distance := -1, len(rows)+len(f.cache.rows)+max(prev.row, shift)
+			best, distance := -1, len(rows)+len(old.rows)+max(prev.row, shift)
 			for i, m := range matches {
 				d := max(m.row-anchor, anchor-m.row)
 				if d > distance || (d == distance && m.start != prev.start) {

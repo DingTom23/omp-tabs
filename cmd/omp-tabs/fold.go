@@ -166,7 +166,7 @@ func (a *app) pinFold(t *tab, ref string) {
 			return
 		}
 		t.foldView = p
-		t.foldReplay, t.foldProgress, t.foldTail = time.Time{}, time.Time{}, ""
+		t.foldReplay, t.foldProgress = time.Time{}, time.Time{}
 		return
 	}
 }
@@ -255,7 +255,7 @@ func (t *tab) alignFold(live []string, now time.Time) bool {
 		} else {
 			// The folded row was removed or aged out of scrollback.
 			t.foldView = nil
-			t.foldReplay, t.foldProgress, t.foldTail = time.Time{}, time.Time{}, ""
+			t.foldReplay, t.foldProgress = time.Time{}, time.Time{}
 		}
 	}
 	p.missingSince = time.Time{}
