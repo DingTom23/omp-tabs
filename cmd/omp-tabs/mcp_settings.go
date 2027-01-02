@@ -405,6 +405,7 @@ func (a *app) openSettingsGroup(group int) {
 		if a.activePrompt() != nil || a.pasting {
 			return
 		}
+		a.closeOverlays()
 		if a.side.open && a.side.width == a.total {
 			a.togglePanel()
 		}

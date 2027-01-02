@@ -504,10 +504,22 @@ func (a *app) retitle(t *tab, raw string) {
 	}
 }
 
+// closeOverlays dismisses transient overlays that own keyboard input. Tab
+// selection, exit and removals call it so a stale panel can never keep
+// swallowing keys after the tab it belonged to is gone.
+func (a *app) closeOverlays() {
+	a.closeSettings()
+	a.closeSwitcher()
+	a.closeTabMenu()
+	a.closeModelPicker()
+	a.cancelRename()
+}
+
 func (a *app) selectTab(i int) {
 	if i < 0 || i >= len(a.tabs) {
 		return
 	}
+	a.closeOverlays()
 	if t := a.tabs[i]; t.dormant {
 		if t.missingModel != "" {
 			a.openModelPicker(t, t.missingModel)
@@ -522,14 +534,13 @@ func (a *app) selectTab(i int) {
 			return
 		}
 	}
-	a.tabs[i].warming = false
+	a.finishWarming(a.tabs[i])
 	keepAnchor := a.attentionKeepAnchor
 	a.attentionKeepAnchor = false
 	if !keepAnchor {
 		a.clearAttentionTour()
 	}
 	a.deselect()
-	a.closeSettings()
 	if a.find != nil && a.find.tab != a.tabs[i] {
 		a.closeFind()
 	}
@@ -1200,6 +1211,11 @@ func (a *app) focus(on bool) {
 }
 func (a *app) pointer(p pointer) {
 	hover := isHoverPointer(p)
+	if hover && a.scrollDrag != nil {
+		// A plain hover report means no button is held any more.
+		a.scrollDrag = nil
+		a.dirty = true
+	}
 	if a.active != nil && !p.release && !hover {
 		a.active.scrollEsc = time.Time{}
 	}
@@ -1530,6 +1546,10 @@ func (a *app) exited(t *tab, err error) {
 	}
 	wasActive := t == a.active
 	quiet := t.warming && !wasActive
+	if wasActive {
+		a.closeOverlays()
+	}
+	a.finishWarming(t)
 	missingModel := detectMissingModel(t, time.Now())
 	t.removeChannel()
 	_ = t.vt.Close()
@@ -1627,6 +1647,10 @@ func (a *app) remove(t *tab, err error) {
 		a.replace = nil
 		a.dirty, a.barDirty = true, true
 	}
+	if wasActive {
+		a.closeOverlays()
+	}
+	a.finishWarming(t)
 	if a.attentionAnchor == t {
 		a.clearAttentionTour()
 	}

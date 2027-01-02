@@ -38,6 +38,7 @@ func (a *app) tabLabel(t *tab) label {
 	}
 	l := t.label
 	l.dormant = t.dormant
+	l.warming = t.warming
 	if l.name == "" {
 		l.name = t.caption
 	}

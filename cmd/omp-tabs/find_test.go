@@ -1099,6 +1099,33 @@ func TestFindLiteralFoldMatchesRegexSimpleFold(t *testing.T) {
 	}
 }
 
+func TestFindShortcutWhileSelectionClearsItAndOpensBar(t *testing.T) {
+	a := livePane(t, 40, 8, countedFindScreen())
+	findSetup(t, a)
+	a.repaint(t)
+	a.pointer(pointer{code: 0, x: 3, y: a.screenY(2)})
+	a.pointer(pointer{code: 32, x: 12, y: a.screenY(3)})
+	if a.sel == nil || !a.sel.visible() {
+		t.Fatal("selection did not start")
+	}
+
+	keys := parser{keys: a.settings.keys}
+	keys.feed(a, []byte("\x1bf"))
+	if a.find == nil {
+		t.Fatal("Alt+F did not open find while a selection was visible")
+	}
+	if a.sel != nil {
+		t.Fatal("find shortcut kept the old selection")
+	}
+	if len(a.active.out) != 0 {
+		t.Fatalf("find shortcut leaked to the child: %d writes", len(a.active.out))
+	}
+	keys.feed(a, []byte("needle"))
+	if a.find.query != "needle" || len(a.active.out) != 0 {
+		t.Fatalf("query=%q child writes=%d", a.find.query, len(a.active.out))
+	}
+}
+
 func TestFindStepFromStaleEmptyScanShowsFirstMatch(t *testing.T) {
 	a := livePane(t, 44, 6, "one\r\ntwo")
 	findSetup(t, a)

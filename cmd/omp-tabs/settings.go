@@ -114,6 +114,7 @@ func (a *app) toggleSettings() {
 	if a.activePrompt() != nil || a.pasting {
 		return
 	}
+	a.closeOverlays()
 	if a.side.open && a.side.width == a.total {
 		a.togglePanel()
 	}
@@ -307,14 +308,14 @@ func (a *app) preferences() []preference {
 			local("按间隔定时唤醒 Buddy 检查进度、未决事项和记忆（默认关闭）。",
 				"Wake Buddy on an interval to review progress, open threads and memory (off by default)."),
 			onOff(s.triggers.Schedule), "off", "on")
-		minuteOpts := []string{"15", "30", "60", "120", "240", "480", "720", "1440"}
+		minuteOpts := []string{strconv.Itoa(triggerMinMinutes), "15", "30", "60", "120", "240", "480", "720", strconv.Itoa(triggerMaxMinutes)}
 		curMinutes := strconv.Itoa(s.triggers.ScheduleMinutes)
 		if !slices.Contains(minuteOpts, curMinutes) {
 			minuteOpts = append(minuteOpts, curMinutes)
 		}
 		choice("triggers", "scheduleMinutes", local("扫描间隔", "Scan interval"),
-			local("仅在开启定时扫描时生效，可选 15 分钟到 24 小时，默认 60 分钟。",
-				"Used when scheduled scan is on. Choose 15 minutes to 24 hours; default 60 minutes."),
+			local("仅在开启定时扫描时生效，可选 5 分钟到 24 小时，默认 60 分钟。",
+				"Used when scheduled scan is on. Choose 5 minutes to 24 hours; default 60 minutes."),
 			curMinutes, minuteOpts...)
 		choice("triggers", "tabCompleted", local("后台标签完成", "Background tab completion"),
 			local("其他后台标签完成任务时让 Buddy 做一次轻量检查；当前正在看的标签不会触发，默认关闭。",
@@ -742,6 +743,14 @@ func (a *app) themePickerKey(p *settingsPage, k press) bool {
 		return false
 	}
 	a.dirty = true
+	if a.w < 32 || a.h < 6 {
+		// The picker only shows "enlarge window" here; do not apply an
+		// invisible selection on Enter until it is readable again.
+		if isEsc(k.seq) {
+			p.themePicker = nil
+		}
+		return true
+	}
 	if c, ok := readChord(k.seq); ok {
 		switch {
 		case c == (chord{keyEsc, 0}):
@@ -896,9 +905,8 @@ func (a *app) settingsKey(k press) bool {
 	case a.w < 32 || a.h < 6:
 		// No edits while the values are hidden.
 		return true
-	case p.capture:
-		a.bindPreference(r, c)
 	case c.key == keyTab && c.mods&^shiftMod == 0:
+		// Tab always changes groups; it must never be captured as a shortcut.
 		step := 1
 		if c.mods == shiftMod {
 			step = -1
@@ -911,6 +919,8 @@ func (a *app) settingsKey(k press) bool {
 			a.ompCfg = readOmpConfig(ompAgentDir())
 			a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
 		}
+	case p.capture:
+		a.bindPreference(r, c)
 	case p.group == settingsPersonalizeGroup && ((c.mods == 0 && (c.key == '1' || c.key == '2')) || (c.mods == ctrlMod && (c.key == keyLeft || c.key == keyRight))):
 		nextSub := p.sub
 		if c.key == '1' {

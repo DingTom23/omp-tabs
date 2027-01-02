@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -89,6 +90,9 @@ func TestTriggerSettingsLookAndLiveUI(t *testing.T) {
 	}
 	if row := findRow("scheduleMinutes"); row.value != "60" || row.display() != "60 分钟" {
 		t.Fatalf("scheduleMinutes default row = %+v display=%q", row, row.display())
+	}
+	if row := findRow("scheduleMinutes"); !slices.Contains(row.options, "5") || !slices.Contains(row.options, "1440") {
+		t.Fatalf("scheduleMinutes options = %v, want 5..1440 presets", row.options)
 	}
 	if row := findRow("newCommit"); row.value != "off" || row.display() != "关闭" {
 		t.Fatalf("newCommit default row = %+v display=%q", row, row.display())

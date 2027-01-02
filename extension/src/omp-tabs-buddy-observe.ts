@@ -513,5 +513,3 @@ export function installBuddyObserve(pi, options = {}) {
   });
   return true;
 }
-
-export const installObserveTools = installBuddyObserve;

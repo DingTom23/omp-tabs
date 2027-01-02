@@ -65,11 +65,6 @@ function contentKey(entry) {
   ].join("|");
 }
 
-export function ircKey(entry) {
-  if (entry?.id) return "id:" + String(entry.id);
-  return "c:" + contentKey(entry ?? {});
-}
-
 const kindMap = {
   "irc:incoming": "incoming",
   "irc:autoreply": "autoreply",

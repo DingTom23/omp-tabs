@@ -62,10 +62,7 @@ func (a *app) openSwitcher() {
 		return
 	}
 	a.closeFind()
-	a.closeSettings()
-	a.closeModelPicker()
-	a.rename = nil
-	a.menu = nil
+	a.closeOverlays()
 	a.barClick, a.barClickAt = nil, time.Time{}
 	if a.side.open && a.side.width == a.total {
 		a.togglePanel()
@@ -183,6 +180,9 @@ func switchLabelWords(l label) string {
 	}
 	if l.dormant {
 		parts = append(parts, "dormant sleeping 休眠 未启动")
+	}
+	if l.warming {
+		parts = append(parts, "warming starting loading 预热 启动中 加载中")
 	}
 	if mark, _, _ := statusOf(l); mark == "·" {
 		parts = append(parts, "idle 空闲")
