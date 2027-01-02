@@ -10,22 +10,41 @@ import (
 // OMP holds its inline dock at the screen bottom during work. After a
 // collapse or replay, the padding above it can be most of the terminal.
 // Close that gap by moving the dock up as a unit. liveFill then brings the
-// dock back to the bottom row with earlier output above it.
+// dock back to the bottom row with earlier output above it. On short
+// transcripts with no scrollback to fill, pinEditorToBottom anchors the inline
+// Prompt editor (and any working dock above it) to the bottom of the viewport,
+// matching Claude Code's bottom-docked input layout.
 type dockLayout struct {
 	statusLayout
-	start, shift int // after joining the pulse, before moving the dock
+	start, shift       int // after joining the pulse, before moving the dock up (shift <= 0)
+	pinStart, pinShift int // after liveFill, pinning the editor/dock down to viewport bottom (pinShift > 0)
+}
+
+func (d dockLayout) active() bool {
+	return d.removed > 0 || d.shift != 0 || d.pinShift != 0
 }
 
 func (d dockLayout) visibleY(y int) int {
 	y = d.statusLayout.visibleY(y)
-	if y >= d.start {
+	if d.shift != 0 && y >= d.start {
 		y += d.shift
+	}
+	if d.pinShift > 0 && y >= d.pinStart {
+		y += d.pinShift
 	}
 	return y
 }
 
 func (d dockLayout) sourceY(y int) int {
-	if y >= d.start+d.shift {
+	if d.pinShift > 0 {
+		if y >= d.pinStart && y < d.pinStart+d.pinShift {
+			return -1
+		}
+		if y >= d.pinStart+d.pinShift {
+			y -= d.pinShift
+		}
+	}
+	if d.shift != 0 && y >= d.start+d.shift {
 		y -= d.shift
 	}
 	return d.statusLayout.sourceY(y)
@@ -50,6 +69,96 @@ var liveMeter = regexp.MustCompile("^(?:" + pulseCount + "|" + pulseWait + "|Wor
 
 func blankRow(line string) bool {
 	return strings.TrimSpace(ansi.Strip(line)) == ""
+}
+
+func isRuleRow(line string, totalW int) bool {
+	plain := ansi.Strip(line)
+	minRule := max(10, totalW/4)
+	count := 0
+	for _, r := range plain {
+		switch r {
+		case '─', '━', '═', '―', '⎯', '╌', '┄', '┈':
+			count++
+		}
+	}
+	return count >= minRule
+}
+
+// detectEditorBounds locates the top horizontal border rule (editorTopY) and
+// the last occupied content row (footerY) of OMP's inline Prompt editor across
+// the entire pane — even on short fresh inline sessions where rows below the
+// editor are blank. Both top and bottom border rules must be present so stray
+// horizontal dividers in regular output are never misclassified as an editor.
+func detectEditorBounds(lines []string, totalW int) (editorTopY, footerY int) {
+	if len(lines) < 4 || totalW < 16 {
+		return -1, -1
+	}
+	lastContent := -1
+	for y := len(lines) - 1; y >= 0; y-- {
+		if !blankRow(lines[y]) {
+			lastContent = y
+			break
+		}
+	}
+	if lastContent < 2 {
+		return -1, lastContent
+	}
+	// Scan upward from the last non-blank content row to find the editor's
+	// bottom rule and matching top rule (supports multi-line prompts and
+	// autocomplete/footer rows beneath the bottom rule).
+	bottomRule := -1
+	stop := max(0, lastContent-40)
+	for y := lastContent; y >= stop; y-- {
+		if isRuleRow(lines[y], totalW) {
+			if bottomRule < 0 {
+				if lastContent-y > 16 {
+					return -1, lastContent
+				}
+				bottomRule = y
+			} else if bottomRule-y >= 2 {
+				return y, lastContent
+			}
+		}
+	}
+	return -1, lastContent
+}
+
+func detectEditorTopRow(lines []string, totalW int) int {
+	top, _ := detectEditorBounds(lines, totalW)
+	return top
+}
+
+// pinEditorToBottom anchors OMP's inline Prompt editor (and any active working
+// dock attached directly above it) to the bottom of the live viewport when the
+// transcript is shorter than one screen.
+func (d *dockLayout) pinEditorToBottom(lines []string, width, fill int) {
+	if len(lines) < 4 || width < 16 {
+		return
+	}
+	targetBottom := len(lines) - 1 - fill
+	if targetBottom < 3 {
+		return
+	}
+	editorTop, footerY := detectEditorBounds(lines, width)
+	if editorTop < 0 || footerY < editorTop || footerY >= targetBottom {
+		return
+	}
+	blockStart := editorTop
+	if d.removed > 0 || d.shift != 0 {
+		if dockTop := d.start + d.shift; dockTop >= 0 && dockTop < blockStart {
+			blockStart = dockTop
+		}
+	} else if w := workingStart(lines[:editorTop]); w >= 0 {
+		blockStart = w
+	}
+	shift := targetBottom - footerY
+	if shift <= 0 || footerY+shift >= len(lines) {
+		return
+	}
+	copy(lines[blockStart+shift:footerY+1+shift], lines[blockStart:footerY+1])
+	clear(lines[blockStart : blockStart+shift])
+	d.pinStart = blockStart
+	d.pinShift = shift
 }
 
 // Only cross a recognized dock panel. Its separator and every row in the

@@ -461,58 +461,6 @@ func compositeTransparentRuns(base string, left int, runs []girlSpan, totalW int
 	return b.String()
 }
 
-func isRuleRow(line string, totalW int) bool {
-	plain := ansi.Strip(line)
-	minRule := max(10, totalW/4)
-	count := 0
-	for _, r := range plain {
-		switch r {
-		case '─', '━', '═', '―', '⎯', '╌', '┄', '┈':
-			count++
-		}
-	}
-	return count >= minRule
-}
-
-// detectEditorBounds locates the top horizontal border rule (editorTopY) and
-// the last occupied content row (footerY) of OMP's inline Prompt editor across
-// the entire pane — even on short fresh inline sessions where rows below the
-// editor are blank.
-func detectEditorBounds(lines []string, totalW int) (editorTopY, footerY int) {
-	if len(lines) < 4 || totalW < 16 {
-		return -1, -1
-	}
-	lastContent := -1
-	for y := len(lines) - 1; y >= 0; y-- {
-		if !blankRow(lines[y]) {
-			lastContent = y
-			break
-		}
-	}
-	if lastContent < 2 {
-		return -1, lastContent
-	}
-	// Scan upward from the last non-blank content row to find the editor's
-	// bottom rule and matching top rule (supports multi-line prompts).
-	bottomRule := -1
-	stop := max(0, lastContent-24)
-	for y := lastContent; y >= stop; y-- {
-		if isRuleRow(lines[y], totalW) {
-			if bottomRule < 0 {
-				bottomRule = y
-			} else {
-				return y, lastContent
-			}
-		}
-	}
-	return bottomRule, lastContent
-}
-
-func detectEditorTopRow(lines []string, totalW int) int {
-	top, _ := detectEditorBounds(lines, totalW)
-	return top
-}
-
 // regionHasText reports whether any non-whitespace character occupies the
 // target rectangle on lines, ensuring the welcome portrait never covers chat.
 func regionHasText(lines []string, top, left, width, height int) bool {
@@ -548,10 +496,6 @@ type girlStage struct {
 	welcomeFrame    string
 	nextWelcomeAt   time.Time
 	nextIdleAt      time.Time
-
-	// Welcome screen bottom-pinned editor cursor offset
-	editorSrcTop int
-	editorShift  int
 
 	// Mini chibi rooftop pet state
 	petX         int
@@ -1275,12 +1219,11 @@ func paintWelcomeLeftPanel(paneLines []string, stageH, artLeft int, info []strin
 }
 
 // buildGirlLayer computes the transparent sprite overlay for the current frame.
-// On empty fresh tabs in welcome/auto mode, it pins OMP's real Prompt editor
-// cleanly to the bottom of the terminal and renders the Welcome stage (left
-// OMP-TABS banner + live startup info, right animated bookworm girl) above it.
+// The Prompt editor is already anchored to the bottom of the live viewport by
+// dockLayout.pinEditorToBottom; on empty fresh tabs in welcome/auto mode, this
+// renders the Welcome stage (left OMP-TABS banner + live startup info, right
+// animated bookworm girl) directly above editorTopY.
 func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLayer {
-	a.girl.editorShift = 0
-	a.girl.editorSrcTop = 0
 	if !a.canRenderGirl(t, subview) || len(paneLines) == 0 {
 		return nil
 	}
@@ -1299,33 +1242,26 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 	useWelcome := a.girl.mode == girlModeWelcome || (a.girl.mode == girlModeAuto && !t.girlChatted)
 
 	if useWelcome && footerY >= editorTopY {
-		editorBlockH := footerY - editorTopY + 1
-		newEditorTopY := len(paneLines) - editorBlockH
 		frameID := a.girl.welcomeFrame
 		if frameID == "" {
 			frameID = "side_3q"
 		}
 		// Fit portrait above the bottom-pinned Prompt editor (never clip ahoge!).
-		if newEditorTopY >= 24 {
-			if tierID := pickGoGirlTier(atlas, a.w, newEditorTopY); tierID != "" {
+		if editorTopY >= 24 {
+			if tierID := pickGoGirlTier(atlas, a.w, editorTopY); tierID != "" {
 				if sp := atlas.portraitSprite(tierID, frameID); sp != nil {
 					startupInfo := extractWelcomeInfoLines(paneLines[:editorTopY])
-					editorBlock := make([]string, editorBlockH)
-					copy(editorBlock, paneLines[editorTopY:footerY+1])
 
-					// Clear upper welcome canvas and pin the real Prompt editor to the bottom!
-					for y := 0; y < len(paneLines); y++ {
+					// Clear only the upper welcome canvas above the already-pinned editor.
+					for y := 0; y < editorTopY; y++ {
 						paneLines[y] = ""
 					}
-					copy(paneLines[newEditorTopY:], editorBlock)
 
 					rightMargin := max(2, a.w/25)
 					left := max(0, a.w-sp.cols-rightMargin)
-					top := max(0, newEditorTopY-sp.rows)
-					paintWelcomeLeftPanel(paneLines, newEditorTopY, left, startupInfo)
+					top := max(0, editorTopY-sp.rows)
+					paintWelcomeLeftPanel(paneLines, editorTopY, left, startupInfo)
 
-					a.girl.editorSrcTop = editorTopY
-					a.girl.editorShift = newEditorTopY - editorTopY
 					a.girl.activeKind = "welcome"
 					return &girlLayer{top: top, left: left + a.girl.welcomeSlideCol, sprite: sp}
 				}

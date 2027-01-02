@@ -1532,7 +1532,7 @@ func (a *app) pointer(p pointer) {
 		a.updateActivityHover(p)
 		a.updateCardHover(p)
 		if t := a.active; t != nil && t.modes[1003] && a.cardFocusable(t) && !a.onBar(p.y) && p.x > a.panelOffset() {
-			if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 || t.scroll > 0 {
+			if t.dock.active() || t.fill > 0 || t.scroll > 0 {
 				row := t.dock.sourceY(a.paneY(p.y) - t.scroll - t.fill)
 				if row < 0 || row >= a.h {
 					return
@@ -1708,7 +1708,7 @@ func (a *app) pointer(p pointer) {
 	t := a.active
 	if t.modes[1003] || (!hover && (t.modes[1000] || t.modes[1002])) {
 		// Rows painted from history have no place on OMP's screen.
-		if t.dock.removed > 0 || t.dock.shift != 0 || t.fill > 0 || t.scroll > 0 {
+		if t.dock.active() || t.fill > 0 || t.scroll > 0 {
 			row := t.dock.sourceY(a.paneY(p.y) - t.scroll - t.fill)
 			if row < 0 || row >= a.h {
 				return
@@ -2190,6 +2190,9 @@ func (a *app) paint() {
 				t.scroll = max(0, t.scroll-fill+previous)
 			}
 			if !skipPane {
+				if !t.vt.IsAltScreen() && t.scroll == 0 && hint == "" {
+					dock.pinEditorToBottom(lines, a.w, fill)
+				}
 				t.dock = dock
 			}
 		}
@@ -2355,8 +2358,10 @@ func (a *app) paint() {
 					lineW = a.w
 				}
 				if findOn {
-					if hl := a.findHighlight(t, line, findBase+t.dock.sourceY(source)); hl != line {
-						line, lineW = hl, -1
+					if srcY := t.dock.sourceY(source); srcY >= 0 {
+						if hl := a.findHighlight(t, line, findBase+srcY); hl != line {
+							line, lineW = hl, -1
+						}
 					}
 				}
 			}
@@ -2488,9 +2493,6 @@ func (a *app) paint() {
 	}
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
-	if a.girl.editorShift > 0 && pos.Y >= a.girl.editorSrcTop {
-		pos.Y += a.girl.editorShift
-	}
 	row := max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(pos.Y)))
 	col := offset + max(1, min(a.w, pos.X+1))
 	vis := !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.replace == nil && a.rename == nil && a.modelPick == nil && a.switcher == nil && a.menu == nil

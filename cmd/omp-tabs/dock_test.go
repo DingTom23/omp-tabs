@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/cvt"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -226,5 +227,119 @@ func TestDockWheelAndHistory(t *testing.T) {
 	tick(65)
 	if tab.scroll != 0 {
 		t.Fatal("overshot bottom", tab.scroll)
+	}
+}
+
+func TestPinEditorToBottomAnchorsShortSessionsAndMapsCoordinates(t *testing.T) {
+	w, h := 120, 40
+	rule := strings.Repeat("─", w)
+
+	// 1. Idle short session: OMP logo at top, editor at rows 10..13 -> pinned to rows 36..39.
+	lines := make([]string, h)
+	lines[1] = "omp v19.9.2"
+	lines[5] = "Tip: Say workflowz"
+	lines[10] = rule
+	lines[11] = "> hello"
+	lines[12] = rule
+	lines[13] = " D:\\Home  max"
+
+	var d dockLayout
+	d.pinEditorToBottom(lines, w, 0)
+	if d.pinStart != 10 || d.pinShift != 26 || !d.active() {
+		t.Fatalf("unexpected pin layout: %+v", d)
+	}
+	if lines[1] != "omp v19.9.2" || lines[5] != "Tip: Say workflowz" {
+		t.Fatalf("top content disturbed: %q / %q", lines[1], lines[5])
+	}
+	for y := 10; y < 36; y++ {
+		if lines[y] != "" {
+			t.Fatalf("expected blank gap at row %d, got %q", y, lines[y])
+		}
+	}
+	if lines[36] != rule || lines[37] != "> hello" || lines[38] != rule || lines[39] != " D:\\Home  max" {
+		t.Fatalf("editor rows not pinned at bottom: %q", lines[36:])
+	}
+	// Coordinate roundtrip: transcript, gap (-1), and pinned editor.
+	if d.visibleY(5) != 5 || d.sourceY(5) != 5 {
+		t.Fatalf("transcript mapping broken: vis=%d src=%d", d.visibleY(5), d.sourceY(5))
+	}
+	if d.visibleY(11) != 37 || d.sourceY(37) != 11 {
+		t.Fatalf("editor mapping broken: vis=%d src=%d", d.visibleY(11), d.sourceY(37))
+	}
+	if got := d.sourceY(20); got != -1 {
+		t.Fatalf("blank gap row should map to -1, got %d", got)
+	}
+
+	// 2. Active working dock above the editor moves down together as one unit
+	//    (both standalone workLine and packDock-merged Thinking + TODO + Editor).
+	workLines := make([]string, h)
+	workLines[2] = "User question"
+	workLines[6] = "  ⎋ 42 tokens · Reading files"
+	workLines[8] = rule
+	workLines[9] = "> "
+	workLines[10] = rule
+	workLines[11] = " D:\\Home  max"
+	var wd dockLayout
+	wd.pinEditorToBottom(workLines, w, 0)
+	if wd.pinStart != 6 || wd.pinShift != 28 {
+		t.Fatalf("working dock did not move with editor: %+v", wd)
+	}
+	if workLines[34] != "  ⎋ 42 tokens · Reading files" || workLines[37] != "> " {
+		t.Fatalf("working dock rows misplaced: %q", workLines[34:])
+	}
+
+	// 2b. packDock + pinEditorToBottom combined keeps Thinking + editor attached
+	//     and maintains exact visibleY / sourceY roundtrip.
+	combo := make([]string, h)
+	combo[2] = "User question"
+	combo[6] = " ✳ Thinking · 42 tokens"
+	combo[8] = "  ⎋ Reading files"
+	combo[10] = rule
+	combo[11] = "> "
+	combo[12] = rule
+	combo[13] = " D:\\Home  max"
+	cd := packDock(combo, w)
+	cd.pinEditorToBottom(combo, w, 0)
+	if cd.pinShift <= 0 || !strings.Contains(ansi.Strip(combo[34]), "Thinking · 42 tokens · Reading files") || combo[37] != "> " {
+		t.Fatalf("packDock + pinEditorToBottom misplaced rows: %+v %q", cd, combo[33:])
+	}
+	if cd.visibleY(11) != 37 || cd.sourceY(37) != 11 {
+		t.Fatalf("combined cursor/mouse mapping broken: vis=%d src=%d", cd.visibleY(11), cd.sourceY(37))
+	}
+
+	// 3. Single stray divider (without matching top/bottom editor rules) is untouched.
+	stray := make([]string, h)
+	stray[4] = "Heading"
+	stray[5] = rule
+	stray[6] = "Body text"
+	var sd dockLayout
+	sd.pinEditorToBottom(stray, w, 0)
+	if sd.active() || stray[5] != rule {
+		t.Fatalf("stray divider was mistakenly moved: %+v", sd)
+	}
+}
+
+func TestPaintPinsPromptEditorInPetAndOffModes(t *testing.T) {
+	w, h := 140, 40
+	rule := strings.Repeat("─", w)
+	for _, mode := range []string{girlModePet, girlModeOff} {
+		vt := cvt.NewEmulator(w, h)
+		_, _ = vt.Write([]byte("\x1b[2;1Homp v19.9.2\x1b[5;1HTip: hello\x1b[11;1H" + rule + "\x1b[12;1H> \x1b[13;1H" + rule + "\x1b[14;1H D:\\Home  max\x1b[12;3H"))
+		tb := &tab{vt: vt, painted: true, ready: true, label: label{number: 1, name: "One"}}
+		a := &app{w: w, h: h, total: w, fullH: h + 1, active: tb, tabs: []*tab{tb}, dirty: true, girl: newGirlStage(mode)}
+		a.settings, _ = parseSettings(nil)
+		_ = capturePaint(t, a)
+		if tb.dock.pinShift != 26 {
+			t.Fatalf("mode=%s: pinShift = %d, want 26", mode, tb.dock.pinShift)
+		}
+		if !strings.Contains(ansi.Strip(a.frames[37]), "> ") {
+			t.Fatalf("mode=%s: prompt row not pinned to row 37: %q", mode, ansi.Strip(a.frames[37]))
+		}
+		if !strings.Contains(ansi.Strip(a.frames[4]), "Tip: hello") {
+			t.Fatalf("mode=%s: top Tip row overwritten: %q", mode, ansi.Strip(a.frames[4]))
+		}
+		if wantRow := a.screenY(37); a.cursorRow != wantRow {
+			t.Fatalf("mode=%s: cursorRow = %d, want %d", mode, a.cursorRow, wantRow)
+		}
 	}
 }

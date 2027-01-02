@@ -394,27 +394,11 @@ export function installGirl(pi: any, options: any = {}) {
       const en = tokens.includes("en") ? true : (tokens.includes("zh") || tokens.includes("中文")) ? false : readEnv().OMP_TABS_LANG !== "zh";
 
       // When running inside the Go omp-tabs compositor, route live mode toggles
-      // straight to Go's zero-flicker transparent overlay engine!
+      // straight to Go's zero-flicker transparent overlay engine without printing
+      // noisy transcript notifications.
       if (channel && tokens.length > 0 && !tokens.includes("overlay") && !tokens.includes("icon") && !tokens.includes("static")) {
         const goCmd = tokens.find((t) => ["auto", "welcome", "pet", "chibi", "off", "replay"].includes(t));
         if (goCmd && sendGoGirlCmd(goCmd === "chibi" ? "pet" : goCmd)) {
-          const labelsZh: Record<string, string> = {
-            auto: "已切回自动模式：空会话右侧大立绘，聊天后变身屋顶 Q 版小人！",
-            welcome: "已切到欢迎大立绘模式（空会话右侧透明展示）",
-            pet: "Q 版书虫小人已跳上输入框屋顶透明巡逻！",
-            chibi: "Q 版书虫小人已跳上输入框屋顶透明巡逻！",
-            off: "已隐藏像素书虫少女（随时 /girl auto 召回）",
-            replay: "重播书虫少女入场演出！",
-          };
-          const labelsEn: Record<string, string> = {
-            auto: "Girl mode: auto (welcome portrait on empty tab, chibi rooftop pet while chatting).",
-            welcome: "Girl mode: welcome portrait on empty right pane.",
-            pet: "Girl mode: mini chibi pet roaming transparently on the Prompt roof!",
-            chibi: "Girl mode: mini chibi pet roaming transparently on the Prompt roof!",
-            off: "Pixel bookworm girl hidden (/girl auto to summon back).",
-            replay: "Replaying bookworm girl entrance!",
-          };
-          ctx?.ui?.notify?.(en ? labelsEn[goCmd] : labelsZh[goCmd], "info");
           return;
         }
       }

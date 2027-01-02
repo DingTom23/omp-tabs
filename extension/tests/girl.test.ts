@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import girlExtension, {
   GIRL_AMBIENT,
@@ -221,4 +224,26 @@ test("/girl pet toggles aboveEditor widget on and off cleanly", async () => {
   await commands.get("girl").handler("pet off", ctx);
   expect(widgets.get(GIRL_PET_WIDGET_KEY)?.val).toBeUndefined();
   expect(notices.length).toBe(2);
+});
+
+test("Go-routed /girl commands write channel command silently without transcript notify spam", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-girl-ch-"));
+  try {
+    const channel = join(dir, "tab1");
+    const commands = new Map<string, any>();
+    const pi = { registerCommand: (name: string, def: any) => commands.set(name, def) };
+    const notices: string[] = [];
+    const ctx = {
+      mode: "tui",
+      ui: { notify: (msg: string) => notices.push(msg) },
+    };
+    installGirl(pi, { channel, env: { OMP_TABS_LANG: "zh" } });
+    for (const [arg, want] of [["pet", "pet"], ["chibi", "pet"], ["welcome", "welcome"], ["auto", "auto"], ["off", "off"], ["replay", "replay"]]) {
+      await commands.get("girl").handler(arg, ctx);
+      expect(readFileSync(channel + ".girl", "utf8")).toBe(want);
+    }
+    expect(notices).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
