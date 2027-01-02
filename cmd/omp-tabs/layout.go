@@ -56,6 +56,18 @@ func readableTabMin(mode string) int {
 	}
 }
 
+// plainWidth measures display width with a fast path for printable ASCII,
+// which is one cell per byte. Strings carrying escapes or wide glyphs fall
+// back to the grapheme-aware ansi measurement.
+func plainWidth(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return ansi.StringWidth(s)
+		}
+	}
+	return len(s)
+}
+
 type strip struct {
 	start, after int
 	widths       []int
@@ -146,12 +158,12 @@ func sizeTab(t label, i int) tabSize {
 	mark, _, _ := statusOf(t)
 	if t.buddy {
 		// Leading space, icon, space: " ◇ ".
-		return tabSize{core: ansi.StringWidth(mark) + 2, title: ansi.StringWidth(displayName(t)), buddy: true}
+		return tabSize{core: plainWidth(mark) + 2, title: plainWidth(displayName(t)), buddy: true}
 	}
 	num := tabNumber(t, i)
 	digits := len(strconv.Itoa(num))
 	// Leading space, number, space, status icon, space.
-	return tabSize{num: num, digits: digits, core: digits + ansi.StringWidth(mark) + 3, title: ansi.StringWidth(displayName(t)), pinned: t.pinned}
+	return tabSize{num: num, digits: digits, core: digits + plainWidth(mark) + 3, title: plainWidth(displayName(t)), pinned: t.pinned}
 }
 
 // closeReserve is the worst-case number of close buttons shown inside a
