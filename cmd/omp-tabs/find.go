@@ -33,6 +33,9 @@ type findState struct {
 	regexFrom     int // clickable ".*" column span [from, to) in pane coordinates
 	regexTo       int
 	hoverOpt      int // 0=none, 1=case, 2=regex
+	matcherReady  bool
+	matcherCase   bool
+	matcherRegex  bool
 	cache         scanCache
 }
 
@@ -582,6 +585,15 @@ type scanCache struct {
 	evicted int    // tab.evicted at the last scan
 	epoch   uint64 // tab history-clear counter at the last scan
 	w, h    int    // terminal size at the last scan
+	rows     []string
+	base     int    // scrollback length at the last scan
+	evicted  int    // tab.evicted at the last scan
+	epoch    uint64 // tab history-clear counter at the last scan
+	pushes   uint64 // exact scrollback pushes at the last scan
+	gen      uint64 // scrollback ring generation (clear/resize) at the last scan
+	maxLines int    // scrollback capacity at the last scan
+	sb       *cvt.Scrollback
+	w, h     int // terminal size at the last scan
 }
 
 // rowShift returns how many rows the top of the old scan was dropped by
