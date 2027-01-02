@@ -1389,33 +1389,15 @@ func (a *app) subComposerLines(t *tab, sub *subInfo, w int) []subLine {
 	}
 	draft := st.drafts[sub.ID]
 	en := uiLanguage == "en"
-	placeholder := "发消息给 " + sub.Name
+	name := sub.Name
+	if name == "" {
+		name = sub.ID
+	}
+	placeholder := "回复 " + name
 	hint := "Enter 发送"
 	if en {
-		placeholder = "Message " + sub.Name
+		placeholder = "Reply to " + name
 		hint = "Enter send"
-	}
-	switch sub.State {
-	case "running":
-		if en {
-			placeholder = "Message " + sub.Name + " (delivers at next step)"
-		} else {
-			placeholder = "发消息给 " + sub.Name + "（运行中，空闲时送达）"
-		}
-	case "waiting":
-		if en {
-			placeholder = "Message " + sub.Name + " (handle request above first)"
-		} else {
-			placeholder = "发消息给 " + sub.Name + "（需先处理上方请求）"
-		}
-	case "completed", "cancelled", "failed":
-		if en {
-			placeholder = "Continue with " + sub.Name + "…"
-			hint = "Enter send · keeps context"
-		} else {
-			placeholder = "继续发消息给 " + sub.Name + "…"
-			hint = "Enter 发送 · 保留上下文"
-		}
 	}
 	prefixRaw := panelBG + accent + " ❯ " + reset
 	prefixW := 3

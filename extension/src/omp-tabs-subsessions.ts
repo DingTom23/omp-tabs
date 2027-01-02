@@ -135,6 +135,17 @@ function cutWidth(value, width) {
     return clipText(plain(value, width), width);
   }
 }
+function cellWidth(value) {
+  try {
+    return Bun.stringWidth(String(value ?? ""));
+  } catch {
+    return [...String(value ?? "")].length;
+  }
+}
+function padWidth(value, width) {
+  const text = cutWidth(value, width);
+  return text + " ".repeat(Math.max(0, width - cellWidth(text)));
+}
 
 function upstreamPin(model) {
   const compat = model?.compat;
@@ -774,24 +785,39 @@ function finalizedResult(sub) {
   return { status: "cancelled", text: sub.report || "" };
 }
 
+const WIDGET_NAME_W = 13;
+const WIDGET_ACTIVITY_W = 26;
+const WIDGET_MODEL_W = 24;
+
+function widgetActivity(sub, en, now) {
+  if (sub.state === "running") {
+    return `${sub.activity || (en ? "Working…" : "正在执行…")} · ${formatDuration(now - (sub.activeSince || sub.startedAt))}`;
+  }
+  if (sub.state === "waiting") {
+    return `${en ? "Needs approval" : "等待批准"} · ${firstLine(sub.prompt?.title || sub.activity)}`;
+  }
+  const label =
+    sub.state === "completed"
+      ? en ? "Completed" : "已完成"
+      : sub.state === "failed"
+        ? en ? "Failed" : "已失败"
+        : en ? "Cancelled" : "已取消";
+  return `${label} · ${formatDuration((sub.endedAt || now) - sub.startedAt)}`;
+}
+
 export function buildWidgetLines(subs, en, now = Date.now()) {
   if (!subs.length) return [];
-  const lines = [`${C.dim}${en ? `Subsessions ${subs.length} · Alt+J` : `子会话 ${subs.length} · Alt+J`}${C.reset}`];
+  const title = en ? `Subsessions ${subs.length}` : `子会话 ${subs.length}`;
+  const lines = [` ${C.accent}▎${C.reset} ${C.bright}${title}${C.reset} ${C.dim}· Alt+J${C.reset}`];
   for (const sub of subs.slice(0, MAX_ROWS_SHOWN)) {
-    const color = stateColor(sub.state);
-    const nowText =
-      sub.state === "running"
-        ? `${sub.activity || (en ? "Working…" : "正在执行…")} · ${formatDuration(now - (sub.activeSince || sub.startedAt))}`
-        : sub.state === "waiting"
-          ? `${en ? "Needs approval" : "等待批准"} · ${firstLine(sub.prompt?.title || sub.activity)}`
-          : sub.state === "completed"
-            ? `${en ? "Completed" : "已完成"} · ${formatDuration((sub.endedAt || now) - sub.startedAt)}`
-            : sub.state === "failed"
-              ? `${en ? "Failed" : "已失败"} · ${formatDuration((sub.endedAt || now) - sub.startedAt)}`
-              : `${en ? "Cancelled" : "已取消"} · ${formatDuration((sub.endedAt || now) - sub.startedAt)}`;
+    const active = sub.state === "running" || sub.state === "waiting";
+    const name = padWidth(sub.name || sub.id || "", WIDGET_NAME_W);
+    const activity = padWidth(widgetActivity(sub, en, now), WIDGET_ACTIVITY_W);
+    const model = padWidth(`${shortModel(sub.model)} · ${effortText(sub)}`, WIDGET_MODEL_W);
+    const activityColor = sub.state === "waiting" ? C.amber : sub.state === "failed" ? C.red : C.muted;
     lines.push(
-      ` ${color}${glyph(sub.state)}${C.reset} ${C.bright}${cutWidth(sub.name, 16)}${C.reset}  ${C.muted}${cutWidth(nowText, 42)}${C.reset}  ` +
-        `${C.dim}${cutWidth(shortModel(sub.model), 20)} · ${effortText(sub)}${C.reset}  ${C.accent}#s${sub.ref} ▸${C.reset}`,
+      ` ${stateColor(sub.state)}${glyph(sub.state)}${C.reset} ${active ? C.bright : C.muted}${name}${C.reset}  ` +
+        `${activityColor}${activity}${C.reset}  ${C.dim}${model}${C.reset}  ${C.accent}#s${sub.ref} ▸${C.reset}`,
     );
   }
   if (subs.length > MAX_ROWS_SHOWN) lines.push(`${C.dim}  … +${subs.length - MAX_ROWS_SHOWN}${C.reset}`);

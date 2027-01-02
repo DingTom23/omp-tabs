@@ -12,11 +12,11 @@ func TestSubsessionComposerCopyAndSeparator(t *testing.T) {
 	cases := []struct {
 		state, zhPlaceholder, zhHint, enPlaceholder, enHint string
 	}{
-		{"running", "发消息给 Alpha（运行中，空闲时送达）", "Enter 发送", "Message Alpha (delivers at next step)", "Enter send"},
-		{"waiting", "发消息给 Alpha（需先处理上方请求）", "Enter 发送", "Message Alpha (handle request above first)", "Enter send"},
-		{"completed", "继续发消息给 Alpha…", "Enter 发送 · 保留上下文", "Continue with Alpha…", "Enter send · keeps context"},
-		{"cancelled", "继续发消息给 Alpha…", "Enter 发送 · 保留上下文", "Continue with Alpha…", "Enter send · keeps context"},
-		{"failed", "继续发消息给 Alpha…", "Enter 发送 · 保留上下文", "Continue with Alpha…", "Enter send · keeps context"},
+		{"running", "回复 Alpha", "Enter 发送", "Reply to Alpha", "Enter send"},
+		{"waiting", "回复 Alpha", "Enter 发送", "Reply to Alpha", "Enter send"},
+		{"completed", "回复 Alpha", "Enter 发送", "Reply to Alpha", "Enter send"},
+		{"cancelled", "回复 Alpha", "Enter 发送", "Reply to Alpha", "Enter send"},
+		{"failed", "回复 Alpha", "Enter 发送", "Reply to Alpha", "Enter send"},
 	}
 	const width = 60
 	for _, lang := range []string{"zh", "en"} {
@@ -68,7 +68,7 @@ func TestSubsessionComposerDegradesInShortWindows(t *testing.T) {
 	a, front, _ := newSubTab(t, snap)
 	a.openSub(front, "s1")
 	a.w = 60
-	placeholder := "发消息给 Alpha（运行中，空闲时送达）"
+	placeholder := "回复 Alpha"
 	for _, h := range []int{3, 4, 5} {
 		a.h = h
 		rows := a.subsessionRows(front)

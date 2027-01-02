@@ -307,10 +307,15 @@ test("widget lines are compact and end with clickable markers", () => {
     5000,
   );
   expect(lines[0]).toContain("子会话 3");
-  expect(lines[1].replace(/\x1b\[[0-9;]*m/g, "")).toMatch(/#s1 ▸$/);
-  expect(lines[2].replace(/\x1b\[[0-9;]*m/g, "")).toContain("auto → low");
-  expect(lines[2].replace(/\x1b\[[0-9;]*m/g, "")).toMatch(/#s2 ▸$/);
-  expect(lines[3].replace(/\x1b\[[0-9;]*m/g, "")).toMatch(/#s3 ▸$/);
+  expect(lines[0]).toContain("▎");
+  const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+  for (const row of plain.slice(1)) {
+    expect(row).toMatch(/#s[1-3] ▸$/);
+    expect(Bun.stringWidth(row)).toBe(Bun.stringWidth(plain[1]));
+  }
+  const markerColumns = plain.slice(1).map((row) => Bun.stringWidth(row) - Bun.stringWidth("#s1 ▸"));
+  expect(new Set(markerColumns).size).toBe(1);
+  expect(plain[2]).toContain("auto → low");
   expect(buildWidgetLines([], false)).toEqual([]);
 });
 

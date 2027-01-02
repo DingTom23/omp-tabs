@@ -185,9 +185,9 @@ The `subsession` tool lets the main model start named subsessions that work in p
 While a conversation has subsessions, a quiet list sits above its composer:
 
 ```text
- 子会话 2 · Alt+J
-  ● 修复登录    运行测试 npm test -- auth · 18s       Opus 5.6 · high          #s1 ▸
-  ● 补丁       等待批准 · npm test -- win              Sonnet 5.6 · auto → low  #s2 ▸
+ ▎ 子会话 2 · Alt+J
+ ● 修复登录       运行测试 npm test -- auth…  Opus 5.6 · high           #s1 ▸
+ ! 补丁           等待批准 · npm test -- win  Sonnet 5.6 · auto → low   #s2 ▸
 ```
 
 Click a row or press **Alt+J** to open that subsession in place of the conversation; the top tab bar is unchanged. Inside it, **■ 停止** cancels only that subsession's current run while keeping its context, and the composer sends a message to it. A running subsession receives the message at its next step boundary without aborting the current tool; a completed, cancelled or failed one resumes the same OMP session and context. Messages from the parent or user appear in the child transcript with their delivery state. **Esc** returns to the parent.
