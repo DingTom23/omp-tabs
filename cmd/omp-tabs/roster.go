@@ -19,6 +19,9 @@ type rosterEntry struct {
 	Buddy   bool   `json:"buddy,omitempty"`
 	Dormant bool   `json:"dormant,omitempty"`
 	Serial  int    `json:"serial,omitempty"`
+	// Started is the process creation time in Unix nanoseconds. It lets the
+	// next launch distinguish this tab's process from a reused PID.
+	Started int64 `json:"started,omitempty"`
 }
 
 // tabChannelSerial extracts the launcher's start serial from a tab's control
@@ -62,8 +65,17 @@ func (a *app) writeRoster() {
 			continue
 		}
 		pid := 0
-		if !t.dormant && t.process != nil {
+		var started int64
+		if !t.dormant && t.process != nil && !tabProcessDone(t) && !processTreeStopped(t) {
 			pid = t.process.Pid
+			if !t.processStarted.IsZero() {
+				started = t.processStarted.UnixNano()
+			}
+		}
+		dormant := t.dormant || (t.process != nil && pid == 0)
+		serial := 0
+		if !dormant {
+			serial = tabChannelSerial(t.channel)
 		}
 		doc.Tabs = append(doc.Tabs, rosterEntry{
 			Number:  t.number,
@@ -72,8 +84,9 @@ func (a *app) writeRoster() {
 			Name:    t.customName,
 			Title:   t.name,
 			Buddy:   t.buddy,
-			Dormant: t.dormant,
-			Serial:  tabChannelSerial(t.channel),
+			Dormant: dormant,
+			Serial:  serial,
+			Started: started,
 		})
 	}
 	data, err := json.Marshal(doc)

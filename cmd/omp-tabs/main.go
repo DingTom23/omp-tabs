@@ -44,6 +44,7 @@ type tab struct {
 	launchRole, launchModel, launchEffort string
 	visited                               uint64
 	channel                               string
+	ownerDir                              string
 	detailFocus                           string
 	cardFocus                             string // selected fold card ref, for the local Ctrl+O
 	cardHover                             string // mouse-hovered fold card ref, borderless highlight
@@ -77,11 +78,12 @@ type tab struct {
 	closeSent, confirm                    time.Time
 	draft                                 bool // extension reports unsent composer text
 	label
-	process *os.Process
-	tree    processTree
-	p       pty.Pty
-	vt      *cvt.Emulator
-	modes   map[int]bool
+	process        *os.Process
+	processStarted time.Time
+	tree           processTree
+	p              pty.Pty
+	vt             *cvt.Emulator
+	modes          map[int]bool
 	// Keyboard forms the program inside asked for (kitty flags, xterm level).
 	keyFlags  []int
 	otherKeys int
@@ -117,6 +119,10 @@ type app struct {
 	clipboard                 func(string) error
 	copiedUntil               time.Time
 	controlDir                string
+	controlPID                int
+	controlStarted            time.Time
+	controlLock               *os.File
+	serialSweepAt             time.Time
 	serial                    int
 	subSerial                 int
 	closeDown                 *tab
@@ -495,6 +501,8 @@ func (a *app) startTab(t *tab) error {
 		return err
 	}
 	t.process = cmd.Process
+	t.processStarted = time.Now()
+	recordProcessIdentity(t)
 	if err = attachProcessTree(t); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
@@ -520,6 +528,7 @@ func (a *app) startTab(t *tab) error {
 	t.started = time.Now()
 	t.dormant, t.failed = false, false
 	t.channel = channel
+	t.ownerDir = a.controlDir
 	t.cards, t.frameCards, t.cardFocus, t.cardHover, t.detailFocus, t.foldView = nil, nil, "", "", "", nil
 	t.foldProgress, t.foldReplay, t.foldTail = time.Time{}, time.Time{}, ""
 	t.cancelReadingReplay()
@@ -1648,6 +1657,10 @@ func (a *app) exited(t *tab, err error) {
 		a.touchAttention(parked)
 	}
 	a.tabs[idx] = parked
+	// Publish the dormant placeholder immediately so extensions never route
+	// work to the dead PID or keep its old serial.
+	a.writeRoster()
+	a.removeStaleSerialFiles()
 	if a.rename != nil && a.rename.tab == t {
 		a.cancelRename()
 	}
@@ -2436,6 +2449,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	a.initControlDir()
+	// Recover leftovers from launcher crashes after claiming this window's
+	// own directory. Only directories proven dead with no live tab process
+	// are removed; this window's directory is always kept.
+	reclaimStaleControlDirs(os.TempDir(), os.Getpid(), a.controlDir)
 	stopAdmin, err := a.startAdminGate()
 	if err != nil {
 		a.admin = "off"
@@ -2450,6 +2468,12 @@ func run() error {
 	a.storage, saved, err = openWorkspace(cwd)
 	if err != nil {
 		a.alert(local("无法保存项目布局，本次仅临时使用", "Project storage unavailable. Temporary window."))
+	}
+	if a.storage != nil {
+		a.reconcileStaleWorkspaceLocks()
+	}
+	if saved.SessionDir != "" {
+		cleanupStaleTreeLock(saved.SessionDir)
 	}
 	a.side.open = saved.Sidebar
 	a.fullH = h
@@ -2486,6 +2510,7 @@ func run() error {
 			if now.Sub(last) > 120*time.Millisecond {
 				a.resize()
 				a.checkClose(now)
+				a.pollStaleSerialFiles(now)
 				a.checkSounds()
 				a.pollPresence(now)
 				a.pollPanel()

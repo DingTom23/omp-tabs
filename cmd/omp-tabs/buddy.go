@@ -617,6 +617,7 @@ func (a *app) resetBuddy() {
 	a.buddyResetPending = true
 	if t := a.buddyTab(); t != nil {
 		a.buddyRequestClose(t)
+		a.removeStaleSerialFiles()
 		return
 	}
 	a.buddyResetPending = false
@@ -647,6 +648,7 @@ func (a *app) deleteBuddy(purge bool) {
 			// A dormant placeholder owns no process; remove it synchronously
 			// and delete the directory right away.
 			a.buddyRequestClose(t)
+			a.removeStaleSerialFiles()
 			t = nil
 		}
 		if t != nil {

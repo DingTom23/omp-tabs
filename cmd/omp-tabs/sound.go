@@ -73,29 +73,11 @@ func (t *tab) removeChannel() {
 		_ = t.claim.Close()
 		t.claim = nil
 	}
-	for _, suffix := range []string{".peek", ".peek.tmp", ".query", ".query.tmp", ".answer", ".answer.tmp", ".look", ".look.tmp", ".look.read", ".buddy", ".buddy.tmp", ".tree", ".state", ".state.tmp"} {
-		_ = os.Remove(t.channel + suffix)
+	if t.channel == "" {
+		return
 	}
-	if dir := filepath.Dir(t.channel); dir != "" && dir != "." {
-		if entries, err := os.ReadDir(dir); err == nil {
-			base := filepath.Base(t.channel)
-			for _, prefix := range []string{base + ".subcmd."} {
-				for _, entry := range entries {
-					if strings.HasPrefix(entry.Name(), prefix) {
-						_ = os.Remove(filepath.Join(dir, entry.Name()))
-					}
-				}
-			}
-		}
+	if t.ownerDir != "" && !samePath(filepath.Dir(t.channel), t.ownerDir) {
+		return
 	}
-	_ = os.Remove(t.channel)
-	_ = os.Remove(t.channel + ".cue")
-	_ = os.Remove(t.channel + ".cue.tmp")
-	_ = os.Remove(t.channel + ".fold")
-	_ = os.Remove(t.channel + ".fold.read")
-	_ = os.Remove(t.channel + ".cards")
-	_ = os.Remove(t.channel + ".cards.tmp")
-	for _, suffix := range []string{".id", ".id.tmp", ".history", ".history.tmp", ".toggle", ".toggle.tmp", ".list", ".watch", ".activity", ".state", ".state.tmp", ".catalog", ".library", ".library.tmp", ".insert", ".insert.read", ".role", ".role.tmp", ".subs", ".subs.tmp"} {
-		_ = os.Remove(t.channel + suffix)
-	}
+	removeControlChannel(t.channel)
 }
