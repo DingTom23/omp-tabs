@@ -24,8 +24,8 @@ jobs:
       - name: Check Go and extensions
         shell: pwsh
         run: |
-          if (gofmt -l .) { throw "Run gofmt" }
-          go mod verify && go vet ./... && go test -count=1 ./... && bun test
+          if (gofmt -l cmd internal) { throw "Run gofmt" }
+          go mod verify && go vet ./... && go test -count=1 ./... && bun test ./extension/tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package and smoke test
         shell: pwsh
@@ -33,4 +33,9 @@ jobs:
           ./scripts/package.ps1
           $zip = Get-ChildItem ./dist/*.zip | Select-Object -First 1
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath ./dist/smoke
+          $expected = @('omp-tabs.yml') + (Get-ChildItem ./extension/src -Filter *.ts | ForEach-Object { $_.Name })
+          $missing = $expected | Where-Object { -not (Test-Path -LiteralPath (Join-Path ./dist/smoke $_)) }
+          if ($missing) { throw "Packaged assets missing: $($missing -join ', ')" }
+          bun -e "await import('./dist/smoke/omp-tabs-host.ts'); console.log('extension loaded')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./dist/smoke/omp-tabs.exe --version
