@@ -547,6 +547,10 @@ type girlStage struct {
 	nextWelcomeAt time.Time
 	nextIdleAt    time.Time
 
+	// Welcome screen bottom-pinned editor cursor offset
+	editorSrcTop int
+	editorShift  int
+
 	// Mini chibi rooftop pet state
 	petX         int
 	petFacing    int // -1 left, +1 right
@@ -1084,9 +1088,157 @@ func (a *app) tickGirl(now time.Time, subview bool) {
 	}
 }
 
+var girlLogoWide = []string{
+	" ██████╗ ███╗   ███╗██████╗       ████████╗ █████╗ ██████╗ ███████╗",
+	"██╔═══██╗████╗ ████║██╔══██╗      ╚══██╔══╝██╔══██╗██╔══██╗██╔════╝",
+	"██║   ██║██╔████╔██║██████╔╝█████╗   ██║   ███████║██████╔╝███████╗",
+	"██║   ██║██║╚██╔╝██║██╔═══╝ ╚════╝   ██║   ██╔══██║██╔══██╗╚════██║",
+	"╚██████╔╝██║ ╚═╝ ██║██║              ██║   ██║  ██║██████╔╝███████║",
+	" ╚═════╝ ╚═╝     ╚═╝╚═╝              ╚═╝   ╚═╝  ╚═╝╚═════╝ ╚══════╝",
+}
+
+var girlLogoCompact = []string{
+	" ██████╗ ███╗   ███╗██████╗ ",
+	"██╔═══██╗████╗ ████║██╔══██╗",
+	"██║   ██║██╔████╔██║██████╔╝",
+	"██║   ██║██║╚██╔╝██║██╔═══╝ ",
+	"╚██████╔╝██║ ╚═╝ ██║██║     ",
+	" ╚═════╝ ╚═╝     ╚═╝╚═╝     ",
+	" ████████╗ █████╗ ██████╗ ███████╗",
+	" ╚══██╔══╝██╔══██╗██╔══██╗██╔════╝",
+	"    ██║   ███████║██████╔╝███████╗",
+	"    ██║   ██╔══██║██╔══██╗╚════██║",
+	"    ██║   ██║  ██║██████╔╝███████║",
+	"    ╚═╝   ╚═╝  ╚═╝╚═════╝ ╚══════╝",
+}
+
+var girlLogoGrad = [6][3]uint8{
+	{245, 214, 130},
+	{240, 202, 122},
+	{234, 214, 170},
+	{210, 210, 180},
+	{164, 188, 146},
+	{116, 156, 110},
+}
+
+func colorGirlLogoLine(line string, row int) string {
+	c := girlLogoGrad[row%len(girlLogoGrad)]
+	sr := uint8(float64(c[0]) * 0.58)
+	sg := uint8(float64(c[1]) * 0.56)
+	sbCol := uint8(float64(c[2]) * 0.54)
+	var b strings.Builder
+	for _, r := range line {
+		switch r {
+		case ' ':
+			b.WriteByte(' ')
+		case '╔', '╗', '╚', '╝', '═', '║':
+			fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm%c", sr, sg, sbCol, r)
+		default:
+			fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm%c", c[0], c[1], c[2], r)
+		}
+	}
+	b.WriteString("\x1b[39m")
+	return b.String()
+}
+
+// extractWelcomeInfoLines pulls useful live startup notes (MCP servers, default
+// model, tip) from OMP's inline startup block so nothing is lost when rendering
+// the full Welcome stage.
+func extractWelcomeInfoLines(startup []string) []string {
+	var info []string
+	for _, raw := range startup {
+		plain := strings.TrimSpace(ansi.Strip(raw))
+		if plain == "" {
+			continue
+		}
+		if strings.HasPrefix(plain, "Connected to MCP") ||
+			strings.HasPrefix(plain, "Default model:") ||
+			strings.HasPrefix(plain, "Tip:") {
+			info = append(info, plain)
+		}
+	}
+	return info
+}
+
+func paintWelcomeLeftPanel(paneLines []string, stageH, artLeft int, info []string) {
+	leftAreaW := artLeft - 4
+	if leftAreaW < 26 || stageH < 10 {
+		return
+	}
+	leftPad := max(3, leftAreaW/10)
+	usableW := leftAreaW - leftPad
+	if usableW < 22 {
+		return
+	}
+	var logo []string
+	if usableW >= 68 {
+		logo = girlLogoWide
+	} else if usableW >= 36 {
+		logo = girlLogoCompact
+	}
+
+	type infoRow struct {
+		color string
+		text  string
+	}
+	rows := []infoRow{
+		{color: "238;226;206", text: "Multi-tab AI Workspace · Terminal Orchestrator"},
+	}
+	if len(info) > 0 {
+		for _, s := range info {
+			if len(rows) >= 4 {
+				break
+			}
+			col := "150;178;132"
+			if strings.HasPrefix(s, "Tip:") {
+				col = "136;150;172"
+			}
+			rows = append(rows, infoRow{color: col, text: s})
+		}
+	} else {
+		rows = append(rows,
+			infoRow{color: "150;178;132", text: "Tabs  ·  Memory  ·  Subsessions  ·  Themes"},
+			infoRow{color: "136;150;172", text: "Tips: /girl pet 切屋顶小人  ·  Alt+T 新建标签"},
+		)
+	}
+
+	blockH := len(logo) + len(rows)*2
+	if len(logo) > 0 {
+		blockH += 3
+	}
+	ry := max(1, (stageH-blockH)*42/100)
+	padStr := strings.Repeat(" ", leftPad)
+	for i, l := range logo {
+		if ry >= stageH {
+			break
+		}
+		paneLines[ry] = padStr + colorGirlLogoLine(l, i)
+		ry++
+	}
+	if len(logo) > 0 && ry+1 < stageH {
+		ry++
+		barW := min(usableW, 46)
+		bar := "━━━ ✦ " + strings.Repeat("━", max(4, barW-10)) + " ✦ ━━━"
+		paneLines[ry] = padStr + "\x1b[38;2;182;66;80m" + bar + "\x1b[39m"
+		ry += 2
+	}
+	for _, item := range rows {
+		if ry >= stageH {
+			break
+		}
+		txt := cutWidth(item.text, usableW, "…")
+		paneLines[ry] = padStr + "\x1b[38;2;" + item.color + "m" + txt + "\x1b[39m"
+		ry += 2
+	}
+}
+
 // buildGirlLayer computes the transparent sprite overlay for the current frame.
-// paneLines are the exact rendered rows [0..a.h) before popups & scrollbar.
+// On empty fresh tabs in welcome/auto mode, it pins OMP's real Prompt editor
+// cleanly to the bottom of the terminal and renders the Welcome stage (left
+// OMP-TABS banner + live startup info, right animated bookworm girl) above it.
 func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLayer {
+	a.girl.editorShift = 0
+	a.girl.editorSrcTop = 0
 	if !a.canRenderGirl(t, subview) || len(paneLines) == 0 {
 		return nil
 	}
@@ -1104,33 +1256,34 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 	}
 	useWelcome := a.girl.mode == girlModeWelcome || (a.girl.mode == girlModeAuto && !t.girlChatted)
 
-	if useWelcome {
+	if useWelcome && footerY >= editorTopY {
+		editorBlockH := footerY - editorTopY + 1
+		newEditorTopY := len(paneLines) - editorBlockH
 		frameID := a.girl.welcomeFrame
 		if frameID == "" {
 			frameID = "side_3q"
 		}
-		// 1) Prefer placing the welcome portrait directly above editorTopY on the empty right half
-		if tierID := pickGoGirlTier(atlas, a.w/2, editorTopY); tierID != "" {
-			if sp := atlas.portraitSprite(tierID, frameID); sp != nil {
-				rightMargin := max(2, a.w/25)
-				left := max(0, a.w-sp.cols-rightMargin)
-				top := max(0, editorTopY-sp.rows)
-				if !regionHasText(paneLines, top, left, sp.cols, sp.rows) {
-					a.girl.activeKind = "welcome"
-					return &girlLayer{top: top, left: left, sprite: sp}
-				}
-			}
-		}
-		// 2) On short fresh inline sessions (editor sits near row 12-16 with large empty canvas below),
-		// place the welcome portrait cleanly in the empty right canvas below the footer!
-		belowStart := footerY + 2
-		belowAvail := len(paneLines) - belowStart
-		if tierID := pickGoGirlTier(atlas, a.w/2, belowAvail); tierID != "" {
-			if sp := atlas.portraitSprite(tierID, frameID); sp != nil {
-				rightMargin := max(2, a.w/25)
-				left := max(0, a.w-sp.cols-rightMargin)
-				top := max(belowStart, len(paneLines)-sp.rows)
-				if !regionHasText(paneLines, top, left, sp.cols, sp.rows) {
+		// Fit portrait above the bottom-pinned Prompt editor (never clip ahoge!).
+		if newEditorTopY >= 24 {
+			if tierID := pickGoGirlTier(atlas, a.w, newEditorTopY); tierID != "" {
+				if sp := atlas.portraitSprite(tierID, frameID); sp != nil {
+					startupInfo := extractWelcomeInfoLines(paneLines[:editorTopY])
+					editorBlock := make([]string, editorBlockH)
+					copy(editorBlock, paneLines[editorTopY:footerY+1])
+
+					// Clear upper welcome canvas and pin the real Prompt editor to the bottom!
+					for y := 0; y < len(paneLines); y++ {
+						paneLines[y] = ""
+					}
+					copy(paneLines[newEditorTopY:], editorBlock)
+
+					rightMargin := max(2, a.w/25)
+					left := max(0, a.w-sp.cols-rightMargin)
+					top := max(0, newEditorTopY-sp.rows)
+					paintWelcomeLeftPanel(paneLines, newEditorTopY, left, startupInfo)
+
+					a.girl.editorSrcTop = editorTopY
+					a.girl.editorShift = newEditorTopY - editorTopY
 					a.girl.activeKind = "welcome"
 					return &girlLayer{top: top, left: left, sprite: sp}
 				}

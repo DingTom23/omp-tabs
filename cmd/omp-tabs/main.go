@@ -2482,6 +2482,9 @@ func (a *app) paint() {
 	}
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
+	if a.girl.editorShift > 0 && pos.Y >= a.girl.editorSrcTop {
+		pos.Y += a.girl.editorShift
+	}
 	row := max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(pos.Y)))
 	col := offset + max(1, min(a.w, pos.X+1))
 	vis := !t.vt.CursorHidden() && t.scroll == 0 && !a.sel.visible() && !a.side.focus && a.shown == nil && a.page == nil && a.find == nil && a.replace == nil && a.rename == nil && a.modelPick == nil && a.switcher == nil && a.menu == nil

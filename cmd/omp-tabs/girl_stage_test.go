@@ -100,55 +100,71 @@ func TestGirlStageAutoTransitionsFromWelcomeToChibiPet(t *testing.T) {
 	tab := &tab{vt: cvt.NewEmulator(180, 40), painted: true}
 	a.active = tab
 
+	// Simulate fresh short inline OMP startup (editor at rows 10..13, rest blank!)
 	pane := make([]string, 40)
 	pane[1] = strings.Repeat(" ", 78) + "omp v19.9.2"
-	pane[6] = "Connected to MCP server."
-	pane[36] = strings.Repeat("─", 180)
-	pane[37] = "> "
-	pane[38] = strings.Repeat("─", 180)
-	pane[39] = " D:\\repo  main"
+	pane[6] = "Connected to MCP servers: browse, cairn"
+	pane[10] = strings.Repeat("─", 180)
+	pane[11] = "> "
+	pane[12] = strings.Repeat("─", 180)
+	pane[13] = " D:\\Home\\Cloud  max"
 
-	// 1. Fresh empty tab -> large welcome portrait on right half, ahoge never clipped!
+	// 1. Fresh empty tab -> pins real Prompt editor to bottom (rows 36..39), renders
+	//    left OMP-TABS welcome banner + right 34-row animated girl directly above it!
 	a.tickGirl(time.Now(), false)
 	layer := a.buildGirlLayer(tab, pane, false)
 	if layer == nil || layer.sprite == nil {
 		t.Fatal("expected welcome portrait on fresh empty tab")
 	}
 	if layer.sprite.rows != 34 {
-		t.Fatalf("expected lg 34-row tier for 36-row space above editor, got %d rows", layer.sprite.rows)
+		t.Fatalf("expected lg 34-row tier above bottom-pinned editor (36 rows), got %d rows", layer.sprite.rows)
 	}
-	if layer.top < 0 || layer.top+layer.sprite.rows != 36 {
-		t.Fatalf("portrait misaligned: top=%d rows=%d editorTop=36", layer.top, layer.sprite.rows)
+	if layer.top != 36-34 {
+		t.Fatalf("portrait should stand flush on bottom-pinned editorTop=36 (top=2), got top=%d", layer.top)
 	}
-	if layer.left < 90 {
-		t.Fatalf("expected portrait on right half, got left=%d", layer.left)
+	if a.girl.editorShift != 26 || a.girl.editorSrcTop != 10 {
+		t.Fatalf("expected editor shifted down by 26 from row 10, got shift=%d srcTop=%d", a.girl.editorShift, a.girl.editorSrcTop)
+	}
+	if !strings.Contains(ansi.Strip(pane[37]), "> ") {
+		t.Fatalf("expected real Prompt line pinned at row 37, got %q", ansi.Strip(pane[37]))
+	}
+	if !strings.Contains(ansi.Strip(strings.Join(pane[:36], "\n")), "Connected to MCP servers") {
+		t.Fatal("expected live MCP startup info preserved in left welcome panel")
 	}
 
 	// 2. Once tab becomes busy / chatted -> switches seamlessly to 16x7 chibi rooftop pet!
+	pane2 := make([]string, 40)
+	pane2[10] = strings.Repeat("─", 180)
+	pane2[11] = "> hello"
+	pane2[12] = strings.Repeat("─", 180)
+	pane2[13] = " D:\\Home\\Cloud  max"
 	tab.working = true
 	a.tickGirl(time.Now().Add(300*time.Millisecond), false)
 	if !tab.girlChatted {
 		t.Fatal("expected tab.girlChatted = true once working")
 	}
-	petLayer := a.buildGirlLayer(tab, pane, false)
+	petLayer := a.buildGirlLayer(tab, pane2, false)
 	if petLayer == nil || petLayer.sprite == nil {
 		t.Fatal("expected mini chibi pet layer after tab chatted")
+	}
+	if a.girl.editorShift != 0 {
+		t.Fatalf("expected zero editor shift in pet mode, got %d", a.girl.editorShift)
 	}
 	if petLayer.sprite.cols != 16 || petLayer.sprite.rows != 7 {
 		t.Fatalf("expected 16x7 chibi pet, got %dx%d", petLayer.sprite.cols, petLayer.sprite.rows)
 	}
-	if petLayer.top != 36-7 {
-		t.Fatalf("pet feet should stand flush on editorTop=36 (top=29), got top=%d", petLayer.top)
+	if petLayer.top != 10-7 {
+		t.Fatalf("pet feet should stand flush on editorTop=10 (top=3), got top=%d", petLayer.top)
 	}
 
 	// 3. Scrollback or off mode hides cleanly
 	tab.scroll = 3
-	if a.buildGirlLayer(tab, pane, false) != nil {
+	if a.buildGirlLayer(tab, pane2, false) != nil {
 		t.Fatal("expected girl layer hidden while scrolled into history")
 	}
 	tab.scroll = 0
 	a.girl.mode = girlModeOff
-	if a.buildGirlLayer(tab, pane, false) != nil {
+	if a.buildGirlLayer(tab, pane2, false) != nil {
 		t.Fatal("expected girl layer hidden in off mode")
 	}
 }
