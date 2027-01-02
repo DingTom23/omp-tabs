@@ -349,6 +349,46 @@ func TestBuddyLaunchEnvCheckpointOwnershipAndLearning(t *testing.T) {
 	}
 }
 
+func TestBuddyCachedDirectoryRebuildsWhenSessionDirMoves(t *testing.T) {
+	a, buddy, plain, _, _, cfg := newBuddyTestApp(t)
+	dir := t.TempDir()
+	a.exe = os.Args[0]
+	a.controlDir = dir
+	a.config = filepath.Join(dir, "omp-tabs.yml")
+	a.events = make(chan event, 32)
+	buddy.dormant = true // a cached placeholder is replaced without a live process
+	buddy.cachedBuddy = true
+	a.tabs = []*tab{buddy, plain}
+	a.active = plain
+	a.current = 1
+
+	newDir := t.TempDir()
+	newCfg := cfg
+	newCfg.Name = "新伴"
+	newCfg.SessionID = newID()
+	if err := saveBuddyConfig(newDir, newCfg); err != nil {
+		t.Fatal(err)
+	}
+	a.learnBuddySessionDir(newDir)
+	defer cleanupSpawnedTabs(a)
+	if a.buddySessionDir != filepath.Clean(newDir) || a.buddyDir != buddyStateDirFor(newDir) {
+		t.Fatalf("directory not updated: dir=%q state=%q", a.buddySessionDir, a.buddyDir)
+	}
+	if a.buddy.SessionID != newCfg.SessionID || a.buddy.Name != "新伴" {
+		t.Fatalf("config not reloaded: %+v", a.buddy)
+	}
+	bt := a.buddyTab()
+	if len(a.tabs) != 2 || bt == nil || a.tabs[0] != bt || bt.id != newCfg.SessionID || bt.dormant || bt.cachedBuddy {
+		t.Fatalf("stale Buddy was not replaced: tabs=%+v", a.tabs)
+	}
+	if slices.Contains(a.tabs, buddy) {
+		t.Fatal("old Buddy tab survived the directory change")
+	}
+	if a.active != plain || a.tabs[1] != plain {
+		t.Fatal("rebuild stole focus from the ordinary tab")
+	}
+}
+
 func TestBuddyTopBarLayoutDiamondStatesAndNumbering(t *testing.T) {
 	buddyTestLocale(t)
 
@@ -1900,8 +1940,8 @@ func TestBuddyActiveCheckpointAndDirectRestore(t *testing.T) {
 		t.Fatalf("missing SessionDir restore: tabs=%d active=%v", len(rNoDir.tabs), rNoDir.active.id)
 	}
 
-	// Ordinary tab active: restores into tab #2 without setting buddyBootstrapped
-	// or pre-populating buddySessionDir, so learnBuddySessionDir can still restore Buddy.
+	// Ordinary tab active: the cached SessionDir starts Buddy in the background
+	// right away without stealing focus, so the .tree report is not needed.
 	rOrd := newRestoreApp(filepath.Join(wsDir, "restore-ord.json"))
 	if err := rOrd.restore(checkpoint{
 		Version: 1, Tabs: []string{one.id, two.id}, Active: two.id, Buddy: cfg.SessionID, SessionDir: sessionDir,
@@ -1909,8 +1949,35 @@ func TestBuddyActiveCheckpointAndDirectRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanupSpawnedTabs(rOrd)
-	if rOrd.active.id != two.id || rOrd.buddyBootstrapped || rOrd.buddySessionDir != "" {
+	if rOrd.active.id != two.id || !rOrd.buddyBootstrapped || rOrd.buddySessionDir != filepath.Clean(sessionDir) {
 		t.Fatalf("ordinary restore: active=%v bootstrapped=%v sessionDir=%q", rOrd.active.id, rOrd.buddyBootstrapped, rOrd.buddySessionDir)
+	}
+	if len(rOrd.tabs) != 3 || !rOrd.tabs[0].buddy || rOrd.tabs[0].dormant || rOrd.serial != 2 {
+		t.Fatalf("ordinary restore: tabs=%+v serial=%d", rOrd.tabs, rOrd.serial)
+	}
+	// learnBuddySessionDir with the same directory stays a no-op.
+	rOrd.learnBuddySessionDir(sessionDir)
+	if len(rOrd.tabs) != 3 || rOrd.serial != 2 {
+		t.Fatalf("same-directory learn spawned tabs=%d serial=%d", len(rOrd.tabs), rOrd.serial)
+	}
+
+	// A cached SessionDir whose buddy.json now points at a different session
+	// id is stale and must not launch Buddy.
+	mismatchDir := t.TempDir()
+	mismatchCfg := cfg
+	mismatchCfg.SessionID = newID()
+	if err := saveBuddyConfig(mismatchDir, mismatchCfg); err != nil {
+		t.Fatal(err)
+	}
+	rMismatch := newRestoreApp(filepath.Join(wsDir, "restore-mismatch.json"))
+	if err := rMismatch.restore(checkpoint{
+		Version: 1, Tabs: []string{one.id}, Active: one.id, Buddy: cfg.SessionID, SessionDir: mismatchDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSpawnedTabs(rMismatch)
+	if len(rMismatch.tabs) != 1 || rMismatch.buddyTab() != nil || rMismatch.active.id != one.id {
+		t.Fatalf("stale cached dir restored buddy: tabs=%+v", rMismatch.tabs)
 	}
 
 	// learnBuddySessionDir persists SessionDir via checkpoint() when storage is attached.

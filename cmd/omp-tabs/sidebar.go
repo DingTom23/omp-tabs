@@ -270,6 +270,12 @@ func (a *app) pollPanel() {
 			}
 		case ".id":
 			id := string(b)
+			if sessionUUID.MatchString(id) && !t.ready {
+				t.ready = true
+				if t == a.active {
+					a.dirty = true
+				}
+			}
 			if sessionUUID.MatchString(id) && id != t.id {
 				if err := a.switchClaim(t, id); err != nil {
 					a.alert(local("会话已被占用，请停止同时写入", "Session already claimed. Avoid concurrent writes."))

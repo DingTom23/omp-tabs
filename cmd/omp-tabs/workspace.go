@@ -370,29 +370,35 @@ func (a *app) restore(saved checkpoint) error {
 	})
 	a.renumberTabs()
 	wantBuddyActive := saved.Buddy != "" && saved.Active == saved.Buddy
-	if wantBuddyActive && saved.SessionDir != "" {
-		if cfg, ok := loadBuddyConfig(saved.SessionDir); ok && cfg.Enabled && sessionUUID.MatchString(cfg.SessionID) {
-			a.buddySessionDir = saved.SessionDir
-			a.buddyDir = buddyStateDirFor(saved.SessionDir)
-			a.buddy = cfg
-			a.buddyLoaded = true
-			a.buddyBootstrapped = true
-			if a.storage != nil && a.storage.ownedElsewhere(cfg.SessionID) {
-				a.tabs = slices.Insert(a.tabs, 0, a.newBuddyTab(true))
+	var buddyCfg buddyConfig
+	buddyCached := false
+	if saved.Buddy != "" && saved.SessionDir != "" {
+		if cfg, ok := loadBuddyConfig(saved.SessionDir); ok && cfg.Enabled && sessionUUID.MatchString(cfg.SessionID) && cfg.SessionID == saved.Buddy {
+			buddyCfg, buddyCached = cfg, true
+		}
+	}
+	if wantBuddyActive && buddyCached {
+		a.buddySessionDir = saved.SessionDir
+		a.buddyDir = buddyStateDirFor(saved.SessionDir)
+		a.buddy = buddyCfg
+		a.buddyLoaded = true
+		a.buddyBootstrapped = true
+		if a.storage != nil && a.storage.ownedElsewhere(buddyCfg.SessionID) {
+			a.tabs = slices.Insert(a.tabs, 0, a.newBuddyTab(true))
+			a.renumberTabs()
+			a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
+		} else {
+			b := a.newBuddyTab(false)
+			b.cachedBuddy = true
+			if err := a.startTab(b); err == nil {
+				a.tabs = slices.Insert(a.tabs, 0, b)
 				a.renumberTabs()
-				a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
+				a.selectTab(0)
+				return nil
+			} else if len(a.tabs) == 0 {
+				return err
 			} else {
-				b := a.newBuddyTab(false)
-				if err := a.startTab(b); err == nil {
-					a.tabs = slices.Insert(a.tabs, 0, b)
-					a.renumberTabs()
-					a.selectTab(0)
-					return nil
-				} else if len(a.tabs) == 0 {
-					return err
-				} else {
-					a.alert(err.Error())
-				}
+				a.alert(err.Error())
 			}
 		}
 	}
@@ -407,6 +413,19 @@ func (a *app) restore(saved checkpoint) error {
 		return err
 	}
 	a.selectTab(i)
+	if buddyCached && !wantBuddyActive && a.buddyTab() == nil {
+		// The checkpoint already knows where Buddy lives, so start it in the
+		// background right after the selected ordinary tab instead of waiting
+		// for the extension's .tree report.
+		a.buddySessionDir = saved.SessionDir
+		a.buddyDir = buddyStateDirFor(saved.SessionDir)
+		a.buddy = buddyCfg
+		a.buddyLoaded = true
+		a.buddyBootstrapped = true
+		if b := a.openBuddyTab(false); b != nil {
+			b.cachedBuddy = true
+		}
+	}
 	return nil
 }
 
