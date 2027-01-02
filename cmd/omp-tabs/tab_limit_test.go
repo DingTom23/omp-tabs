@@ -439,6 +439,9 @@ func TestRetireTabOnlyConfirmsWhenApproved(t *testing.T) {
 					time.Sleep(10 * time.Millisecond)
 				}
 			}()
+			if err := os.WriteFile(tb.channel, []byte("close 1"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			waited := waitForTabExit(tb, 500*time.Millisecond, allow, nil)
 			if allow {
 				if !waited {
