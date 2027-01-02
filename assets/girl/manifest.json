@@ -1,0 +1,279 @@
+{
+  "version": 7,
+  "description": "Bookworm girl v1 animation polish: 6 master poses, 3-frame Kyoto-Animation lens glint sweep, anime blink-bridge turn, and 8-frame silky Wallpaper Engine breeze + gentle breathing.",
+  "render": {
+    "saturationBoost": 1.14,
+    "alphaThreshold": 0.45,
+    "despeckleMinPixels": 3,
+    "colorAnchorFrame": "side_3q",
+    "colorMatchStrength": 0.80,
+    "runtimePaletteColors": 128,
+    "runtimeCrop": "mid"
+  },
+  "frames": {
+    "peek": {
+      "label": "书后偷瞄",
+      "source": "sources/peek.png",
+      "anchor": [540, 488],
+      "unit": 480,
+      "keyPose": true
+    },
+    "front": {
+      "label": "正面",
+      "source": "sources/front.png",
+      "anchor": [560, 433],
+      "unit": 430,
+      "keyPose": true
+    },
+    "front_push": {
+      "label": "扶眼镜",
+      "source": "sources/front_push.png",
+      "anchor": [440, 395],
+      "unit": 334,
+      "keyPose": true
+    },
+    "front_glint1": {
+      "label": "镜片反光1",
+      "source": "sources/front_glint1.png",
+      "anchor": [440, 395],
+      "unit": 334,
+      "diffBase": "front_push"
+    },
+    "front_glint2": {
+      "label": "镜片反光2",
+      "source": "sources/front_glint2.png",
+      "anchor": [440, 395],
+      "unit": 334,
+      "diffBase": "front_push"
+    },
+    "front_glint3": {
+      "label": "镜片反光3",
+      "source": "sources/front_glint3.png",
+      "anchor": [440, 395],
+      "unit": 334,
+      "diffBase": "front_push"
+    },
+    "cheek": {
+      "label": "托腮浅笑",
+      "source": "sources/cheek.png",
+      "anchor": [534, 446],
+      "unit": 446,
+      "keyPose": true
+    },
+    "shh": {
+      "label": "嘘·俏皮眨眼",
+      "source": "sources/shh.png",
+      "anchor": [536, 463],
+      "unit": 460,
+      "keyPose": true
+    },
+    "side_3q": {
+      "label": "3/4回眸",
+      "source": "sources/side_3q.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "keyPose": true
+    },
+    "side_3q_halfblink": {
+      "label": "半眨眼",
+      "source": "sources/side_3q_halfblink.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_blink": {
+      "label": "眨眼",
+      "source": "sources/side_3q_blink.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_glint": {
+      "label": "微光",
+      "source": "sources/side_3q_glint.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave0": {
+      "label": "轻风1",
+      "source": "sources/side_3q_wave0.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave1": {
+      "label": "轻风2",
+      "source": "sources/side_3q_wave1.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave2": {
+      "label": "轻风3",
+      "source": "sources/side_3q_wave2.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave3": {
+      "label": "轻风4",
+      "source": "sources/side_3q_wave3.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave4": {
+      "label": "轻风5",
+      "source": "sources/side_3q_wave4.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave5": {
+      "label": "轻风6",
+      "source": "sources/side_3q_wave5.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave6": {
+      "label": "轻风7",
+      "source": "sources/side_3q_wave6.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave7": {
+      "label": "轻风8",
+      "source": "sources/side_3q_wave7.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    }
+  },
+  "entrance": [
+    { "frame": "peek", "ms": 480 },
+    { "frame": "front", "ms": 280 },
+    { "frame": "front_push", "ms": 160 },
+    { "frame": "front_glint1", "ms": 85 },
+    { "frame": "front_glint2", "ms": 95 },
+    { "frame": "front_glint3", "ms": 120 },
+    { "frame": "front_push", "ms": 160 },
+    { "frame": "shh", "ms": 540 },
+    { "frame": "side_3q_halfblink", "ms": 70 },
+    { "frame": "side_3q_wave0", "ms": 0 }
+  ],
+  "ambient": {
+    "frames": [
+      "side_3q_wave0",
+      "side_3q_wave1",
+      "side_3q_wave2",
+      "side_3q_wave3",
+      "side_3q_wave4",
+      "side_3q_wave5",
+      "side_3q_wave6",
+      "side_3q_wave7"
+    ],
+    "stepMs": 220
+  },
+  "idle": {
+    "baseFrame": "side_3q",
+    "sequences": [
+      {
+        "name": "blink",
+        "weight": 6,
+        "steps": [
+          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q_blink", "ms": 105 },
+          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q_wave0", "ms": 0 }
+        ]
+      },
+      {
+        "name": "double_blink",
+        "weight": 2,
+        "steps": [
+          { "frame": "side_3q_halfblink", "ms": 50 },
+          { "frame": "side_3q_blink", "ms": 85 },
+          { "frame": "side_3q_halfblink", "ms": 50 },
+          { "frame": "side_3q_wave0", "ms": 120 },
+          { "frame": "side_3q_halfblink", "ms": 50 },
+          { "frame": "side_3q_blink", "ms": 90 },
+          { "frame": "side_3q_halfblink", "ms": 50 },
+          { "frame": "side_3q_wave0", "ms": 0 }
+        ]
+      },
+      {
+        "name": "playful_cheek",
+        "weight": 2,
+        "steps": [
+          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "cheek", "ms": 1050 },
+          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "side_3q_wave0", "ms": 0 }
+        ]
+      },
+      {
+        "name": "playful_peek",
+        "weight": 2,
+        "steps": [
+          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "peek", "ms": 1050 },
+          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "side_3q_wave0", "ms": 0 }
+        ]
+      },
+      {
+        "name": "playful_shh",
+        "weight": 1,
+        "steps": [
+          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "shh", "ms": 950 },
+          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "side_3q_wave0", "ms": 0 }
+        ]
+      },
+      {
+        "name": "glint",
+        "weight": 2,
+        "steps": [
+          { "frame": "side_3q_glint", "ms": 190 },
+          { "frame": "side_3q_wave0", "ms": 0 }
+        ]
+      }
+    ],
+    "minIntervalMs": 2800,
+    "maxIntervalMs": 5000
+  },
+  "crops": {
+    "mid": {
+      "label": "近景带书",
+      "top": -1.06,
+      "bottom": 1.56,
+      "halfWidth": 1.12
+    },
+    "bust": {
+      "label": "肩领近景",
+      "top": -1.08,
+      "bottom": 1.00,
+      "halfWidth": 1.02
+    }
+  },
+  "tiers": {
+    "sm": { "label": "小号图标 (24行)", "rows": 24 },
+    "md": { "label": "中号图标 (30行)", "rows": 30 },
+    "lg": { "label": "大号展示 (34行)", "rows": 34 },
+    "xl": { "label": "超大号 (42行)", "rows": 42 }
+  },
+  "stage": {
+    "defaultLayout": "welcome",
+    "defaultCrop": "mid",
+    "defaultTier": "auto",
+    "iconTier": "md",
+    "defaultMode": "quad",
+    "defaultPose": "side_3q",
+    "offsetX": 0,
+    "offsetY": 0
+  }
+}

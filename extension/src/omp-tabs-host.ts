@@ -21,6 +21,7 @@ import { installStatusEffort } from "./omp-tabs-statusline.ts";
 import { buildHistory, treeFile } from "./omp-tabs-tree.ts";
 import { installWorkflow } from "./omp-tabs-workflow.ts";
 import { installUltra } from "./omp-tabs-ultra.ts";
+import { installGirl } from "./omp-tabs-girl.ts";
 
 // Restyle only OMP's sent user card, after its own Markdown, chips and
 // wrapping have been painted. Keep the transcript and editor untouched.
@@ -915,6 +916,8 @@ export default function tabHost(pi) {
     installUltra(pi, { env: process.env });
   }
   const statusEffort = installStatusEffort(pi);
+  const girlPet = installGirl(pi, { channel, env: process.env });
+  let prevGirlBusy = false;
   const foldPath = channel + ".fold";
   // Publish just a fixed cue name, never prompt, title or message data.
   const resetChimes =
@@ -954,6 +957,28 @@ export default function tabHost(pi) {
       safe(() => buddyHandle?.poll?.());
       safe(() => projectMcp.poll());
       safe(() => state.sync());
+      safe(() => {
+        if (!girlPet || typeof girlPet === "boolean" || !girlPet.isEnabled()) return;
+        const waiting = Boolean(
+          active.getPendingToolApprovals?.()?.length ||
+          active.getPendingPlanReview?.() ||
+          subsessions?.waiting?.()
+        );
+        const working = Boolean(
+          !active.isIdle?.() ||
+          active.hasPendingMessages?.() ||
+          active.getAsyncJobSnapshot?.()?.running?.length ||
+          subsessions?.busy?.()
+        );
+        const typing = Boolean(active?.ui?.getEditorText?.()?.length);
+        let petState: "idle" | "typing" | "working" | "waiting" | "done" = "idle";
+        if (waiting) petState = "waiting";
+        else if (working) petState = "working";
+        else if (prevGirlBusy) petState = "done";
+        else if (typing) petState = "typing";
+        prevGirlBusy = working;
+        girlPet.poll(active, petState);
+      });
       safe(() => {
         const look = channel + ".look";
         if (!existsSync(look)) return;
@@ -1021,6 +1046,7 @@ export default function tabHost(pi) {
   pi.on("session_start", bind);
   pi.on("session_switch", bind);
   pi.on("session_shutdown", () => {
+    if (girlPet && typeof girlPet !== "boolean") girlPet.dispose();
     const handle = timer;
     timer = undefined;
     clearInterval(handle);
