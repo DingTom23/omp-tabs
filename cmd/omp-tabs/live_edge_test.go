@@ -21,7 +21,7 @@ func livePane(t *testing.T, w, h int, screen string) *app {
 	if _, err := vt.Write([]byte(screen)); err != nil {
 		t.Fatal(err)
 	}
-	front := &tab{vt: vt, channel: filepath.Join(t.TempDir(), "1"), modes: map[int]bool{}, out: make(chan []byte, 8), painted: true}
+	front := &tab{vt: vt, channel: filepath.Join(t.TempDir(), "1"), modes: map[int]bool{}, out: make(chan []byte, 8), painted: true, attached: true}
 	return &app{w: w, h: h, total: w, active: front, tabs: []*tab{front}}
 }
 

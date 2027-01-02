@@ -3,8 +3,20 @@ package main
 import (
 	"strings"
 
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 )
+
+// uvLineWidth returns a scrollback line's display width from its cell widths.
+// Rendering writes each cell verbatim and skips zero cells, so summing the
+// cells yields the same width as measuring the rendered ANSI string.
+func uvLineWidth(line uv.Line) int {
+	w := 0
+	for i := range line {
+		w += line[i].Width
+	}
+	return w
+}
 
 // A slim transcript scrollbar sits in two reserved columns at the right edge:
 // one blank gap and one track column. The launcher draws it itself so the
@@ -84,13 +96,21 @@ func (a *app) scrollBarRow(y int, g scrollBarGeom, on bool) string {
 }
 
 // withScrollBar pads the row to the content width and appends the strip.
-func (a *app) withScrollBar(line string, y int, g scrollBarGeom, on bool) string {
+// known is the row's display width when the caller already knows it (for
+// example straight from terminal cell widths), or a negative value to fall
+// back to measuring the styled string.
+func (a *app) withScrollBar(line string, y int, g scrollBarGeom, on bool, known int) string {
 	if a.scrollCols <= 0 {
 		return line
 	}
-	if w := ansi.StringWidth(line); w > a.w {
-		line = cutWidth(line, a.w, "")
-	} else if w < a.w {
+	w := known
+	if w < 0 {
+		w = ansi.StringWidth(line)
+	}
+	if w > a.w {
+		line, w = cutWidthMeasured(line, a.w, "", w)
+	}
+	if w < a.w {
 		line += reset + strings.Repeat(" ", a.w-w)
 	}
 	return line + a.scrollBarRow(y, g, on)

@@ -118,6 +118,7 @@ func (a *app) evictTab(victim *tab, confirmed bool) int {
 		a.active = nil
 		a.deselect()
 	}
+	victim.attached = false
 	a.tabs = slices.Delete(a.tabs, idx, idx+1)
 	a.cycle = nil
 	a.clearBarHits()
@@ -141,6 +142,7 @@ func (a *app) placeNewTab(t, victim *tab, confirmed bool) int {
 			return -1
 		}
 	}
+	t.attached = true
 	if pos < 0 {
 		a.tabs = append(a.tabs, t)
 		pos = len(a.tabs) - 1
@@ -300,6 +302,7 @@ func (a *app) reopenClosedAt(ci int) {
 	} else {
 		pos = max(pinnedCount, min(pos, len(a.tabs)))
 	}
+	t.attached = true
 	a.tabs = slices.Insert(a.tabs, pos, t)
 	a.tabsChanged()
 	a.selectTab(pos)
@@ -463,6 +466,7 @@ func (a *app) commitRename() {
 			a.checkpoint()
 			a.writeRoster()
 		}
+		a.invalidateBarLayout()
 	}
 	a.dirty, a.barDirty = true, true
 }

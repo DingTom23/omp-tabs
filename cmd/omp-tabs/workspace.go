@@ -284,7 +284,10 @@ func (w *workspace) claim(id string) (*os.File, error) {
 	}
 	return lockSlot(filepath.Join(filepath.Dir(w.file), "session-"+id))
 }
-func (a *app) checkpoint() { a.saveLayout(a.active) }
+func (a *app) checkpoint() {
+	a.saveLayout(a.active)
+	a.writeRoster()
+}
 
 // saveLayout saves the tabs with active as the one to start next time.
 func (a *app) saveLayout(active *tab) {
@@ -379,7 +382,7 @@ func (a *app) restore(saved checkpoint) (err error) {
 		ids = kept
 	}
 	for _, id := range ids {
-		a.tabs = append(a.tabs, &tab{id: id, dormant: true, label: label{
+		a.tabs = append(a.tabs, &tab{id: id, dormant: true, attached: true, label: label{
 			number: len(a.tabs) + 1, pinned: pinned[id], customName: saved.Names[id],
 		}})
 	}
@@ -420,17 +423,21 @@ func (a *app) restore(saved checkpoint) (err error) {
 		case ownErr != nil:
 			placeholder := a.newBuddyTab(true)
 			placeholder.failed, placeholder.stateError = true, true
+			placeholder.attached = true
 			a.tabs = slices.Insert(a.tabs, 0, placeholder)
 			a.renumberTabs()
 			a.alert(local("无法检查 Buddy 是否被占用（I/O 错误）：", "Could not check whether Buddy is open elsewhere (I/O error): ") + ownErr.Error())
 		case owned:
-			a.tabs = slices.Insert(a.tabs, 0, a.newBuddyTab(true))
+			placeholder := a.newBuddyTab(true)
+			placeholder.attached = true
+			a.tabs = slices.Insert(a.tabs, 0, placeholder)
 			a.renumberTabs()
 			a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
 		default:
 			b := a.newBuddyTab(false)
 			b.cachedBuddy = true
 			if err := a.startTab(b); err == nil {
+				b.attached = true
 				a.tabs = slices.Insert(a.tabs, 0, b)
 				a.renumberTabs()
 				a.selectTab(0)
@@ -438,6 +445,7 @@ func (a *app) restore(saved checkpoint) (err error) {
 			} else {
 				placeholder := a.newBuddyTab(true)
 				placeholder.failed, placeholder.stateError = true, true
+				placeholder.attached = true
 				a.tabs = slices.Insert(a.tabs, 0, placeholder)
 				a.renumberTabs()
 				if lockBusyErr(err) || errors.Is(err, lockBusy) {

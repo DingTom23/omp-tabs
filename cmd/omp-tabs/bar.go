@@ -179,18 +179,35 @@ func clean(s string) string {
 }
 
 func cut(s string, n int) string {
-	return cutWidth(s, n, "…")
+	return cutWidthKnown(s, n, "…", -1)
 }
 
 // cutWidth keeps at most width cells of s using grapheme-aware widths. ANSI
 // escape sequences pass through; when text is truncated the tail (if any) is
 // appended after any trailing escape codes.
 func cutWidth(s string, width int, tail string) string {
+	return cutWidthKnown(s, width, tail, -1)
+}
+
+// cutWidthKnown is cutWidth for callers that already measured s (for example
+// straight from the terminal cell widths). A negative known falls back to
+// measuring.
+func cutWidthKnown(s string, width int, tail string, known int) string {
+	out, _ := cutWidthMeasured(s, width, tail, known)
+	return out
+}
+
+// cutWidthMeasured is cutWidthKnown that also returns the resulting display
+// width so callers can pad the row without measuring it a second time.
+func cutWidthMeasured(s string, width int, tail string, known int) (string, int) {
 	if width <= 0 {
-		return ""
+		return "", 0
 	}
-	if ansi.StringWidth(s) <= width {
-		return s
+	if known < 0 {
+		known = ansi.StringWidth(s)
+	}
+	if known <= width {
+		return s, known
 	}
 	tailW := ansi.StringWidth(tail)
 	if tailW > width {
@@ -233,10 +250,10 @@ func cutWidth(s string, width int, tail string) string {
 		cur += w
 	}
 	if !truncated {
-		return s
+		return s, known
 	}
 	b.WriteString(tail)
-	return b.String()
+	return b.String(), cur + tailW
 }
 
 func title(s, folder string) (name string, busy, wait bool) {
@@ -1158,6 +1175,73 @@ func (a *app) barFrame(labels []label) ([]string, []hit, [][]hit, int) {
 	return rows, hits, rowHits, first
 }
 
+// barLayoutCache memoizes the bar's wrap decision (shouldWrapTabs). Layout
+// depends on tab labels, the available width, the tab-width/wrap settings and
+// the panel button label; changing calls invalidate it through
+// invalidateBarLayout and the label signature catches direct edits.
+type barLayoutCache struct {
+	valid   bool
+	gen     uint64
+	cols    int
+	mode    string
+	button  string
+	sig     uint64
+	wrapFit bool
+}
+
+// invalidateBarLayout drops the cached bar layout so the next barTabRows or
+// barRows call recomputes it.
+func (a *app) invalidateBarLayout() {
+	a.barLayoutGen++
+	a.barLayout.valid = false
+}
+
+// barLabelSig hashes everything that affects a tab's measured width in the
+// bar (number, pinned/buddy flags, display name and close hint).
+func barLabelSig(tabs []*tab, buddyName string) uint64 {
+	const (
+		offset uint64 = 14695981039346656037
+		prime  uint64 = 1099511628211
+	)
+	h := offset
+	mix := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime
+		}
+		h ^= 0xff
+		h *= prime
+	}
+	mixInt := func(n int) {
+		h ^= uint64(n)
+		h *= prime
+	}
+	for _, t := range tabs {
+		if t == nil {
+			mixInt(-1)
+			continue
+		}
+		mixInt(t.number)
+		var flags uint64
+		if t.pinned {
+			flags |= 1
+		}
+		if t.buddy {
+			flags |= 2
+		}
+		h ^= flags
+		h *= prime
+		mix(t.closeHint)
+		mix(t.customName)
+		mix(t.name)
+		mix(t.caption)
+		if t.buddy {
+			mix(buddyName)
+		}
+	}
+	return h
+}
+
 func (a *app) barTabRows() int {
 	if !a.settings.appearance.tabWrapEnabled() || len(a.tabs) <= 1 {
 		return 1
@@ -1169,18 +1253,44 @@ func (a *app) barTabRows() int {
 	if cols < 20 {
 		return 1
 	}
-	bw := cols
-	if button := a.panelButton(); button != "" && cols >= 52 {
-		bw -= plainWidth(button)
-		if bw < 1 {
-			bw = 1
+	mode := a.settings.appearance.TabWidth
+	buddyName := ""
+	if a.buddyLoaded {
+		buddyName = a.buddyDisplayName()
+	}
+	// The sidebar toggle label takes width from the tab strip on wide windows.
+	button := ""
+	if cols >= 52 {
+		button = a.shortcuts().labels[toggleSidebar]
+		if button == "" {
+			button = local("侧边栏", "Sidebar")
 		}
 	}
-	labels := make([]label, len(a.tabs))
-	for i, t := range a.tabs {
-		labels[i] = a.tabLabel(t)
+	sig := barLabelSig(a.tabs, buddyName)
+	c := &a.barLayout
+	if !(c.valid && c.gen == a.barLayoutGen && c.cols == cols && c.mode == mode && c.button == button && c.sig == sig) {
+		bw := cols
+		if b := a.panelButton(); b != "" && cols >= 52 {
+			bw -= plainWidth(b)
+			if bw < 1 {
+				bw = 1
+			}
+		}
+		labels := make([]label, len(a.tabs))
+		for i, t := range a.tabs {
+			labels[i] = a.tabLabel(t)
+		}
+		*c = barLayoutCache{
+			valid:   true,
+			gen:     a.barLayoutGen,
+			cols:    cols,
+			mode:    mode,
+			button:  button,
+			sig:     sig,
+			wrapFit: shouldWrapTabs(labels, bw, mode),
+		}
 	}
-	if !shouldWrapTabs(labels, bw, a.settings.appearance.TabWidth) {
+	if !c.wrapFit {
 		return 1
 	}
 	full := a.fullH

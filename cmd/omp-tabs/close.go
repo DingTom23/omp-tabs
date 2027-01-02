@@ -50,6 +50,7 @@ func (a *app) requestTabClose(i int, allowConfirm bool) {
 	t.closeSent = now
 	t.confirm = time.Time{}
 	t.closeHint = local("正在关闭…", "Closing…")
+	a.invalidateBarLayout()
 	a.barDirty = true
 }
 func (a *app) checkClose(now time.Time) {
@@ -61,6 +62,7 @@ func (a *app) checkClose(now time.Time) {
 		if !t.confirm.IsZero() && now.After(t.confirm) {
 			t.confirm = time.Time{}
 			t.closeHint = ""
+			a.invalidateBarLayout()
 			a.barDirty = true
 		}
 		if t.closeSent.IsZero() {
@@ -75,6 +77,7 @@ func (a *app) checkClose(now time.Time) {
 				_ = os.Remove(t.channel)
 				t.closeSent = time.Time{}
 				t.closeHint = ""
+				a.invalidateBarLayout()
 				a.alert(local("OMP 仍在关闭，可再点 × 重试或输入 /exit", "OMP is still closing. Press × again or try /exit."))
 			}
 		} else if string(b) == "draft" || string(b) == "working" {
@@ -88,8 +91,10 @@ func (a *app) checkClose(now time.Time) {
 			t.closeSent = time.Time{}
 			t.confirm = now.Add(4500 * time.Millisecond)
 			t.closeHint = local("有草稿 · 再点 × 关闭", "Draft · × again to close")
+			a.invalidateBarLayout()
 			if string(b) == "working" {
 				t.closeHint = local("任务中 · 再点 × 停止", "Busy · × again to stop")
+				a.invalidateBarLayout()
 			}
 			_ = os.Remove(t.channel)
 			a.barDirty = true
@@ -97,6 +102,7 @@ func (a *app) checkClose(now time.Time) {
 			_ = os.Remove(t.channel)
 			t.closeSent = time.Time{}
 			t.closeHint = ""
+			a.invalidateBarLayout()
 			a.alert(local("OMP 未确认关闭，保留会话。可在对应标签输入 /exit", "No response from OMP. Tab kept open. Try /exit."))
 		}
 	}

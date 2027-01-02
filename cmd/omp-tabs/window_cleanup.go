@@ -498,15 +498,8 @@ func writeRosterFile(dir string, doc rosterDoc) (string, bool) {
 		return "", false
 	}
 	path := filepath.Join(dir, rosterFile)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	if err := replaceFileAtomic(path, data); err != nil {
 		return "", false
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		if err := os.WriteFile(path, data, 0600); err != nil {
-			return "", false
-		}
 	}
 	return string(data), true
 }

@@ -37,6 +37,7 @@ func (a *app) reloadSettings(stamp string) {
 	prev := a.settings
 	oldRows := a.barRows()
 	a.settings, a.keys = s, s.keys
+	a.invalidateBarLayout()
 	a.dirty, a.barDirty = true, true
 	heightChanged := prev.appearance.TabBarHeight > 0 && s.appearance.TabBarHeight != prev.appearance.TabBarHeight
 	widthChanged := prev.appearance.TabWidth != "" && s.appearance.TabWidth != prev.appearance.TabWidth

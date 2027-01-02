@@ -583,3 +583,80 @@ func TestRestoreReconcilesRosterBeforePublishing(t *testing.T) {
 		t.Fatalf("restore left stale runtime fields: %+v", entry)
 	}
 }
+
+// A .id switch updates the published roster immediately instead of waiting
+// for the next unrelated title or layout change.
+func TestPollPanelIDPublishesRoster(t *testing.T) {
+	dir := t.TempDir()
+	old := newID()
+	newer := newID()
+	tb := &tab{id: old, channel: filepath.Join(dir, "1.close"), attached: true}
+	a := &app{tabs: []*tab{tb}, active: tb, controlDir: dir, folder: "proj"}
+	a.writeRoster()
+	if err := os.WriteFile(tb.channel+".id", []byte(newer), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.pollPanel()
+	if tb.id != newer {
+		t.Fatalf("tab id = %q, want %q", tb.id, newer)
+	}
+	doc, ok := readRosterFile(dir)
+	if !ok || len(doc.Tabs) != 1 || doc.Tabs[0].ID != newer {
+		t.Fatalf("roster not republished after .id switch: ok=%v %+v", ok, doc)
+	}
+}
+
+// A failed atomic rename must leave the destination untouched, keep the temp
+// file, and retry on the next writeRoster instead of falling back to an
+// in-place write that readers could observe half-written.
+func TestWriteRosterRetriesAfterRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	tb := &tab{id: newID(), channel: filepath.Join(dir, "1.close"), attached: true}
+	a := &app{tabs: []*tab{tb}, active: tb, controlDir: dir, folder: "proj"}
+	// Make the destination un-renameable by occupying it with a directory.
+	dst := filepath.Join(dir, rosterFile)
+	if err := os.Mkdir(dst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(dst, "keep")
+	if err := os.WriteFile(sentinel, []byte("intact"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.writeRoster()
+	if a.rosterLast != "" {
+		t.Fatalf("failed write must not be remembered as published: %q", a.rosterLast)
+	}
+	if _, err := os.Stat(dst + ".tmp"); err != nil {
+		t.Fatalf("temp roster should be kept for the next write: %v", err)
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "intact" {
+		t.Fatalf("destination was modified in place: %q %v", b, err)
+	}
+	// Removing the blocker lets the next write succeed and publish valid JSON.
+	if err := os.RemoveAll(dst); err != nil {
+		t.Fatal(err)
+	}
+	a.writeRoster()
+	doc, ok := readRosterFile(dir)
+	if !ok || len(doc.Tabs) != 1 || doc.Tabs[0].ID != tb.id {
+		t.Fatalf("retry after rename failure did not publish: ok=%v %+v", ok, doc)
+	}
+	if _, err := os.Stat(dst + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temp file left behind after successful retry: %v", err)
+	}
+}
+
+func TestWriteRosterFileNeverWritesInPlace(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, rosterFile)
+	if err := os.Mkdir(dst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := writeRosterFile(dir, rosterDoc{Version: 1, Tabs: []rosterEntry{{ID: "a"}}}); ok {
+		t.Fatal("writeRosterFile reported success while destination was a directory")
+	}
+	info, err := os.Stat(dst)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("destination was replaced in place: %v %v", info, err)
+	}
+}
