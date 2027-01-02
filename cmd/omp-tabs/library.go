@@ -169,8 +169,8 @@ func (a *app) useLibrary(it *libraryItem) error {
 }
 
 func (a *app) openRole(it *libraryItem) error {
-	victim, err := a.tabLimitTarget()
-	if err != nil {
+	victim, confirmed, pending, err := a.guardTabLimit(func() error { return a.openRole(it) })
+	if err != nil || pending {
 		return err
 	}
 	t := &tab{id: newID(), role: it.Name, label: label{number: a.ordinaryTabCount() + 1}}
@@ -179,7 +179,10 @@ func (a *app) openRole(it *libraryItem) error {
 	if err := a.startTab(t); err != nil {
 		return err
 	}
-	a.placeNewTab(t, victim)
+	if a.placeNewTab(t, victim, confirmed) < 0 {
+		a.discardStartedTab(t)
+		return errors.New(local("无法替换标签，请重试", "Could not replace the tab. Try again."))
+	}
 	return nil
 }
 

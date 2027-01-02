@@ -354,13 +354,16 @@ export function createStateBeacon(emit) {
   const recent = [];
   let mode = "idle",
     seq = 0,
-    started = false;
+    started = false,
+    draft = false;
   const normalize = (next) => (next === "working" || next === "waiting" ? next : "idle");
-  function publish(state) {
-    seq++;
-    recent.push({ seq, state });
-    if (recent.length > 24) recent.shift();
-    const doc = { v: 1, seq, state, mode, recent: recent.map((entry) => ({ ...entry })) };
+  function emitDoc(state, advance) {
+    if (advance) {
+      seq++;
+      recent.push({ seq, state });
+      if (recent.length > 24) recent.shift();
+    }
+    const doc = { v: 1, seq, state, mode, draft, recent: recent.map((entry) => ({ ...entry })) };
     try {
       emit(JSON.stringify(doc));
     } catch {
@@ -373,23 +376,33 @@ export function createStateBeacon(emit) {
       if (!started) {
         started = true;
         mode = next;
-        publish(mode);
+        emitDoc(mode, true);
         return;
       }
       if (next === mode) return;
       mode = next;
-      publish(mode);
+      emitDoc(mode, true);
     },
     event(kind) {
       if (kind !== "message" && kind !== "done" && kind !== "error") return;
       if (kind === "done" || kind === "error") mode = "idle";
       started = true;
-      publish(kind);
+      emitDoc(kind, true);
     },
     reset() {
       started = true;
       mode = "idle";
-      publish("idle");
+      draft = false;
+      emitDoc("idle", true);
+    },
+    // Draft is a property of the composer, not a turn event: publish it in
+    // place without advancing the event sequence or the recent log.
+    setDraft(next) {
+      next = Boolean(next);
+      if (next === draft) return;
+      draft = next;
+      if (!started) return;
+      emitDoc(recent.length ? recent[recent.length - 1].state : mode, false);
     },
     mode: () => mode,
   };
@@ -410,8 +423,9 @@ export function installStateBeacon(pi, emit, options = {}) {
       if (ctx?.mode === "tui" && ctx?.agent?.kind === "main") fn(ev ?? {}, ctx);
     });
   const sync = () => {
-    if (waiting.size) return beacon.sync("waiting");
-    return beacon.sync(runtime());
+    if (waiting.size) beacon.sync("waiting");
+    else beacon.sync(runtime());
+    beacon.setDraft(typeof options.draft === "function" ? options.draft() : false);
   };
   const markWaiting = (key) => {
     waiting.add(key);
@@ -836,6 +850,7 @@ export default function tabHost(pi) {
       shouldMarkDone: () => !buddyGate.suppressCompletion,
       shouldMarkMessage: () => !buddyGate.suppressCompletion,
       onTurnSettled: () => { buddyGate.suppressCompletion = false; },
+      draft: () => Boolean(active?.ui?.getEditorText?.()?.length),
       runtime: () => {
         if (!active) return "idle";
         if (

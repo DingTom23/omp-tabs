@@ -141,11 +141,13 @@ func (a *app) cleanup() {
 }
 
 // retireTab stops a tab that was replaced at the tab limit. It first asks the
-// extension to close normally (confirming an active turn or draft) so OMP can
-// dispose the session cleanly, and falls back to stopping the process tree if
-// the session does not exit in time. The channel and claim are released after
+// extension to close normally so OMP can dispose the session cleanly, and
+// falls back to stopping the process tree if the session does not exit in
+// time. Only when allowConfirm reports that the user explicitly approved
+// replacing this tab does it confirm an active turn or draft; an unconfirmed
+// busy reply is never auto-confirmed. The channel and claim are released after
 // the process is gone, so a later open of the same session cannot race it.
-func retireTab(t *tab) {
+func retireTab(t *tab, allowConfirm bool) {
 	go func() {
 		if t.channel != "" {
 			_ = os.WriteFile(t.channel, []byte(fmt.Sprintf("close %d", time.Now().UnixMilli())), 0600)
@@ -159,7 +161,7 @@ func retireTab(t *tab) {
 				return
 			default:
 			}
-			if !confirmed && t.channel != "" {
+			if allowConfirm && !confirmed && t.channel != "" {
 				if b, err := os.ReadFile(t.channel); err == nil {
 					if s := string(b); s == "working" || s == "draft" {
 						_ = os.WriteFile(t.channel, []byte(fmt.Sprintf("confirm %d", time.Now().UnixMilli())), 0600)
