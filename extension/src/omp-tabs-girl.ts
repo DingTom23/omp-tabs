@@ -7,8 +7,10 @@
 //     bottom prompt area.
 //   - "icon": calm medium static portrait for lightweight / compact display.
 import { GIRL_AMBIENT, GIRL_ART, GIRL_ENTRANCE, GIRL_IDLE, GIRL_KEY_POSES } from "./omp-tabs-girl-art.ts";
+import { createGirlPetController, type GirlPetController, type PetSessionState } from "./omp-tabs-girl-pet.ts";
 
 export { GIRL_AMBIENT, GIRL_ART, GIRL_ENTRANCE, GIRL_IDLE, GIRL_KEY_POSES };
+export { createGirlPetController, type GirlPetController, type PetSessionState };
 
 export const GIRL_QUAD_CHARS = [
   " ", "▘", "▝", "▀",
@@ -364,12 +366,29 @@ export function installGirl(pi: any, options: any = {}) {
   if (typeof pi?.registerCommand !== "function") return false;
   const readEnv = () => options.env ?? process.env;
   const rand = options.random ?? Math.random;
+  const pet: GirlPetController = options.pet ?? createGirlPetController({
+    enabled: readEnv().OMP_TABS_GIRL_PET === "1",
+    rand,
+  });
 
   pi.registerCommand("girl", {
-    description: readEnv().OMP_TABS_LANG === "zh" ? "彩蛋：像素书虫少女展示台（/girl [icon]）" : "Easter egg: pixel bookworm girl stage (/girl [icon])",
+    description: readEnv().OMP_TABS_LANG === "zh"
+      ? "彩蛋：像素书虫少女（/girl [icon | pet]）"
+      : "Easter egg: pixel bookworm girl (/girl [icon | pet])",
     handler: async (args: any, ctx: any) => {
       const tokens = String(args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
       const en = tokens.includes("en") ? true : (tokens.includes("zh") || tokens.includes("中文")) ? false : readEnv().OMP_TABS_LANG !== "zh";
+      if (tokens.includes("pet") || tokens.includes("chibi")) {
+        const next = tokens.includes("off") ? false : tokens.includes("on") ? true : !pet.isEnabled();
+        pet.setEnabled(next, ctx);
+        ctx?.ui?.notify?.(
+          next
+            ? (en ? "Chibi bookworm pet is now roaming above your prompt!" : "Q版书虫小人已跳上输入框屋顶开始巡逻！")
+            : (en ? "Chibi bookworm pet tucked away." : "Q版书虫小人已收起。"),
+          "info",
+        );
+        return;
+      }
       const initialLayout: "welcome" | "icon" = tokens.includes("icon") || tokens.includes("static") ? "icon" : "welcome";
 
       const schedule = options.schedule ?? ((fn: () => void, ms: number) => {
@@ -514,7 +533,7 @@ export function installGirl(pi: any, options: any = {}) {
       ctx?.ui?.notify?.(plainGirlArt("side_3q", "sm").join("\n"), "info");
     },
   });
-  return true;
+  return pet;
 }
 
 // Standalone OMP extension entry:

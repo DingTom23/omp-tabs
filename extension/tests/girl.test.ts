@@ -13,6 +13,15 @@ import girlExtension, {
   renderGirlArt,
   renderGirlScreen,
 } from "../src/omp-tabs-girl.ts";
+import {
+  GIRL_PET_WIDGET_KEY,
+  GirlPetEngine,
+  PET_ROWS,
+  PET_SPRITES,
+  PET_WIDTH,
+  createGirlPetController,
+  renderPetSprite,
+} from "../src/omp-tabs-girl-pet.ts";
 
 const stripAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 const truecolor = { depth: "truecolor", fg: (_token: string, text: string) => text };
@@ -104,7 +113,7 @@ test("/girl command plays entrance into living idle loop and toggles welcome/ico
   const clock = fakeClock();
   const commands = new Map<string, any>();
   const pi = { registerCommand: (name: string, def: any) => commands.set(name, def) };
-  expect(installGirl(pi, { schedule: clock.schedule, cancel: clock.cancel, random: () => 0.1, env: { OMP_TABS_LANG: "zh" } })).toBe(true);
+  expect(installGirl(pi, { schedule: clock.schedule, cancel: clock.cancel, random: () => 0.1, env: { OMP_TABS_LANG: "zh" } })).toBeTruthy();
   expect(commands.has("girl")).toBe(true);
 
   let closed = false;
@@ -150,7 +159,65 @@ test("/girl command plays entrance into living idle loop and toggles welcome/ico
 
 test("default export installs /girl for standalone extension usage", () => {
   const registered: string[] = [];
-  expect(girlExtension({ registerCommand: (name: string) => registered.push(name) })).toBe(true);
+  expect(girlExtension({ registerCommand: (name: string) => registered.push(name) })).toBeTruthy();
   expect(registered).toEqual(["girl"]);
   expect(GIRL_KEY_POSES).toEqual(["peek", "front", "front_push", "cheek", "shh", "side_3q"]);
+});
+
+test("mini chibi pet renders 7-row half-block sprites, walks, peeks on typing, jumps on done", () => {
+  for (const name of Object.keys(PET_SPRITES)) {
+    const right = renderPetSprite(name, { flipX: false, truecolor: true });
+    const left = renderPetSprite(name, { flipX: true, truecolor: true });
+    expect(right.length).toBe(PET_ROWS);
+    expect(left.length).toBe(PET_ROWS);
+    expect(stripAnsi(right[3]).length).toBe(PET_WIDTH);
+  }
+
+  const engine = new GirlPetEngine({ width: 80, rand: () => 0.2 });
+  const x0 = engine.x;
+  engine.forceAction("walk", 20);
+  engine.step();
+  engine.step();
+  expect(engine.x).not.toBe(x0);
+
+  // Typing makes her trot over & peek curiously
+  engine.setSessionState("typing");
+  for (let i = 0; i < 40; i++) engine.step();
+  expect(engine.activity).toBe("peek");
+
+  // Working switches to busy mode
+  engine.setSessionState("working");
+  engine.step();
+  expect(engine.activity).toBe("busy");
+
+  // Done triggers celebratory jump!
+  engine.setSessionState("done");
+  engine.step();
+  expect(engine.activity).toBe("jump");
+});
+
+test("/girl pet toggles aboveEditor widget on and off cleanly", async () => {
+  const commands = new Map<string, any>();
+  const pi = { registerCommand: (name: string, def: any) => commands.set(name, def) };
+  const widgets = new Map<string, any>();
+  const notices: string[] = [];
+  const ctx = {
+    mode: "tui",
+    ui: {
+      size: () => ({ cols: 100, rows: 30 }),
+      setWidget: (key: string, val: any, opts?: any) => widgets.set(key, { val, opts }),
+      notify: (msg: string) => notices.push(msg),
+    },
+  };
+
+  const pet = installGirl(pi, { env: { OMP_TABS_LANG: "zh" } });
+  expect(pet).toBeTruthy();
+
+  await commands.get("girl").handler("pet", ctx);
+  expect(widgets.get(GIRL_PET_WIDGET_KEY)?.opts?.placement).toBe("aboveEditor");
+  expect(widgets.get(GIRL_PET_WIDGET_KEY)?.val?.length).toBe(PET_ROWS);
+
+  await commands.get("girl").handler("pet off", ctx);
+  expect(widgets.get(GIRL_PET_WIDGET_KEY)?.val).toBeUndefined();
+  expect(notices.length).toBe(2);
 });
