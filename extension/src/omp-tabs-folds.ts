@@ -2113,6 +2113,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     standalone = new Set(),
     noticeKeys = new WeakMap();
   let last,
+    // Draft calls already streaming into the run when a visible rule notice
+    // was drawn; they finish placing in that run before the next one starts.
+    ruleSplit,
     lastCompaction = "",
     serial = 0,
     noticeSerial = 0,
@@ -2623,6 +2626,10 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const owner = tail?.owner ?? tail;
     return !!owner?.done && !!owner.result?.details?.changesOmitted;
   }
+  function breakRun() {
+    last = undefined;
+    ruleSplit = undefined;
+  }
   function add(id, name, args, started = false) {
     // A hidden call never enters a group, splits a run or buries the live group.
     if (hiddenTools[name]) return;
@@ -2633,7 +2640,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       if (id && !started && !loading) standalone.add(id);
       if (id) detachDraft(id, true);
       pendingGroup = undefined;
-      last = undefined;
+      breakRun();
       // Its card goes below the newest group.
       if (front && !front.buried) {
         front.buried = true;
@@ -2643,10 +2650,19 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     if (calls.has(id)) return;
     const prevRec = detachDraft(id, false);
+    if (ruleSplit) {
+      if (ruleSplit.group !== last) ruleSplit = undefined;
+      else if (!ruleSplit.ids.has(id)) {
+        // A call that was not streaming when the notice was drawn belongs
+        // below the notice.
+        ruleSplit = undefined;
+        last = undefined;
+      }
+    }
     // A change that settled while its own reply still streamed does not end
     // the run: the restored transcript reads the whole reply before any result.
     const tail = last?.items.at(-1);
-    if (endsRun(tail) && !early.has(tail.owner ?? tail)) last = undefined;
+    if (endsRun(tail) && !early.has(tail.owner ?? tail)) breakRun();
     if (!last) {
       last = { seq: ++serial, items: [], open: false };
       groups.set(last.seq, last);
@@ -2696,6 +2712,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       bringUp(last);
     }
     refresh(last);
+    if (ruleSplit?.group === last) {
+      ruleSplit.ids.delete(id);
+      if (!ruleSplit.ids.size) {
+        ruleSplit = undefined;
+        last = undefined;
+      }
+    }
   }
 
   // Move an item, and everything after it in its run, into a new run. Only
@@ -2858,7 +2881,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   function startRun(m) {
     const first = m.content.find((part) => part.type === "toolCall" && calls.has(part.id));
     if (!first) {
-      last = undefined;
+      breakRun();
       return;
     }
     splitAt(calls.get(first.id));
@@ -2878,7 +2901,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       // Late diagnostics join the group that caused them (or fall back to a
       // notice); the presenter decides, so they never split a run here.
       if (m.role === "custom" && m.customType === "lsp-late-diagnostic") return;
-      last = undefined;
+      breakRun();
       return;
     }
     if (requestNoted(m)) startRun(m);
@@ -2887,7 +2910,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     let split = false;
     for (const part of m.content) {
       if (part.type === "text" && part.text?.trim()) {
-        last = undefined;
+        breakRun();
         split = true;
       }
       if (part.type !== "toolCall") continue;
@@ -2922,6 +2945,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     groups.clear();
     serial = 0;
     last = front = undefined;
+    ruleSplit = undefined;
     clearDrafts(false);
     streamingText = false;
     busy = false;
@@ -3213,7 +3237,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   on("session_compact", () => {
     clearDrafts(true);
     streamingText = false;
-    last = undefined;
+    breakRun();
     early.clear();
   });
   on("agent_start", () => {
@@ -3221,7 +3245,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     tools = undefined;
     clearDrafts(true);
     streamingText = false;
-    last = undefined;
+    breakRun();
     early.clear();
     settleFront();
     busy = true;
@@ -3290,7 +3314,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   });
   on("tool_execution_end", (ev) => finish(ev.toolCallId, ev.result, ev.isError));
   on("agent_end", () => {
-    last = undefined;
+    breakRun();
     early.clear();
     standalone.clear();
     streamingText = false;
@@ -3305,7 +3329,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   on("irc_message", (ev, ctx) => {
     persistIncoming(ev?.message, ctx);
   });
-  on("todo_reminder", () => { last = undefined; });
+  on("todo_reminder", () => { breakRun(); });
   pi.on("agent_view_changed", () => {
     if (!owner?.ui?.getToolsExpanded) return;
     const next = Boolean(owner.ui.getToolsExpanded());
@@ -3516,11 +3540,19 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         (m.role === "custom" || m.role === "hookMessage") &&
         m.customType !== "lsp-late-diagnostic"
       )
-        last = undefined;
+        breakRun();
       // A rule notice only separates runs when OMP actually draws the event
       // block; silent developer-role reminders leave no row between calls.
-      else if (!wasSeen && block.type === "event" && block.event?.type === "ttsr_triggered" && block.event.rules?.length)
-        last = undefined;
+      // A call can already be streaming into the run when its rule notice is
+      // drawn: keep those drafts in their run, then split once they settle so
+      // the notice still separates the calls that follow it.
+      else if (!wasSeen && block.type === "event" && block.event?.type === "ttsr_triggered" && block.event.rules?.length) {
+        if (last?.drafts?.length) {
+          const ids = ruleSplit?.group === last ? ruleSplit.ids : new Set();
+          for (const draft of last.drafts) ids.add(draft.id);
+          ruleSplit = { group: last, ids };
+        } else breakRun();
+      }
       seenIds.add(block.id);
     }
     // Returning "full" for every seen block flips presentationOf() between
@@ -3531,7 +3563,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (card && block.id) {
       if (card.diagnostic) {
         if (attachDiagnostic(block, card)) return "hidden";
-        if (!wasSeen) last = undefined;
+        if (!wasSeen) breakRun();
       }
       if (card.todoError) todoErrors.add(card.todoError);
       const key = noticeKey(block);

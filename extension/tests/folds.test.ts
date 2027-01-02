@@ -790,6 +790,63 @@ test("a silent rule reminder never splits a run; only a visible rule notice does
   shown.fire("session_shutdown");
 });
 
+test("a visible rule notice keeps the streaming call that triggered it in its run", async () => {
+  const before = run(["a1", "a2"]);
+  const edit = { type: "toolCall", id: "e3", name: "edit", arguments: { input: "@@:open sample.ts" } };
+  const trigger = { role: "assistant", content: [edit] };
+  const text = { role: "assistant", content: [{ type: "text", text: "Next." }] };
+  const after = run(["a3"]);
+  const labels = async () => ({ labels: true, dispose() {} });
+  const live = setup("en", {}, [], undefined, labels);
+  await live.started;
+  live.fire("agent_start");
+  live.fire("message_end", { message: before });
+  for (const id of ["a1", "a2"]) {
+    live.call("bash", id);
+    live.fire("tool_execution_end", { toolCallId: id, result: { content: [{ type: "text", text: "ok" }] } });
+  }
+  // OMP draws the streaming toolCall block before the rule notice for its args
+  // and confirms the call through message_end only after that notice.
+  live.show("edit", "e3", { args: edit.arguments });
+  const notice = live.draw({
+    type: "event",
+    id: "ttsr_triggered:1",
+    event: { type: "ttsr_triggered", rules: [{ name: "sample" }] },
+  });
+  expect(labelText(notice)).toContain("Rule");
+  live.fire("message_end", { message: trigger });
+  live.fire("tool_execution_start", { toolCallId: "e3", toolName: "edit", args: edit.arguments });
+  live.fire("tool_execution_end", { toolCallId: "e3", result: { content: [{ type: "text", text: "ok" }] } });
+  live.fire("message_end", { message: text });
+  live.fire("message_end", { message: after });
+  live.call("bash", "a3");
+  expect(labelText(live.show("bash", "a1"))).toContain("3 actions  #1");
+  expect(live.show("edit", "e3")).toBe("hidden");
+  expect(labelText(live.show("bash", "a3"))).toContain("#2.1");
+  live.fire("session_shutdown");
+
+  const restored = setup(
+    "en",
+    {
+      getBranch: () => [
+        { type: "message", message: before },
+        { type: "message", message: trigger },
+        { type: "ttsr_injection", injectedRules: ["sample"] },
+        { type: "message", message: text },
+        { type: "message", message: after },
+      ],
+    },
+    [],
+    undefined,
+    labels,
+  );
+  await restored.started;
+  expect(labelText(restored.show("bash", "a1"))).toContain("3 actions  #1");
+  expect(restored.show("edit", "e3")).toBe("hidden");
+  expect(labelText(restored.show("bash", "a3"))).toContain("#2.1");
+  restored.fire("session_shutdown");
+});
+
 // OMP draws nothing for a hidden custom message (a mid-run todo nudge, an
 // injected rule), so the commands around it stay one run, live and restored.
 test("a hidden custom message never splits a run, live or restored, while a visible one does", () => {
