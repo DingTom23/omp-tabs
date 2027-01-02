@@ -573,22 +573,33 @@ func (a *app) buddyRequestClose(t *tab) {
 		a.remove(t, nil)
 		return
 	}
-	if !t.closeSent.IsZero() {
-		return
-	}
-	if t.channel == "" {
-		a.remove(t, nil)
+	if a.isRetiring(t) {
 		return
 	}
 	now := time.Now()
-	if err := os.WriteFile(t.channel, fmt.Appendf(nil, "close %d", now.UnixMilli()), 0600); err != nil {
-		// A dead or missing channel cannot be asked politely; drop the tab.
-		a.remove(t, nil)
-		return
+	asked := false
+	if t.channel != "" {
+		if err := os.WriteFile(t.channel, fmt.Appendf(nil, "close %d", now.UnixMilli()), 0600); err == nil {
+			asked = true
+		}
 	}
 	t.closeSent = now
 	t.closeHint = ""
 	a.barDirty = true
+	if t.process == nil {
+		// No live process in this window: drop the tab only when it could
+		// not be asked to close.
+		if !asked {
+			a.remove(t, nil)
+		}
+		return
+	}
+	if !asked {
+		// A dead or missing channel cannot be asked politely; the tracked
+		// retirement force-stops the live process before releasing its claim.
+		t.closeHint = local("正在关闭…", "Closing…")
+	}
+	a.retireTrackedTab(t, asked)
 }
 
 func (a *app) resetBuddy() {

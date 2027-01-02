@@ -76,6 +76,7 @@ type tab struct {
 	closeSent, confirm                    time.Time
 	label
 	process *os.Process
+	tree    processTree
 	p       pty.Pty
 	vt      *cvt.Emulator
 	modes   map[int]bool
@@ -185,6 +186,7 @@ type app struct {
 	buddyResetPending bool
 	buddyPurgePending bool
 	buddyReturn       *tab
+	retiring          map[*tab]*retireJob
 	rosterLast        string
 	ompCfg            ompAppearanceConfig
 	runtimeTheme      *runtimeThemeReport
@@ -356,6 +358,9 @@ func (a *app) tabCommandArgs(t *tab) (args []string, overlayEnv string) {
 }
 
 func (a *app) startTab(t *tab) error {
+	if err := a.awaitRetirement(t.id); err != nil {
+		return fmt.Errorf(local("无法终止旧会话进程：%w", "Could not stop previous session process: %w"), err)
+	}
 	claim, err := a.storage.claim(t.id)
 	if err != nil {
 		return fmt.Errorf(local("无法独占会话：%w", "Cannot claim session: %w"), err)
@@ -408,11 +413,17 @@ func (a *app) startTab(t *tab) error {
 		p.Close()
 		return err
 	}
+	t.process = cmd.Process
+	if err = attachProcessTree(t); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		p.Close()
+		return fmt.Errorf(local("无法跟踪会话进程：%w", "Cannot track session process: %w"), err)
+	}
 	afterStart(p)
 	t.claim = claim
 	// The conversation records its role; later starts resume it as is.
 	t.launchRole, t.launchModel, t.launchEffort = "", "", ""
-	t.process = cmd.Process
 	t.p = p
 	t.vt = cvt.NewEmulator(a.w, a.h)
 	t.evicted = 0
@@ -1484,6 +1495,14 @@ func (a *app) selectAfterExit(start int) *tab {
 // on their own: when none is left to run, the launcher ends with the error.
 func (a *app) exited(t *tab, err error) {
 	idx := slices.Index(a.tabs, t)
+	if idx < 0 {
+		return
+	}
+	// A tracked retirement owns process death and releases its claim only
+	// after the whole tree is gone; the retirement poll removes the tab.
+	if a.isRetiring(t) {
+		return
+	}
 	if err == nil || !t.closeSent.IsZero() || t.closing || !sessionUUID.MatchString(t.id) || idx < 0 {
 		a.remove(t, err)
 		return
@@ -1564,6 +1583,19 @@ func (a *app) exited(t *tab, err error) {
 }
 
 func (a *app) remove(t *tab, err error) {
+	if t == nil {
+		return
+	}
+	if a.isRetiring(t) {
+		return
+	}
+	// Never release a live process's claim/channel: stop its tree first.
+	if t.process != nil && !tabProcessDone(t) && !processTreeStopped(t) {
+		if err := stopTabProcess(t, stopOptions{ask: true, grace: tabRetireGrace}); err != nil {
+			a.alert(local("无法终止会话进程：", "Could not stop session process: ") + err.Error())
+			return
+		}
+	}
 	idx := slices.Index(a.tabs, t)
 	if idx < 0 {
 		return

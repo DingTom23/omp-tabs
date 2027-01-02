@@ -67,6 +67,7 @@ func (a *app) chime(cue string) {
 }
 
 func (t *tab) removeChannel() {
+	releaseProcessTree(t)
 	t.releaseReservation()
 	if t.claim != nil {
 		_ = t.claim.Close()
