@@ -11,7 +11,7 @@ import { installProjectMcp } from "./omp-tabs-mcp.ts";
 import { installFolds } from "./omp-tabs-folds.ts";
 import { installLibrary } from "./omp-tabs-library.ts";
 import { installWatch } from "./omp-tabs-views.ts";
-import { appearance } from "./omp-tabs-look.ts";
+import { appearance, applyAppearanceLook } from "./omp-tabs-look.ts";
 import { installProgress } from "./omp-tabs-progress.ts";
 import { canonicalModel, installSubsessions } from "./omp-tabs-subsessions.ts";
 import { installIrc } from "./omp-tabs-irc.ts";
@@ -714,6 +714,17 @@ export function normalizeQueueDelivery(value) {
   return v === "all" || v === "one-at-a-time" ? v : "default";
 }
 
+// Apply one complete .look snapshot. Deleted/invalid appearance fields reset
+// to defaults; queue delivery falls back to default; ompTheme stays one-shot.
+export function applyLookPayload(next, live = {}) {
+  applyAppearanceLook(next);
+  live.statusEffort?.refresh?.();
+  live.queueSync?.update?.(normalizeQueueDelivery(next?.queueDelivery), live.active);
+  const theme = typeof next?.ompTheme === "string" ? next.ompTheme.trim() : "";
+  if (theme) void live.themeBridge?.applyTheme?.(theme, live.active);
+  live.toggle?.restyle?.();
+}
+
 export function createQueueDeliverySync(pi, initialMode = "default") {
   let mode = normalizeQueueDelivery(initialMode);
   const defaults = new WeakMap();
@@ -913,14 +924,7 @@ export default function tabHost(pi) {
           renameSync(look, look + ".read");
           const data = readFileSync(look + ".read", "utf8");
           unlinkSync(look + ".read");
-          const next = JSON.parse(data);
-          for (const k of Object.keys(appearance)) if (typeof next[k] === typeof appearance[k]) appearance[k] = next[k];
-          statusEffort.refresh();
-          if (typeof next.queueDelivery === "string") queueSync.update(next.queueDelivery, active);
-          if (typeof next.ompTheme === "string" && next.ompTheme.trim()) {
-            void themeBridge.applyTheme(next.ompTheme.trim(), active);
-          }
-          toggle?.restyle();
+          applyLookPayload(JSON.parse(data), { statusEffort, queueSync, active, themeBridge, toggle });
         } catch {
           // The window can disappear while we read.
         }

@@ -5,33 +5,99 @@
 
 export const DOT = "●";
 const FLASH_MS = 600;
-export const appearance = (() => {
-  const defaults = {
-    motion: "subtle",
-    liveGroup: "auto",
-    outputPreview: 2,
-    highlightFailures: true,
-    detailRows: 0,
-    detailStyle: "gutter",
-    detailLineNumbers: true,
-    accentOverride: "",
-    statusEffort: "",
-    chimeAfter: 5,
-    nativeHint: "Esc → Ctrl+O",
-    triggers: {
-      hookBack: true,
-      newCommit: false,
-      schedule: false,
-      scheduleMinutes: 60,
-      tabCompleted: false,
-    },
+const HEX_RE = /^#[0-9a-f]{6}$/i;
+const TRIGGER_MIN_MINUTES = 5;
+const TRIGGER_MAX_MINUTES = 1440;
+export const DEFAULT_TRIGGER_CONFIG = Object.freeze({
+  hookBack: true,
+  newCommit: false,
+  schedule: false,
+  scheduleMinutes: 60,
+  tabCompleted: false,
+});
+
+export function normalizeTriggerConfig(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const bool = (value, fallback) => {
+    if (typeof value === "boolean") return value;
+    if (typeof value === "string") {
+      const text = value.trim().toLowerCase();
+      if (["on", "true", "1", "yes"].includes(text)) return true;
+      if (["off", "false", "0", "no"].includes(text)) return false;
+    }
+    return fallback;
   };
+  const minutes =
+    typeof source.scheduleMinutes === "number"
+      ? source.scheduleMinutes
+      : typeof source.scheduleMinutes === "string" && source.scheduleMinutes.trim()
+        ? Number(source.scheduleMinutes)
+        : NaN;
+  const scheduleMinutes = Number.isFinite(minutes)
+    ? Math.min(TRIGGER_MAX_MINUTES, Math.max(TRIGGER_MIN_MINUTES, Math.round(minutes)))
+    : DEFAULT_TRIGGER_CONFIG.scheduleMinutes;
+  return {
+    hookBack: bool(source.hookBack, DEFAULT_TRIGGER_CONFIG.hookBack),
+    newCommit: bool(source.newCommit, DEFAULT_TRIGGER_CONFIG.newCommit),
+    schedule: bool(source.schedule, DEFAULT_TRIGGER_CONFIG.schedule),
+    scheduleMinutes,
+    tabCompleted: bool(source.tabCompleted, DEFAULT_TRIGGER_CONFIG.tabCompleted),
+  };
+}
+
+function normalizeStatusEffort(value) {
+  const raw = typeof value === "string" ? value.trim().toLowerCase().replace(/\s+/g, " ") : "";
+  if (!raw) return "";
+  if (raw === "off" || raw === "left" || raw === "right") return raw;
+  const match = /^(left|right) (\d+)$/.exec(raw);
+  if (!match) return "";
+  const index = Number(match[2]);
+  return index >= 0 && index <= 99 ? `${match[1]} ${index}` : "";
+}
+
+function numberIn(value, low, high, fallback) {
+  return typeof value === "number" && Number.isInteger(value) && value >= low && value <= high ? value : fallback;
+}
+
+// Normalize a .look payload (or the startup environment) into a complete
+// appearance snapshot. Missing, null or invalid fields fall back to defaults,
+// so deleting a setting clears it instead of leaving stale extension state.
+export function normalizeAppearance(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const detailRows = numberIn(source.detailRows, 0, 40, 0);
+  const motion = typeof source.motion === "string" ? source.motion : "";
+  const detailStyle = typeof source.detailStyle === "string" ? source.detailStyle : "";
+  const accent = typeof source.accentOverride === "string" ? source.accentOverride.trim() : "";
+  return {
+    motion: ["full", "subtle", "off"].includes(motion) ? motion : "subtle",
+    liveGroup: source.liveGroup === "collapsed" ? "collapsed" : "auto",
+    outputPreview: numberIn(source.outputPreview, 0, 8, 2),
+    highlightFailures: typeof source.highlightFailures === "boolean" ? source.highlightFailures : true,
+    detailRows: detailRows === 0 || detailRows >= 3 ? detailRows : 0,
+    detailStyle: ["gutter", "surface", "minimal"].includes(detailStyle) ? detailStyle : "gutter",
+    detailLineNumbers: typeof source.detailLineNumbers === "boolean" ? source.detailLineNumbers : true,
+    accentOverride: HEX_RE.test(accent) ? accent.toLowerCase() : "",
+    statusEffort: normalizeStatusEffort(source.statusEffort),
+    chimeAfter: numberIn(source.chimeAfter, 0, 600, 5),
+    nativeHint:
+      typeof source.nativeHint === "string" && source.nativeHint.trim() ? source.nativeHint : "Ctrl+Shift+O",
+    triggers: normalizeTriggerConfig(source.triggers),
+  };
+}
+
+export const appearance = (() => {
   try {
-    return { ...defaults, ...JSON.parse(process.env.OMP_TABS_APPEARANCE || "{}") };
+    return normalizeAppearance(JSON.parse(process.env.OMP_TABS_APPEARANCE || "{}"));
   } catch {
-    return defaults;
+    return normalizeAppearance({});
   }
 })();
+
+export function applyAppearanceLook(raw) {
+  const next = normalizeAppearance(raw);
+  for (const key of Object.keys(next)) appearance[key] = next[key];
+  return next;
+}
 
 // Painters are shared by every session in the process. Keep one chain per role
 // in a store shared across /reload module loads, keyed by the painter module
@@ -113,7 +179,6 @@ const HEX_RGB_CACHE = new Map();
 const FG_ESC_CACHE = new Map();
 const BG_ESC_CACHE = new Map();
 const MAX_COLOR_CACHE = 1024;
-const HEX_RE = /^#[0-9a-f]{6}$/i;
 const ASCII_RE = /^[\x20-\x7e]*$/;
 const PALETTE_CACHE = new WeakMap();
 const LOOK_CACHE = new WeakMap();

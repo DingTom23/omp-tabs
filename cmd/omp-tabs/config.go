@@ -184,8 +184,8 @@ type appearanceSettings struct {
 	DetailRows        int    `json:"detailRows"` // 0 follows the window height
 	DetailStyle       string `json:"detailStyle"`
 	DetailLineNumbers bool   `json:"detailLineNumbers"`
-	AccentOverride    string `json:"accentOverride,omitempty"`
-	StatusEffort      string `json:"statusEffort,omitempty"` // side [index] rendered by the extension
+	AccentOverride    string `json:"accentOverride"`
+	StatusEffort      string `json:"statusEffort"` // side [index] rendered by the extension
 	// Launcher-only preferences. They never reach the extension's .look.
 	TabBarHeight int    `json:"-"`
 	TabWidth     string `json:"-"`
@@ -211,7 +211,9 @@ func (s settings) nativeHint() string {
 	return "Esc → Ctrl+O"
 }
 
-// look is what the extension in each tab needs to know.
+// look is what the extension in each tab needs to know. Every field except
+// the one-shot ompTheme is emitted even when empty or default so the
+// extension can clear a previous value instead of keeping stale state.
 func (s settings) look() []byte {
 	return s.lookWithTheme("")
 }
@@ -221,8 +223,8 @@ func (s settings) lookWithTheme(ompTheme string) []byte {
 		appearanceSettings
 		ChimeAfter    int             `json:"chimeAfter"`
 		NativeHint    string          `json:"nativeHint"`
-		QueueDelivery string          `json:"queueDelivery,omitempty"`
-		OmpTheme      string          `json:"ompTheme,omitempty"`
+		QueueDelivery string          `json:"queueDelivery"`
+		OmpTheme      string          `json:"ompTheme,omitempty"` // one-shot theme switch, never a state reset
 		Triggers      triggerSettings `json:"triggers"`
 	}{s.appearance, s.sound.after, s.nativeHint(), s.queueMode(), ompTheme, s.triggers})
 	return data
