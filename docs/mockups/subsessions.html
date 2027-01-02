@@ -641,23 +641,8 @@
           <button class="choice danger" type="button" data-action="approve" data-choice="deny">拒绝</button>
         </div>
       </div>` : "";
-    let placeholder, hintLeft;
-    if (sub.state === "running") {
-      placeholder = `发消息给 ${sub.name}（运行中，将在下一步边界送达，不打断当前工具）`;
-      hintLeft = "Enter 发送 · 消息排队后进入子模型上下文";
-    } else if (sub.state === "waiting") {
-      placeholder = `发消息给 ${sub.name}（等待批准；批准后送达）`;
-      hintLeft = "Enter 发送 · 先在上方处理批准";
-    } else if (sub.state === "completed") {
-      placeholder = `继续询问 ${sub.name}（保留上下文）…`;
-      hintLeft = "Enter 发送 · 恢复同一上下文并自动回报结果";
-    } else if (sub.state === "failed") {
-      placeholder = `发消息让 ${sub.name} 继续（保留失败前的上下文）…`;
-      hintLeft = "Enter 发送 · 重新开始一轮并自动回报结果";
-    } else {
-      placeholder = `发消息让 ${sub.name} 继续（保留已完成的上下文）…`;
-      hintLeft = "Enter 发送 · 从取消处继续并自动回报结果";
-    }
+    const placeholder = `回复 ${sub.name}`;
+    const hintLeft = "Enter 发送";
     const nav = idx >= 0 ? `<span class="child-nav" aria-label="切换子会话"><button type="button" data-action="sibling" data-dir="-1" title="上一个子会话" aria-label="上一个子会话">‹</button><span>${idx + 1}/${S.subs.length}</span><button type="button" data-action="sibling" data-dir="1" title="下一个子会话" aria-label="下一个子会话">›</button></span>` : "";
     const metaEffort = sub.effort === "auto" ? `auto <span class="dim">→ ${esc(effortResolved(sub))}</span>` : esc(sub.effort);
     let doing;
