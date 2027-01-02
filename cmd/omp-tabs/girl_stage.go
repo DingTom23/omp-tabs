@@ -532,8 +532,9 @@ func regionHasText(lines []string, top, left, width, height int) bool {
 // girlStage holds the per-app compositor state for the Welcome portrait and
 // Mini Chibi Rooftop Pet.
 type girlStage struct {
-	mode string // "auto", "welcome", "pet", "off"
-	rng  *rand.Rand
+	mode       string // "auto", "welcome", "pet", "off"
+	activeKind string // "welcome" or "pet" (last actually rendered kind, keeps tickGirl in sync)
+	rng        *rand.Rand
 
 	// Welcome portrait animation state
 	welcomeTab    *tab
@@ -1070,8 +1071,9 @@ func (a *app) tickGirl(now time.Time, subview bool) {
 		t.girlChatted = true
 	}
 	reduceMotion := subMotionMode(a.settings.appearance.Motion) == "off"
-	useWelcome := a.girl.mode == girlModeWelcome || (a.girl.mode == girlModeAuto && !t.girlChatted)
-	if useWelcome {
+	wantWelcome := a.girl.mode == girlModeWelcome || (a.girl.mode == girlModeAuto && !t.girlChatted)
+	// If auto mode fell back to the chibi pet (e.g. compact terminal height), tick the pet!
+	if wantWelcome && a.girl.activeKind != "pet" {
 		if a.girl.tickWelcome(t, now, atlas, reduceMotion) {
 			a.dirty = true
 		}
@@ -1114,6 +1116,7 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 				left := max(0, a.w-sp.cols-rightMargin)
 				top := max(0, editorTopY-sp.rows)
 				if !regionHasText(paneLines, top, left, sp.cols, sp.rows) {
+					a.girl.activeKind = "welcome"
 					return &girlLayer{top: top, left: left, sprite: sp}
 				}
 			}
@@ -1128,11 +1131,13 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 				left := max(0, a.w-sp.cols-rightMargin)
 				top := max(belowStart, len(paneLines)-sp.rows)
 				if !regionHasText(paneLines, top, left, sp.cols, sp.rows) {
+					a.girl.activeKind = "welcome"
 					return &girlLayer{top: top, left: left, sprite: sp}
 				}
 			}
 		}
 		if a.girl.mode == girlModeWelcome {
+			a.girl.activeKind = "welcome"
 			return nil
 		}
 	}
@@ -1141,6 +1146,7 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 	if editorTopY < atlas.petRows {
 		return nil
 	}
+	a.girl.activeKind = "pet"
 	name := a.girl.petSpriteName()
 	var sp *girlSprite
 	if a.girl.petFacing < 0 {
