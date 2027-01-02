@@ -607,6 +607,35 @@ func TestLockImage(t *testing.T) {
 	}
 }
 
+func TestBrokerClientCloseReleasesSelfLock(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "probe.exe")
+	if err := os.WriteFile(path, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, h, err := lockImage(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &brokerClient{selfHandle: h}
+	c.close()
+	if c.selfHandle != 0 {
+		t.Fatal("self-lock handle was not cleared")
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatalf("self-lock handle still held after close: %v", err)
+	}
+	c.close() // closing twice is harmless
+}
+
 // The same in a real terminal: the echoed command line holds the pattern
 // long before the command prints it.
 func TestLocalTerminalWaitForSkipsEcho(t *testing.T) {

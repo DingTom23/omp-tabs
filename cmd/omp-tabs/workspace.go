@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -174,7 +175,7 @@ func openWorkspace(cwd string) (*workspace, checkpoint, error) {
 	slices.SortFunc(slots, func(a, b slot) int { return b.when.Compare(a.when) })
 	for _, s := range slots {
 		lock, e := lockSlot(s.file)
-		if e == lockBusy {
+		if lockBusyErr(e) {
 			continue
 		}
 		if e != nil {
@@ -186,7 +187,7 @@ func openWorkspace(cwd string) (*workspace, checkpoint, error) {
 	for i := 1; ; i++ {
 		file := filepath.Join(dir, fmt.Sprintf("window-%d.json", i))
 		lock, e := lockSlot(file)
-		if e == lockBusy {
+		if lockBusyErr(e) {
 			continue
 		}
 		if e != nil {
@@ -226,27 +227,50 @@ func (w *workspace) save(s checkpoint) error {
 	w.last = string(data)
 	return nil
 }
-func (w *workspace) ownedElsewhere(id string) bool {
+
+// lockBusyErr reports whether err is the OS refusing a non-blocking lock
+// because another process holds it, rather than an I/O or permission error.
+func lockBusyErr(err error) bool { return err != nil && (err == lockBusy || errors.Is(err, lockBusy)) }
+
+// ownerElsewhere reports whether another live window lists id. A busy lock
+// means that window is alive; other lock errors are returned as I/O errors so
+// callers do not misreport them as cross-window ownership.
+func (w *workspace) ownerElsewhere(id string) (bool, error) {
 	if w == nil {
-		return false
+		return false, nil
 	}
-	entries, _ := os.ReadDir(filepath.Dir(w.file))
+	dir := filepath.Dir(w.file)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
 	for _, entry := range entries {
-		file := filepath.Join(filepath.Dir(w.file), entry.Name())
-		if file == w.file || !isWindowSlot(entry.Name()) || entry.IsDir() {
+		file := filepath.Join(dir, entry.Name())
+		if file == w.file || !isWindowSlot(entry.Name()) || entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		saved := loadCheckpoint(file)
 		if saved.Buddy != id && !slices.Contains(saved.Tabs, id) {
 			continue
 		}
-		if f, err := lockSlot(file); err != nil {
-			return true
-		} else {
+		f, err := lockSlot(file)
+		if err == nil {
 			f.Close()
+			continue
 		}
+		if lockBusyErr(err) {
+			return true, nil
+		}
+		return false, err
 	}
-	return false
+	return false, nil
+}
+
+// ownedElsewhere keeps the boolean convenience for callers that only need to
+// avoid stealing a live tab. An I/O error is not treated as ownership.
+func (w *workspace) ownedElsewhere(id string) bool {
+	owned, err := w.ownerElsewhere(id)
+	return err == nil && owned
 }
 
 // Serialize simultaneous opens of a free session. Checkpoints alone have
@@ -305,27 +329,28 @@ func (a *app) saveLayout(active *tab) {
 	}
 }
 
-func (a *app) restore(saved checkpoint) error {
+func (a *app) restore(saved checkpoint) (err error) {
 	a.booting = true
 	defer func() {
 		a.booting = false
 		// Reconcile any roster left by an earlier crash before publishing
 		// this window's restored tabs.
 		a.reconcileStaleRoster()
-		a.checkpoint()
+		// On a total failure leave the original checkpoint untouched so its
+		// Active and layout can be retried once the lock or error clears.
+		if err == nil {
+			a.checkpoint()
+		}
 		a.writeRoster()
 	}()
 	pinned := make(map[string]bool, len(saved.Pinned))
 	for _, id := range saved.Pinned {
 		pinned[id] = true
 	}
-	var ids []string
-	for _, id := range saved.Tabs {
-		if a.storage.ownedElsewhere(id) {
-			continue
-		}
-		ids = append(ids, id)
-	}
+	// Keep every saved tab, including tabs locked by another window, as a
+	// placeholder. The deferred checkpoint then preserves the user's layout
+	// so a later click or launch can retry the tab once it is free.
+	ids := slices.Clone(saved.Tabs)
 	if len(ids) > maxOpenTabs {
 		// Older layouts could exceed the tab limit. Keep the selected tab,
 		// pinned tabs, then the earliest remaining tabs in their saved order.
@@ -384,37 +409,175 @@ func (a *app) restore(saved checkpoint) error {
 			a.buddy = cfg
 			a.buddyLoaded = true
 			a.buddyBootstrapped = true
-			if a.storage != nil && a.storage.ownedElsewhere(cfg.SessionID) {
+			owned, ownErr := a.ownedElsewhere(cfg.SessionID)
+			switch {
+			case ownErr != nil:
+				placeholder := a.newBuddyTab(true)
+				placeholder.failed, placeholder.stateError = true, true
+				a.tabs = slices.Insert(a.tabs, 0, placeholder)
+				a.renumberTabs()
+				a.alert(local("无法检查 Buddy 是否被占用（I/O 错误）：", "Could not check whether Buddy is open elsewhere (I/O error): ") + ownErr.Error())
+			case owned:
 				a.tabs = slices.Insert(a.tabs, 0, a.newBuddyTab(true))
 				a.renumberTabs()
 				a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
-			} else {
+			default:
 				b := a.newBuddyTab(false)
 				if err := a.startTab(b); err == nil {
 					a.tabs = slices.Insert(a.tabs, 0, b)
 					a.renumberTabs()
 					a.selectTab(0)
 					return nil
-				} else if len(a.tabs) == 0 {
-					return err
 				} else {
-					a.alert(err.Error())
+					placeholder := a.newBuddyTab(true)
+					placeholder.failed, placeholder.stateError = true, true
+					a.tabs = slices.Insert(a.tabs, 0, placeholder)
+					a.renumberTabs()
+					if lockBusyErr(err) || errors.Is(err, lockBusy) {
+						placeholder.stateError = false
+						a.alert(local("Buddy 的会话被占用（锁忙）：", "Buddy session is busy (lock held): ") + err.Error())
+					} else {
+						a.alert(local("Buddy 启动失败，已改开普通标签：", "Buddy failed to start; opened an ordinary tab instead: ") + err.Error())
+					}
 				}
 			}
 		}
 	}
-	i := slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.buddy && t.id == saved.Active })
-	if i < 0 {
-		i = slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.buddy })
+	sel := slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.buddy && t.id == saved.Active })
+	if sel < 0 {
+		sel = slices.IndexFunc(a.tabs, func(t *tab) bool { return !t.buddy })
 	}
-	if i < 0 {
-		return a.spawn()
+	if sel < 0 {
+		if err := a.spawn(); err != nil {
+			return err
+		}
+		return nil
 	}
-	if err := a.startTab(a.tabs[i]); err != nil {
-		return err
+	// Try the selected tab first, then every other ordinary tab. A locked or
+	// failing candidate stays dormant in the layout, and a busy lock is never
+	// taken from another window.
+	var skipped []restoreSkip
+	attempted := 0
+	order := make([]int, 0, len(a.tabs))
+	order = append(order, sel)
+	for i := range a.tabs {
+		if i != sel && !a.tabs[i].buddy {
+			order = append(order, i)
+		}
 	}
-	a.selectTab(i)
-	return nil
+	for _, i := range order {
+		t := a.tabs[i]
+		if t == nil || t.buddy || !t.dormant {
+			continue
+		}
+		if t.missingModel != "" {
+			skipped = append(skipped, restoreSkip{tab: t, kind: "start", detail: local("缺少模型配置", "model configuration missing")})
+			continue
+		}
+		owned, ownErr := a.ownedElsewhere(t.id)
+		if ownErr != nil {
+			t.failed = true
+			skipped = append(skipped, restoreSkip{tab: t, kind: "io", detail: ownErr.Error()})
+			continue
+		}
+		if owned {
+			skipped = append(skipped, restoreSkip{tab: t, kind: "busy"})
+			continue
+		}
+		attempted++
+		if err := a.startTab(t); err != nil {
+			t.failed = true
+			t.stateError = true
+			kind := "start"
+			switch {
+			case lockBusyErr(err) || errors.Is(err, lockBusy):
+				kind = "busy-start"
+			case errors.Is(err, os.ErrNotExist):
+				kind = "io-start"
+			}
+			skipped = append(skipped, restoreSkip{tab: t, kind: kind, detail: err.Error()})
+			continue
+		}
+		a.selectTab(i)
+		if len(skipped) > 0 {
+			a.alertRestoreFallback(t, skipped[0])
+		}
+		return nil
+	}
+	// Nothing in the saved layout can run right now. When no candidate could
+	// even be attempted (all locked or ownership checks failed with I/O
+	// errors), open a fresh tab with room, keeping every saved placeholder.
+	if attempted == 0 && len(skipped) > 0 {
+		if a.ordinaryTabCount() < maxOpenTabs {
+			if err := a.spawn(); err == nil {
+				a.alertRestoreFallback(a.active, skipped[0])
+				return nil
+			} else if skipped[len(skipped)-1].detail != "" {
+				return err
+			}
+		}
+	}
+	if len(skipped) > 0 {
+		last := skipped[len(skipped)-1]
+		if last.kind == "busy" {
+			return errors.New(local("恢复的标签都已在另一个窗口打开", "Every restored tab is open in another window"))
+		}
+		if last.detail != "" {
+			return errors.New(last.detail)
+		}
+		a.alertRestoreFallback(nil, last)
+		return errors.New(local("无法恢复任何标签", "No tabs could be restored"))
+	}
+	return errors.New(local("没有可恢复的标签", "No tabs could be restored"))
+}
+
+type restoreSkip struct {
+	tab    *tab
+	kind   string // busy, busy-start, io, io-start, start
+	detail string
+}
+
+func (a *app) ownedElsewhere(id string) (bool, error) {
+	if a == nil || a.storage == nil {
+		return false, nil
+	}
+	return a.storage.ownerElsewhere(id)
+}
+
+func (a *app) alertRestoreFallback(selected *tab, reason restoreSkip) {
+	if reason.tab == nil {
+		return
+	}
+	n := 0
+	if i := slices.Index(a.tabs, reason.tab); i >= 0 {
+		n = i + 1
+	}
+	which := 0
+	if selected != nil {
+		if i := slices.Index(a.tabs, selected); i >= 0 {
+			which = i + 1
+		}
+	}
+	var why string
+	switch reason.kind {
+	case "busy":
+		why = local(fmt.Sprintf("标签 %d 已在另一个窗口打开", n), fmt.Sprintf("Tab %d is open in another window", n))
+	case "busy-start":
+		why = local(fmt.Sprintf("标签 %d 的会话被占用（锁忙）", n), fmt.Sprintf("Tab %d session is busy (lock held)", n)) + ": " + reason.detail
+	case "io":
+		why = local(fmt.Sprintf("标签 %d 无法检查会话占用（I/O 错误）", n), fmt.Sprintf("Tab %d ownership check failed (I/O error)", n)) + ": " + reason.detail
+	case "io-start":
+		why = local(fmt.Sprintf("标签 %d 启动失败（I/O 错误）", n), fmt.Sprintf("Tab %d failed to start (I/O error)", n)) + ": " + reason.detail
+	default:
+		why = local(fmt.Sprintf("标签 %d 启动失败", n), fmt.Sprintf("Tab %d failed to start", n))
+		if reason.detail != "" {
+			why += ": " + reason.detail
+		}
+	}
+	if which > 0 && selected != reason.tab {
+		why += local(fmt.Sprintf("，已改开标签 %d", which), fmt.Sprintf("; opened tab %d instead", which))
+	}
+	a.alert(why)
 }
 
 func (a *app) switchRecent() {
