@@ -2303,18 +2303,15 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       } catch {}
     }
   }
-  // OMP keeps retired transcript blocks in terminal scrollback and never
-  // re-reads their cached rows. A revision bump repaints a live card, but a
-  // retired card is only repainted when a presenter-backed retired block
-  // changes and OMP replays the transcript. If the card did not paint after
-  // the wake, it is retired, so bump the revision its presenter canaries read.
+  // A retired painter or grouped read can miss its normal refresh. If its
+  // rows are still cached after the wake, trigger a transcript replay.
   function schedulePaintedReplay(item) {
     if (!replayRevision) return;
     const paints = item.paints ?? 0;
     clearTimeout(item.repaintCheck);
     item.repaintCheck = setTimeout(() => {
       item.repaintCheck = undefined;
-      if ((item.paints ?? 0) !== paints) return;
+      if ((item.paints ?? 0) !== paints || !owns(item.group) || nativeExpanded) return;
       try {
         replayRevision.bump();
       } catch {}
@@ -3407,6 +3404,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (block.result && !block.isPartial && (!item.done || !item.result)) {
       applyResult(item, block.result, block.isError);
     }
+    if (item.repaintCheck && g.items[0] === item) item.paints = (item.paints ?? 0) + 1;
     if (g.items.length === 1) {
       const ref = g.seq + ".1",
         rows = [];
@@ -3454,6 +3452,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     return { compact: { label, rows } };
   });
+  function refreshInteraction(group) {
+    // OMP can combine reads under a different block id. The first call
+    // presents the whole group, including actions on non-read children.
+    const head = group.items[0];
+    if (head.name === "read") schedulePaintedReplay(head);
+    refresh(group);
+  }
   const copyDetail = async (entry) => {
     if (!entry.cache || entry.copyStatus || concealed(entry)) return;
     const eol = process.platform === "win32" ? "\r\n" : "\n";
@@ -3471,10 +3476,10 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       entry.copyFailed = true;
     }
     if (!owns(entry.group)) return;
-    refresh(entry.group);
+    refreshInteraction(entry.group);
     setTimeout(() => {
       entry.copyStatus = undefined;
-      if (owns(entry.group) && entry.open) refresh(entry.group);
+      if (owns(entry.group) && entry.open) refreshInteraction(entry.group);
     }, 1300).unref?.();
   };
   const toggle = (code) => {
@@ -3542,7 +3547,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
         }
       }
     }
-    refresh(group);
+    refreshInteraction(group);
   };
   let size = "";
   toggle.restyle = () => {

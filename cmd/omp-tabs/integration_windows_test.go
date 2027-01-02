@@ -998,6 +998,20 @@ func TestProjectTabs(t *testing.T) {
 				t.Fatalf("fold moved on open=%v: row %d -> %d\n%s", open, y, got, view())
 			}
 		}
+		// OMP combines consecutive reads into a separate transcript block.
+		// Once retired, it must redraw without a click on another group.
+		for i := 0; i < 6 && rowOf("#1 ▸") < 0; i++ {
+			send("\x1b[5~")
+			time.Sleep(150 * time.Millisecond)
+		}
+		toggle("#1 ▸")
+		has("#1.2 ▸")
+		toggle("#1.2 ▸")
+		has("#1.2 ▾")
+		toggle("#1.2 ▾")
+		has("#1.2 ▸")
+		toggle("#1 ▾")
+		wait("retired read group closed", func() bool { return rowOf("#1 ▸") > 0 && rowOf("#1.2") < 0 })
 		send("\x1b[1;5F")
 		has("End of scroll fixture.")
 		t.Logf("scrollback heading held at row %d through four toggles", y)
