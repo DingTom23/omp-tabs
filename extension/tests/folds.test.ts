@@ -2340,6 +2340,230 @@ test("single-pass load triggers refreshTranscript once and preserves historical 
   events.get("session_shutdown")({}, ctx);
 });
 
+test("large command details window their output and materialize copy on demand", async () => {
+  const saved = appearance.detailRows;
+  const copied = [];
+  const { fire, show, toggle } = setup("en", {}, [], (text) => copied.push(text));
+  try {
+    appearance.detailRows = 4;
+    const lines = Array.from({ length: 6000 }, (_, i) => "row " + i + " payload");
+    fire("tool_execution_start", { toolCallId: "big", toolName: "bash", args: { command: "echo big" } });
+    fire("tool_execution_end", { toolCallId: "big", result: { content: [{ type: "text", text: lines.join("\n") }] } });
+    toggle("1.1");
+    const body = () => bodyText(show("bash", "big"));
+    const first = body();
+    expect(first).toContain("row 0 payload");
+    expect(first).not.toContain("row 5000 payload");
+    expect(first).toContain("1–4/6000");
+    expect(first).toContain("5996 more ↓");
+    toggle("1.1:down99");
+    expect(body()).toContain("row 99 payload");
+    expect(body()).not.toContain("row 0 payload");
+    expect(body()).toContain("100–103/6000");
+    for (let i = 0; i < 62; i++) toggle("1.1:down99");
+    const end = body();
+    expect(end).toContain("row 5999 payload");
+    expect(end).toContain("5997–6000/6000");
+    expect(end).not.toContain("more ↓");
+    // The window cache was filled before copy; plain text is still the whole preview.
+    await toggle("1.1:copy");
+    expect(copied).toEqual([["$ echo big", ...lines].join(EOL)]);
+    expect(body()).toContain("row 5999 payload");
+  } finally {
+    appearance.detailRows = saved;
+    fire("session_shutdown");
+  }
+});
+
+test("large MCP results page lazily and copy their complete formatted output", async () => {
+  const saved = appearance.detailRows;
+  const copied = [];
+  const name = "mcp__fixture__dump";
+  const { fire, show, toggle } = setup("en", {}, [{ name, mcpServerName: "fixture", mcpToolName: "dump" }], (text) => copied.push(text));
+  try {
+    appearance.detailRows = 6;
+    const text = JSON.stringify(Array.from({ length: 1500 }, (_, i) => ({ i, v: "value " + i })), null, 2);
+    fire("tool_execution_start", { toolCallId: "m", toolName: name, args: { query: "wide" } });
+    fire("tool_execution_end", { toolCallId: "m", result: { content: [{ type: "text", text }] } });
+    toggle("1.1");
+    const body = () => bodyText(show(name, "m"));
+    expect(body()).toContain("── Parameters · 1");
+    expect(body()).toContain("query  \"wide\"");
+    expect(body()).toContain("── Result");
+    expect(body()).toContain('"i": 0,');
+    expect(body()).not.toContain('"i": 1499');
+    toggle("1.1:down99");
+    expect(body()).not.toContain('"i": 0,');
+    toggle("1.1:down99");
+    expect(body()).toContain('"i":');
+    await toggle("1.1:copy");
+    const formatted = JSON.stringify(JSON.parse(text), null, 2);
+    expect(copied).toEqual([["── Parameters · 1", 'query  "wide"', "── Result", ...formatted.split("\n")].join(EOL)]);
+  } finally {
+    appearance.detailRows = saved;
+    fire("session_shutdown");
+  }
+});
+
+test("a failed large command seeks to its last error and windows it", () => {
+  const saved = appearance.detailRows;
+  const { fire, show, toggle } = setup("en");
+  try {
+    appearance.detailRows = 6;
+    const lines = Array.from({ length: 5000 }, (_, i) => (i === 4100 ? "Error: exploded here" : "line " + i));
+    fire("tool_execution_start", { toolCallId: "e", toolName: "bash", args: { command: "run-check" } });
+    fire("tool_execution_end", { toolCallId: "e", isError: true, result: { content: [{ type: "text", text: lines.join("\n") }] } });
+    toggle("1.1");
+    const body = bodyText(show("bash", "e"));
+    expect(body).toContain("Error: exploded here");
+    expect(body).toContain("line 4096");
+    expect(body).not.toContain("line 0\n");
+    expect(body).toContain("4097–4102/5000");
+  } finally {
+    appearance.detailRows = saved;
+    fire("session_shutdown");
+  }
+});
+
+test("clipped detail previews keep their limit and copy only shown rows", async () => {
+  const saved = appearance.detailRows;
+  const copied = [];
+  const { fire, show, toggle } = setup("en", {}, [], (text) => copied.push(text));
+  try {
+    appearance.detailRows = 6;
+    const lines = Array.from({ length: 31000 }, (_, i) => "row " + i);
+    fire("tool_execution_start", { toolCallId: "c", toolName: "bash", args: { command: "big-cat" } });
+    fire("tool_execution_end", { toolCallId: "c", result: { content: [{ type: "text", text: lines.join("\n") }] } });
+    toggle("1.1");
+    const body = () => bodyText(show("bash", "c"));
+    expect(body()).toContain("Copy preview");
+    for (let i = 0; i < 310; i++) toggle("1.1:down99");
+    const end = body();
+    expect(end).toContain("row 29999");
+    expect(end).not.toContain("row 30000");
+    expect(end).toContain(appearance.nativeHint);
+    await toggle("1.1:copy");
+    const out = copied[0].split(EOL);
+    expect(out).toHaveLength(30001);
+    expect(out[0]).toBe("$ big-cat");
+    expect(out[1]).toBe("row 0");
+    expect(out.at(-1)).toBe("row 29999");
+  } finally {
+    appearance.detailRows = saved;
+    fire("session_shutdown");
+  }
+});
+
+test("a one-megabyte preview clips at the character budget and copies only that prefix", async () => {
+  const copied = [];
+  const { fire, show, toggle } = setup("en", {}, [], (text) => copied.push(text));
+  try {
+    fire("tool_execution_start", { toolCallId: "m", toolName: "bash", args: { command: "huge" } });
+    fire("tool_execution_end", { toolCallId: "m", result: { content: [{ type: "text", text: "a".repeat(1024 * 1024 + 512) }] } });
+    toggle("1.1");
+    const body = bodyText(show("bash", "m"));
+    expect(body).toContain("Copy preview");
+    expect(body).toMatch(/\d+–\d+\/\d+/);
+    await toggle("1.1:copy");
+    expect(copied).toEqual(["$ huge" + EOL + "a".repeat(1024 * 1024 - "$ huge".length)]);
+  } finally {
+    fire("session_shutdown");
+  }
+});
+
+test("large detail windows follow full-command toggles, replay and session reload", () => {
+  const saved = appearance.detailRows;
+  const { fire, show, toggle } = setup("en");
+  try {
+    appearance.detailRows = 4;
+    const lines = Array.from({ length: 2000 }, (_, i) => "out " + i + " " + "x".repeat(15));
+    fire("tool_execution_start", { toolCallId: "r", toolName: "bash", args: { command: "echo first" } });
+    fire("tool_execution_end", { toolCallId: "r", result: { content: [{ type: "text", text: lines.join("\n") }] } });
+    toggle("1.1");
+    toggle("1.1:down99");
+    toggle("1.1:down99");
+    expect(bodyText(show("bash", "r"))).toContain("out 198 ");
+    toggle("1.1:cmd");
+    const full = bodyText(show("bash", "r"));
+    expect(full).toContain("Short command");
+    expect(full).toContain("$ echo first");
+    expect(full).toContain("out 0 ");
+    toggle("1.1:cmd");
+    const restored = bodyText(show("bash", "r"));
+    expect(restored).toContain("out 198 ");
+    expect(restored).not.toContain("Short command");
+    fire("agent_start");
+    fire("tool_execution_start", { toolCallId: "r", toolName: "bash", args: { command: "echo second" } });
+    expect(bodyText(show("bash", "r"))).not.toContain("out 198 ");
+    fire("tool_execution_end", { toolCallId: "r", result: { content: [{ type: "text", text: "fresh\nline" }] } });
+    const replayed = bodyText(show("bash", "r"));
+    expect(replayed).toContain("fresh");
+    expect(replayed).not.toContain("out 198 ");
+  } finally {
+    appearance.detailRows = saved;
+    fire("session_shutdown");
+  }
+});
+
+test("restored large tool results rebuild detail windows lazily", () => {
+  const saved = appearance.detailRows;
+  const lines = Array.from({ length: 600 }, (_, i) => "hist " + i + " payload");
+  const branch = [
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "h", name: "bash", arguments: { command: "echo hist" } }] } },
+    { type: "message", message: { role: "toolResult", toolCallId: "h", toolName: "bash", content: [{ type: "text", text: lines.join("\n") }] } },
+  ];
+  const { fire, show, toggle } = setup("en", { getBranch: () => branch });
+  try {
+    appearance.detailRows = 4;
+    toggle("1.1");
+    expect(bodyText(show("bash", "h"))).toContain("hist 0 payload");
+    toggle("1.1:down99");
+    expect(bodyText(show("bash", "h"))).toContain("hist 99 payload");
+    fire("session_switch");
+    expect(show("bash", "h").compact.rows).toBeUndefined();
+    toggle("1.1");
+    expect(bodyText(show("bash", "h"))).toContain("hist 0 payload");
+    toggle("1.1:down99");
+    expect(bodyText(show("bash", "h"))).toContain("hist 99 payload");
+  } finally {
+    appearance.detailRows = saved;
+    fire("session_shutdown");
+  }
+});
+
+test("resizing rebuilds large detail windows at the same offset", () => {
+  const saved = appearance.detailRows;
+  const columnDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "columns");
+  const { fire, show, toggle } = setup("en");
+  const setColumns = (value) => Object.defineProperty(process.stdout, "columns", { value, configurable: true, writable: true });
+  try {
+    appearance.detailRows = 4;
+    const lines = Array.from({ length: 200 }, (_, i) => "long-" + i + " " + "x".repeat(100));
+    fire("tool_execution_start", { toolCallId: "w", toolName: "bash", args: { command: "rows" } });
+    fire("tool_execution_end", { toolCallId: "w", result: { content: [{ type: "text", text: lines.join("\n") }] } });
+    setColumns(120);
+    toggle("1.1");
+    expect(bodyText(show("bash", "w"))).toContain("1–4/200");
+    toggle("1.1:down10");
+    expect(bodyText(show("bash", "w"))).toContain("long-10");
+    expect(bodyText(show("bash", "w"))).toContain("11–14/200");
+    setColumns(40);
+    const narrow = bodyText(show("bash", "w"));
+    expect(narrow).toContain("↑ 10");
+    expect(narrow).toContain("786 ↓");
+    expect(narrow).not.toContain("long-10");
+    setColumns(120);
+    const wide = bodyText(show("bash", "w"));
+    expect(wide).toContain("11–14/200");
+    expect(wide).toContain("long-10");
+  } finally {
+    if (columnDescriptor) Object.defineProperty(process.stdout, "columns", columnDescriptor);
+    else delete process.stdout.columns;
+    appearance.detailRows = saved;
+    fire("session_shutdown");
+  }
+});
+
 test("image read results fold into the group in order and keep a media hint in detail", () => {
   const { fire, show, toggle } = setup("en");
   const imageResult = (data) => ({
