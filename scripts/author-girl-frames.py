@@ -256,12 +256,16 @@ def build_wallpaper_breeze_masks(h: int, w: int) -> dict[str, np.ndarray]:
     )
     w_ribbon = ribbon_box * np.clip((yy - 630.0) / 120.0, 0.0, 1.0)
 
+    # Gentle chest/shoulders/book breathing mask (strictly below neck y > 590)
+    w_breath = gaussian_filter(np.clip((yy - 590.0) / 90.0, 0.0, 1.0), sigma=10.0)
+
     return {
         "hair_l": gaussian_filter(w_hair_left, sigma=6.0),
         "hair_r": gaussian_filter(w_hair_right, sigma=6.0),
         "fringe": gaussian_filter(w_hair_fringe, sigma=6.0),
         "ahoge": w_ahoge,
         "ribbon": gaussian_filter(w_ribbon, sigma=5.0),
+        "breath": w_breath,
     }
 
 
@@ -298,6 +302,7 @@ def synthesize_wallpaper_wave(base_img: Image.Image, masks: dict[str, np.ndarray
         + masks["fringe"] * (1.4 * wave_l_v)
         + masks["ahoge"] * (-3.2 * np.cos(phase + 0.45))
         + masks["ribbon"] * (1.2 * np.cos(phase - yy / 70.0 + 1.4))
+        + masks["breath"] * (-2.6 * np.sin(phase))
     )
 
     # Inverse warp: sample source at (yy - dy, xx - dx)
@@ -321,12 +326,14 @@ def main() -> None:
     front_push = Image.open(SRC_DIR / "front_push.png").convert("RGBA")
     side_3q = Image.open(SRC_DIR / "side_3q.png").convert("RGBA")
 
-    # 1. Front push glasses glint sweep
+    # 1. Front push glasses 3-frame Kyoto-Animation diagonal lens glint sweep!
     front_lenses = [(376.0, 434.0, 46.0, 24.0, 0.0), (506.0, 434.0, 46.0, 24.0, 0.0)]
-    g1 = add_glint_overlay(front_push, front_lenses, sweep_phase=-0.38, sparkle_pos=(334.0, 422.0), sparkle_size=26.0, intensity=0.84)
-    g2 = add_glint_overlay(front_push, front_lenses, sweep_phase=0.28, sparkle_pos=(548.0, 422.0), sparkle_size=32.0, intensity=0.92)
+    g1 = add_glint_overlay(front_push, front_lenses, sweep_phase=-0.52, sparkle_pos=(334.0, 422.0), sparkle_size=22.0, intensity=0.78)
+    g2 = add_glint_overlay(front_push, front_lenses, sweep_phase=0.02, sparkle_pos=(442.0, 426.0), sparkle_size=28.0, intensity=0.92)
+    g3 = add_glint_overlay(front_push, front_lenses, sweep_phase=0.46, sparkle_pos=(548.0, 420.0), sparkle_size=34.0, intensity=0.88)
     g1.save(SRC_DIR / "front_glint1.png")
     g2.save(SRC_DIR / "front_glint2.png")
+    g3.save(SRC_DIR / "front_glint3.png")
 
     # 2. Side 3/4 blink + soft lens shimmer
     hb = synthesize_side_eyes(side_3q, "half", "half")
@@ -338,27 +345,26 @@ def main() -> None:
     sglint = add_glint_overlay(side_3q, side_lenses, sweep_phase=0.12, sparkle_pos=(482.0, 376.0), sparkle_size=22.0, intensity=0.72)
     sglint.save(SRC_DIR / "side_3q_glint.png")
 
-    # 3. 6-frame seamless Wallpaper Engine continuous hair-breeze loop!
+    # 3. 8-frame seamless Wallpaper Engine continuous gentle breeze + subtle breathing loop!
     h, w = side_3q.size[1], side_3q.size[0]
     masks = build_wallpaper_breeze_masks(h, w)
     waves: list[Image.Image] = []
-    for k in range(6):
-        phase = 2.0 * math.pi * (k / 6.0)
+    for k in range(8):
+        phase = 2.0 * math.pi * (k / 8.0)
         wf = synthesize_wallpaper_wave(side_3q, masks, phase)
         wf.save(SRC_DIR / f"side_3q_wave{k}.png")
         waves.append(wf)
 
-    # 4. Build QA sheet showing wave0 vs wave3 + difference heatmap to prove face stays 100% locked!
-    base_arr = np.asarray(side_3q, dtype=np.float32)
+    # 4. Build QA sheet showing wave0 vs wave4 + difference heatmap
     w0_arr = np.asarray(waves[0], dtype=np.float32)
-    w3_arr = np.asarray(waves[3], dtype=np.float32)
-    diff_vis = np.clip(np.abs(w3_arr[:, :, :3] - w0_arr[:, :, :3]).mean(axis=2) * 5.0, 0, 255).astype(np.uint8)
+    w4_arr = np.asarray(waves[4], dtype=np.float32)
+    diff_vis = np.clip(np.abs(w4_arr[:, :, :3] - w0_arr[:, :, :3]).mean(axis=2) * 7.0, 0, 255).astype(np.uint8)
     heat = Image.fromarray(np.dstack([diff_vis, (diff_vis * 0.6).astype(np.uint8), np.zeros_like(diff_vis)]), "RGB")
 
     tw, th = 320, 340
     sheet = Image.new("RGB", (3 * tw + 40, th + 20), (16, 18, 24))
     box = (80, 0, 780, 740)
-    for i, im in enumerate([waves[0], waves[3], heat]):
+    for i, im in enumerate([waves[0], waves[4], heat]):
         c = im.crop(box).resize((tw, th), Image.Resampling.LANCZOS)
         if c.mode == "RGBA":
             bg = Image.new("RGBA", (tw, th), (20, 22, 28, 255))
@@ -367,7 +373,7 @@ def main() -> None:
         sheet.paste(c, (10 + i * (tw + 10), 10))
     qa_path = PREVIEW_DIR / "breeze-qa.png"
     sheet.save(qa_path)
-    print(f"Authored 6 seamless Wallpaper Engine hair-breeze frames & saved QA: {qa_path}")
+    print(f"Authored 3-frame lens glint + 8-frame Wallpaper Engine breeze & saved QA: {qa_path}")
 
 
 if __name__ == "__main__":

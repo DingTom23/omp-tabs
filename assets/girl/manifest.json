@@ -1,6 +1,6 @@
 {
-  "version": 6,
-  "description": "Bookworm girl 2D TUI art manifest: 6-pose cast, seamless 6-frame Wallpaper Engine continuous hair-breeze loop, auto-fit tiers (never clips ahoge), and welcome/icon modes.",
+  "version": 7,
+  "description": "Bookworm girl v1 animation polish: 6 master poses, 3-frame Kyoto-Animation lens glint sweep, anime blink-bridge turn, and 8-frame silky Wallpaper Engine breeze + gentle breathing.",
   "render": {
     "saturationBoost": 1.14,
     "alphaThreshold": 0.45,
@@ -42,6 +42,13 @@
     "front_glint2": {
       "label": "镜片反光2",
       "source": "sources/front_glint2.png",
+      "anchor": [440, 395],
+      "unit": 334,
+      "diffBase": "front_push"
+    },
+    "front_glint3": {
+      "label": "镜片反光3",
+      "source": "sources/front_glint3.png",
       "anchor": [440, 395],
       "unit": 334,
       "diffBase": "front_push"
@@ -89,56 +96,72 @@
       "diffBase": "side_3q"
     },
     "side_3q_wave0": {
-      "label": "微风1",
+      "label": "轻风1",
       "source": "sources/side_3q_wave0.png",
       "anchor": [432, 382],
       "unit": 356,
       "diffBase": "side_3q"
     },
     "side_3q_wave1": {
-      "label": "微风2",
+      "label": "轻风2",
       "source": "sources/side_3q_wave1.png",
       "anchor": [432, 382],
       "unit": 356,
       "diffBase": "side_3q"
     },
     "side_3q_wave2": {
-      "label": "微风3",
+      "label": "轻风3",
       "source": "sources/side_3q_wave2.png",
       "anchor": [432, 382],
       "unit": 356,
       "diffBase": "side_3q"
     },
     "side_3q_wave3": {
-      "label": "微风4",
+      "label": "轻风4",
       "source": "sources/side_3q_wave3.png",
       "anchor": [432, 382],
       "unit": 356,
       "diffBase": "side_3q"
     },
     "side_3q_wave4": {
-      "label": "微风5",
+      "label": "轻风5",
       "source": "sources/side_3q_wave4.png",
       "anchor": [432, 382],
       "unit": 356,
       "diffBase": "side_3q"
     },
     "side_3q_wave5": {
-      "label": "微风6",
+      "label": "轻风6",
       "source": "sources/side_3q_wave5.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave6": {
+      "label": "轻风7",
+      "source": "sources/side_3q_wave6.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_wave7": {
+      "label": "轻风8",
+      "source": "sources/side_3q_wave7.png",
       "anchor": [432, 382],
       "unit": 356,
       "diffBase": "side_3q"
     }
   },
   "entrance": [
-    { "frame": "peek", "ms": 540 },
-    { "frame": "front", "ms": 340 },
-    { "frame": "front_push", "ms": 190 },
-    { "frame": "front_glint1", "ms": 100 },
-    { "frame": "front_glint2", "ms": 150 },
-    { "frame": "front_push", "ms": 180 },
-    { "frame": "shh", "ms": 580 },
+    { "frame": "peek", "ms": 480 },
+    { "frame": "front", "ms": 280 },
+    { "frame": "front_push", "ms": 160 },
+    { "frame": "front_glint1", "ms": 85 },
+    { "frame": "front_glint2", "ms": 95 },
+    { "frame": "front_glint3", "ms": 120 },
+    { "frame": "front_push", "ms": 160 },
+    { "frame": "shh", "ms": 540 },
+    { "frame": "side_3q_halfblink", "ms": 70 },
     { "frame": "side_3q_wave0", "ms": 0 }
   ],
   "ambient": {
@@ -148,9 +171,11 @@
       "side_3q_wave2",
       "side_3q_wave3",
       "side_3q_wave4",
-      "side_3q_wave5"
+      "side_3q_wave5",
+      "side_3q_wave6",
+      "side_3q_wave7"
     ],
-    "stepMs": 320
+    "stepMs": 220
   },
   "idle": {
     "baseFrame": "side_3q",
@@ -159,9 +184,9 @@
         "name": "blink",
         "weight": 6,
         "steps": [
-          { "frame": "side_3q_halfblink", "ms": 60 },
-          { "frame": "side_3q_blink", "ms": 110 },
-          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q_blink", "ms": 105 },
+          { "frame": "side_3q_halfblink", "ms": 55 },
           { "frame": "side_3q_wave0", "ms": 0 }
         ]
       },
@@ -169,13 +194,13 @@
         "name": "double_blink",
         "weight": 2,
         "steps": [
-          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q_halfblink", "ms": 50 },
+          { "frame": "side_3q_blink", "ms": 85 },
+          { "frame": "side_3q_halfblink", "ms": 50 },
+          { "frame": "side_3q_wave0", "ms": 120 },
+          { "frame": "side_3q_halfblink", "ms": 50 },
           { "frame": "side_3q_blink", "ms": 90 },
-          { "frame": "side_3q_halfblink", "ms": 55 },
-          { "frame": "side_3q_wave0", "ms": 130 },
-          { "frame": "side_3q_halfblink", "ms": 55 },
-          { "frame": "side_3q_blink", "ms": 95 },
-          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q_halfblink", "ms": 50 },
           { "frame": "side_3q_wave0", "ms": 0 }
         ]
       },
@@ -183,7 +208,9 @@
         "name": "playful_cheek",
         "weight": 2,
         "steps": [
+          { "frame": "side_3q_halfblink", "ms": 60 },
           { "frame": "cheek", "ms": 1050 },
+          { "frame": "side_3q_halfblink", "ms": 60 },
           { "frame": "side_3q_wave0", "ms": 0 }
         ]
       },
@@ -191,7 +218,9 @@
         "name": "playful_peek",
         "weight": 2,
         "steps": [
+          { "frame": "side_3q_halfblink", "ms": 60 },
           { "frame": "peek", "ms": 1050 },
+          { "frame": "side_3q_halfblink", "ms": 60 },
           { "frame": "side_3q_wave0", "ms": 0 }
         ]
       },
@@ -199,7 +228,9 @@
         "name": "playful_shh",
         "weight": 1,
         "steps": [
+          { "frame": "side_3q_halfblink", "ms": 60 },
           { "frame": "shh", "ms": 950 },
+          { "frame": "side_3q_halfblink", "ms": 60 },
           { "frame": "side_3q_wave0", "ms": 0 }
         ]
       },

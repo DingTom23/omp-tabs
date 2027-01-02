@@ -8,7 +8,7 @@ export const GIRL_PET_WIDGET_KEY = "omp-tabs-girl-pet";
 export const PET_ROWS = PET_HEIGHT / 2; // 7 terminal rows
 
 export type PetSessionState = "idle" | "typing" | "working" | "waiting" | "done";
-export type PetActivity = "idle" | "walk" | "read" | "sleep" | "jump" | "peek" | "busy" | "alert";
+export type PetActivity = "idle" | "walk" | "read" | "sleep" | "yawn" | "wave" | "dance" | "jump" | "peek" | "busy" | "alert";
 
 const RGB_MAP: Record<string, [number, number, number]> = {};
 for (const [sym, hex] of Object.entries(PET_PALETTE)) {
@@ -138,23 +138,31 @@ export class GirlPetEngine {
   private pickNextAutonomous() {
     this.stateTicks = 0;
     const r = this.rand();
-    if (this.idleTicksSinceInput > 75 && r < 0.45) {
+    if (this.activity === "yawn") {
       this.activity = "sleep";
-      this.stateDuration = 26 + Math.floor(this.rand() * 24);
+      this.stateDuration = 28 + Math.floor(this.rand() * 24);
       return;
     }
-    if (r < 0.44) {
+    if (this.idleTicksSinceInput > 75 && r < 0.48) {
+      this.activity = "yawn";
+      this.stateDuration = 6;
+      return;
+    }
+    if (r < 0.42) {
       this.activity = "walk";
       const minX = 2;
       const maxX = Math.max(minX + 2, this.width - PET_WIDTH - 2);
       if (this.x <= minX + 6) this.facing = 1;
       else if (this.x >= maxX - 6) this.facing = -1;
       else this.facing = this.rand() < 0.5 ? -1 : 1;
-      this.stateDuration = 12 + Math.floor(this.rand() * 26);
-    } else if (r < 0.72) {
+      this.stateDuration = 14 + Math.floor(this.rand() * 26);
+    } else if (r < 0.68) {
       this.activity = "read";
-      this.stateDuration = 18 + Math.floor(this.rand() * 20);
-    } else if (r < 0.90) {
+      this.stateDuration = 20 + Math.floor(this.rand() * 20);
+    } else if (r < 0.80) {
+      this.activity = "wave";
+      this.stateDuration = 10;
+    } else if (r < 0.92) {
       this.activity = "idle";
       this.stateDuration = 10 + Math.floor(this.rand() * 14);
     } else {
@@ -238,10 +246,18 @@ export class GirlPetEngine {
         const frames = ["walk1", "walk2", "walk3", "walk4"];
         return frames[t % 4];
       }
-      case "read":
-        return Math.floor(t / 5) % 2 === 0 ? "read1" : "read2";
+      case "read": {
+        const frames = ["read1", "read2", "read3"];
+        return frames[Math.floor(t / 5) % 3];
+      }
       case "sleep":
         return Math.floor(t / 4) % 2 === 0 ? "sleep1" : "sleep2";
+      case "yawn":
+        return "yawn";
+      case "wave":
+        return Math.floor(t / 2) % 2 === 0 ? "wave1" : "wave2";
+      case "dance":
+        return "dance";
       case "jump":
         return t % 2 === 0 ? "jump" : "idle";
       case "peek":

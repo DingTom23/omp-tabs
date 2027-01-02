@@ -537,15 +537,17 @@ type girlStage struct {
 	rng        *rand.Rand
 
 	// Welcome portrait animation state
-	welcomeTab    *tab
-	welcomePhase  string // "entrance", "ambient", "idle_action"
-	entranceIdx   int
-	waveIdx       int
-	idleSeq       *girlIdleSeq
-	idleStepIdx   int
-	welcomeFrame  string
-	nextWelcomeAt time.Time
-	nextIdleAt    time.Time
+	welcomeTab      *tab
+	welcomePhase    string // "entrance", "ambient", "idle_action"
+	welcomeStartAt  time.Time
+	welcomeSlideCol int // smooth ease-out entrance slide-in offset
+	entranceIdx     int
+	waveIdx         int
+	idleSeq         *girlIdleSeq
+	idleStepIdx     int
+	welcomeFrame    string
+	nextWelcomeAt   time.Time
+	nextIdleAt      time.Time
 
 	// Welcome screen bottom-pinned editor cursor offset
 	editorSrcTop int
@@ -618,6 +620,8 @@ func (g *girlStage) ensureInit() {
 func (g *girlStage) resetWelcome(t *tab, now time.Time, atlas *girlAtlas) {
 	g.welcomeTab = t
 	g.welcomePhase = "entrance"
+	g.welcomeStartAt = now
+	g.welcomeSlideCol = 6
 	g.entranceIdx = 0
 	g.waveIdx = 0
 	g.idleSeq = nil
@@ -694,6 +698,7 @@ func (g *girlStage) tickWelcome(t *tab, now time.Time, atlas *girlAtlas, reduceM
 		if reduceMotion {
 			g.welcomeFrame = "side_3q"
 			g.welcomePhase = "ambient"
+			g.welcomeSlideCol = 0
 		}
 		return true
 	}
@@ -701,6 +706,23 @@ func (g *girlStage) tickWelcome(t *tab, now time.Time, atlas *girlAtlas, reduceM
 		return false
 	}
 	changed := false
+	// Smooth ease-out entrance glide-in over the first 280ms
+	if g.welcomeSlideCol > 0 {
+		elapsed := now.Sub(g.welcomeStartAt)
+		const slideDur = 280 * time.Millisecond
+		var nextSlide int
+		if elapsed >= slideDur {
+			nextSlide = 0
+		} else {
+			p := float64(elapsed) / float64(slideDur)
+			inv := 1.0 - p
+			nextSlide = int(6.0 * inv * inv)
+		}
+		if nextSlide != g.welcomeSlideCol {
+			g.welcomeSlideCol = nextSlide
+			changed = true
+		}
+	}
 	switch g.welcomePhase {
 	case "entrance":
 		if !g.nextWelcomeAt.IsZero() && !now.Before(g.nextWelcomeAt) {
@@ -720,7 +742,8 @@ func (g *girlStage) tickWelcome(t *tab, now time.Time, atlas *girlAtlas, reduceM
 			}
 		}
 	case "ambient":
-		if !g.nextIdleAt.IsZero() && !now.Before(g.nextIdleAt) {
+		// Sync idle blink/actions strictly to waveIdx == 0 so hair breeze NEVER snaps phase!
+		if g.waveIdx == 0 && !g.nextIdleAt.IsZero() && !now.Before(g.nextIdleAt) {
 			if seq := g.pickIdleSeq(atlas); seq != nil && len(seq.Steps) > 0 {
 				g.welcomePhase = "idle_action"
 				g.idleSeq = seq
@@ -740,7 +763,7 @@ func (g *girlStage) tickWelcome(t *tab, now time.Time, atlas *girlAtlas, reduceM
 			g.welcomeFrame = atlas.ambient.Frames[g.waveIdx]
 			stepMs := atlas.ambient.StepMs
 			if stepMs <= 0 {
-				stepMs = 320
+				stepMs = 220
 			}
 			g.nextWelcomeAt = now.Add(time.Duration(stepMs) * time.Millisecond)
 			changed = true
@@ -769,15 +792,21 @@ func (g *girlStage) tickWelcome(t *tab, now time.Time, atlas *girlAtlas, reduceM
 func (g *girlStage) pickPetAutonomous(paneW, petW int) {
 	g.petStateTick = 0
 	r := g.rng.Float64()
-	if g.petIdleTicks > 75 && r < 0.45 {
+	if g.petActivity == "yawn" {
+		// Cute yawn naturally leads into a cozy nap!
 		g.petActivity = "sleep"
-		g.petStateDur = 26 + g.rng.Intn(24)
+		g.petStateDur = 28 + g.rng.Intn(26)
+		return
+	}
+	if g.petIdleTicks > 75 && r < 0.48 {
+		g.petActivity = "yawn"
+		g.petStateDur = 6
 		return
 	}
 	minX := 2
 	maxX := max(minX+2, paneW-petW-2)
 	switch {
-	case r < 0.46:
+	case r < 0.42:
 		g.petActivity = "walk"
 		if g.petX <= minX+6 {
 			g.petFacing = 1
@@ -788,11 +817,14 @@ func (g *girlStage) pickPetAutonomous(paneW, petW int) {
 		} else {
 			g.petFacing = 1
 		}
-		g.petStateDur = 12 + g.rng.Intn(26)
-	case r < 0.74:
+		g.petStateDur = 14 + g.rng.Intn(26)
+	case r < 0.68:
 		g.petActivity = "read"
-		g.petStateDur = 18 + g.rng.Intn(20)
-	case r < 0.90:
+		g.petStateDur = 20 + g.rng.Intn(22)
+	case r < 0.80:
+		g.petActivity = "wave"
+		g.petStateDur = 10
+	case r < 0.92:
 		g.petActivity = "idle"
 		g.petStateDur = 10 + g.rng.Intn(14)
 	default:
@@ -843,7 +875,7 @@ func (g *girlStage) syncPetSession(t *tab, paneW, petW int) {
 func (g *girlStage) tickPet(t *tab, now time.Time, paneW, petW int, reduceMotion bool) bool {
 	if g.nextPetAt.IsZero() {
 		g.petX = max(2, (paneW-petW)*2/3)
-		g.nextPetAt = now.Add(200 * time.Millisecond)
+		g.nextPetAt = now.Add(165 * time.Millisecond)
 		return true
 	}
 	if reduceMotion {
@@ -853,7 +885,7 @@ func (g *girlStage) tickPet(t *tab, now time.Time, paneW, petW int, reduceMotion
 	if now.Before(g.nextPetAt) {
 		return false
 	}
-	g.nextPetAt = now.Add(200 * time.Millisecond)
+	g.nextPetAt = now.Add(165 * time.Millisecond)
 	g.syncPetSession(t, paneW, petW)
 
 	g.petTick++
@@ -866,9 +898,12 @@ func (g *girlStage) tickPet(t *tab, now time.Time, paneW, petW int, reduceMotion
 
 	if g.petCelebrate > 0 {
 		g.petCelebrate--
-		if g.petCelebrate%2 == 1 {
+		switch g.petCelebrate % 3 {
+		case 2:
 			g.petActivity = "jump"
-		} else {
+		case 1:
+			g.petActivity = "dance"
+		default:
 			g.petActivity = "idle"
 		}
 		if g.petCelebrate == 0 && g.petSession == "done" {
@@ -945,15 +980,22 @@ func (g *girlStage) petSpriteName() string {
 		frames := [4]string{"walk1", "walk2", "walk3", "walk4"}
 		return frames[t%4]
 	case "read":
-		if (t/5)%2 == 0 {
-			return "read1"
-		}
-		return "read2"
+		frames := [3]string{"read1", "read2", "read3"}
+		return frames[(t/5)%3]
 	case "sleep":
 		if (t/4)%2 == 0 {
 			return "sleep1"
 		}
 		return "sleep2"
+	case "yawn":
+		return "yawn"
+	case "wave":
+		if (t/2)%2 == 0 {
+			return "wave1"
+		}
+		return "wave2"
+	case "dance":
+		return "dance"
 	case "jump":
 		if t%2 == 0 {
 			return "jump"
@@ -1285,7 +1327,7 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 					a.girl.editorSrcTop = editorTopY
 					a.girl.editorShift = newEditorTopY - editorTopY
 					a.girl.activeKind = "welcome"
-					return &girlLayer{top: top, left: left, sprite: sp}
+					return &girlLayer{top: top, left: left + a.girl.welcomeSlideCol, sprite: sp}
 				}
 			}
 		}

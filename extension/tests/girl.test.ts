@@ -63,8 +63,9 @@ test("all four size tiers decode cleanly with sparse-diff animation frames", () 
   expect(GIRL_FRAMES).toContain("side_3q");
   expect(GIRL_FRAMES).toContain("side_3q_blink");
   expect(GIRL_FRAMES).toContain("side_3q_wave0");
-  expect(GIRL_FRAMES).toContain("side_3q_wave3");
-  expect(GIRL_AMBIENT.frames.length).toBe(6);
+  expect(GIRL_FRAMES).toContain("side_3q_wave4");
+  expect(GIRL_FRAMES).toContain("front_glint3");
+  expect(GIRL_AMBIENT.frames.length).toBe(8);
 
   for (const tier of ["sm", "md", "lg", "xl"] as const) {
     const art = GIRL_ART[tier];
