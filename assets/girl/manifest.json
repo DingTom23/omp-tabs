@@ -1,0 +1,59 @@
+{
+  "version": 2,
+  "description": "Bookworm girl 2D TUI art manifest: alignment anchors, close-book & icon crops, size tiers up to XL, and welcome/icon stage modes.",
+  "render": {
+    "saturationBoost": 1.14,
+    "alphaThreshold": 0.45,
+    "despeckleMinPixels": 3
+  },
+  "poses": {
+    "front": {
+      "label": "正面",
+      "source": "sources/front.png",
+      "anchor": [560, 433],
+      "unit": 430
+    },
+    "tilt": {
+      "label": "歪头",
+      "source": "sources/tilt.png",
+      "anchor": [530, 433],
+      "unit": 468
+    },
+    "side_3q": {
+      "label": "3/4回眸",
+      "source": "sources/side_3q.png",
+      "anchor": [432, 382],
+      "unit": 356
+    }
+  },
+  "crops": {
+    "mid": {
+      "label": "近景带书",
+      "top": -1.06,
+      "bottom": 1.56,
+      "halfWidth": 1.12
+    },
+    "bust": {
+      "label": "肩领近景",
+      "top": -1.08,
+      "bottom": 1.00,
+      "halfWidth": 1.02
+    }
+  },
+  "tiers": {
+    "sm": { "label": "小号图标 (24行)", "rows": 24 },
+    "md": { "label": "中号图标 (30行)", "rows": 30 },
+    "lg": { "label": "大号展示 (38行)", "rows": 38 },
+    "xl": { "label": "超大号 (44行)", "rows": 44 }
+  },
+  "stage": {
+    "defaultLayout": "welcome",
+    "defaultCrop": "mid",
+    "defaultTier": "xl",
+    "iconTier": "md",
+    "defaultMode": "quad",
+    "defaultPose": "side_3q",
+    "offsetX": 0,
+    "offsetY": 0
+  }
+}
