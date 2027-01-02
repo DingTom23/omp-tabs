@@ -286,18 +286,18 @@ def synthesize_wallpaper_wave(base_img: Image.Image, masks: dict[str, np.ndarray
     wave_ribbon = np.sin(phase - yy / 70.0 + 1.4)
 
     dx = (
-        masks["hair_l"] * (12.5 * wave_l)
-        + masks["hair_r"] * (11.5 * wave_r)
-        + masks["fringe"] * (8.5 * wave_l)
-        + masks["ahoge"] * (16.0 * wave_ahoge)
-        + masks["ribbon"] * (7.0 * wave_ribbon)
+        masks["hair_l"] * (6.2 * wave_l)
+        + masks["hair_r"] * (5.8 * wave_r)
+        + masks["fringe"] * (4.0 * wave_l)
+        + masks["ahoge"] * (8.5 * wave_ahoge)
+        + masks["ribbon"] * (3.5 * wave_ribbon)
     )
     dy = (
-        masks["hair_l"] * (4.2 * wave_l_v)
-        + masks["hair_r"] * (3.8 * wave_r_v)
-        + masks["fringe"] * (3.0 * wave_l_v)
-        + masks["ahoge"] * (-6.5 * np.cos(phase + 0.45))
-        + masks["ribbon"] * (2.5 * np.cos(phase - yy / 70.0 + 1.4))
+        masks["hair_l"] * (2.0 * wave_l_v)
+        + masks["hair_r"] * (1.8 * wave_r_v)
+        + masks["fringe"] * (1.4 * wave_l_v)
+        + masks["ahoge"] * (-3.2 * np.cos(phase + 0.45))
+        + masks["ribbon"] * (1.2 * np.cos(phase - yy / 70.0 + 1.4))
     )
 
     # Inverse warp: sample source at (yy - dy, xx - dx)

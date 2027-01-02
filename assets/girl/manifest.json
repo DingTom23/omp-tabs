@@ -150,7 +150,7 @@
       "side_3q_wave4",
       "side_3q_wave5"
     ],
-    "stepMs": 220
+    "stepMs": 320
   },
   "idle": {
     "baseFrame": "side_3q",
