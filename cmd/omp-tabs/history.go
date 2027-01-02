@@ -23,19 +23,26 @@ const rebuildWait = 2 * time.Second
 // Release the hold quickly once output goes quiet instead of freezing for 2s.
 const ctrlORebuildQuiet = 120 * time.Millisecond
 
+// The live edge only needs to coalesce adjacent PTY batches. There is no
+// scrollback position to match against the rebuilt transcript.
+const liveReplayQuiet = 50 * time.Millisecond
+
 type markRow struct{ text, styled string }
 
 // A native-details redraw can move the history end in either direction
 // without changing the lines the reader is looking at. Keep a small context
 // from the viewport, not the entire pre-redraw transcript.
 type readingAnchor struct {
-	rows []string
-	tail string
+	rows []string // empty at the live edge, where no position needs restoring
 }
 
 func (t *tab) beginReadingReplay() {
 	t.ctrlOReplay = time.Now().Add(rebuildWait)
-	if t.scroll == 0 || t.reading != nil {
+	if t.reading != nil {
+		return
+	}
+	if t.scroll == 0 {
+		t.reading = &readingAnchor{}
 		return
 	}
 	rows := findScanLines(t)
@@ -138,11 +145,17 @@ func (t *tab) historyTail() string {
 func (t *tab) rebuilding(now time.Time) bool {
 	if t.reading != nil {
 		expired := now.After(t.ctrlOReplay)
-		if t.rebuild != nil {
-			if !expired && now.Sub(t.rebuildAt) < ctrlORebuildQuiet {
+		if !t.rebuildAt.IsZero() {
+			quiet := ctrlORebuildQuiet
+			if len(t.reading.rows) == 0 {
+				quiet = liveReplayQuiet
+			}
+			if !expired && now.Sub(t.rebuildAt) < quiet {
 				return true
 			}
-			t.restoreReadingPosition()
+			if len(t.reading.rows) != 0 {
+				t.restoreReadingPosition()
+			}
 			t.cancelReadingReplay()
 			return false
 		}
@@ -187,9 +200,11 @@ func (t *tab) noteHistoryClear(data []byte) {
 // rows being read in place. A view pinned to a fold follows its own anchor.
 func (t *tab) output(data []byte, now time.Time) error {
 	if t.scroll == 0 || t.foldView != nil {
-		t.cancelReadingReplay()
+		if t.reading == nil || t.foldView != nil || now.After(t.ctrlOReplay) {
+			t.cancelReadingReplay()
+			t.rebuildAt = time.Time{}
+		}
 		t.rebuild = nil
-		t.rebuildAt = time.Time{}
 		return t.writeTracked(data, now)
 	}
 	if t.reading != nil {
@@ -207,6 +222,7 @@ func (t *tab) output(data []byte, now time.Time) error {
 		}
 	}
 	n, mark := t.vt.ScrollbackLen(), t.historyMark()
+	epoch := t.histEpoch
 	t.noteHistoryClear(data)
 	if _, err := t.vt.Write(data); err != nil {
 		return err
@@ -215,19 +231,13 @@ func (t *tab) output(data []byte, now time.Time) error {
 	// The marked rows can only have moved towards the start.
 	end := t.findMark(mark, min(n, size)-1, 0)
 	found := end >= 0 || n == 0
-	if a := t.reading; a != nil {
-		// ED 3 may be split across reads. A complete replay can already
-		// exceed the old scrollback length by the end of this very write.
-		const clearHistory = "\x1b[3J"
-		chunk := a.tail + string(data)
-		a.tail = strings.Clone(chunk[max(0, len(chunk)-len(clearHistory)+1):])
-		if !found || strings.Contains(chunk, clearHistory) {
-			t.rebuild, t.rebuildAt = mark, now
-			if t.rebuild == nil {
-				t.rebuild = []markRow{}
-			}
-			return nil
+	// histEpoch also catches ED 3 split across reads.
+	if t.reading != nil && (!found || epoch != t.histEpoch) {
+		t.rebuild, t.rebuildAt = mark, now
+		if t.rebuild == nil {
+			t.rebuild = []markRow{}
 		}
+		return nil
 	}
 	pushed := max(0, size-n)
 	if end >= 0 {
@@ -297,12 +307,22 @@ func (t *tab) writeTracked(data []byte, now time.Time) error {
 		mark = t.historyMark()
 		before = t.historyTail()
 	}
+	epoch := t.histEpoch
 	t.noteHistoryClear(data)
 	_, err := t.vt.Write(data)
-	if !full {
+	if !full && t.reading == nil {
 		return err
 	}
 	size := t.vt.ScrollbackLen()
+	// ConPTY can append a whole transcript without an erase. Wait for an
+	// actual history change, including a new tail on a full scrollback ring.
+	advanced := full && t.historyTail() != before
+	if t.reading != nil && (epoch != t.histEpoch || size != n || advanced) {
+		t.rebuildAt = now
+	}
+	if !full {
+		return err
+	}
 	if end := t.findMark(mark, size-1, 0); end >= 0 && size >= n {
 		if pushed := size - 1 - end; pushed > 0 {
 			if evicted := n + pushed - size; evicted > 0 {
@@ -310,7 +330,7 @@ func (t *tab) writeTracked(data []byte, now time.Time) error {
 			}
 		}
 	}
-	if t.historyTail() != before {
+	if advanced {
 		t.foldProgress = now
 	}
 	return err

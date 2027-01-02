@@ -107,6 +107,58 @@ func TestFoldGlobalReplayChunking(t *testing.T) {
 	}
 }
 
+func TestGlobalDetailsHidesPartialFramesAtBottom(t *testing.T) {
+	for _, clear := range []bool{false, true} {
+		a := foldTestPane(t, 7, "  command  #1.1 ▸\r\nlast reply\r\nprompt")
+		before := strings.Join(a.repaint(t), "\n")
+		sendKeys(t, a, "\x1b[111;6u")
+		// ConPTY can send mode changes first, then either append output
+		// or clear history (even with ED 3 split across two reads).
+		feed(t, a.active, "\x1b[?2004h")
+		if clear {
+			feed(t, a.active, "\x1b[H\x1b[2J\x1b[3", "Jpartial")
+		} else {
+			feed(t, a.active, countedRows("output", 1, 250))
+		}
+		if got := strings.Join(a.repaint(t), "\n"); got != before {
+			t.Fatalf("clear=%v: partial replay reached the screen:\n%s", clear, got)
+		}
+		feed(t, a.active, "\r\n"+countedRows("output", 251, 300)+"last reply\r\nprompt")
+		if a.active.rebuilding(time.Now().Add(ctrlORebuildQuiet + time.Millisecond)) {
+			t.Fatal("finished replay held the live edge")
+		}
+		if got := strings.Join(a.repaint(t), "\n"); a.active.scroll != 0 || !strings.HasSuffix(got, "output 300\nlast reply\nprompt") {
+			t.Fatalf("clear=%v: lost live edge:\n%s", clear, got)
+		}
+	}
+}
+
+func TestGlobalDetailsAtBottomTracksFullRingButIgnoresSpinner(t *testing.T) {
+	a := foldTestPane(t, 7, countedRows("line", 1, 300)+"prompt")
+	tab := a.active
+	tab.beginReadingReplay()
+	start := time.Now()
+	write := func(at time.Duration, s string) {
+		t.Helper()
+		if err := tab.output([]byte(s), start.Add(at)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(0, "\x1b[?2004h")
+	if tab.rebuilding(start) {
+		t.Fatal("a mode update blocked the live edge")
+	}
+	write(0, "\r\nfirst chunk")
+	write(liveReplayQuiet/2, "\r\nsecond chunk")
+	if !tab.rebuilding(start.Add(liveReplayQuiet)) {
+		t.Fatal("a full ring released the frame between chunks")
+	}
+	write(liveReplayQuiet, "\r\x1b[2Kworking")
+	if tab.rebuilding(start.Add(3 * liveReplayQuiet / 2)) {
+		t.Fatal("a spinner prolonged the hold")
+	}
+}
+
 func TestFoldSearchRetainsCardOnReplay(t *testing.T) {
 	for _, split := range []bool{false, true} {
 		prefix := countedRows("line", 1, 3) + "  IRC A  #N1 ▸\r\n" + countedRows("line", 4, 21)
