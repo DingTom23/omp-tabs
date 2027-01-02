@@ -162,9 +162,9 @@ flowchart LR
 
 | 系统 | x86-64 | ARM64 |
 | --- | --- | --- |
-| **Windows** | `omp-tabs-v1.17.0-windows-amd64.zip` | — |
-| **Linux** | `omp-tabs-v1.17.0-linux-amd64.tar.gz` | `omp-tabs-v1.17.0-linux-arm64.tar.gz` |
-| **macOS** | `omp-tabs-v1.17.0-darwin-amd64.tar.gz` | `omp-tabs-v1.17.0-darwin-arm64.tar.gz` |
+| **Windows** | `omp-tabs-v1.18.0-windows-amd64.zip` | — |
+| **Linux** | `omp-tabs-v1.18.0-linux-amd64.tar.gz` | `omp-tabs-v1.18.0-linux-arm64.tar.gz` |
+| **macOS** | `omp-tabs-v1.18.0-darwin-amd64.tar.gz` | `omp-tabs-v1.18.0-darwin-arm64.tar.gz` |
 
 **Windows（PowerShell）** —— 解压到 `$HOME\Tools\omp-tabs` 后，在任意项目目录运行：
 
@@ -176,7 +176,7 @@ flowchart LR
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.17.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.18.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -279,7 +279,7 @@ bun test ./extension/tests
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.17.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.18.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 **Windows 打包与集成测试（PowerShell 7，可选加 `-Race` 开启竞态检测）：**

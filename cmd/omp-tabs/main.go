@@ -2516,7 +2516,7 @@ func (a *app) paint() {
 	a.writeFrame(out.String())
 }
 
-const version = "1.17.0"
+const version = "1.18.0"
 
 const (
 	maxEventDrainCount = 32

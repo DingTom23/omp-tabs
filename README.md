@@ -162,9 +162,9 @@ Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and 
 
 | Platform | x86-64 | ARM64 |
 | --- | --- | --- |
-| **Windows** | `omp-tabs-v1.17.0-windows-amd64.zip` | — |
-| **Linux** | `omp-tabs-v1.17.0-linux-amd64.tar.gz` | `omp-tabs-v1.17.0-linux-arm64.tar.gz` |
-| **macOS** | `omp-tabs-v1.17.0-darwin-amd64.tar.gz` | `omp-tabs-v1.17.0-darwin-arm64.tar.gz` |
+| **Windows** | `omp-tabs-v1.18.0-windows-amd64.zip` | — |
+| **Linux** | `omp-tabs-v1.18.0-linux-amd64.tar.gz` | `omp-tabs-v1.18.0-linux-arm64.tar.gz` |
+| **macOS** | `omp-tabs-v1.18.0-darwin-amd64.tar.gz` | `omp-tabs-v1.18.0-darwin-arm64.tar.gz` |
 
 **Windows (PowerShell)** — extract into `$HOME\Tools\omp-tabs`, then run inside any project folder:
 
@@ -176,7 +176,7 @@ Install [standalone Oh My Pi](https://github.com/can1357/oh-my-pi/releases) and 
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tar -xzf omp-tabs-v1.17.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
+tar -xzf omp-tabs-v1.18.0-linux-amd64.tar.gz -C "$HOME/.local/opt"
 export PATH="$HOME/.local/opt/omp-tabs:$PATH"
 omp-tabs --version
 ```
@@ -279,7 +279,7 @@ bun test ./extension/tests
 
 ```sh
 ./scripts/package.sh
-./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.17.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
+./scripts/integration.sh "$(command -v omp)" "dist/omp-tabs-v1.18.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
 ```
 
 **Package & integration tests (Windows, PowerShell 7 — add `-Race` for race detection):**
