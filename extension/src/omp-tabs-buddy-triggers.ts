@@ -12,19 +12,10 @@ import { dirname, join } from "node:path";
 import { atomicWrite } from "./omp-tabs-buddy-memory.ts";
 import { PROACTIVE_WAKE_MARKER } from "./omp-tabs-buddy-proactive.ts";
 import { sendNativeWrite } from "./omp-tabs-buddy-relay.ts";
-import { appearance } from "./omp-tabs-look.ts";
+import { appearance, DEFAULT_TRIGGER_CONFIG, normalizeTriggerConfig } from "./omp-tabs-look.ts";
 import { ompAgentDir } from "./omp-tabs-mcp.ts";
 import { pidOf, readWindowRoster } from "./omp-tabs-mesh.ts";
 
-export const DEFAULT_TRIGGER_CONFIG = Object.freeze({
-  hookBack: true,
-  newCommit: false,
-  schedule: false,
-  scheduleMinutes: 60,
-  tabCompleted: false,
-});
-export const TRIGGER_MIN_MINUTES = 5;
-export const TRIGGER_MAX_MINUTES = 1440;
 export const HOOK_BACK_TIMEOUT_MS = 30 * 60_000;
 export const HOOK_BACK_FALLBACK_DELAY_MS = 5_000;
 export const HOOK_BACK_CLEANUP_MS = 60 * 60_000;
@@ -62,30 +53,6 @@ function clipLine(value, max = 500) {
   const text = plainLine(value, max + 1);
   const chars = [...text];
   return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : text;
-}
-
-export function normalizeTriggerConfig(raw) {
-  const source = isObj(raw) ? raw : {};
-  const bool = (value, fallback) => {
-    if (typeof value === "boolean") return value;
-    if (typeof value === "string") {
-      const text = value.trim().toLowerCase();
-      if (["on", "true", "1", "yes"].includes(text)) return true;
-      if (["off", "false", "0", "no"].includes(text)) return false;
-    }
-    return fallback;
-  };
-  const rawMinutes = Number(source.scheduleMinutes);
-  const scheduleMinutes = Number.isFinite(rawMinutes)
-    ? Math.min(TRIGGER_MAX_MINUTES, Math.max(TRIGGER_MIN_MINUTES, Math.round(rawMinutes)))
-    : DEFAULT_TRIGGER_CONFIG.scheduleMinutes;
-  return {
-    hookBack: bool(source.hookBack, DEFAULT_TRIGGER_CONFIG.hookBack),
-    newCommit: bool(source.newCommit, DEFAULT_TRIGGER_CONFIG.newCommit),
-    schedule: bool(source.schedule, DEFAULT_TRIGGER_CONFIG.schedule),
-    scheduleMinutes,
-    tabCompleted: bool(source.tabCompleted, DEFAULT_TRIGGER_CONFIG.tabCompleted),
-  };
 }
 
 export function contentHash(text) {

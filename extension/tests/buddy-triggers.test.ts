@@ -4,10 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  DEFAULT_TRIGGER_CONFIG, HOOK_BACK_RECEIPT_PREFIX, SCHEDULE_STATE_FILE, TRIGGER_INBOX_FILE,
+  HOOK_BACK_RECEIPT_PREFIX, SCHEDULE_STATE_FILE, TRIGGER_INBOX_FILE,
   createCommitMonitor, createTriggerDispatcher, createTriggerHub, formatHookBackReceipt,
-  installBuddyTriggers, isHookBackReceipt, listTasks, normalizeTriggerConfig, readGitSnapshot, readTask,
+  installBuddyTriggers, isHookBackReceipt, listTasks, readGitSnapshot, readTask,
 } from "../src/omp-tabs-buddy-triggers.ts";
+import { DEFAULT_TRIGGER_CONFIG, normalizeTriggerConfig } from "../src/omp-tabs-look.ts";
 import { sendSessionMessage } from "../src/omp-tabs-buddy-relay.ts";
 
 const temp = new Set();

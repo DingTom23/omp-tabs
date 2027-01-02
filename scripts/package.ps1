@@ -12,6 +12,7 @@ try {
     $dist = Join-Path $root 'dist'
     $null = New-Item -Path $dist -ItemType Directory -Force
     $exe = Join-Path $dist 'omp-tabs.exe'
+    $env:CGO_ENABLED = '0'
     go build -trimpath -buildvcs=false -mod=readonly -ldflags="-s -w" -o $exe ./cmd/omp-tabs
     if ($LASTEXITCODE -ne 0) { throw 'Go build failed' }
     $name = "omp-tabs-v$version-windows-amd64.zip"
