@@ -328,6 +328,12 @@ On Windows, a server started outside OMP Tabs with `omp-tabs admin-mcp` reads `b
 
 `omp-tabs elevate`, which runs an MCP server such as a desktop automation driver as Administrator, follows the same setting: it refuses to start with `off`, and asks once before starting with `ask`.
 
+## Launcher diagnostics
+
+Launcher stall tracing is off by default and adds no timing or writes while off. Set `OMP_TABS_TRACE=1` before launch to log slow segments as JSON lines to `omp-tabs-trace-<pid>.log` in the system temp directory (`%TEMP%` on Windows), or set `OMP_TABS_TRACE` to a custom file path. `OMP_TABS_TRACE=0`, `off`, `false` or `no` keeps it disabled.
+
+Only records over the threshold are written: `OMP_TABS_TRACE_MS` changes it from the default 100 ms. Entries cover `event` queue wait and `handleEventBatch` time, `paint` duration, terminal frame gaps/reactions (`frame`), `relay`, the 120 ms `poll` block with `pollPanel` time, late 25 ms `tick`s, and two-second `stall` snapshots. A `stall` with `scope:"main-loop"` means the launcher's own loop stopped ticking; `scope:"input"` reports how long ago PTY data, events and frames last arrived; a `frame` written quickly while the terminal still shows a stale screen points at the terminal. The log rotates at about 1 MiB to `.old`.
+
 ## Keyboard support
 
 On Windows, every key reaches OMP in full. Shift+Enter and Ctrl+J both start a new line.

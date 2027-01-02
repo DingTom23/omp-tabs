@@ -292,6 +292,7 @@ OMP 提示词里没有的标题：加在最后。标题下面什么都不写，�
 - OMP 隐藏详细思考时，`Thinking` 和实时进度显示在同一行。`Steering` 和 `After yield` 队列紧跟在下方，保留消息顺序和编辑提示。按 **Alt+↑** 取回最后一条待发消息。正文或命令输出仍会隔开两行状态。进度文字保留高亮，空间不足时自动缩短。纯 `Working…` 会省略。
 - 运行前设置 `$env:OMP_TABS_SOUND = 'off'` 可静音。也支持 `PI_NOTIFICATIONS=off`。完成、等待输入和失败各有一段 [WAV 音效](sounds)。默认短于五秒的任务保持安静，手动中断不响完成音。
 - `$env:OMP_TABS_LANG = 'zh'` 或 `'en'` 控制命令组和启动器提示的语言，默认跟随 系统语言。模型语言不受影响。
+- 标签页卡顿时，可在启动前设置 `$env:OMP_TABS_TRACE = '1'`，把超时的启动器帧、轮询和卡顿快照写入临时目录的 `omp-tabs-trace-<pid>.log`（也可直接设为自定义路径）；`OMP_TABS_TRACE_MS` 可改默认 100 ms 阈值。默认关闭，关闭时不记录也不计时。
 - [omp-tabs.yml](https://github.com/DingTom23/omp-tabs/blob/main/extension/omp-tabs.yml) 只在多标签会话内生效。默认使用行内布局，开启 OMP 的对话显示扩展。启动器不写入人格、模型或 PowerShell 配置。
 
 ## 交互式终端和管理员命令（Windows 和 Linux）

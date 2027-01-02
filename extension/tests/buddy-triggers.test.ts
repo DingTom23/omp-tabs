@@ -6,7 +6,8 @@ import { join } from "node:path";
 import {
   HOOK_BACK_RECEIPT_PREFIX, SCHEDULE_STATE_FILE, TRIGGER_INBOX_FILE,
   createCommitMonitor, createTriggerDispatcher, createTriggerHub, formatHookBackReceipt,
-  installBuddyTriggers, isHookBackReceipt, listTasks, readGitSnapshot, readTask,
+  installBuddyTriggers, isHookBackReceipt, listTasks, readGitSnapshot, readGitSnapshotAsync, readTask,
+  updateTask, updateTaskResult, withTaskLock,
 } from "../src/omp-tabs-buddy-triggers.ts";
 import { DEFAULT_TRIGGER_CONFIG, normalizeTriggerConfig } from "../src/omp-tabs-look.ts";
 import { sendSessionMessage } from "../src/omp-tabs-buddy-relay.ts";
@@ -451,7 +452,7 @@ test("new commit monitor baselines first, merges multiple commits, handles detac
   expect(nonGit.poll(now)).toBeNull();
 });
 
-test("new commit hub wakes once per batch, defers during throttle and keeps pending commits", () => {
+test("new commit hub wakes once per batch, defers during throttle and keeps pending commits", async () => {
   const repo = setupRepo();
   if (!repo) return;
   let now = Date.now();
@@ -461,11 +462,13 @@ test("new commit hub wakes once per batch, defers during throttle and keeps pend
     cwd: repo, config, now: () => now, commitPollMs: 1_000, minIntervalMs: { newCommit: 5_000, schedule: 0, tabCompleted: 15_000 },
   });
   sender.hub.poll(now);
+  await sender.hub.flush();
   expect(sender.wakes).toHaveLength(0);
 
   commitFile(repo, "one.txt", "commit one");
   now += 1_500;
   sender.hub.poll(now);
+  await sender.hub.flush();
   expect(sender.wakes).toHaveLength(1);
   expect(sender.wakes[0].prompt).toContain("commit one");
   expect(sender.hub.snapshot().pendingCommits).toHaveLength(0);
@@ -473,10 +476,12 @@ test("new commit hub wakes once per batch, defers during throttle and keeps pend
   commitFile(repo, "two.txt", "commit two");
   now += 1_500;
   sender.hub.poll(now);
+  await sender.hub.flush();
   expect(sender.wakes).toHaveLength(1);
   expect(sender.hub.snapshot().pendingCommits).toHaveLength(1);
   now += 5_000;
   sender.hub.poll(now);
+  await sender.hub.flush();
   expect(sender.wakes).toHaveLength(2);
   expect(sender.wakes[1].prompt).toContain("commit two");
   expect(sender.hub.snapshot().pendingCommits).toHaveLength(0);
@@ -649,4 +654,422 @@ test("receipt prefix guard detects receipts and does not treat them as tasks", (
   expect(isHookBackReceipt("ordinary message")).toBe(false);
   expect(body).toContain("task=bt-1");
   expect(body).toContain("status=completed");
+});
+
+test("withTaskLock never runs the write callback without the lock", () => {
+  const root = dir();
+  const file = join(root, "task.json");
+  writeFileSync(file, "{}");
+  const lock = file + ".lock";
+  writeFileSync(lock, "other-owner");
+  let called = 0;
+  const busy = withTaskLock(file, () => { called++; return "written"; });
+  expect(busy).toMatchObject({ ok: false, reason: "locked", code: "EEXIST" });
+  expect(called).toBe(0);
+  expect(existsSync(lock)).toBe(true);
+  expect(readFileSync(lock, "utf8")).toBe("other-owner");
+
+  // A non-EEXIST open error (blocked parent path, permissions, ...) also skips
+  // the callback rather than writing without mutual exclusion.
+  const missingParent = join(root, "missing-file", "task.json");
+  writeFileSync(join(root, "missing-file"), "not a directory");
+  const errored = withTaskLock(missingParent, () => { called++; return "written"; });
+  expect(errored.ok).toBe(false);
+  expect(errored.reason).toBe("lock-error");
+  expect(errored.code).not.toBe("EEXIST");
+  expect(called).toBe(0);
+  expect(existsSync(missingParent + ".lock")).toBe(false);
+
+  // An injected EACCES is treated the same as any other non-EEXIST failure.
+  const denied = withTaskLock(file, () => { called++; return "written"; }, {
+    open: () => { const error = new Error("denied"); error.code = "EACCES"; throw error; },
+  });
+  expect(denied).toMatchObject({ ok: false, reason: "lock-error", code: "EACCES" });
+  expect(called).toBe(0);
+
+  // The lock is released even when the callback throws.
+  rmSync(lock);
+  const threw = withTaskLock(file, () => { throw new Error("boom"); });
+  expect(threw).toMatchObject({ ok: false, reason: "callback-error" });
+  expect(existsSync(lock)).toBe(false);
+
+  let ran = 0;
+  const ok = withTaskLock(file, () => { ran++; return 42; });
+  expect(ok).toEqual({ ok: true, value: 42 });
+  expect(ran).toBe(1);
+  expect(existsSync(lock)).toBe(false);
+});
+
+test("updateTaskResult skips when locked and serializes concurrent updates once free", async () => {
+  const root = dir();
+  const clock = 1_700_000_000_000;
+  const sender = makeHub({ buddy: true, selfPid: SENDER_PID, sessionId: BUDDY, triggerDir: root, stateDir: dir(), now: () => clock });
+  const handle = createTask(sender, "concurrent task");
+  const file = join(root, "tasks", `${encodeURIComponent(handle.id)}.json`);
+  const lock = file + ".lock";
+
+  // Pre-held lock: no callback runs, the task file is untouched, the foreign
+  // lock survives, and the call returns immediately (no 200ms spin).
+  writeFileSync(lock, "peer");
+  const before = readFileSync(file, "utf8");
+  let mutations = 0;
+  const started = performance.now();
+  const skipped = updateTaskResult(root, handle.id, (task) => { mutations++; return { ...task, status: "received" }; });
+  const elapsed = performance.now() - started;
+  expect(skipped).toMatchObject({ ok: false, reason: "locked", code: "EEXIST" });
+  expect(mutations).toBe(0);
+  expect(readFileSync(file, "utf8")).toBe(before);
+  expect(readFileSync(lock, "utf8")).toBe("peer");
+  expect(elapsed).toBeLessThan(50);
+
+  // Direct updateTask helper keeps its falsy-on-lock contract.
+  expect(updateTask(root, handle.id, (task) => ({ ...task, status: "running" }))).toBeNull();
+  expect(readTask(root, handle.id).status).toBe("awaiting-receive");
+
+  // Two synchronous writers after release serialize: both mutations land and
+  // neither overwrites the other's field.
+  rmSync(lock);
+  const first = updateTask(root, handle.id, (task) => ({ ...task, receivedAt: 111 }));
+  const second = updateTask(root, handle.id, (task) => ({ ...task, startedAt: 222 }));
+  expect(first).toMatchObject({ receivedAt: 111 });
+  expect(second).toMatchObject({ receivedAt: 111, startedAt: 222 });
+  expect(readTask(root, handle.id)).toMatchObject({ receivedAt: 111, startedAt: 222, status: "awaiting-receive" });
+  expect(existsSync(lock)).toBe(false);
+
+  // A non-EEXIST failure skips the write callback too.
+  let deniedMutations = 0;
+  const denied = updateTaskResult(root, handle.id, (task) => { deniedMutations++; return { ...task, status: "failed" }; }, {
+    open: () => { const error = new Error("denied"); error.code = "EACCES"; throw error; },
+  });
+  expect(denied).toMatchObject({ ok: false, reason: "lock-error", code: "EACCES" });
+  expect(deniedMutations).toBe(0);
+  expect(readTask(root, handle.id).status).toBe("awaiting-receive");
+});
+
+test("contended hook-back skips without blocking and retries asynchronously until the lock clears", async () => {
+  const shared = dir();
+  const clock = Date.now();
+  const sender = makeHub({ buddy: true, selfPid: SENDER_PID, sessionId: BUDDY, triggerDir: shared, stateDir: dir(), now: () => clock });
+  const target = makeHub({
+    buddy: false, selfPid: TARGET_PID, sessionId: WORKER, triggerDir: shared, stateDir: dir(), now: () => clock,
+    taskUpdateAttempts: 40, taskUpdateDelayMs: 5,
+  });
+  const handle = createTask(sender, "contended work");
+  const file = join(shared, "tasks", `${encodeURIComponent(handle.id)}.json`);
+  const lock = file + ".lock";
+  writeFileSync(lock, "other-window");
+
+  // Even with the task lock held, onMessageEnd returns immediately without
+  // blocking the event loop and without touching the shared file.
+  const started = performance.now();
+  const received = target.hub.onMessageEnd(incoming("contended work"), ctxFor(WORKER), clock);
+  const elapsed = performance.now() - started;
+  expect(elapsed).toBeLessThan(50);
+  expect(received).toBeNull();
+  expect(readTask(shared, handle.id).status).toBe("awaiting-receive");
+  expect(readFileSync(lock, "utf8")).toBe("other-window");
+  // The target still tracks the task in memory and records the start.
+  target.hub.onAgentStart(ctxFor(WORKER), clock);
+  expect(target.hub.snapshot().activeTasks).toHaveLength(1);
+
+  // Releasing the lock lets the queued update land as running (turn already
+  // started), after which the agent_end settles and sends the receipt.
+  rmSync(lock);
+  await target.hub.flush();
+  expect(readTask(shared, handle.id)).toMatchObject({ status: "running", receivedAt: clock });
+  await target.hub.onAgentEnd({
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "finished after contention" }] }],
+  }, ctxFor(WORKER), clock + 1_000);
+  await target.hub.flush();
+  expect(readTask(shared, handle.id)).toMatchObject({ status: "completed", finalized: true, receiptSent: true });
+  expect(target.sends).toHaveLength(1);
+  expect(target.sends[0].content).toContain("finished after contention");
+  expect(existsSync(lock)).toBe(false);
+});
+
+test("exhausted task-lock retries log a skip instead of writing without a lock", async () => {
+  const shared = dir();
+  const clock = Date.now();
+  const sender = makeHub({ buddy: true, selfPid: SENDER_PID, sessionId: BUDDY, triggerDir: shared, stateDir: dir(), now: () => clock });
+  const stateDir = dir();
+  const target = makeHub({
+    buddy: false, selfPid: TARGET_PID, sessionId: WORKER, triggerDir: shared, stateDir, now: () => clock,
+    taskUpdateAttempts: 3, taskUpdateDelayMs: 1,
+  });
+  const handle = createTask(sender, "stuck lock");
+  const file = join(shared, "tasks", `${encodeURIComponent(handle.id)}.json`);
+  const lock = file + ".lock";
+  writeFileSync(lock, "stuck");
+  const before = readFileSync(file, "utf8");
+  const started = performance.now();
+  expect(target.hub.onMessageEnd(incoming("stuck lock"), ctxFor(WORKER), clock)).toBeNull();
+  await target.hub.flush();
+  expect(performance.now() - started).toBeLessThan(150);
+  expect(readFileSync(file, "utf8")).toBe(before);
+  expect(existsSync(lock)).toBe(true);
+  const log = readFileSync(join(stateDir, "trigger-log.jsonl"), "utf8");
+  expect(log).toContain('"action":"task-update-skipped"');
+  expect(log).toContain('"reason":"locked"');
+  expect(log).toContain(`"task":"${handle.id}"`);
+});
+
+test("hook-back remains settled when agent_end arrives during a delayed received write", async () => {
+  const shared = dir();
+  const clock = Date.now();
+  const sender = makeHub({ buddy: true, selfPid: SENDER_PID, sessionId: BUDDY, triggerDir: shared, stateDir: dir(), now: () => clock });
+  const target = makeHub({
+    buddy: false, selfPid: TARGET_PID, sessionId: WORKER, triggerDir: shared, stateDir: dir(), now: () => clock,
+    taskUpdateAttempts: 40, taskUpdateDelayMs: 2,
+  });
+  const handle = createTask(sender, "late lock release");
+  const file = join(shared, "tasks", `${encodeURIComponent(handle.id)}.json`);
+  writeFileSync(file + ".lock", "busy");
+  expect(target.hub.onMessageEnd(incoming("late lock release"), ctxFor(WORKER), clock)).toBeNull();
+  target.hub.onAgentStart(ctxFor(WORKER), clock);
+  // agent_end fires before the lock clears; the in-memory optimistic entry is
+  // still settled and finalizeTask waits for the same lock before writing.
+  const ending = target.hub.onAgentEnd({
+    messages: [{ role: "assistant", stopReason: "stop", content: "late but done" }],
+  }, ctxFor(WORKER), clock + 2_000);
+  // Let a couple of retry delays elapse while the lock is still held.
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  expect(readTask(shared, handle.id).finalized).toBeFalsy();
+  rmSync(file + ".lock");
+  await ending;
+  await target.hub.flush();
+  expect(readTask(shared, handle.id)).toMatchObject({ status: "completed", finalized: true, receiptSent: true });
+  expect(target.sends).toHaveLength(1);
+  expect(target.sends[0].content).toContain("late but done");
+});
+
+test("readGitSnapshot uses one git call on the normal path and handles unborn/detached/non-git", () => {
+  const repo = setupRepo();
+  if (!repo) return;
+  const countCalls = (cwd, result) => {
+    const calls = [];
+    const runGit = (dir, args) => { calls.push(args[0]); return result ? result(dir, args) : git(dir, args); };
+    return { calls, runGit };
+  };
+
+  // Normal branch: one call, full commit fields and branch from %D.
+  let counted = countCalls();
+  const snapshot = readGitSnapshot(repo, { runGit: counted.runGit });
+  expect(counted.calls).toEqual(["log"]);
+  expect(snapshot).toMatchObject({ isRepo: true, cwd: repo, branch: "main", detached: false });
+  expect(snapshot.commits[0].subject).toBe("initial commit");
+  expect(snapshot.commits[0].hash).toMatch(/^[0-9a-f]{40}$/);
+  expect(snapshot.head).toBe(snapshot.commits[0].hash);
+
+  // Detached HEAD with the branch on the same commit still reads as detached.
+  expect(git(repo, ["checkout", "--detach"]).status).toBe(0);
+  counted = countCalls();
+  const detached = readGitSnapshot(repo, { runGit: counted.runGit });
+  expect(counted.calls).toEqual(["log"]);
+  expect(detached.detached).toBe(true);
+  expect(detached.branch).toBe(`detached@${detached.head.slice(0, 7)}`);
+  commitFile(repo, "det.txt", "detached one");
+  counted = countCalls();
+  const detachedAhead = readGitSnapshot(repo, { runGit: counted.runGit });
+  expect(counted.calls).toEqual(["log"]);
+  expect(detachedAhead).toMatchObject({ detached: true, branch: `detached@${detachedAhead.head.slice(0, 7)}` });
+  expect(detachedAhead.commits.map((c) => c.subject)).toEqual(["detached one", "initial commit"]);
+
+  // log.decorate=no must not hide %D decorations.
+  expect(git(repo, ["config", "log.decorate", "no"]).status).toBe(0);
+  expect(git(repo, ["checkout", "main"]).status).toBe(0);
+  counted = countCalls();
+  const noDecorate = readGitSnapshot(repo, { runGit: counted.runGit });
+  expect(counted.calls).toEqual(["log"]);
+  expect(noDecorate).toMatchObject({ branch: "main", detached: false });
+
+  // Non-git directory falls back to rev-parse and reports isRepo=false.
+  const outside = dir("omp-tabs-not-git-");
+  counted = countCalls();
+  const outsideSnap = readGitSnapshot(outside, { runGit: counted.runGit });
+  expect(outsideSnap).toMatchObject({ isRepo: false });
+  expect(counted.calls).toEqual(["log", "rev-parse"]);
+});
+
+test("readGitSnapshot handles an unborn repository in the injected git path", () => {
+  const noCommits = dir("omp-tabs-unborn-");
+  const calls = [];
+  const runGit = (cwd, args) => {
+    calls.push(args[0]);
+    if (args[0] === "log") return { status: 128, stdout: "", stderr: "fatal: your current branch 'trunk' does not have any commits yet\n" };
+    if (args[0] === "rev-parse") return { status: 0, stdout: "true\n", stderr: "" };
+    if (args[0] === "symbolic-ref") return { status: 0, stdout: "trunk\n", stderr: "" };
+    return { status: 1, stdout: "", stderr: "" };
+  };
+  expect(readGitSnapshot(noCommits, { runGit })).toEqual({
+    isRepo: true, cwd: noCommits, head: "", branch: "trunk", detached: false, commits: [],
+  });
+  expect(calls).toEqual(["log", "rev-parse", "symbolic-ref"]);
+});
+
+test("commit monitor range fallback only runs when baseline head is missing from the 30-commit snapshot", () => {
+  const repo = setupRepo();
+  if (!repo) return;
+  const base = readGitSnapshot(repo);
+  commitFile(repo, "one.txt", "commit one");
+  const next = readGitSnapshot(repo);
+
+  // Normal incremental history: the baseline head is still inside the new
+  // snapshot, so detection needs no extra git call.
+  const normalCalls = [];
+  const normalMonitor = createCommitMonitor({
+    cwd: repo, now: () => 10_000,
+    snapshot: (cwd) => {
+      normalCalls.push("snapshot");
+      return normalCalls.length === 1
+        ? { ...base, commits: [base.commits[0]] }
+        : { ...next, commits: next.commits };
+    },
+    runGit: () => { normalCalls.push("range"); return { status: 1, stdout: "", stderr: "" }; },
+  });
+  expect(normalMonitor.poll(10_000)).toBeNull();
+  expect(normalCalls).toEqual(["snapshot"]);
+  // In the real repo, base.commits[0] is the baseline head, which is still in next.commits.
+  expect(next.commits.some((c) => c.hash === base.head)).toBe(true);
+  const incremental = normalMonitor.poll(12_000);
+  expect(incremental?.commits.map((c) => c.subject)).toEqual(["commit one"]);
+  expect(normalCalls).toEqual(["snapshot", "snapshot"]);
+
+  // Rewritten history (>30 commits or rebase): baseline head is absent from
+  // the snapshot, so the explicit range is queried once.
+  const rangeCalls = [];
+  const rangeLine = `${next.head}\t${next.head.slice(0, 7)}\t${next.commits[0].iso}\trewritten commit\n`;
+  const rewritten = createCommitMonitor({
+    cwd: repo, now: () => 10_000,
+    snapshot: (cwd) => {
+      rangeCalls.push("snapshot");
+      return rangeCalls.length === 1
+        ? { ...base, commits: [{ hash: base.head, short: base.head.slice(0, 7), iso: next.commits[0].iso, timeMs: next.commits[0].timeMs - 5_000, subject: "old root" }] }
+        : { ...next, commits: [{ hash: next.head, short: next.head.slice(0, 7), iso: next.commits[0].iso, timeMs: next.commits[0].timeMs, subject: "rewritten commit" }] };
+    },
+    runGit: (cwd, args) => {
+      rangeCalls.push(args[0]);
+      if (args[0] === "log") return { status: 0, stdout: rangeLine, stderr: "" };
+      return git(cwd, args);
+    },
+  });
+  expect(rewritten.poll(10_000)).toBeNull();
+  const rewrittenEvent = rewritten.poll(12_000);
+  expect(rangeCalls).toEqual(["snapshot", "snapshot", "log"]);
+  expect(rewrittenEvent?.commits.map((c) => c.subject)).toEqual(["rewritten commit"]);
+});
+
+test("two hook-back tasks queued behind one held lock both persist after release", async () => {
+  const shared = dir();
+  const clock = Date.now();
+  const sender = makeHub({ buddy: true, selfPid: SENDER_PID, sessionId: BUDDY, triggerDir: shared, stateDir: dir(), now: () => clock });
+  const target = makeHub({
+    buddy: false, selfPid: TARGET_PID, sessionId: WORKER, triggerDir: shared, stateDir: dir(), now: () => clock,
+    taskUpdateAttempts: 40, taskUpdateDelayMs: 2,
+  });
+  const a = createTask(sender, "first queued task");
+  const b = createTask(sender, "second queued task");
+  const lockA = join(shared, "tasks", `${encodeURIComponent(a.id)}.json`) + ".lock";
+  const lockB = join(shared, "tasks", `${encodeURIComponent(b.id)}.json`) + ".lock";
+  writeFileSync(lockA, "other");
+  writeFileSync(lockB, "other");
+  expect(target.hub.onMessageEnd(incoming("first queued task"), ctxFor(WORKER), clock)).toBeNull();
+  expect(target.hub.onMessageEnd(incoming("second queued task"), ctxFor(WORKER), clock)).toBeNull();
+  target.hub.onAgentStart(ctxFor(WORKER), clock);
+  expect(target.hub.snapshot().activeTasks).toHaveLength(2);
+  rmSync(lockA);
+  rmSync(lockB);
+  await target.hub.flush();
+  for (const task of [a, b]) {
+    expect(readTask(shared, task.id)).toMatchObject({ status: "running", receivedAt: clock });
+  }
+  await target.hub.onAgentEnd({ messages: [{ role: "assistant", stopReason: "stop", content: "both done" }] }, ctxFor(WORKER), clock + 1_000);
+  await target.hub.flush();
+  for (const task of [a, b]) {
+    expect(readTask(shared, task.id)).toMatchObject({ status: "completed", finalized: true, receiptSent: true });
+  }
+  expect(target.sends).toHaveLength(2);
+});
+
+test("Buddy tick with an async git poll stays under 50ms and never overlaps git calls", async () => {
+  const repo = setupRepo();
+  if (!repo) return;
+  let now = Date.now();
+  const config = defaultConfig({ newCommit: true });
+  const pending = [];
+  let gitCalls = 0;
+  const runGitAsync = () => {
+    gitCalls++;
+    return new Promise((resolve) => { pending.push(resolve); });
+  };
+  const sender = makeHub({
+    buddy: true, selfPid: SENDER_PID, sessionId: BUDDY, triggerDir: dir(), stateDir: dir(),
+    cwd: repo, config, now: () => now, commitPollMs: 1_000, runGitAsync,
+    minIntervalMs: { newCommit: 5_000, schedule: 0, tabCompleted: 15_000 },
+  });
+  // First tick schedules the baseline snapshot.
+  let started = performance.now();
+  sender.hub.poll(now);
+  expect(performance.now() - started).toBeLessThan(50);
+  expect(gitCalls).toBe(1);
+  // While git is still running, later ticks must neither block nor spawn more git.
+  now += 1_500;
+  started = performance.now();
+  sender.hub.poll(now);
+  sender.hub.poll(now + 1_500);
+  expect(performance.now() - started).toBeLessThan(50);
+  expect(gitCalls).toBe(1);
+  // Resolve the baseline snapshot.
+  const snap = await readGitSnapshotAsync(repo);
+  pending.shift()({ status: 0, stdout: `${snap.commits.map((c) => `${c.hash}\t${c.short}\t${c.iso}\tHEAD -> main\t${c.subject}`).join("\n")}\n`, stderr: "" });
+  await sender.hub.flush();
+  expect(sender.wakes).toHaveLength(0);
+  expect(sender.hub.snapshot().pendingCommits).toHaveLength(0);
+});
+
+test("Buddy tick without a due commit poll and with a fast injected git stays under 50ms", async () => {
+  const repo = setupRepo();
+  if (!repo) return;
+  let now = Date.now();
+  const config = defaultConfig({ newCommit: true });
+  let gitCalls = 0;
+  const sender = makeHub({
+    buddy: true, selfPid: SENDER_PID, sessionId: BUDDY, triggerDir: dir(), stateDir: dir(),
+    cwd: repo, config, now: () => now, commitPollMs: 10_000,
+    runGitAsync: async (cwd, args) => {
+      gitCalls++;
+      return { status: 0, stdout: `${"a".repeat(40)}\t${"a".repeat(7)}\t${new Date(now).toISOString()}\tHEAD -> main\tbaseline\n`, stderr: "" };
+    },
+  });
+  let started = performance.now();
+  sender.hub.poll(now);
+  await sender.hub.flush();
+  expect(performance.now() - started).toBeLessThan(50);
+  expect(gitCalls).toBe(1);
+  // Ticks inside the 10s interval must not call git again.
+  for (let i = 1; i <= 5; i++) {
+    now += 100;
+    sender.hub.poll(now);
+  }
+  expect(gitCalls).toBe(1);
+  expect(sender.wakes).toHaveLength(0);
+});
+
+test("commit monitor async path resolves snapshots with a single git log call on real repos", async () => {
+  const repo = setupRepo();
+  if (!repo) return;
+  const calls = [];
+  const runGitAsync = async (cwd, args) => { calls.push(args[0]); return git(cwd, args); };
+  let now = Date.now();
+  const monitor = createCommitMonitor({ cwd: repo, now: () => now, runGitAsync });
+  expect(await monitor.pollAsync(now)).toBeNull();
+  expect(calls).toEqual(["log"]);
+  commitFile(repo, "async.txt", "async commit");
+  now += 2_000;
+  const event = await monitor.pollAsync(now);
+  expect(calls).toEqual(["log", "log"]);
+  expect(event.commits.map((c) => c.subject)).toEqual(["async commit"]);
+  expect(event.branch).toBe("main");
+  const snap = await readGitSnapshotAsync(repo, { runGitAsync });
+  expect(snap).toMatchObject({ isRepo: true, branch: "main", detached: false });
+  expect(calls).toEqual(["log", "log", "log"]);
 });

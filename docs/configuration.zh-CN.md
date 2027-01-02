@@ -328,6 +328,12 @@ OMP Tabs 自己绘制画面，OMP 发给终端的控制信息默认不会传出�
 
 `omp-tabs elevate` 用来以管理员身份运行桌面自动化驱动这类 MCP 服务，它也遵循这个设置：`off` 时拒绝启动，`ask` 时启动前询问一次。
 
+## 启动器诊断
+
+启动器卡顿追踪默认关闭，关闭时不读时钟也不写文件。启动前设置 `OMP_TABS_TRACE=1` 会把超过阈值的分段以 JSON 行写入系统临时目录（Windows 为 `%TEMP%`）的 `omp-tabs-trace-<pid>.log`，也可把 `OMP_TABS_TRACE` 直接设为自定义文件路径；设为 `0`、`off`、`false` 或 `no` 保持关闭。
+
+只有超过阈值才记录：`OMP_TABS_TRACE_MS` 可修改默认的 100 毫秒阈值。字段包括 `event` 的入队等待与 `handleEventBatch` 耗时、`paint` 耗时、终端帧间隔与反应时间（`frame`）、`relay`、每 120 毫秒的 `poll` 块及其中的 `pollPanel` 耗时、迟到的 25 毫秒 `tick`，以及两秒无数据时的 `stall` 快照。`stall` 的 `scope:"main-loop"` 表示启动器自身主循环停止推进；`scope:"input"` 给出最近 PTY 数据、事件和帧的年龄；若 `frame` 写入很快但画面仍不更新，则更可能是终端未刷新。日志约 1 MiB 轮转到 `.old`。
+
 ## 键盘支持
 
 Windows 上所有按键完整传给 OMP，Shift+Enter 和 Ctrl+J 都是换行。
