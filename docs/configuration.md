@@ -201,7 +201,7 @@ The top bar adapts to the available width. In the default `normal` width mode re
 
 `appearance.tabBarHeight` switches between one, two and three bar rows. One row keeps the active fill, bold text and underline. Two rows put the tab strip above a thin rule with a bold blue indicator under the active tab (amber for a close confirmation). Three rows add an active-fill padding row above the strip without taking extra horizontal space. On short windows the bar falls back to one row.
 
-The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet or still warming up (dim) and **·** idle (dim, brightened on the active tab for contrast). Close confirmations temporarily replace the tab title in amber.
+The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet (dim), **◌** a restored session warming up in the background (dim) and **·** idle (dim, brightened on the active tab for contrast). Close confirmations temporarily replace the tab title in amber.
 
 ### Tabs: reopen, pin, rename and reorder
 

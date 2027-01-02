@@ -127,6 +127,7 @@ func (a *app) toggleSettings() {
 	}
 	a.page = &settingsPage{}
 	a.dirty, a.barDirty = true, true
+	a.cancelThemeLoad()
 	a.ompCfg = readOmpConfig(ompAgentDir())
 	a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
 	a.settingsCheck = time.Time{}
@@ -191,7 +192,11 @@ func (a *app) preferences() []preference {
 		number("sound", "after", local("提示音等待时间", "Chime delay"), local("短于此时间的对话回合静音。0 秒表示不限时长。", "Mute turns shorter than this. Zero allows turns of any length."), s.sound.after, 0, 600, local(" 秒", " s"), "")
 	case settingsPersonalizeGroup:
 		if a.ompCfg.ThemeDark == "" {
+			a.cancelThemeLoad()
 			a.ompCfg = readOmpConfig(ompAgentDir())
+			if len(a.themes) == 0 {
+				a.themes = discoverThemes(ompAgentDir(), a.cwd, a.runtimeTheme)
+			}
 		}
 		if a.page.sub == settingsPersonalizeLayoutSub {
 			presetOpts := make([]string, 0, len(ompLayoutPresets))

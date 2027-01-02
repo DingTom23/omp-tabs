@@ -272,6 +272,7 @@ func (a *app) pollPanel() {
 			id := string(b)
 			if sessionUUID.MatchString(id) && !t.ready {
 				t.ready = true
+				a.barDirty = true
 				if t == a.active {
 					a.dirty = true
 				}

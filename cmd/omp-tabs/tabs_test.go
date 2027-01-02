@@ -378,6 +378,7 @@ func TestStatusPriorityAndAlwaysVisibleNumbers(t *testing.T) {
 		{label{busy: true, unread: true}, "◉", stateBlue, 5},
 		{label{unread: true, dormant: true}, "●", stateGreen, 6},
 		{label{dormant: true}, "○", stateDim, 7},
+		{label{warming: true}, "◌", stateDim, 7},
 		{label{}, "·", stateDim, 8},
 	}
 	for _, c := range cases {

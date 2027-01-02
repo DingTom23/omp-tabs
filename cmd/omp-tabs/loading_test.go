@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -294,8 +295,8 @@ func TestPrewarmSlowQueue(t *testing.T) {
 	base := time.Now()
 
 	a.prewarm(base) // arms the queue without starting anything
-	if a.serial != 0 || a.prewarmTab != nil {
-		t.Fatalf("armed early: serial=%d prewarm=%v", a.serial, a.prewarmTab != nil)
+	if a.serial != 0 || len(a.prewarmTabs) != 0 {
+		t.Fatalf("armed early: serial=%d prewarm=%v", a.serial, len(a.prewarmTabs) != 0)
 	}
 	a.prewarm(base.Add(prewarmFirstDelay - time.Millisecond))
 	if a.serial != 0 {
@@ -303,8 +304,8 @@ func TestPrewarmSlowQueue(t *testing.T) {
 	}
 	a.prewarm(base.Add(prewarmFirstDelay))
 	defer cleanupSpawnedTabs(a)
-	if a.serial != 1 || one.dormant || !two.dormant || a.prewarmTab != one || !one.warming {
-		t.Fatalf("first prewarm: serial=%d one.dormant=%v two.dormant=%v cur=%v warming=%v", a.serial, one.dormant, two.dormant, a.prewarmTab == one, one.warming)
+	if a.serial != 1 || one.dormant || !two.dormant || len(a.prewarmTabs) != 1 || a.prewarmTabs[0] != one || !one.warming {
+		t.Fatalf("first prewarm: serial=%d one.dormant=%v two.dormant=%v cur=%v warming=%v", a.serial, one.dormant, two.dormant, len(a.prewarmTabs) != 0 && a.prewarmTabs[0] == one, one.warming)
 	}
 
 	// The next restored tab waits until the current one settles.
@@ -315,16 +316,265 @@ func TestPrewarmSlowQueue(t *testing.T) {
 	one.stateSeq = 1
 	settledAt := base.Add(prewarmFirstDelay + 2*time.Second)
 	a.prewarm(settledAt)
-	if a.prewarmTab != nil || one.warming || a.serial != 1 {
-		t.Fatalf("settle step: cur=%v warming=%v serial=%d", a.prewarmTab != nil, one.warming, a.serial)
+	if len(a.prewarmTabs) != 0 || one.warming || a.serial != 1 || !a.prewarmWide {
+		t.Fatalf("settle step: queue=%d warming=%v serial=%d wide=%v", len(a.prewarmTabs), one.warming, a.serial, a.prewarmWide)
 	}
 	a.prewarm(settledAt.Add(prewarmGap - time.Millisecond))
 	if a.serial != 1 {
 		t.Fatal("second tab started before the gap")
 	}
 	a.prewarm(settledAt.Add(prewarmGap))
-	if a.serial != 2 || two.dormant || a.prewarmTab != two {
-		t.Fatalf("second prewarm: serial=%d two.dormant=%v cur=%v", a.serial, two.dormant, a.prewarmTab == two)
+	if a.serial != 2 || two.dormant || len(a.prewarmTabs) != 1 || a.prewarmTabs[0] != two {
+		t.Fatalf("second prewarm: serial=%d two.dormant=%v cur=%v", a.serial, two.dormant, len(a.prewarmTabs) != 0 && a.prewarmTabs[0] == two)
+	}
+	// Once a warming tab proved it becomes ready, concurrency widens to two:
+	// the next restored tab starts while the second one is still warming.
+	three := &tab{id: newID(), dormant: true, label: label{number: 4}}
+	a.tabs = append(a.tabs, three)
+	nextAt := settledAt.Add(2 * prewarmGap)
+	a.prewarm(nextAt)
+	if a.serial != 3 || three.dormant || !three.warming || len(a.prewarmTabs) != 2 {
+		t.Fatalf("wide prewarm: serial=%d three.dormant=%v warming=%v queue=%d", a.serial, three.dormant, three.warming, len(a.prewarmTabs))
+	}
+}
+
+// An active tab that prints nothing used to stall the prewarm queue forever.
+// It must still progress once the startup-hint threshold elapses, and a ready
+// signal must open the gate without waiting for output.
+func TestPrewarmGateAdvancesWithoutOutput(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Now()
+	active := &tab{id: newID(), started: base, channel: filepath.Join(dir, "active.close"), label: label{number: 1}}
+	one := &tab{id: newID(), dormant: true, label: label{number: 2}}
+	a, _ := loadTestApp(t, []*tab{active, one}, active)
+	a.buddyLoaded = true
+	defer cleanupSpawnedTabs(a)
+
+	if a.prewarmReady(base) {
+		t.Fatal("silent active tab released the gate immediately")
+	}
+	a.prewarm(base)
+	if a.serial != 0 || !a.prewarmSince.IsZero() {
+		t.Fatalf("silent active armed the queue early: serial=%d since=%v", a.serial, a.prewarmSince)
+	}
+	// At the threshold the gate opens, arms, and starts the first restored tab
+	// one first delay later.
+	gateAt := base.Add(loadHintStartLimit)
+	a.prewarm(gateAt)
+	if a.prewarmSince.IsZero() || a.serial != 0 {
+		t.Fatalf("gate did not arm at threshold: since=%v serial=%d", a.prewarmSince, a.serial)
+	}
+	a.prewarm(gateAt.Add(prewarmFirstDelay))
+	if a.serial != 1 || one.dormant || !one.warming {
+		t.Fatalf("silent active did not advance prewarm: serial=%d dormant=%v warming=%v", a.serial, one.dormant, one.warming)
+	}
+
+	// A ready beacon opens the gate even with no output at all.
+	dir2 := t.TempDir()
+	base2 := time.Now()
+	active2 := &tab{id: newID(), started: base2, channel: filepath.Join(dir2, "active.close"), label: label{number: 1}}
+	two := &tab{id: newID(), dormant: true, label: label{number: 2}}
+	b, _ := loadTestApp(t, []*tab{active2, two}, active2)
+	b.buddyLoaded = true
+	defer cleanupSpawnedTabs(b)
+	active2.ready = true
+	b.prewarm(base2)
+	b.prewarm(base2.Add(prewarmFirstDelay))
+	if b.serial != 1 || two.dormant {
+		t.Fatalf("ready active did not advance prewarm: serial=%d dormant=%v", b.serial, two.dormant)
+	}
+}
+
+// Ownership scans for tabs busy in another window must back off exponentially
+// instead of walking the workspace directory on every tick.
+func TestPrewarmOwnershipScanBacksOff(t *testing.T) {
+	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(wsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now()
+	active := &tab{id: newID(), painted: true, channel: filepath.Join(dir, "active.close"), label: label{number: 1}}
+	owned := &tab{id: newID(), dormant: true, label: label{number: 2}}
+	a, _ := loadTestApp(t, []*tab{active, owned}, active)
+	a.buddyLoaded = true
+	a.storage = &workspace{file: filepath.Join(wsDir, "window-1.json")}
+	defer cleanupSpawnedTabs(a)
+	otherFile := filepath.Join(wsDir, "window-2.json")
+	otherLock, err := lockSlot(otherFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSlot, err := json.Marshal(checkpoint{Version: 1, Tabs: []string{owned.id}, Active: owned.id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherFile, otherSlot, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	a.prewarm(base)
+	a.prewarm(base.Add(prewarmFirstDelay))
+	if a.serial != 0 || owned.failed {
+		t.Fatalf("owned tab was started: serial=%d failed=%v", a.serial, owned.failed)
+	}
+	r := a.prewarmRetries[owned.id]
+	if r.attempts != 1 || !r.until.Equal(base.Add(prewarmFirstDelay+prewarmRetryBase)) {
+		t.Fatalf("first backoff = %+v", r)
+	}
+	// Releasing the other window inside the backoff window must not trigger an
+	// early rescan/start.
+	if err := otherLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stillBackedOff := base.Add(prewarmFirstDelay + prewarmRetryBase/2)
+	a.prewarmAt = time.Time{}
+	a.prewarm(stillBackedOff)
+	if a.serial != 0 || a.prewarmRetries[owned.id].attempts != 1 {
+		t.Fatalf("backoff ignored: serial=%d retry=%+v", a.serial, a.prewarmRetries[owned.id])
+	}
+	// Backoff grows 1s → 2s → 4s → 8s (capped) while the other window lives.
+	a.prewarmRetries[owned.id] = prewarmRetry{attempts: 1, until: stillBackedOff}
+	otherLock2, err := lockSlot(otherFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.deferPrewarm(owned.id, base)
+	if got := a.prewarmRetries[owned.id].until.Sub(base); got != 2*time.Second {
+		t.Fatalf("second backoff = %v, want 2s", got)
+	}
+	a.deferPrewarm(owned.id, base)
+	if got := a.prewarmRetries[owned.id].until.Sub(base); got != 4*time.Second {
+		t.Fatalf("third backoff = %v, want 4s", got)
+	}
+	a.deferPrewarm(owned.id, base)
+	a.deferPrewarm(owned.id, base)
+	if got := a.prewarmRetries[owned.id].until.Sub(base); got != prewarmRetryLimit {
+		t.Fatalf("capped backoff = %v, want %v", got, prewarmRetryLimit)
+	}
+	if err := otherLock2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Once the backoff expires and the tab is free again, the queue starts it.
+	delete(a.prewarmRetries, owned.id)
+	after := base.Add(prewarmFirstDelay + time.Minute)
+	a.prewarmAt = time.Time{}
+	a.prewarm(after)
+	if a.serial != 1 || owned.dormant || !slices.Contains(a.prewarmTabs, owned) {
+		t.Fatalf("owned tab did not start after release: serial=%d dormant=%v queue=%v", a.serial, owned.dormant, a.prewarmTabs)
+	}
+}
+
+// A cached Buddy that fails to start must stay retryable: the old code set
+// buddyBootstrapped=true before starting, so a failed start was never retried
+// and a same-directory .tree report returned immediately. It must back off,
+// retry on the next tick, and also retry when the extension confirms the
+// directory.
+func TestCachedBuddyFailedStartRetries(t *testing.T) {
+	buddyTestLocale(t)
+	build := func(t *testing.T) (*app, string, buddyConfig) {
+		t.Helper()
+		sessionDir := t.TempDir()
+		cfg, _, err := enableBuddy(sessionDir, 1700000000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		active := &tab{id: newID(), channel: filepath.Join(dir, "active.close"), label: label{number: 1}}
+		missing := filepath.Join(dir, "missing-omp")
+		a, _ := loadTestApp(t, []*tab{active}, active)
+		a.exe = missing
+		a.buddySessionDir = sessionDir
+		a.buddyDir = buddyStateDirFor(sessionDir)
+		a.buddy = cfg
+		a.buddyLoaded = true
+		a.buddyPending = true
+		return a, sessionDir, cfg
+	}
+
+	// First failure schedules an increasing backoff instead of giving up.
+	a, sessionDir, cfg := build(t)
+	base := time.Now()
+	if a.retryCachedBuddy(base) {
+		t.Fatal("missing executable unexpectedly started Buddy")
+	}
+	if a.buddyBootstrapped || a.buddyPending || a.buddyStartFailures != 1 || !a.buddyRetryAt.Equal(base.Add(prewarmRetryBase)) {
+		t.Fatalf("first failure: bootstrapped=%v pending=%v failures=%d retryAt=%v", a.buddyBootstrapped, a.buddyPending, a.buddyStartFailures, a.buddyRetryAt.Sub(base))
+	}
+	if a.buddyTab() != nil {
+		t.Fatalf("failed Buddy left a tab behind: %+v", a.buddyTab())
+	}
+	// Before the backoff deadline nothing is attempted.
+	if a.retryCachedBuddy(base.Add(prewarmRetryBase/2)) || a.buddyStartFailures != 1 {
+		t.Fatalf("retried inside backoff: failures=%d", a.buddyStartFailures)
+	}
+	// The executable becomes available: the next tick after backoff starts it
+	// and only then marks Buddy bootstrapped.
+	a.exe = os.Args[0]
+	defer cleanupSpawnedTabs(a)
+	if !a.retryCachedBuddy(base.Add(prewarmRetryBase)) {
+		t.Fatalf("retry after backoff did not start Buddy: failures=%d", a.buddyStartFailures)
+	}
+	bt := a.buddyTab()
+	if bt == nil || !bt.buddy || bt.dormant || !bt.cachedBuddy || bt.id != cfg.SessionID || !a.buddyBootstrapped || a.buddyStartFailures != 0 || a.buddyPending {
+		t.Fatalf("retried Buddy = %+v bootstrapped=%v failures=%d", bt, a.buddyBootstrapped, a.buddyStartFailures)
+	}
+	if a.active != a.tabs[1] {
+		t.Fatalf("deferred Buddy stole focus: active=%v", a.active)
+	}
+
+	// A same-directory .tree report while a cached launch is pending retries it
+	// immediately (instead of returning at the directory-equality check).
+	b, sessionDir2, _ := build(t)
+	b.exe = os.Args[0]
+	defer cleanupSpawnedTabs(b)
+	b.learnBuddySessionDir(sessionDir2)
+	if b.buddyTab() == nil || !b.buddyBootstrapped || b.buddyPending {
+		t.Fatalf("same-directory learn did not retry pending Buddy: tab=%v bootstrapped=%v pending=%v", b.buddyTab(), b.buddyBootstrapped, b.buddyPending)
+	}
+	_ = sessionDir
+}
+
+// Clearing a warming tab must redraw the bar so its ◌ marker never sticks.
+func TestClearingWarmingRefreshesBar(t *testing.T) {
+	// finishWarming (selection/close).
+	a := &app{tabs: []*tab{{id: newID(), warming: true}}}
+	a.prewarmTabs = []*tab{a.tabs[0]}
+	a.barDirty = false
+	a.finishWarming(a.tabs[0])
+	if a.tabs[0].warming || len(a.prewarmTabs) != 0 || !a.barDirty {
+		t.Fatalf("finishWarming: warming=%v queue=%d barDirty=%v", a.tabs[0].warming, len(a.prewarmTabs), a.barDirty)
+	}
+
+	// prewarmSettle timeout.
+	base := time.Now()
+	slow := &tab{id: newID(), started: base.Add(-prewarmSettleTimeout - time.Second), warming: true}
+	b := &app{tabs: []*tab{slow}, prewarmTabs: []*tab{slow}}
+	b.prewarmSettle(base)
+	if slow.warming || len(b.prewarmTabs) != 0 || !b.barDirty || b.prewarmWide {
+		t.Fatalf("settle timeout: warming=%v queue=%d barDirty=%v", slow.warming, len(b.prewarmTabs), b.barDirty)
+	}
+
+	// .id ready path.
+	idTab := &tab{id: newID(), started: base, label: label{number: 1}}
+	c, _ := loadTestApp(t, []*tab{idTab}, idTab)
+	idTab.channel = filepath.Join(c.controlDir, "3.close")
+	channel := idTab.channel
+	c.barDirty = false
+	if err := os.WriteFile(channel+".id", []byte(idTab.id), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c.pollPanel()
+	if !idTab.ready || !c.barDirty {
+		t.Fatalf(".id ready: ready=%v barDirty=%v", idTab.ready, c.barDirty)
+	}
+
+	// Warming and dormant markers stay visually distinct.
+	if mark, _, rank := statusOf(label{warming: true}); mark != "◌" || rank != 7 {
+		t.Fatalf("warming mark = %q rank %d, want ◌ rank 7", mark, rank)
+	}
+	if mark, _, rank := statusOf(label{dormant: true}); mark != "○" || rank != 7 {
+		t.Fatalf("dormant mark = %q rank %d, want ○ rank 7", mark, rank)
 	}
 }
 

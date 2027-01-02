@@ -54,11 +54,15 @@ func TestSelectTabClosesOverlaysAndClearsPrewarm(t *testing.T) {
 	// Selecting a background-prewarmed tab makes it active and frees the queue.
 	warming := &tab{id: newID(), warming: true, label: label{number: 3, name: "Warming"}}
 	a.tabs = append(a.tabs, warming)
-	a.prewarmTab = warming
+	a.prewarmTabs = []*tab{warming}
+	a.barDirty = false
 	before := time.Now()
 	a.selectTab(2)
-	if a.active != warming || warming.warming || a.prewarmTab != nil {
-		t.Fatalf("selected prewarm tab stayed warming: active=%v warming=%v queue=%v", a.active == warming, warming.warming, a.prewarmTab != nil)
+	if a.active != warming || warming.warming || len(a.prewarmTabs) != 0 {
+		t.Fatalf("selected prewarm tab stayed warming: active=%v warming=%v queue=%d", a.active == warming, warming.warming, len(a.prewarmTabs))
+	}
+	if !a.barDirty {
+		t.Fatal("selecting a warming tab did not refresh the bar")
 	}
 	if a.prewarmAt.Before(before.Add(prewarmGap / 2)) {
 		t.Fatalf("prewarm queue did not wait a gap: %v", a.prewarmAt.Sub(before))
@@ -212,8 +216,11 @@ func TestWarmingTabShowsRestoredState(t *testing.T) {
 	if !l.warming {
 		t.Fatal("tabLabel lost warming state")
 	}
-	if mark, _, rank := statusOf(l); mark != "○" || rank != 7 {
-		t.Fatalf("warming status = %q rank %d, want ○ rank 7", mark, rank)
+	if mark, _, rank := statusOf(l); mark != "◌" || rank != 7 {
+		t.Fatalf("warming status = %q rank %d, want ◌ rank 7", mark, rank)
+	}
+	if mark, _, _ := statusOf(label{dormant: true}); mark != "○" {
+		t.Fatalf("dormant status = %q, want ○", mark)
 	}
 	if words := switchLabelWords(l); !strings.Contains(words, "warming") || !strings.Contains(words, "预热") {
 		t.Fatalf("switcher keywords missing warming: %q", words)

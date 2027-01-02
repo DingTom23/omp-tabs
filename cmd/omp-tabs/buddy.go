@@ -364,6 +364,12 @@ func (a *app) learnBuddySessionDir(sessionDir string) {
 	}
 	sessionDir = filepath.Clean(sessionDir)
 	if sessionDir == a.buddySessionDir {
+		// A deferred or failed cached launch is retried when the extension
+		// confirms the same directory, still honouring its retry backoff; a
+		// healthy or user-started Buddy is left alone.
+		if a.buddyPending || (a.buddyEnabled() && a.buddyTab() == nil && !a.buddyBootstrapped) {
+			a.retryCachedBuddy(time.Now())
+		}
 		return
 	}
 	// A Buddy started from the checkpoint's cached SessionDir may now be on
@@ -378,6 +384,9 @@ func (a *app) learnBuddySessionDir(sessionDir string) {
 	a.buddyDir = buddyStateDirFor(sessionDir)
 	a.buddyLoaded = true
 	a.buddyBootstrapped = false
+	a.buddyPending = false
+	a.buddyRetryAt = time.Time{}
+	a.buddyStartFailures = 0
 	a.buddyResetPending = false
 	if cfg, ok := loadBuddyConfig(sessionDir); ok {
 		a.buddy = cfg
@@ -427,11 +436,12 @@ func (a *app) maybeRestoreBuddy() {
 	if a.buddyBootstrapped || !a.buddyEnabled() {
 		return
 	}
-	a.buddyBootstrapped = true
 	if a.buddyTab() != nil {
+		a.buddyBootstrapped = true
 		return
 	}
 	if a.storage != nil && a.storage.ownedElsewhere(a.buddy.SessionID) {
+		a.buddyBootstrapped = true
 		t := a.newBuddyTab(true)
 		a.noteBuddyInsertedLeft(false)
 		t.attached = true
@@ -448,7 +458,81 @@ func (a *app) maybeRestoreBuddy() {
 		a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
 		return
 	}
-	a.openBuddyTab(false)
+	// Only a successful start counts as bootstrapped; a failed restore launch
+	// stays eligible for retry (tick, .tree report or /buddy) instead of being
+	// silently dropped for the rest of the window's life.
+	t := a.openBuddyTab(false)
+	if t != nil && !t.dormant {
+		a.buddyBootstrapped = true
+		return
+	}
+	if t == nil && a.buddyTab() == nil {
+		a.buddyStartFailures++
+		delay := prewarmRetryBase << min(a.buddyStartFailures-1, 3)
+		if delay > prewarmRetryLimit {
+			delay = prewarmRetryLimit
+		}
+		a.buddyRetryAt = time.Now().Add(delay)
+	}
+}
+
+// retryCachedBuddy launches the Buddy deferred by workspace restore and
+// retries a failed background start with 1s, 2s, 4s … 8s backoff. On success
+// it returns true and clears the retry state.
+func (a *app) retryCachedBuddy(now time.Time) bool {
+	if a.buddyBootstrapped || !a.buddyEnabled() {
+		return false
+	}
+	if !a.buddyPending && a.buddyStartFailures == 0 {
+		return false
+	}
+	if a.buddyTab() != nil {
+		a.buddyPending = false
+		a.buddyRetryAt = time.Time{}
+		a.buddyBootstrapped = true
+		return false
+	}
+	if !a.buddyRetryAt.IsZero() && now.Before(a.buddyRetryAt) {
+		return false
+	}
+	if a.storage != nil && a.storage.ownedElsewhere(a.buddy.SessionID) {
+		// Keep the read-only placeholder semantics: another live window owns
+		// this Buddy, so this one shows it dormant and does not claim it.
+		a.buddyPending = false
+		a.buddyRetryAt = time.Time{}
+		a.buddyStartFailures = 0
+		a.openBuddyTab(false)
+		return false
+	}
+	b := a.newBuddyTab(false)
+	b.cachedBuddy = true
+	if err := a.startTab(b); err != nil {
+		a.buddyPending = false
+		a.buddyStartFailures++
+		delay := prewarmRetryBase << min(a.buddyStartFailures-1, 3)
+		if delay > prewarmRetryLimit {
+			delay = prewarmRetryLimit
+		}
+		a.buddyRetryAt = now.Add(delay)
+		return false
+	}
+	a.noteBuddyInsertedLeft(false)
+	a.tabs = slices.Insert(a.tabs, 0, b)
+	if a.active != nil {
+		if idx := slices.Index(a.tabs, a.active); idx >= 0 {
+			a.current = idx
+		}
+	}
+	a.renumberTabs()
+	a.clearBarHits()
+	a.syncPanelCursor()
+	a.buddyPending = false
+	a.buddyRetryAt = time.Time{}
+	a.buddyStartFailures = 0
+	a.buddyBootstrapped = true
+	a.barDirty, a.dirty = true, true
+	a.checkpoint()
+	return true
 }
 
 // openBuddyTab ensures the enabled Buddy has a tab and starts/selects it.
@@ -487,6 +571,8 @@ func (a *app) openBuddyTab(selectIt bool) *tab {
 		a.alert(err.Error())
 		return nil
 	}
+	a.buddyStartFailures = 0
+	a.buddyRetryAt = time.Time{}
 	a.noteBuddyInsertedLeft(selectIt)
 	t.attached = true
 	a.tabs = slices.Insert(a.tabs, 0, t)
