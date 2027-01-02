@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import girlExtension, {
   GIRL_AMBIENT,
@@ -158,10 +161,10 @@ test("/girl command plays entrance into living idle loop and toggles welcome/ico
   expect(clock.pending().length).toBe(0);
 });
 
-test("default export installs /girl for standalone extension usage", () => {
+test("default export installs /shiori and /girl for standalone extension usage", () => {
   const registered: string[] = [];
   expect(girlExtension({ registerCommand: (name: string) => registered.push(name) })).toBeTruthy();
-  expect(registered).toEqual(["girl"]);
+  expect(registered).toEqual(["shiori", "girl"]);
   expect(GIRL_KEY_POSES).toEqual(["peek", "front", "front_push", "cheek", "shh", "side_3q"]);
 });
 
@@ -221,4 +224,27 @@ test("/girl pet toggles aboveEditor widget on and off cleanly", async () => {
   await commands.get("girl").handler("pet off", ctx);
   expect(widgets.get(GIRL_PET_WIDGET_KEY)?.val).toBeUndefined();
   expect(notices.length).toBe(2);
+});
+
+test("Go-routed /girl commands write channel command silently without transcript notify spam", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-girl-ch-"));
+  try {
+    const channel = join(dir, "tab1");
+    const commands = new Map<string, any>();
+    const pi = { registerCommand: (name: string, def: any) => commands.set(name, def) };
+    const notices: string[] = [];
+    const ctx = {
+      mode: "tui",
+      ui: { notify: (msg: string) => notices.push(msg) },
+    };
+    installGirl(pi, { channel, env: { OMP_TABS_LANG: "zh" } });
+    expect(commands.has("shiori")).toBe(true);
+    for (const [arg, want] of [["mini", "mini"], ["chibi", "mini"], ["pet", "mini"], ["welcome", "welcome"], ["auto", "auto"], ["off", "off"], ["replay", "replay"]]) {
+      await commands.get("shiori").handler(arg, ctx);
+      expect(readFileSync(channel + ".girl", "utf8")).toBe(want);
+    }
+    expect(notices).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
