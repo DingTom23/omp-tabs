@@ -385,178 +385,187 @@ export function installGirl(pi: any, options: any = {}) {
     }
   };
 
-  pi.registerCommand("girl", {
-    description: readEnv().OMP_TABS_LANG === "zh"
-      ? "看板娘：/girl [auto | welcome | mini | off | replay | icon]"
-      : "Companion: /girl [auto | welcome | mini | off | replay | icon]",
-    handler: async (args: any, ctx: any) => {
-      const tokens = String(args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-      const en = tokens.includes("en") ? true : (tokens.includes("zh") || tokens.includes("中文")) ? false : readEnv().OMP_TABS_LANG !== "zh";
+  const handleGirlCommand = async (args: any, ctx: any) => {
+    const tokens = String(args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const en = tokens.includes("en") ? true : (tokens.includes("zh") || tokens.includes("中文")) ? false : readEnv().OMP_TABS_LANG !== "zh";
 
-      // When running inside the Go omp-tabs compositor, route live mode toggles
-      // straight to Go's zero-flicker transparent overlay engine without printing
-      // noisy transcript notifications.
-      if (channel && tokens.length > 0 && !tokens.includes("overlay") && !tokens.includes("icon") && !tokens.includes("static")) {
-        const goCmd = tokens.find((t) => ["auto", "welcome", "mini", "chibi", "pet", "off", "replay"].includes(t));
-        if (goCmd && sendGoGirlCmd(goCmd === "chibi" || goCmd === "pet" ? "mini" : goCmd)) {
-          return;
-        }
-      }
-
-      if (tokens.includes("mini") || tokens.includes("chibi") || tokens.includes("pet")) {
-        const next = tokens.includes("off") ? false : tokens.includes("on") ? true : !pet.isEnabled();
-        pet.setEnabled(next, ctx);
-        ctx?.ui?.notify?.(
-          next
-            ? (en ? "Mini mode enabled." : "已切到迷你形态。")
-            : (en ? "Mini mode hidden." : "已收起迷你形态。"),
-          "info",
-        );
+    // When running inside the Go omp-tabs compositor, route live mode toggles
+    // straight to Go's zero-flicker transparent overlay engine without printing
+    // noisy transcript notifications.
+    if (channel && tokens.length > 0 && !tokens.includes("overlay") && !tokens.includes("icon") && !tokens.includes("static")) {
+      const goCmd = tokens.find((t) => ["auto", "welcome", "mini", "chibi", "pet", "off", "replay"].includes(t));
+      if (goCmd && sendGoGirlCmd(goCmd === "chibi" || goCmd === "pet" ? "mini" : goCmd)) {
         return;
       }
-      const initialLayout: "welcome" | "icon" = tokens.includes("icon") || tokens.includes("static") ? "icon" : "welcome";
+    }
 
-      const schedule = options.schedule ?? ((fn: () => void, ms: number) => {
-        const timer = setTimeout(fn, ms);
-        timer?.unref?.();
-        return timer;
-      });
-      const cancel = options.cancel ?? ((timer: any) => clearTimeout(timer));
+    if (tokens.includes("mini") || tokens.includes("chibi") || tokens.includes("pet")) {
+      const next = tokens.includes("off") ? false : tokens.includes("on") ? true : !pet.isEnabled();
+      pet.setEnabled(next, ctx);
+      ctx?.ui?.notify?.(
+        next
+          ? (en ? "Shiori mini mode enabled." : "Shiori 已切到迷你形态。")
+          : (en ? "Shiori mini mode hidden." : "Shiori 已收起。"),
+        "info",
+      );
+      return;
+    }
+    const initialLayout: "welcome" | "icon" = tokens.includes("icon") || tokens.includes("static") ? "icon" : "welcome";
 
-      if (ctx?.mode === "tui" && typeof ctx?.ui?.custom === "function") {
-        await ctx.ui.custom((ui: any, theme: any, _kb: any, done: () => void) => {
-          let layout: "welcome" | "icon" = initialLayout;
-          let frame: string = layout === "welcome" ? GIRL_ENTRANCE[0].frame : GIRL_IDLE.baseFrame;
-          let closed = false;
-          let manual = layout === "icon";
-          let waveIdx = 0;
-          let timers: any[] = [];
+    const schedule = options.schedule ?? ((fn: () => void, ms: number) => {
+      const timer = setTimeout(fn, ms);
+      timer?.unref?.();
+      return timer;
+    });
+    const cancel = options.cancel ?? ((timer: any) => clearTimeout(timer));
 
-          const clearTimers = () => {
-            for (const t of timers) cancel(t);
-            timers = [];
-          };
-          const after = (ms: number, fn: () => void) => {
-            const t = schedule(() => {
-              timers = timers.filter((x) => x !== t);
-              if (!closed) fn();
-            }, ms);
-            timers.push(t);
-          };
+    if (ctx?.mode === "tui" && typeof ctx?.ui?.custom === "function") {
+      await ctx.ui.custom((ui: any, theme: any, _kb: any, done: () => void) => {
+        let layout: "welcome" | "icon" = initialLayout;
+        let frame: string = layout === "welcome" ? GIRL_ENTRANCE[0].frame : GIRL_IDLE.baseFrame;
+        let closed = false;
+        let manual = layout === "icon";
+        let waveIdx = 0;
+        let timers: any[] = [];
 
-          const startAmbientLoop = () => {
-            clearTimers();
-            if (closed || layout !== "welcome" || manual) return;
-            const waveFrames: string[] = GIRL_AMBIENT?.frames?.length ? GIRL_AMBIENT.frames : [GIRL_IDLE.baseFrame];
-            const stepMs: number = GIRL_AMBIENT?.stepMs ?? 220;
-            frame = waveFrames[waveIdx % waveFrames.length];
+        const clearTimers = () => {
+          for (const t of timers) cancel(t);
+          timers = [];
+        };
+        const after = (ms: number, fn: () => void) => {
+          const t = schedule(() => {
+            timers = timers.filter((x) => x !== t);
+            if (!closed) fn();
+          }, ms);
+          timers.push(t);
+        };
+
+        const startAmbientLoop = () => {
+          clearTimers();
+          if (closed || layout !== "welcome" || manual) return;
+          const waveFrames: string[] = GIRL_AMBIENT?.frames?.length ? GIRL_AMBIENT.frames : [GIRL_IDLE.baseFrame];
+          const stepMs: number = GIRL_AMBIENT?.stepMs ?? 220;
+          frame = waveFrames[waveIdx % waveFrames.length];
+          ui.requestRender?.();
+
+          let active = true;
+          const tickWave = () => {
+            if (closed || !active || layout !== "welcome" || manual) return;
+            waveIdx = (waveIdx + 1) % waveFrames.length;
+            frame = waveFrames[waveIdx];
             ui.requestRender?.();
-
-            let active = true;
-            const tickWave = () => {
-              if (closed || !active || layout !== "welcome" || manual) return;
-              waveIdx = (waveIdx + 1) % waveFrames.length;
-              frame = waveFrames[waveIdx];
-              ui.requestRender?.();
-              after(stepMs, tickWave);
-            };
             after(stepMs, tickWave);
-
-            const minMs = GIRL_IDLE.minIntervalMs ?? 2800;
-            const maxMs = GIRL_IDLE.maxIntervalMs ?? 5000;
-            const wait = Math.round(minMs + rand() * (maxMs - minMs));
-            after(wait, () => {
-              if (layout !== "welcome" || manual) return;
-              const seq = pickIdleSequence(rand);
-              if (!seq) return;
-              active = false;
-              clearTimers();
-              const runStep = (idx: number) => {
-                const step = seq.steps[idx];
-                if (!step) return startAmbientLoop();
-                frame = step.frame;
-                ui.requestRender?.();
-                if (step.ms > 0 && idx < seq.steps.length - 1) after(step.ms, () => runStep(idx + 1));
-                else startAmbientLoop();
-              };
-              runStep(0);
-            });
           };
+          after(stepMs, tickWave);
 
-          const playEntrance = () => {
+          const minMs = GIRL_IDLE.minIntervalMs ?? 2800;
+          const maxMs = GIRL_IDLE.maxIntervalMs ?? 5000;
+          const wait = Math.round(minMs + rand() * (maxMs - minMs));
+          after(wait, () => {
+            if (layout !== "welcome" || manual) return;
+            const seq = pickIdleSequence(rand);
+            if (!seq) return;
+            active = false;
             clearTimers();
-            if (layout !== "welcome") {
-              manual = true;
-              frame = GIRL_IDLE.baseFrame;
-              ui.requestRender?.();
-              return;
-            }
-            manual = false;
             const runStep = (idx: number) => {
-              const step = GIRL_ENTRANCE[idx];
+              const step = seq.steps[idx];
               if (!step) return startAmbientLoop();
               frame = step.frame;
               ui.requestRender?.();
-              if (step.ms > 0 && idx < GIRL_ENTRANCE.length - 1) after(step.ms, () => runStep(idx + 1));
+              if (step.ms > 0 && idx < seq.steps.length - 1) after(step.ms, () => runStep(idx + 1));
               else startAmbientLoop();
             };
             runStep(0);
+          });
+        };
+
+        const playEntrance = () => {
+          clearTimers();
+          if (layout !== "welcome") {
+            manual = true;
+            frame = GIRL_IDLE.baseFrame;
+            ui.requestRender?.();
+            return;
+          }
+          manual = false;
+          const runStep = (idx: number) => {
+            const step = GIRL_ENTRANCE[idx];
+            if (!step) return startAmbientLoop();
+            frame = step.frame;
+            ui.requestRender?.();
+            if (step.ms > 0 && idx < GIRL_ENTRANCE.length - 1) after(step.ms, () => runStep(idx + 1));
+            else startAmbientLoop();
           };
+          runStep(0);
+        };
 
-          if (layout === "welcome") playEntrance();
+        if (layout === "welcome") playEntrance();
 
-          return {
-            render(width: number) {
-              return renderGirlScreen(frame, {
-                layout,
-                width,
-                height: ui.size?.().rows ?? 36,
-                en,
-                theme,
-              });
-            },
-            handleInput(key: string) {
-              if (closed) return;
-              if (/^(?:\x1b|\x1b\[27(?:;1)?u|q|Q|\x03)$/.test(key)) {
-                closed = true;
-                clearTimers();
-                done();
-                return;
-              }
-              if (key === " " || key === "\r" || key === "\n" || key === "\x1b[13u") {
-                playEntrance();
-                return;
-              }
-              if (key === "m" || key === "M") {
-                layout = layout === "welcome" ? "icon" : "welcome";
-                if (layout === "welcome") playEntrance();
-                else {
-                  clearTimers();
-                  manual = true;
-                  frame = GIRL_IDLE.baseFrame;
-                  ui.requestRender?.();
-                }
-                return;
-              }
-              if (key === "\x1b[D" || key === "\x1bOD" || key === "\x1b[C" || key === "\x1bOC") {
-                clearTimers();
-                manual = true;
-                const delta = (key === "\x1b[D" || key === "\x1bOD") ? -1 : 1;
-                const cur = Math.max(0, GIRL_KEY_POSES.indexOf(frame));
-                frame = GIRL_KEY_POSES[(cur + delta + GIRL_KEY_POSES.length) % GIRL_KEY_POSES.length];
-                ui.requestRender?.();
-              }
-            },
-            dispose() {
+        return {
+          render(width: number) {
+            return renderGirlScreen(frame, {
+              layout,
+              width,
+              height: ui.size?.().rows ?? 36,
+              en,
+              theme,
+            });
+          },
+          handleInput(key: string) {
+            if (closed) return;
+            if (/^(?:\x1b|\x1b\[27(?:;1)?u|q|Q|\x03)$/.test(key)) {
               closed = true;
               clearTimers();
-            },
-          };
-        }, { overlay: true, fullscreen: true });
-        return;
-      }
-      ctx?.ui?.notify?.(plainGirlArt("side_3q", "sm").join("\n"), "info");
-    },
+              done();
+              return;
+            }
+            if (key === " " || key === "\r" || key === "\n" || key === "\x1b[13u") {
+              playEntrance();
+              return;
+            }
+            if (key === "m" || key === "M") {
+              layout = layout === "welcome" ? "icon" : "welcome";
+              if (layout === "welcome") playEntrance();
+              else {
+                clearTimers();
+                manual = true;
+                frame = GIRL_IDLE.baseFrame;
+                ui.requestRender?.();
+              }
+              return;
+            }
+            if (key === "\x1b[D" || key === "\x1bOD" || key === "\x1b[C" || key === "\x1bOC") {
+              clearTimers();
+              manual = true;
+              const delta = (key === "\x1b[D" || key === "\x1bOD") ? -1 : 1;
+              const cur = Math.max(0, GIRL_KEY_POSES.indexOf(frame));
+              frame = GIRL_KEY_POSES[(cur + delta + GIRL_KEY_POSES.length) % GIRL_KEY_POSES.length];
+              ui.requestRender?.();
+            }
+          },
+          dispose() {
+            closed = true;
+            clearTimers();
+          },
+        };
+      }, { overlay: true, fullscreen: true });
+      return;
+    }
+    ctx?.ui?.notify?.(plainGirlArt("side_3q", "sm").join("\n"), "info");
+  };
+
+  const zh = readEnv().OMP_TABS_LANG === "zh";
+  pi.registerCommand("shiori", {
+    description: zh
+      ? "栞 (Shiori)：/shiori [auto | welcome | mini | off | replay | icon]"
+      : "Shiori: /shiori [auto | welcome | mini | off | replay | icon]",
+    handler: handleGirlCommand,
+  });
+  pi.registerCommand("girl", {
+    description: zh
+      ? "栞 (Shiori)：/girl [auto | welcome | mini | off | replay | icon]"
+      : "Shiori: /girl [auto | welcome | mini | off | replay | icon]",
+    handler: handleGirlCommand,
   });
   return pet;
 }

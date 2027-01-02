@@ -1184,7 +1184,7 @@ func paintWelcomeLeftPanel(paneLines []string, stageH, artLeft int, info []strin
 	} else {
 		rows = append(rows,
 			infoRow{color: "150;178;132", text: "Tabs  ·  Memory  ·  Subsessions  ·  Themes"},
-			infoRow{color: "136;150;172", text: "Tips: /girl mini 切迷你形态  ·  Alt+T 新建标签"},
+			infoRow{color: "136;150;172", text: "Tips: /shiori mini 切迷你形态  ·  Alt+T 新建标签"},
 		)
 	}
 

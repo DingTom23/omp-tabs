@@ -161,10 +161,10 @@ test("/girl command plays entrance into living idle loop and toggles welcome/ico
   expect(clock.pending().length).toBe(0);
 });
 
-test("default export installs /girl for standalone extension usage", () => {
+test("default export installs /shiori and /girl for standalone extension usage", () => {
   const registered: string[] = [];
   expect(girlExtension({ registerCommand: (name: string) => registered.push(name) })).toBeTruthy();
-  expect(registered).toEqual(["girl"]);
+  expect(registered).toEqual(["shiori", "girl"]);
   expect(GIRL_KEY_POSES).toEqual(["peek", "front", "front_push", "cheek", "shh", "side_3q"]);
 });
 
@@ -238,8 +238,9 @@ test("Go-routed /girl commands write channel command silently without transcript
       ui: { notify: (msg: string) => notices.push(msg) },
     };
     installGirl(pi, { channel, env: { OMP_TABS_LANG: "zh" } });
+    expect(commands.has("shiori")).toBe(true);
     for (const [arg, want] of [["mini", "mini"], ["chibi", "mini"], ["pet", "mini"], ["welcome", "welcome"], ["auto", "auto"], ["off", "off"], ["replay", "replay"]]) {
-      await commands.get("girl").handler(arg, ctx);
+      await commands.get("shiori").handler(arg, ctx);
       expect(readFileSync(channel + ".girl", "utf8")).toBe(want);
     }
     expect(notices).toEqual([]);
