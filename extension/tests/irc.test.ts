@@ -445,3 +445,61 @@ test("main IRC card and /irc reader unify child, sibling and cross-project traff
     expect(readerText).toContain(want);
   }
 });
+
+test("restored IRC cards repainted by OMP do not notify the beacon again", async () => {
+  const events = new Map();
+  const notified = [];
+  let paintHook;
+  const iso = "2026-12-30T07:11:44.639Z";
+  const ts = Date.parse(iso);
+  const branch = [
+    {
+      type: "custom_message",
+      customType: "irc:incoming",
+      display: true,
+      content: "",
+      details: { id: "m1", from: "36380", fromLabel: "Worker", message: "old history" },
+      timestamp: iso,
+    },
+  ];
+  const pi = {
+    on: (name, fn) => events.set(name, fn),
+    registerCommand() {},
+  };
+  const ctx = {
+    mode: "tui",
+    agent: { kind: "main" },
+    sessionManager: { getBranch: () => branch },
+    ui: { setWidget() {} },
+  };
+  // History formats by pid while the painted card only carries the label.
+  const formatParty = (spec) => ({ compact: spec.id === "36380" ? "#2 Worker" : spec.label || spec.id, detail: "" });
+  const irc = installIrc(pi, {
+    lang: "en",
+    formatParty,
+    onMessage: (entry) => notified.push(entry),
+    wrap: async (_kind, _role, apply) => {
+      paintHook = apply;
+      return () => {
+        paintHook = undefined;
+      };
+    },
+  });
+  events.get("session_start")({}, ctx);
+  await Promise.resolve();
+  expect(irc.getEntries()).toHaveLength(1);
+  expect(irc.getEntries()[0]).toMatchObject({ id: "m1", from: "#2 Worker", ts });
+
+  // OMP converts the ISO entry timestamp to milliseconds before painting.
+  const restored = { kind: "incoming", from: "Worker", body: "old history", timestamp: ts };
+  paintHook(() => ({ rows: ["ok"] }), { props: () => ({ term: { message: restored } }) }, {});
+  paintHook(() => ({ rows: ["ok"] }), { props: () => ({ term: { message: restored } }) }, {});
+  expect(irc.getEntries()).toHaveLength(1);
+  expect(notified).toEqual([]);
+
+  // A genuinely new card still raises the message event once.
+  const fresh = { kind: "incoming", from: "Worker", body: "fresh ping", timestamp: ts + 1000 };
+  paintHook(() => ({ rows: ["ok"] }), { props: () => ({ term: { message: fresh } }) }, {});
+  expect(irc.getEntries()).toHaveLength(2);
+  expect(notified.map((entry) => entry.body)).toEqual(["fresh ping"]);
+});

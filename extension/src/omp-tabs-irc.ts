@@ -55,6 +55,20 @@ function bodyHash(entry) {
   return typeof Bun !== "undefined" && Bun.hash ? Bun.hash(body).toString(36) : body.slice(0, 120);
 }
 
+// Session history stores ISO strings while live events and OMP's painted
+// cards carry millisecond numbers. Normalize both so one delivery keeps the
+// same timestamp in the log, dedupe keys and beacon decisions.
+function timestampMs(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : 0;
+  if (typeof value !== "string") return 0;
+  const text = value.trim();
+  if (!text) return 0;
+  const numeric = Number(text);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric;
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
 function contentKey(entry) {
   return [
     entry.kind || "relay",
@@ -63,6 +77,15 @@ function contentKey(entry) {
     Math.floor((Number(entry.ts) || 0) / 1000),
     bodyHash(entry),
   ].join("|");
+}
+
+// One delivery can be observed from session history, message_end and OMP
+// repainting the native card. Party labels resolve differently between those
+// paths, so the delivery signature keeps kind, exact time and body only.
+function deliveryKey(entry) {
+  const ts = timestampMs(entry.ts);
+  if (!ts) return contentKey(entry);
+  return [entry.kind || "relay", ts, bodyHash(entry)].join("|");
 }
 
 const kindMap = {
@@ -103,7 +126,7 @@ export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !=
       ...(fromFmt.detail ? { fromDetail: fromFmt.detail, toDetail: main } : {}),
       to: main,
       body,
-      ts: Number(message.timestamp) || Date.now(),
+      ts: timestampMs(message.timestamp) || Date.now(),
     };
     if (fromFmt.unknown) Object.defineProperty(entry, "_unknownParty", { value: true, enumerable: false });
     return entry;
@@ -146,7 +169,7 @@ export function extractIrcFromMessage(message, en = process.env.OMP_TABS_LANG !=
     ...(d.replyTo ? { replyTo: true } : {}),
     ...(mode ? { mode: plain(mode, 24) } : {}),
     ...(d.deliveryMode ? { deliveryMode: plain(d.deliveryMode, 24) } : {}),
-    ts: Number(message.timestamp) || Date.now(),
+    ts: timestampMs(message.timestamp) || Date.now(),
   };
   if (fromFmt.unknown || toFmt.unknown) Object.defineProperty(entry, "_unknownParty", { value: true, enumerable: false });
   return entry;
@@ -183,7 +206,7 @@ export function extractIrcFromCard(msg, en = process.env.OMP_TABS_LANG !== "zh",
     ...(msg.replyTo ? { replyTo: true } : {}),
     ...(msg.mode ? { mode: plain(msg.mode, 24) } : {}),
     ...(msg.deliveryMode ? { deliveryMode: plain(msg.deliveryMode, 24) } : {}),
-    ts: Number(msg.timestamp) || Date.now(),
+    ts: timestampMs(msg.timestamp) || Date.now(),
   };
   if (fromFmt.unknown || toFmt.unknown) Object.defineProperty(entry, "_unknownParty", { value: true, enumerable: false });
   return entry;
@@ -339,6 +362,7 @@ export function installIrc(pi, options = {}) {
   let entries = [];
   const seenIds = new Set();
   const seenContent = new Set();
+  const seenDeliveries = new Set();
   let restorePainter;
   let attached = false;
 
@@ -377,6 +401,8 @@ export function installIrc(pi, options = {}) {
     const ck = contentKey(entry);
     if (entry.id && seenIds.has(entry.id)) return false;
     if (seenContent.has(ck)) return false;
+    const dk = deliveryKey(entry);
+    if (seenDeliveries.has(dk)) return false;
     // The same native IRC delivery can be observed from both endpoints (for
     // example a child's outgoing write and the parent's irc:incoming card).
     // Keep one timeline entry when direction, parties, body and time agree.
@@ -393,6 +419,7 @@ export function installIrc(pi, options = {}) {
     if (duplicate) return false;
     if (entry.id) seenIds.add(entry.id);
     seenContent.add(ck);
+    seenDeliveries.add(dk);
     entries.push(entry);
     if (entries.length > MAX_IRC) entries.splice(0, entries.length - MAX_IRC);
     // Outgoing messages written by this tab and automatic replies are not
@@ -412,6 +439,7 @@ export function installIrc(pi, options = {}) {
     entries = [];
     seenIds.clear();
     seenContent.clear();
+    seenDeliveries.clear();
     owner = ctx ?? owner;
     clearWidget(owner);
     try {
@@ -482,6 +510,7 @@ export function installIrc(pi, options = {}) {
     entries = [];
     seenIds.clear();
     seenContent.clear();
+    seenDeliveries.clear();
     clearWidget(owner);
     owner = null;
   });
@@ -528,6 +557,7 @@ export function installIrc(pi, options = {}) {
           entries = [];
           seenIds.clear();
           seenContent.clear();
+          seenDeliveries.clear();
           return;
         }
         await reader(ctx, {
@@ -547,6 +577,7 @@ export function installIrc(pi, options = {}) {
       entries = [];
       seenIds.clear();
       seenContent.clear();
+      seenDeliveries.clear();
     },
     hide: () => {},
   };
