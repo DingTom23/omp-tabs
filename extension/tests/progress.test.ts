@@ -20,6 +20,24 @@ test("Waiting, estimated increments, silence and recovery are separate states", 
   expect(meter.sample().phase).toBe("streaming");
   expect(meter.sample().count).toBe(1006);
 });
+test("No-data quiet counter waits for a reply and hides while tools run", () => {
+  let clock = 0;
+  const meter = createMeter(() => clock);
+  meter.begin(() => 1);
+  meter.update({ type: "text_delta", delta: "x" });
+  clock = 10_000;
+  expect(meter.sample().quiet).toBe("10s");
+  meter.finish({ output: 5 });
+  clock = 30_000;
+  const tool = meter.sample();
+  expect(tool.phase).toBe("tools");
+  expect(tool.quiet).toBe("");
+  expect(meterLabel(tool, false, 80)).not.toContain("无新数据");
+  meter.request(() => 1);
+  expect(meter.sample().quiet).toBe("");
+  clock = 40_000;
+  expect(meter.sample().quiet).toBe("10s");
+});
 test("Cumulative provider usage is never added twice or mixed with input", () => {
   let clock = 0;
   const meter = createMeter(() => clock);

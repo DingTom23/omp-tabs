@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
@@ -24,13 +25,23 @@ func (a *app) findHighlight(t *tab, line string, absRow int) string {
 	if f == nil || f.tab != t || f.matcher == nil || f.query == "" || f.err != "" {
 		return line
 	}
-	plain := strings.TrimRight(ansi.Strip(line), " ")
-	spans := f.matcher.spans(plain)
-	if len(spans) == 0 {
+	lo := sort.Search(len(f.matches), func(i int) bool { return f.matches[i].row >= absRow })
+	if lo >= len(f.matches) || f.matches[lo].row != absRow {
 		return line
 	}
+	hi := lo
+	for hi < len(f.matches) && f.matches[hi].row == absRow {
+		hi++
+	}
+	// Reuse the spans from the last scan instead of stripping and rescanning
+	// every visible row on every paint while the search bar is open.
+	spans := make([]findSpan, 0, hi-lo)
+	for _, m := range f.matches[lo:hi] {
+		spans = append(spans, findSpan{start: m.start, end: m.end, col: m.col, width: m.width})
+	}
+	plain := strings.TrimRight(ansi.Strip(line), " ")
 	curCol, curWidth, hasCurrent := 0, 0, false
-	if f.current >= 0 && f.current < len(f.matches) {
+	if f.current >= lo && f.current < hi {
 		if m := f.matches[f.current]; m.row == absRow {
 			curCol, curWidth, hasCurrent = m.col, m.width, true
 		}

@@ -11,6 +11,32 @@ const theme = {
   style: (tokens, text) => `\x1b[35m${text}\x1b[39m`,
 };
 const plain = (rows) => rows.map((r) => Bun.stripANSI(r).trimEnd());
+test("cut and paintRows clip long ASCII spans without scanning their full width", () => {
+  expect(cut("a".repeat(5000), 10)).toBe("aaaaaaaaa…");
+  expect(cut("cmd " + "x".repeat(5000), 8)).toBe("cmd xxx…");
+  expect(cut(" ".repeat(5000), 10)).toBe("…");
+  expect(cut("中文".repeat(100), 5)).toBe("中文…");
+  const [line] = paintRows(
+    { rows: [{ spans: [{ t: "cmd " + "a".repeat(5000), c: "text", give: 2 }, { t: "  +1", c: "success" }] }] },
+    40,
+    theme,
+    () => 0,
+    0,
+    "subtle"
+  );
+  expect(Bun.stringWidth(line)).toBeLessThanOrEqual(40);
+  expect(plain([line])[0]).toContain("…");
+  // Long CJK spans still truncate on grapheme boundaries within the row.
+  const [wide] = paintRows(
+    { rows: [{ spans: [{ t: "命令" + "字".repeat(2500), c: "text", give: 2 }] }] },
+    40,
+    theme,
+    () => 0,
+    0,
+    "subtle"
+  );
+  expect(Bun.stringWidth(wide)).toBeLessThanOrEqual(40);
+});
 const draw = (look, { width = 100, at = 0, wall = 10_000 } = {}) => {
   let ticks = 0;
   const rows = paintRows(look, width, theme, () => (ticks++, at), wall);

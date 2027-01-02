@@ -357,8 +357,8 @@ func tabBodyRowStyled(t label, i int, active bool, width int, showClose bool, mu
 	mark, color, rank := statusOf(t)
 	num := tabNumber(t, i)
 	numText := " " + strconv.Itoa(num) + " "
-	numW := ansi.StringWidth(numText)
-	markW := ansi.StringWidth(mark)
+	numW := plainWidth(numText)
+	markW := plainWidth(mark)
 	coreW := numW + markW + 1
 	hint := t.closeHint != ""
 	activeText := activeStyle
@@ -429,7 +429,7 @@ func tabBodyRowStyled(t label, i int, active bool, width int, showClose bool, mu
 		} else {
 			b.WriteString(seg(prefixStyle, plain))
 		}
-		if pad := bodyW - ansi.StringWidth(plain); pad > 0 {
+		if pad := bodyW - plainWidth(plain); pad > 0 {
 			if dropRight && pad >= 1 {
 				b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad-1)))
 				b.WriteString(seg(dropStyle, "┃"))
@@ -453,7 +453,7 @@ func tabBodyRowStyled(t label, i int, active bool, width int, showClose bool, mu
 	if avail > 0 {
 		title = cut(displayName(t), avail)
 	}
-	tw := ansi.StringWidth(title)
+	tw := plainWidth(title)
 	if title != "" {
 		b.WriteString(seg(titleStyle, title))
 	}
@@ -480,7 +480,7 @@ func buddyBodyStyled(t label, active bool, width int, multi bool, hovered bool) 
 		return "", 0
 	}
 	mark, color, _ := statusOf(t)
-	markW := ansi.StringWidth(mark)
+	markW := plainWidth(mark)
 	activeText := activeStyle
 	if multi {
 		activeText = activePlain
@@ -511,11 +511,11 @@ func buddyBodyStyled(t label, active bool, width int, multi bool, hovered bool) 
 		return "", 0
 	}
 	prefix := " " + mark + " "
-	prefixW := ansi.StringWidth(prefix)
+	prefixW := plainWidth(prefix)
 	if prefixW > bodyW {
 		plain := cut(prefix, bodyW)
 		b.WriteString(seg(prefixStyle, plain))
-		if pad := bodyW - ansi.StringWidth(plain); pad > 0 {
+		if pad := bodyW - plainWidth(plain); pad > 0 {
 			b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
 		}
 		return b.String(), bodyW
@@ -525,7 +525,7 @@ func buddyBodyStyled(t label, active bool, width int, multi bool, hovered bool) 
 	b.WriteString(seg(prefixStyle, " "))
 	textW := bodyW - prefixW
 	title := cut(displayName(t), textW)
-	tw := ansi.StringWidth(title)
+	tw := plainWidth(title)
 	b.WriteString(seg(titleStyle, title))
 	if pad := textW - tw; pad > 0 {
 		b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
@@ -568,10 +568,11 @@ func barStripRow(tabs []label, window strip, baseIdx, leftOverflow, cur, cols in
 		if s == "" || used >= cols {
 			return
 		}
-		if ansi.StringWidth(s) > cols-used {
+		w := plainWidth(s)
+		if w > cols-used {
 			s = cutWidth(s, cols-used, "")
+			w = plainWidth(s)
 		}
-		w := ansi.StringWidth(s)
 		if w == 0 {
 			return
 		}
@@ -619,7 +620,7 @@ func barStripRow(tabs []label, window strip, baseIdx, leftOverflow, cur, cols in
 			}
 		} else {
 			mark, color, rank := statusOf(t)
-			markW := ansi.StringWidth(mark)
+			markW := plainWidth(mark)
 			num := tabNumber(t, i)
 			hint := t.closeHint != ""
 			prefixStyle := barText
@@ -654,7 +655,7 @@ func barStripRow(tabs []label, window strip, baseIdx, leftOverflow, cur, cols in
 				// Nothing fits; the caller still pads the bar to cols.
 			} else if cw < mpw+closeW {
 				plain := cut(minPrefix, cw)
-				w := ansi.StringWidth(plain)
+				w := plainWidth(plain)
 				b.WriteString(seg(prefixStyle, plain))
 				if pad := cw - w; pad > 0 {
 					b.WriteString(seg(prefixStyle, strings.Repeat(" ", pad)))
@@ -667,7 +668,7 @@ func barStripRow(tabs []label, window strip, baseIdx, leftOverflow, cur, cols in
 				if avail > 0 {
 					title = cut(displayName(t), avail)
 				}
-				tw := ansi.StringWidth(title)
+				tw := plainWidth(title)
 				var tb strings.Builder
 				tb.WriteString(seg(prefixStyle, " "+strconv.Itoa(num)))
 				tb.WriteString(seg(iconStyle, mark))
@@ -967,7 +968,7 @@ func renderBarViewRows(tabs []label, cur, cols, previous int, v barView) ([]stri
 	bw := cols
 	if v.button != "" && cols >= 52 {
 		button = v.button
-		bw = cols - ansi.StringWidth(button)
+		bw = cols - plainWidth(button)
 		if bw < 1 {
 			bw = 1
 		}
@@ -977,7 +978,7 @@ func renderBarViewRows(tabs []label, cur, cols, previous int, v barView) ([]stri
 			return v.rename, nil
 		}
 		if v.copied != "" && len(hits) > 0 {
-			cw := ansi.StringWidth(v.copied)
+			cw := plainWidth(v.copied)
 			if bw-hits[len(hits)-1].to >= cw {
 				copiedStyle := stateGreen
 				if v.copiedFade > 0 {
@@ -1002,7 +1003,7 @@ func renderBarViewRows(tabs []label, cur, cols, previous int, v barView) ([]stri
 		}
 		if v.notice != "" {
 			text := cut(v.notice, cols)
-			line = "\x1b[33m" + text + reset + strings.Repeat(" ", max(0, cols-ansi.StringWidth(text)))
+			line = "\x1b[33m" + text + reset + strings.Repeat(" ", max(0, cols-plainWidth(text)))
 			hits = nil
 		}
 		return line, hits
@@ -1170,7 +1171,7 @@ func (a *app) barTabRows() int {
 	}
 	bw := cols
 	if button := a.panelButton(); button != "" && cols >= 52 {
-		bw -= ansi.StringWidth(button)
+		bw -= plainWidth(button)
 		if bw < 1 {
 			bw = 1
 		}

@@ -1126,6 +1126,24 @@ func TestFindShortcutWhileSelectionClearsItAndOpensBar(t *testing.T) {
 	}
 }
 
+func TestFindASCIIFoldOnNonASCIIRows(t *testing.T) {
+	// Rows full of status glyphs and wide text still fold ASCII queries in
+	// their simple-folding orbits without losing byte or column offsets.
+	text := "● ſuccess ✓ KELVIN \u212A 中文"
+	got := findSpans(t, "success", text, false, false)
+	if len(got) != 1 || got[0].start != 4 || got[0].end != 12 || got[0].col != 2 || got[0].width != 7 {
+		t.Fatalf("folded non-ASCII row spans %+v", got)
+	}
+	got = findSpans(t, "k", text, false, false)
+	if len(got) != 2 || got[0].col != 12 || got[1].col != 19 {
+		t.Fatalf("folded orbit spans %+v", got)
+	}
+	got = findSpans(t, "中文", text, false, false)
+	if len(got) != 1 || got[0].col != 21 || got[0].width != 4 {
+		t.Fatalf("non-ASCII query spans %+v", got)
+	}
+}
+
 func TestFindStepFromStaleEmptyScanShowsFirstMatch(t *testing.T) {
 	a := livePane(t, 44, 6, "one\r\ntwo")
 	findSetup(t, a)

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"charm.land/cvt"
@@ -91,6 +92,12 @@ type tab struct {
 	done    chan struct{}
 	started time.Time
 	painted bool
+	// Overflow input kept in order when the PTY stops reading. The UI
+	// goroutine must never block on a stuck child process.
+	pendingMu    sync.Mutex
+	pending      [][]byte
+	pendingBytes int
+	wake         chan struct{}
 }
 type app struct {
 	storage                   *workspace
@@ -201,18 +208,10 @@ type app struct {
 // Keep both sides of each PTY serviced even when another tab has focus.
 // The single UI goroutine owns all emulators and tab selection.
 func (t *tab) pump(cmd *pty.Cmd, events chan<- event) {
-	go func() {
-		for {
-			select {
-			case <-t.done:
-				return
-			case b := <-t.out:
-				if _, err := t.p.Write(b); err != nil {
-					return
-				}
-			}
-		}
-	}()
+	go t.writeLoop(func(b []byte) error {
+		_, err := t.p.Write(b)
+		return err
+	})
 	go func() {
 		// Responses to terminal queries such as cursor position and device attributes.
 		buf := make([]byte, 4096)
@@ -246,13 +245,89 @@ func (t *tab) pump(cmd *pty.Cmd, events chan<- event) {
 	}()
 }
 
+// maxSendBacklog bounds unsent input when a PTY write cannot proceed. A
+// single larger paste is still queued once; later chunks wait for the drain.
+const maxSendBacklog = 8 << 20
+
 func (t *tab) send(data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	select {
-	case <-t.done:
-	case t.out <- bytes.Clone(data):
+	if t.done != nil {
+		select {
+		case <-t.done:
+			return
+		default:
+		}
+	}
+	data = bytes.Clone(data)
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	// Once the channel is full, keep all following chunks behind the
+	// overflow queue so input order is preserved.
+	if len(t.pending) == 0 {
+		select {
+		case t.out <- data:
+			return
+		default:
+		}
+	}
+	if t.pendingBytes > 0 && t.pendingBytes+len(data) > maxSendBacklog {
+		return
+	}
+	t.pending = append(t.pending, data)
+	t.pendingBytes += len(data)
+	if t.wake != nil {
+		select {
+		case t.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (t *tab) takePending() [][]byte {
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	pending := t.pending
+	t.pending = nil
+	t.pendingBytes = 0
+	return pending
+}
+
+// drainOut writes everything currently queued without waiting for new input.
+// Older channel chunks go first, then the overflow queue in arrival order.
+func (t *tab) drainOut(write func([]byte) error) error {
+	for {
+		select {
+		case b := <-t.out:
+			if err := write(b); err != nil {
+				return err
+			}
+		default:
+			for _, b := range t.takePending() {
+				if err := write(b); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+}
+
+func (t *tab) writeLoop(write func([]byte) error) {
+	for {
+		if err := t.drainOut(write); err != nil {
+			return
+		}
+		select {
+		case <-t.done:
+			return
+		case b := <-t.out:
+			if err := write(b); err != nil {
+				return
+			}
+		case <-t.wake:
+		}
 	}
 }
 
@@ -437,6 +512,10 @@ func (a *app) startTab(t *tab) error {
 	t.keyFlags, t.otherKeys = nil, 0
 	t.windowTitle, t.progress, t.cursor = "", "", ""
 	t.out = make(chan []byte, 128)
+	t.pendingMu.Lock()
+	t.pending, t.pendingBytes = nil, 0
+	t.pendingMu.Unlock()
+	t.wake = make(chan struct{}, 1)
 	t.done = make(chan struct{})
 	t.started = time.Now()
 	t.dormant, t.failed = false, false
