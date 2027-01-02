@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/cvt"
 	"github.com/charmbracelet/x/ansi"
@@ -1940,8 +1941,10 @@ func TestBuddyActiveCheckpointAndDirectRestore(t *testing.T) {
 		t.Fatalf("missing SessionDir restore: tabs=%d active=%v", len(rNoDir.tabs), rNoDir.active.id)
 	}
 
-	// Ordinary tab active: the cached SessionDir starts Buddy in the background
-	// right away without stealing focus, so the .tree report is not needed.
+	// Ordinary tab active: the cached SessionDir records a deferred Buddy launch
+	// during restore and starts it on the first UI tick (background, no focus),
+	// so the .tree report is not needed. Only the active ordinary tab spawns
+	// synchronously during restore.
 	rOrd := newRestoreApp(filepath.Join(wsDir, "restore-ord.json"))
 	if err := rOrd.restore(checkpoint{
 		Version: 1, Tabs: []string{one.id, two.id}, Active: two.id, Buddy: cfg.SessionID, SessionDir: sessionDir,
@@ -1949,13 +1952,29 @@ func TestBuddyActiveCheckpointAndDirectRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanupSpawnedTabs(rOrd)
-	if rOrd.active.id != two.id || !rOrd.buddyBootstrapped || rOrd.buddySessionDir != filepath.Clean(sessionDir) {
-		t.Fatalf("ordinary restore: active=%v bootstrapped=%v sessionDir=%q", rOrd.active.id, rOrd.buddyBootstrapped, rOrd.buddySessionDir)
+	if rOrd.active.id != two.id || !rOrd.buddyPending || rOrd.buddyBootstrapped || rOrd.buddySessionDir != filepath.Clean(sessionDir) || rOrd.serial != 1 {
+		t.Fatalf("ordinary restore: active=%v pending=%v bootstrapped=%v sessionDir=%q serial=%d", rOrd.active.id, rOrd.buddyPending, rOrd.buddyBootstrapped, rOrd.buddySessionDir, rOrd.serial)
 	}
-	if len(rOrd.tabs) != 3 || !rOrd.tabs[0].buddy || rOrd.tabs[0].dormant || rOrd.serial != 2 {
-		t.Fatalf("ordinary restore: tabs=%+v serial=%d", rOrd.tabs, rOrd.serial)
+	if len(rOrd.tabs) != 2 || rOrd.buddyTab() != nil {
+		t.Fatalf("ordinary restore started Buddy before the first tick: tabs=%+v", rOrd.tabs)
 	}
-	// learnBuddySessionDir with the same directory stays a no-op.
+	// The pending deferred launch must not claim Buddy ownership in the
+	// checkpoint yet (another window may legitimately take it first).
+	if pendingSaved := loadCheckpoint(rOrd.storage.file); pendingSaved.Buddy != "" {
+		t.Fatalf("pending cached Buddy claimed ownership: %+v", pendingSaved)
+	}
+	now := time.Now()
+	if rOrd.retryCachedBuddy(now) != true {
+		t.Fatalf("deferred cached Buddy did not start: pending=%v failures=%d", rOrd.buddyPending, rOrd.buddyStartFailures)
+	}
+	if rOrd.active.id != two.id || !rOrd.buddyBootstrapped || rOrd.buddyPending || len(rOrd.tabs) != 3 || !rOrd.tabs[0].buddy || rOrd.tabs[0].dormant || rOrd.serial != 2 {
+		t.Fatalf("ordinary restore after tick: active=%v bootstrapped=%v tabs=%+v serial=%d", rOrd.active.id, rOrd.buddyBootstrapped, rOrd.tabs, rOrd.serial)
+	}
+	if rOrd.tabs[0].id != cfg.SessionID || !rOrd.tabs[0].cachedBuddy {
+		t.Fatalf("deferred Buddy tab = %+v", rOrd.tabs[0])
+	}
+	// learnBuddySessionDir with the same directory stays a no-op for a healthy
+	// Buddy.
 	rOrd.learnBuddySessionDir(sessionDir)
 	if len(rOrd.tabs) != 3 || rOrd.serial != 2 {
 		t.Fatalf("same-directory learn spawned tabs=%d serial=%d", len(rOrd.tabs), rOrd.serial)

@@ -140,6 +140,14 @@ func TestClosedStackReopenAndOwnership(t *testing.T) {
 	if restored == nil || !restored.pinned || restored.customName != "固定别名" || live.active != restored || restored.number != 2 {
 		t.Fatalf("restored tab = %+v active=%v", restored, live.active == restored)
 	}
+	// selectTab now debounces its checkpoint; the next UI tick flushes it.
+	if live.checkpointDue.IsZero() {
+		t.Fatal("selectTab did not schedule a debounced checkpoint")
+	}
+	if saved := loadCheckpoint(storage.file); saved.Active == restoredID {
+		t.Fatal("selectTab checkpoint was not debounced")
+	}
+	live.flushCheckpoint(time.Now().Add(time.Second), false)
 	saved := loadCheckpoint(storage.file)
 	if len(saved.Tabs) != 4 || saved.Tabs[1] != restoredID || saved.Active != restoredID {
 		t.Fatalf("saved layout = %+v", saved)

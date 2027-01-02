@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -96,6 +97,154 @@ func TestStateAndDormantRemoval(t *testing.T) {
 	}
 	if len(loadCheckpoint(file).Tabs) != 0 {
 		t.Fatal("corruption not ignored")
+	}
+}
+
+// selectTab debounces its layout write (Windows rename retries can stall up to
+// ~75ms) while still guaranteeing the checkpoint reaches disk on the next tick
+// or during teardown.
+func TestSelectTabCheckpointDebouncedAndFlushed(t *testing.T) {
+	dir := t.TempDir()
+	s := &workspace{file: filepath.Join(dir, "window-1.json")}
+	first, second := opsTestTab("A", 1), opsTestTab("B", 2)
+	a := &app{storage: s, tabs: []*tab{first, second}, active: first, current: 0, w: 80, h: 24, total: 80}
+	a.checkpoint()
+	if saved := loadCheckpoint(s.file); saved.Active != first.id {
+		t.Fatalf("initial checkpoint = %+v", saved)
+	}
+	a.selectTab(1)
+	// Not written synchronously by selectTab.
+	if a.checkpointDue.IsZero() {
+		t.Fatal("selectTab did not schedule a debounced checkpoint")
+	}
+	if saved := loadCheckpoint(s.file); saved.Active == second.id {
+		t.Fatal("selectTab wrote the checkpoint synchronously")
+	}
+	// A burst of switches collapses into one write at the deadline.
+	a.selectTab(0)
+	a.selectTab(1)
+	deadline := a.checkpointDue
+	a.flushCheckpoint(deadline.Add(-time.Millisecond), false)
+	if saved := loadCheckpoint(s.file); saved.Active == second.id || a.checkpointDue.IsZero() {
+		t.Fatalf("flushed before the deadline: %+v due=%v", saved, a.checkpointDue.IsZero())
+	}
+	a.flushCheckpoint(deadline, false)
+	if saved := loadCheckpoint(s.file); saved.Active != second.id || !a.checkpointDue.IsZero() {
+		t.Fatalf("flush at deadline: %+v due=%v", saved, a.checkpointDue.IsZero())
+	}
+	// Teardown forces a pending write even before its deadline.
+	a.selectTab(0)
+	a.cleanup()
+	if saved := loadCheckpoint(s.file); saved.Active != first.id {
+		t.Fatalf("cleanup did not flush the pending checkpoint: %+v", saved)
+	}
+}
+
+// On Unix-like terminals the startup gate must let outer-terminal replies
+// reach the keyboard parser immediately while buffering restored-tab output,
+// releasing it in order once the reply arrives or the window elapses.
+func TestConsoleGateBuffersTabOutputWithoutBlockingReplies(t *testing.T) {
+	a, front, _ := newTestApp(t)
+	a.events = make(chan event, 16)
+	a.outer = outerTerminal{out: io.Discard}
+	a.consoleGate = &eventGate{deadline: time.Now().Add(300 * time.Millisecond)}
+	keys := parser{keys: a.keys}
+	// Tab output is buffered, not rendered yet.
+	stop, err := a.dispatchStartupEvent(event{t: front, data: []byte("early output\r\n")}, &keys)
+	if stop || err != nil {
+		t.Fatalf("dispatch tab output: stop=%v err=%v", stop, err)
+	}
+	if front.painted || len(a.consoleGate.pending) != 1 || strings.Contains(front.vt.Render(), "early") {
+		t.Fatalf("tab output rendered before the keyboard reply: painted=%v pending=%d", front.painted, len(a.consoleGate.pending))
+	}
+	// The outer terminal's DA1 reply is answered at once, which opens the gate.
+	stop, err = a.dispatchStartupEvent(event{data: []byte("\x1b[?62c")}, &keys)
+	if stop || err != nil {
+		t.Fatalf("dispatch reply: stop=%v err=%v", stop, err)
+	}
+	if a.consoleGate != nil {
+		t.Fatal("reply did not release the gate")
+	}
+	if !keyRecords && a.outer.dropKeys == "" {
+		t.Fatalf("terminal reply was not recorded on the outer terminal: dropKeys=%q", a.outer.dropKeys)
+	}
+	// Buffered output is replayed in order, followed by later events.
+	if stop, err := a.handleEventBatch(event{t: front, data: []byte("later\r\n")}, &keys); stop || err != nil {
+		t.Fatalf("later batch: stop=%v err=%v", stop, err)
+	}
+	got := front.vt.Render()
+	if !strings.Contains(got, "early output") || strings.Index(got, "early output") > strings.Index(got, "later") {
+		t.Fatalf("ordered output missing: %q", got)
+	}
+
+	// Without any reply, the tick after the deadline releases the buffer.
+	b, front2, _ := newTestApp(t)
+	b.outer = outerTerminal{out: io.Discard}
+	b.consoleGate = &eventGate{deadline: time.Now().Add(-time.Millisecond)}
+	keys2 := parser{keys: b.keys}
+	if stop, err := b.dispatchStartupEvent(event{t: front2, data: []byte("silent terminal\r\n")}, &keys2); stop || err != nil {
+		t.Fatalf("dispatch: stop=%v err=%v", stop, err)
+	}
+	if _, err := b.startupTick(time.Now(), &keys2); err != nil {
+		t.Fatalf("startup tick: %v", err)
+	}
+	if b.consoleGate != nil || !strings.Contains(front2.vt.Render(), "silent terminal") {
+		t.Fatalf("deadline did not release buffered output: gate=%v render=%q", b.consoleGate != nil, front2.vt.Render())
+	}
+}
+
+// Cold theme discovery runs off the UI goroutine after the first frame; its
+// result applies asynchronously unless a newer theme report or settings edit
+// invalidated it.
+func TestStartThemeLoadAppliesAndCancelsStaleResult(t *testing.T) {
+	restoreClassicTheme(t)
+	agentDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	if err := os.WriteFile(filepath.Join(agentDir, "config.yml"), []byte("theme:\n  dark: titanium\n  light: light\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{cwd: t.TempDir(), events: make(chan event, 4)}
+	a.settings.appearance.ThemeSync = "follow"
+	a.startThemeLoad()
+	if !a.themeLoadPending || len(a.events) != 1 {
+		// The loader may still be reading; wait for its callback.
+		deadline := time.Now().Add(5 * time.Second)
+		for len(a.events) == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	select {
+	case e := <-a.events:
+		if e.call == nil {
+			t.Fatalf("theme load event = %+v", e)
+		}
+		e.call()
+	default:
+		t.Fatal("background theme load did not deliver a callback")
+	}
+	if a.ompCfg.ThemeDark != "titanium" || len(a.themes) == 0 || a.themeLoadPending {
+		t.Fatalf("theme load result not applied: cfg=%+v themes=%d pending=%v", a.ompCfg, len(a.themes), a.themeLoadPending)
+	}
+	// Calling it again is a no-op.
+	a.startThemeLoad()
+	if seq := a.themeLoadSeq; seq != 1 {
+		t.Fatalf("second startThemeLoad ran again: seq=%d", seq)
+	}
+
+	// A newer live theme report cancels a pending cold load so it cannot
+	// overwrite fresh runtime tokens when it arrives later.
+	b := &app{cwd: t.TempDir(), events: make(chan event, 4)}
+	b.settings.appearance.ThemeSync = "follow"
+	b.startThemeLoad()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(b.events) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	b.cancelThemeLoad()
+	e := <-b.events
+	e.call()
+	if b.themeLoadPending || len(b.themes) != 0 || b.appliedThemeKey != "" {
+		t.Fatalf("stale theme load overrode newer state: pending=%v themes=%d key=%q", b.themeLoadPending, len(b.themes), b.appliedThemeKey)
 	}
 }
 
