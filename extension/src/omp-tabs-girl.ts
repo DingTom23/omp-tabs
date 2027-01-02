@@ -387,8 +387,8 @@ export function installGirl(pi: any, options: any = {}) {
 
   pi.registerCommand("girl", {
     description: readEnv().OMP_TABS_LANG === "zh"
-      ? "像素书虫少女：/girl [auto | welcome | pet | off | replay | icon]"
-      : "Pixel bookworm girl: /girl [auto | welcome | pet | off | replay | icon]",
+      ? "看板娘：/girl [auto | welcome | mini | off | replay | icon]"
+      : "Companion: /girl [auto | welcome | mini | off | replay | icon]",
     handler: async (args: any, ctx: any) => {
       const tokens = String(args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
       const en = tokens.includes("en") ? true : (tokens.includes("zh") || tokens.includes("中文")) ? false : readEnv().OMP_TABS_LANG !== "zh";
@@ -397,19 +397,19 @@ export function installGirl(pi: any, options: any = {}) {
       // straight to Go's zero-flicker transparent overlay engine without printing
       // noisy transcript notifications.
       if (channel && tokens.length > 0 && !tokens.includes("overlay") && !tokens.includes("icon") && !tokens.includes("static")) {
-        const goCmd = tokens.find((t) => ["auto", "welcome", "pet", "chibi", "off", "replay"].includes(t));
-        if (goCmd && sendGoGirlCmd(goCmd === "chibi" ? "pet" : goCmd)) {
+        const goCmd = tokens.find((t) => ["auto", "welcome", "mini", "chibi", "pet", "off", "replay"].includes(t));
+        if (goCmd && sendGoGirlCmd(goCmd === "chibi" || goCmd === "pet" ? "mini" : goCmd)) {
           return;
         }
       }
 
-      if (tokens.includes("pet") || tokens.includes("chibi")) {
+      if (tokens.includes("mini") || tokens.includes("chibi") || tokens.includes("pet")) {
         const next = tokens.includes("off") ? false : tokens.includes("on") ? true : !pet.isEnabled();
         pet.setEnabled(next, ctx);
         ctx?.ui?.notify?.(
           next
-            ? (en ? "Chibi bookworm pet is now roaming above your prompt!" : "Q版书虫小人已跳上输入框屋顶开始巡逻！")
-            : (en ? "Chibi bookworm pet tucked away." : "Q版书虫小人已收起。"),
+            ? (en ? "Mini mode enabled." : "已切到迷你形态。")
+            : (en ? "Mini mode hidden." : "已收起迷你形态。"),
           "info",
         );
         return;

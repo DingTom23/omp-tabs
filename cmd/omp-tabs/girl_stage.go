@@ -516,7 +516,7 @@ func normalizeGirlMode(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case girlModeWelcome:
 		return girlModeWelcome
-	case girlModePet, "chibi":
+	case girlModePet, "mini", "chibi":
 		return girlModePet
 	case girlModeOff, "none", "0", "false":
 		return girlModeOff
@@ -1184,7 +1184,7 @@ func paintWelcomeLeftPanel(paneLines []string, stageH, artLeft int, info []strin
 	} else {
 		rows = append(rows,
 			infoRow{color: "150;178;132", text: "Tabs  ·  Memory  ·  Subsessions  ·  Themes"},
-			infoRow{color: "136;150;172", text: "Tips: /girl pet 切屋顶小人  ·  Alt+T 新建标签"},
+			infoRow{color: "136;150;172", text: "Tips: /girl mini 切迷你形态  ·  Alt+T 新建标签"},
 		)
 	}
 

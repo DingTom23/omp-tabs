@@ -170,7 +170,7 @@ func TestPollGirlChannelSwitchesModes(t *testing.T) {
 	tab := &tab{channel: ch, girlChatted: true}
 	a := &app{active: tab, girl: newGirlStage(girlModeAuto)}
 
-	if err := os.WriteFile(ch+".girl", []byte("pet\n"), 0o600); err != nil {
+	if err := os.WriteFile(ch+".girl", []byte("mini\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a.pollGirlChannel()

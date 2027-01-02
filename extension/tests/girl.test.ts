@@ -238,7 +238,7 @@ test("Go-routed /girl commands write channel command silently without transcript
       ui: { notify: (msg: string) => notices.push(msg) },
     };
     installGirl(pi, { channel, env: { OMP_TABS_LANG: "zh" } });
-    for (const [arg, want] of [["pet", "pet"], ["chibi", "pet"], ["welcome", "welcome"], ["auto", "auto"], ["off", "off"], ["replay", "replay"]]) {
+    for (const [arg, want] of [["mini", "mini"], ["chibi", "mini"], ["pet", "mini"], ["welcome", "welcome"], ["auto", "auto"], ["off", "off"], ["replay", "replay"]]) {
       await commands.get("girl").handler(arg, ctx);
       expect(readFileSync(channel + ".girl", "utf8")).toBe(want);
     }
