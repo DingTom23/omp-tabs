@@ -1303,5 +1303,3 @@ export function installCreateSession(pi, options = {}) {
 export function installBuddyRelay(pi, options = {}) {
   return installSessionRelay(pi, { ...options, role: "buddy" });
 }
-
-export const installRelayTool = installBuddyRelay;

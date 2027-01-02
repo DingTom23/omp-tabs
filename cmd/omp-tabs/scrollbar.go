@@ -41,7 +41,7 @@ func (a *app) scrollBarGeometry(t *tab, whileDragging bool) (scrollBarGeom, bool
 	if a.scrollCols <= 0 || t == nil || t.vt == nil || a.h <= 0 || a.w <= 0 {
 		return scrollBarGeom{}, false
 	}
-	if a.page != nil || a.frontPrompt() != nil || a.rename != nil || a.modelPick != nil || a.switcher != nil || a.menu != nil {
+	if a.page != nil || a.frontPrompt() != nil || a.rename != nil || a.modelPick != nil || a.switcher != nil || a.menu != nil || a.find != nil {
 		return scrollBarGeom{}, false
 	}
 	if a.subviewActive(t) || t.vt.IsAltScreen() {
@@ -129,7 +129,15 @@ func (a *app) scrollBarMouse(p pointer) bool {
 		}
 		if p.code == 32 || p.code == 0 {
 			a.dragScrollBarTo(p)
+			return true
 		}
+		if p.code == 64 || p.code == 65 {
+			return true // keep capture across wheel ticks
+		}
+		// Another button or pointer report means the captured drag is over;
+		// releasing here keeps a lost/unusual release from sticking forever.
+		a.scrollDrag = nil
+		a.dirty = true
 		return true
 	}
 	if a.scrollCols <= 0 || a.onBar(p.y) || p.x <= a.panelOffset()+a.w {

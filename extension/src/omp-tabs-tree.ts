@@ -186,14 +186,6 @@ export function readSubsessionStates(sessionDir) {
   return out;
 }
 
-export function headerFileMtime(path) {
-  try {
-    return statSync(path).mtimeMs + ":" + statSync(path).size;
-  } catch {
-    return "";
-  }
-}
-
 /** Read only the header line(s) of an OMP session JSONL. Never parses the body. */
 export function readSessionHeader(path) {
   if (!path || !existsSync(path)) return {};
@@ -319,10 +311,6 @@ export function buildHistory(sessions, sessionDir, options = {}) {
   });
 }
 
-export function historyParent(rows, id) {
-  return rows.find((row) => row.id === id)?.parentId ?? null;
-}
-
 export function descendantsOf(rows, id) {
   const children = new Map();
   for (const row of rows) {
@@ -406,10 +394,6 @@ export function markPromoted(sessionDir, childSessionId, parentId = null) {
 export function isPromoted(sessionDir, childSessionId) {
   const tree = readTree(sessionDir);
   return tree.overrides[childSessionId]?.promoted === true;
-}
-
-export function collapseIds(sessionDir) {
-  return new Set(readTree(sessionDir).collapsed);
 }
 
 export function setCollapsed(sessionDir, id, collapsed) {

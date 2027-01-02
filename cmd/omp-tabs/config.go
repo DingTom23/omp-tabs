@@ -131,6 +131,11 @@ func (s settings) queueMode() string { return cmp.Or(s.queueDelivery, "default")
 // triggerSettings are the user-visible Buddy trigger rules. Ambient triggers
 // default off so a fresh install stays quiet; hookBack only reports back on
 // work the user explicitly delegated through Buddy's message_session.
+const (
+	triggerMinMinutes = 5
+	triggerMaxMinutes = 1440
+)
+
 type triggerSettings struct {
 	HookBack        bool `json:"hookBack"`
 	NewCommit       bool `json:"newCommit"`
@@ -557,7 +562,7 @@ func parseSettings(data []byte) (settings, []error) {
 			triggerBool("triggers.tabCompleted", value, &result.triggers.TabCompleted)
 		case "scheduleminutes":
 			if value.Kind == yaml.ScalarNode {
-				if n, err := strconv.Atoi(strings.ToLower(strings.TrimSpace(value.Value))); err == nil && n >= 5 && n <= 1440 {
+				if n, err := strconv.Atoi(strings.ToLower(strings.TrimSpace(value.Value))); err == nil && n >= triggerMinMinutes && n <= triggerMaxMinutes {
 					result.triggers.ScheduleMinutes = n
 					return
 				}

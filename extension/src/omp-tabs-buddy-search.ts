@@ -405,4 +405,3 @@ export function installBuddySearch(pi, options = {}) {
     });
   return true;
 }
-export const installSearchTools = installBuddySearch;

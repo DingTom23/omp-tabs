@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"charm.land/cvt"
+	"go.yaml.in/yaml/v3"
 )
 
 const (
@@ -256,9 +257,60 @@ func TestAppearanceSettings(t *testing.T) {
 	}
 }
 
+func documentedSettingKeys(t *testing.T, sample string) []string {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(sample), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Content) == 0 {
+		t.Fatal("empty settings sample")
+	}
+	var keys []string
+	var walk func(prefix string, n *yaml.Node)
+	walk = func(prefix string, n *yaml.Node) {
+		if n.Kind != yaml.MappingNode {
+			t.Fatalf("%s is not a mapping", prefix)
+		}
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			name, value := n.Content[i].Value, n.Content[i+1]
+			path := name
+			if prefix != "" {
+				path = prefix + "." + name
+			}
+			if value.Kind == yaml.MappingNode && len(value.Content) > 0 {
+				walk(path, value)
+				continue
+			}
+			keys = append(keys, path)
+		}
+	}
+	walk("", doc.Content[0])
+	slices.Sort(keys)
+	return keys
+}
+
 // The keys in the guides are copied by hand into real files.
 func TestDocumentedSettings(t *testing.T) {
 	wantApp := appearanceSettings{Motion: "subtle", LiveGroup: "auto", OutputPreview: 2, HighlightFailures: true, DetailRows: 0, DetailStyle: "gutter", DetailLineNumbers: true, TabBarHeight: 1, TabWidth: "normal", TabWrap: "auto", ThemeSync: "follow"}
+	wantKeys := []string{
+		"admin.mode",
+		"appearance.accentOverride", "appearance.detailLineNumbers", "appearance.detailRows", "appearance.detailStyle",
+		"appearance.highlightFailures", "appearance.liveGroup", "appearance.motion", "appearance.outputPreview",
+		"appearance.sidebarWidth", "appearance.statusEffort", "appearance.tabBarHeight", "appearance.tabWidth",
+		"appearance.tabWrap", "appearance.themeSync",
+		"forward.clipboard", "forward.cursor", "forward.notify", "forward.progress", "forward.title",
+		"keys.bottom", "keys.closeTab", "keys.find", "keys.globalDetails", "keys.imeEnter", "keys.jump",
+		"keys.moveTabLeft", "keys.moveTabRight", "keys.newTab", "keys.nextCard", "keys.nextTab",
+		"keys.pageDown", "keys.pageUp", "keys.pinTab", "keys.prevCard", "keys.prevTab", "keys.recent",
+		"keys.renameTab", "keys.reopenTab", "keys.settings", "keys.sidebar", "keys.switcher",
+		"queue.delivery",
+		"scroll.bar", "scroll.detail", "scroll.page", "scroll.wheel",
+		"sound.after", "sound.chimes",
+		"triggers.hookBack", "triggers.newCommit", "triggers.schedule", "triggers.scheduleMinutes",
+		"triggers.tabCompleted",
+	}
+	slices.Sort(wantKeys)
 	for _, name := range []string{"docs/configuration.md", "docs/configuration.zh-CN.md"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", name))
 		if err != nil {
@@ -266,9 +318,18 @@ func TestDocumentedSettings(t *testing.T) {
 		}
 		_, rest, _ := strings.Cut(strings.ReplaceAll(string(data), "\r\n", "\n"), "```yaml\n")
 		sample, _, ok := strings.Cut(rest, "```")
+		if !ok {
+			t.Fatalf("%s has no settings sample", name)
+		}
+		if got := documentedSettingKeys(t, sample); !slices.Equal(got, wantKeys) {
+			t.Fatalf("%s settings sample keys differ:\n got %v\nwant %v", name, got, wantKeys)
+		}
 		s, problems := parseSettings([]byte(sample))
-		if !ok || problems != nil || s.forward != (forwarding{}) || s.appearance != wantApp || s.imeEnter != "smart" || fmt.Sprint(s.keys.actions) != fmt.Sprint(defaultKeys.actions) {
-			t.Fatalf("%s must list the defaults: %v %+v\n%v", name, problems, s.forward, s.keys.actions)
+		if problems != nil || s.forward != (forwarding{}) || s.appearance != wantApp || s.imeEnter != "smart" ||
+			fmt.Sprint(s.keys.actions) != fmt.Sprint(defaultKeys.actions) ||
+			s.queueMode() != "default" || s.triggers != defaultTriggerSettings() ||
+			s.admin != "off" || s.scrolling != (scrolling{wheel: 3, detail: 3, bar: "auto"}) || s.sound != (soundSettings{after: 5}) {
+			t.Fatalf("%s must list the defaults: %v %+v %+v\n%v", name, problems, s.forward, s.triggers, s.keys.actions)
 		}
 	}
 }

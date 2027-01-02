@@ -157,6 +157,7 @@ type label struct {
 	asking                bool    // an administrator request waits for the user
 	pinned                bool    // pinned tabs stay compact, on the left, without ×
 	dormant               bool    // restored session not started yet
+	warming               bool    // started by the background prewarm queue, not ready yet
 	working               bool    // extension beacon reports a live turn/tool/subsession
 	stateWaiting          bool    // extension beacon reports a pending approval/input
 	stateError            bool    // background turn failed, not viewed yet
@@ -282,7 +283,7 @@ func statusOf(t label) (mark, color string, rank int) {
 		return "◉", animatedStatusColor(stateBlue, t.pulse, 0), 5
 	case t.unread:
 		return "●", animatedStatusColor(stateGreen, 0, t.flash), 6
-	case t.dormant:
+	case t.dormant || t.warming:
 		return "○", stateDim, 7
 	default:
 		return "·", stateDim, 8

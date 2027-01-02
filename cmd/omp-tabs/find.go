@@ -320,11 +320,10 @@ func (a *app) openFind() {
 	if t == nil || t.vt == nil || t.dormant || a.pasting || a.activePrompt() != nil {
 		return
 	}
+	a.closeOverlays()
 	if a.side.open && a.side.width == a.total {
 		a.togglePanel()
 	}
-	a.closeSettings()
-	a.closeModelPicker()
 	a.deselect()
 	a.foldDown = nil
 	a.side.focus = false

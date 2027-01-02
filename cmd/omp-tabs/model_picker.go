@@ -460,10 +460,7 @@ func (a *app) openModelPicker(target *tab, missingModel string) {
 		return
 	}
 	a.closeFind()
-	a.closeSettings()
-	a.closeSwitcher()
-	a.closeTabMenu()
-	a.rename = nil
+	a.closeOverlays()
 	a.barClick, a.barClickAt = nil, time.Time{}
 	if a.side.open && a.side.width == a.total {
 		a.togglePanel()
@@ -923,19 +920,4 @@ func (a *app) modelPickerBox() *overlayBox {
 	box = append(box, wrap(modelPickerFooterLine(inner), false))
 	box = append(box, borderBottom)
 	return &overlayBox{top: g.boxTop, left: g.boxLeft, width: g.boxW, rows: box, dimBackdrop: true}
-}
-
-func (a *app) modelPickerOverlay() []string {
-	box := a.modelPickerBox()
-	if box == nil {
-		return nil
-	}
-	rows := make([]string, a.h)
-	pad := strings.Repeat(" ", box.left)
-	for i, line := range box.rows {
-		if y := box.top + i; y >= 0 && y < len(rows) {
-			rows[y] = pad + line
-		}
-	}
-	return rows
 }

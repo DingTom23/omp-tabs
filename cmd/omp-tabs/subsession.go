@@ -849,6 +849,12 @@ func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time, m
 	if name == "" {
 		name = sub.ID
 	}
+	tr := func(zh, enText string) string {
+		if en {
+			return enText
+		}
+		return zh
+	}
 	addWrapped := func(firstRaw, firstPlain, contRaw, contPlain, text string) {
 		prefixW := ansi.StringWidth(firstPlain)
 		lines := subWrap(text, max(4, w-prefixW))
@@ -864,26 +870,31 @@ func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time, m
 		b := &sub.Blocks[bi]
 		switch b.K {
 		case "task":
-			headPlain := "  ▎ 主会话 → " + name + "  任务"
-			headRaw := accent + " ▎" + reset + " " + muted + "主会话 → " + reset + subBright + subBold + name + reset + "  " + subDim + "任务" + reset
+			parent := tr("主会话", "Parent")
+			task := tr("任务", "task")
+			headPlain := "  ▎ " + parent + " → " + name + "  " + task
+			headRaw := accent + " ▎" + reset + " " + muted + parent + " → " + reset + subBright + subBold + name + reset + "  " + subDim + task + reset
 			out = append(out, subLine{raw: headRaw, plain: headPlain})
 			addWrapped(" "+accent+"▎"+reset+" ", "  ", " "+accent+"▎"+reset+" ", "  ", b.Text)
 			out = append(out, subLine{})
 		case "msg":
 			from := b.From
-			if from == "" {
-				from = "你"
+			switch from {
+			case "", "你", "you", "You":
+				from = tr("你", "You")
+			case "主会话", "main", "Main", "parent", "Parent":
+				from = tr("主会话", "Parent")
 			}
 			state := ""
 			switch b.State {
 			case "queued":
-				state = "下一步边界送达…"
+				state = tr("下一步边界送达…", "Sends at next step…")
 			case "delivered":
-				state = "已送达"
+				state = tr("已送达", "Delivered")
 			case "cancelled":
-				state = "已取消"
+				state = tr("已取消", "Cancelled")
 			case "failed":
-				state = "发送失败"
+				state = tr("发送失败", "Send failed")
 			}
 			suffix := ""
 			if state != "" {
@@ -895,21 +906,23 @@ func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time, m
 			addWrapped(" "+accent+"▎"+reset+" ", "  ", " "+accent+"▎"+reset+" ", "  ", b.Text)
 			out = append(out, subLine{})
 		case "out":
-			state := "已送达主会话"
+			parent := tr("主会话", "parent")
+			state := tr("已送达主会话", "Delivered to parent")
 			if b.State == "queued" {
-				state = "送达中…"
+				state = tr("送达中…", "Sending…")
 			} else if b.State == "failed" {
-				state = "未送达"
+				state = tr("未送达", "Not delivered")
 			}
-			plain := "  ◇ " + name + " → 主会话  " + state
-			raw := " " + subDim + "◇" + reset + " " + subBright + name + reset + " → 主会话  " + subDim + state + reset
+			plain := "  ◇ " + name + " → " + parent + "  " + state
+			raw := " " + subDim + "◇" + reset + " " + subBright + name + reset + " → " + parent + "  " + subDim + state + reset
 			out = append(out, subLine{raw: raw, plain: plain})
 			addWrapped(muted+" ", "  ", muted+"  ", "  ", b.Text)
 			out = append(out, subLine{})
 		case "say":
 			if b.Report {
-				plain := "  ● " + name + "  最终报告"
-				raw := " " + subDotColor(sub.State) + "●" + reset + " " + subBright + subBold + name + reset + "  " + subGreen + "最终报告" + reset
+				report := tr("最终报告", "Final report")
+				plain := "  ● " + name + "  " + report
+				raw := " " + subDotColor(sub.State) + "●" + reset + " " + subBright + subBold + name + reset + "  " + subGreen + report + reset
 				out = append(out, subLine{raw: raw, plain: plain})
 				addWrapped("  ", "  ", "  ", "  ", b.Text)
 			} else {
@@ -1016,7 +1029,8 @@ func subBlockLines(st *subsState, sub *subInfo, w int, en bool, now time.Time, m
 		}
 	}
 	if sub.Stream != "" {
-		out = append(out, subLine{raw: " " + accent + "●" + reset + " " + muted + name + reset + "  " + subDim + "正在回复…" + reset, plain: "  ● " + name + "  正在回复…"})
+		replying := tr("正在回复…", "Replying…")
+		out = append(out, subLine{raw: " " + accent + "●" + reset + " " + muted + name + reset + "  " + subDim + replying + reset, plain: "  ● " + name + "  " + replying})
 		addWrapped("  ", "  ", "  ", "  ", sub.Stream)
 	}
 	for len(out) > 0 && out[len(out)-1].plain == "" {
@@ -1060,13 +1074,19 @@ func subPromptLines(st *subsState, sub *subInfo, w int, en bool) []subLine {
 			st.promptChoice = 0
 		}
 	}
+	tr := func(zh, enText string) string {
+		if en {
+			return enText
+		}
+		return zh
+	}
 	var out []subLine
 	bar := " " + subAmber + "▎" + reset + " "
-	head := " ! 子会话需要你处理"
+	head := tr(" ! 子会话需要你处理", " ! Subsession needs your input")
 	if p.Kind == "select" || (p.Kind == "input" && strings.Contains(strings.ToLower(p.Title), "allow")) {
-		head = " ! 需要你的批准"
+		head = tr(" ! 需要你的批准", " ! Approval needed")
 	} else if p.Kind == "input" {
-		head = " ? 子会话需要输入"
+		head = tr(" ? 子会话需要输入", " ? Subsession needs input")
 	}
 	out = append(out, subLine{raw: bar + subAmber + subBold + head + subBoldOff + reset, plain: "  " + head})
 	titleLines := subWrap(p.Title, max(8, w-6))
@@ -1098,16 +1118,16 @@ func subPromptLines(st *subsState, sub *subInfo, w int, en bool) []subLine {
 			cursorCol = min(max(0, w-1), prefixW+ansi.StringWidth(shownText))
 		}
 		out = append(out, subLine{raw: raw, plain: plain, hasCursor: true, cursorCol: cursorCol})
-		hint := "Enter 提交 · Esc 取消"
+		hint := tr("Enter 提交 · Esc 取消", "Enter submit · Esc cancel")
 		if p.Secret {
-			hint = "输入已隐藏 · Enter 提交 · Esc 取消"
+			hint = tr("输入已隐藏 · Enter 提交 · Esc 取消", "Input hidden · Enter submit · Esc cancel")
 		}
 		out = append(out, subLine{raw: bar + subDim + hint + reset, plain: "   " + hint})
 		return out
 	}
 	opts := p.Options
 	if p.Kind == "unsupported" {
-		opts = []subOption{{Label: "拒绝"}}
+		opts = []subOption{{Label: "Deny"}}
 	}
 	if len(opts) > 0 {
 		// Wrap complete choices so the keyboard cannot select an offscreen option.
@@ -1125,9 +1145,9 @@ func subPromptLines(st *subsState, sub *subInfo, w int, en bool) []subLine {
 			}
 		}
 	}
-	hint := "↑↓ 选择 · Enter 确认 · Esc 取消"
+	hint := tr("↑↓ 选择 · Enter 确认 · Esc 取消", "↑↓ select · Enter confirm · Esc cancel")
 	if p.Kind == "unsupported" {
-		hint = "Enter 或 Esc 拒绝 · 子会话会收到已取消"
+		hint = tr("Enter 或 Esc 拒绝 · 子会话会收到已取消", "Enter or Esc declines · subsession is told it was cancelled")
 	}
 	out = append(out, subLine{raw: bar + subDim + hint + reset, plain: "   " + hint})
 	return out
@@ -1162,6 +1182,9 @@ func (a *app) subsessionRows(t *tab) []string {
 
 	// Header line 1: back, title, then status / stop / sibling navigation.
 	backLabel, sep := " ← 主会话", "  /  "
+	if en {
+		backLabel = " ← Parent"
+	}
 	if w < 32 {
 		backLabel, sep = " ←", ""
 	}
@@ -1180,6 +1203,9 @@ func (a *app) subsessionRows(t *tab) []string {
 	})
 	if sub.State == "running" || sub.State == "waiting" {
 		stopLabel := "  ■ 停止"
+		if en {
+			stopLabel = "  ■ Stop"
+		}
 		if w < 18 {
 			stopLabel = " ■"
 		}
@@ -1218,7 +1244,11 @@ func (a *app) subsessionRows(t *tab) []string {
 	}
 	var right2 []subSeg
 	if sub.ContextCount > 0 {
-		right2 = append(right2, subPlainSeg(fmt.Sprintf("上下文 %d 条 ", sub.ContextCount), subDim))
+		contextLabel := fmt.Sprintf("上下文 %d 条 ", sub.ContextCount)
+		if en {
+			contextLabel = fmt.Sprintf("context %d msgs ", sub.ContextCount)
+		}
+		right2 = append(right2, subPlainSeg(contextLabel, subDim))
 	}
 	h2 := subBetween(left2, right2, 3, w)
 

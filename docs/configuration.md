@@ -73,6 +73,8 @@ appearance:
   tabWidth: normal
   tabWrap: auto
   themeSync: follow
+  accentOverride: ""
+  statusEffort: ""
 
 forward:
   title: off
@@ -80,6 +82,9 @@ forward:
   progress: off
   clipboard: off
   cursor: off
+
+queue:
+  delivery: default
 
 triggers:
   hookBack: true
@@ -97,7 +102,7 @@ admin:
 - `scroll.wheel` sets the number of rows per wheel tick in chat, the sidebar and drag selections, from 1 to 20.
 - `scroll.detail` sets the wheel step inside details, from 1 to 20. Set it to `off` to scroll the conversation everywhere. The page keys and footer buttons still work. Scrolling past either end of a detail also scrolls the conversation.
 - `scroll.page` moves through chat history by a screen with two rows of overlap (`full`) or half a screen (`half`).
-- `scroll.bar` controls the Codex-style scrollbar on the right of the conversation: `auto` (default) shows it while you are scrolled away from the bottom, `on` always shows it when history overflows, and `off` hides it and returns its two columns to the conversation. Click the track to jump, or drag the thumb to move through history.
+- `scroll.bar` controls the Codex-style scrollbar on the right of the conversation: `auto` (default) shows it while you are scrolled away from the bottom, `on` always shows it when history overflows, and `off` hides it and returns its two columns to the conversation. Click the track to jump, or drag the thumb to move through history. The bar is hidden while the find bar is open.
 - `appearance.detailRows` follows the window height by default (`auto`). Set it to 3–40 for a fixed page size, limited by window height. The command summary sits above the output.
 - `appearance.sidebarWidth` accepts `auto` or 20–80 columns. Chat keeps at least 40 columns when shown alongside the sidebar. Below 82 columns the sidebar uses the whole screen.
 - `appearance.tabBarHeight` accepts `1`, `2` or `3` rows (default `1`). Two rows add a full-width rule with a bold blue bar under the active tab; three rows add an extra active fill row above the tab strip. Very short windows fall back to one row so the content keeps at least three rows. All bar rows share the same click targets.
@@ -129,9 +134,20 @@ keys:
 - `appearance.detailStyle` selects the command detail layout: `gutter` (default: hairline rail, line numbers, subtle command header tint, chip action footer), `surface` (clean tinted command bar without line numbers), or `minimal` (borderless with minimal guides).
 - `appearance.detailLineNumbers` (`true` by default) shows dim line numbers in `gutter` mode and highlights error lines with `!`.
 - `appearance.themeSync` accepts `follow` (default, syncs launcher chrome with the active OMP theme) or `classic` (original slate-blue launcher palette).
-- `appearance.accentOverride` optionally accepts a `#RRGGBB` hex color to tint the active theme's accent and border.
+- `appearance.accentOverride` optionally accepts a six-digit `#RRGGBB` hex color (case-insensitive, stored lowercase) to tint the active theme's accent and border accent. Leave it empty or set `none` or `default` to follow the theme again. The Settings accent row offers presets and a **Follow theme** option that clears it.
+- `appearance.statusEffort` stores the placement of the extension-drawn `effort` thinking-level segment: `off` hides it, `left` or `right` puts it at the end of that side, and `left N` / `right N` inserts it before that many segments (`N` must be 0–99; larger positions in range clamp to the side's current segment count). Empty (the default) puts it at the end of the left side. The Settings **Layout & StatusLine Designer** writes this key when you cycle or reorder `effort`, and changes apply immediately.
 - **Themes** group in Settings (**Alt+Shift+S**): switch OMP `theme.dark` / `theme.light` (press Enter for a searchable list of every OMP built-in theme plus bundled and custom themes, each with its real palette), `composer.shape`, `symbolPreset`, preview the active palette and mini command detail live, or save the active theme + accent tint as a custom OMP JSON file under `~/.omp/agent/themes/`. Six original themes ship bundled: `neon-titanium`, `obsidian-amber`, `frost-linear`, `matcha-ink`, `vapor-dusk`, and `paper-daylight`.
 - **OMP Behavior** group in Settings (**Alt+Shift+S**): includes the **OMP Layout & StatusLine Designer** with one-key presets (`claude-code`, `claude-model-left`, `omp-powerline`, `minimal-focus`, `full-telemetry`), `composer.shape`, `statusLine.separator`, `segmentOptions.model.showProvider`, visual left/right/hidden placement for core segments (`model`, `path`, `git`, `context_pct`, `cost`, `mode` — the run role Plan / Prewalk / Goal / Vibe / Precise / Loop — plus a dedicated `effort` thinking-level segment for high / max / auto, `token_total`, `subagents`, `session_name`) with `[` / `]` (or **Shift+←/→**) reordering, and a live bottom composer + statusLine preview. The extension draws `effort`; it defaults to Left (below the prompt in Claude shape) and suppresses OMP's native thinking prefix inside the model segment. Its side/order is stored as `appearance.statusEffort` in `~/.omp/agent/omp-tabs.yml` and applies immediately. Other OMP statusLine fields are saved losslessly to `~/.omp/agent/config.yml` and take effect on a new session or `/reload`.
+
+## Queued message delivery
+
+`queue.delivery` controls messages submitted while a turn is busy:
+
+- `default` (the default) leaves OMP's own `steeringMode` and `followUpMode` untouched.
+- `all` delivers queued steering and follow-up messages together at the next turn boundary.
+- `one-at-a-time` delivers one queued message per turn boundary.
+
+Running tabs hot-reload the change through the `.look` payload, and tabs opened later receive a generated overlay config with `steeringMode` and `followUpMode` set. Returning to `default` removes that override and restores the modes OMP reported before OMP Tabs changed them. In Settings it lives under **Personalize → Layout & status → Queued messages**.
 
 ## Shortcuts
 
@@ -185,7 +201,7 @@ The top bar adapts to the available width. In the default `normal` width mode re
 
 `appearance.tabBarHeight` switches between one, two and three bar rows. One row keeps the active fill, bold text and underline. Two rows put the tab strip above a thin rule with a bold blue indicator under the active tab (amber for a close confirmation). Three rows add an active-fill padding row above the strip without taking extra horizontal space. On short windows the bar falls back to one row.
 
-The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet (dim) and **·** idle (dim, brightened on the active tab for contrast). Close confirmations temporarily replace the tab title in amber.
+The bar, overflow counters and sidebar share seven semantic states, with the most urgent one winning: **!** waiting for approval or input (amber), **◆** a background turn failed (red), **✉** a background message arrived (purple), **◉** working (blue), **●** finished in the background and still unread (green), **○** a restored session not started yet or still warming up (dim) and **·** idle (dim, brightened on the active tab for contrast). Close confirmations temporarily replace the tab title in amber.
 
 ### Tabs: reopen, pin, rename and reorder
 
@@ -251,7 +267,7 @@ Configure under **Settings → Triggers** or under `triggers:` in `~/.omp/agent/
 
 **New commits.** While Buddy is running, `triggers.newCommit` polls the current repository every ~10 seconds. The first observation is a silent baseline; later new commits are merged into one trigger (up to 8 shown, plus a count), including detached HEAD and branch names. Branch switches to old commits do not fire; non-git directories stay silent and never throw. Triggers are throttled for 30 seconds and pending commits are retained across a throttle window. If Buddy is closed, ambient polling stops and restarting establishes a fresh baseline (no backlog).
 
-**Scheduled scans.** `triggers.schedule` stores its last scan time in `<sessionDir>/.omp-tabs-buddy/trigger-state.json`. First enable establishes a baseline instead of firing immediately. A restart after the interval has elapsed fires at most one catch-up; disabling stops scans, and re-enabling starts a fresh baseline. `triggers.scheduleMinutes` accepts 5–1440 minutes (default 60).
+**Scheduled scans.** `triggers.schedule` stores its last scan time in `<sessionDir>/.omp-tabs-buddy/trigger-state.json`. First enable establishes a baseline instead of firing immediately. A restart after the interval has elapsed fires at most one catch-up; disabling stops scans, and re-enabling starts a fresh baseline. `triggers.scheduleMinutes` accepts any integer from 5 to 1440 minutes (default 60); the Settings row offers presets from 5 to 1440 minutes.
 
 **Background tab completion.** The launcher knows which tab is focused, so `triggers.tabCompleted` uses its `.state` beacon: a `done` event from a non-focused, non-Buddy tab in the same window is queued in `<sessionDir>/.omp-tabs-buddy/triggers-inbox.jsonl` and wakes dormant/closed Buddy in the background. The active tab and Buddy's own tab never trigger; stale inbox events older than 10 minutes, duplicates, disabled triggers and repeated state sequences are ignored. This first version covers tabs in the same launcher window only.
 

@@ -176,7 +176,7 @@ Ultra mode is a session-scoped orchestration policy inspired by Claude Code's `u
 - The `workflow` tool description also tells the model when to use it; calling `workflow` with no `name`/`script`/`path` lists saved workflows.
 - Ultra mode spends more tokens and agent calls than working serially; turn it off for routine edits.
 
-Tabs share seven semantic states across the bar, overflow counters and sidebar, with the most urgent one winning: **◉** working (blue) · **!** waiting for approval or input (amber) · **◆** failed in the background (red) · **✉** unread background message (purple) · **●** finished in the background (green) · **○** restored but not started yet (dim) · **·** idle (dim). Dragging a selection holds the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
+Tabs share seven semantic states across the bar, overflow counters and sidebar, with the most urgent one winning: **!** waiting for approval or input (amber) · **◆** failed in the background (red) · **✉** unread background message (purple) · **◉** working (blue) · **●** finished in the background (green) · **○** restored but not started yet or still warming up (dim) · **·** idle (dim). Dragging a selection holds the tab's terminal and scrollback while output continues in the background. In a mouse-driven dialog, hold Shift and drag to use Windows Terminal selection. Multi-page copies include arguments, commands and results that may contain sensitive values.
 
 ## Subsessions
 
@@ -280,7 +280,8 @@ Without OMP Tabs, OMP offers `SYSTEM_TEMPLATE.md` to replace its whole template 
 ## Preferences
 
 - Shortcuts, terminal forwarding and the Administrator mode live in `~/.omp/agent/omp-tabs.yml`. See [settings](docs/configuration.md) for every option and its default.
-- Buddy trigger rules (`triggers:`) are configured under **Settings → Triggers**: hook-back receipts are on by default (a session reports completion/failure/abort back to Buddy through its normal incoming card); new-commit, scheduled and background-tab-completion triggers default off. See [Buddy triggers](docs/configuration.md#buddy-triggers-and-hook-back-receipts).
+- **Queued messages** (`queue.delivery`): choose whether queued steering and follow-up messages are sent together (`all`) or one at a time (`one-at-a-time`); `default` follows OMP's own settings. It is also under **Settings → Personalize → Layout & status**. See [Queued message delivery](docs/configuration.md#queued-message-delivery).
+- Buddy trigger rules (`triggers:`) are configured under **Settings → Triggers**: hook-back receipts are on by default (a session reports completion/failure/abort back to Buddy through its normal incoming card); new-commit, scheduled and background-tab-completion triggers default off. The scheduled scan interval accepts 5–1440 minutes (default 60). See [Buddy triggers](docs/configuration.md#buddy-triggers-and-hook-back-receipts).
 - Bare Enter from a multiline or IME commit no longer splits a message: `keys.imeEnter` defaults to `smart`, keeping line breaks in the composer until one physical Enter submits the whole draft. Choose `strict` or `off` as needed (`strict` may turn the first immediate Enter after IME text into a line break, requiring one more press). See [IME Enter guard](docs/configuration.md#ime-enter-guard).
 - The main session shows elapsed time and output tokens for this turn, including streamed reasoning, text and tool arguments across requests. Prompts, history, tool results and other agents are excluded. **≈** marks local estimates. While a request streams, the higher of the local estimate and the provider's count is shown. Its final provider usage takes precedence once it completes. Counts reset on a new turn, compaction or retry.
 - While waiting for the first output, only elapsed time is shown. After output starts, eight seconds of silence adds an idle indicator, except during tool execution. While reading scrollback, new output or a tool status change shows a jump button. Animations and elapsed time alone do not trigger it.
@@ -378,6 +379,8 @@ On Windows, use PowerShell 7. Add `-Race` to the integration command for race de
 ./scripts/package.ps1
 ./scripts/integration.ps1 -Omp (Get-Command omp.exe).Source
 ```
+
+To benchmark the extension's look painters without starting a model, run `bun scripts/benchmark-look.ts`. It replays 10 seconds of synthetic command output through the real painters for 1, 5 and 10 tabs under `full`, `subtle` and `off` motion and prints the median CPU time, paint count, changed rows and KiB of changed ANSI rows before PTY compression.
 
 Regenerate the original audio with `python scripts/compose.py` (NumPy and SciPy).
 

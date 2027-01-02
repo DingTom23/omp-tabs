@@ -433,5 +433,3 @@ export function installMemoryTool(pi, options = {}) {
   });
   return true;
 }
-
-export const installBuddyMemory = installMemoryTool;

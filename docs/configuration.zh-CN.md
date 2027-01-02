@@ -73,6 +73,8 @@ appearance:
   tabWidth: normal
   tabWrap: auto
   themeSync: follow
+  accentOverride: ""
+  statusEffort: ""
 
 forward:
   title: off
@@ -80,6 +82,9 @@ forward:
   progress: off
   clipboard: off
   cursor: off
+
+queue:
+  delivery: default
 
 triggers:
   hookBack: true
@@ -97,7 +102,7 @@ admin:
 - `scroll.wheel` 控制对话、侧边栏和拖选时每格滚轮移动的行数，范围 1 到 20。
 - `scroll.detail` 单独控制展开详情的滚轮速度，范围 1 到 20。设为 `off` 时，滚轮始终滚动对话，详情仍能用翻页键和页脚按钮翻动。滚到详情边界后继续同向滚动，也会转到对话。
 - `scroll.page` 设为 `full` 时对话翻页保留两行重叠，`half` 每次翻半屏。
-- `scroll.bar` 控制对话右侧的 Codex 风格滚动条：`auto`（默认）在滚离底部时显示，`on` 在有历史时始终显示，`off` 关闭并把两列宽度还给对话。点击轨道可跳转，按住滑块可拖动浏览历史。
+- `scroll.bar` 控制对话右侧的 Codex 风格滚动条：`auto`（默认）在滚离底部时显示，`on` 在有历史时始终显示，`off` 关闭并把两列宽度还给对话。点击轨道可跳转，按住滑块可拖动浏览历史。搜索条打开期间滚动条隐藏。
 - `appearance.detailRows` 默认 `auto`，随窗口高度调整。也可以设置 3 到 40 行，窗口放不下时会缩短。命令摘要单独显示。
 - `appearance.sidebarWidth` 默认 `auto`，也可以设置 20 到 80 列。并排显示时至少给对话留 40 列，窗口窄于 82 列时侧边栏全屏显示。
 - `appearance.tabBarHeight` 可选 `1`、`2` 或 `3` 行（默认 `1`）。2 行会在标签下方加一条细分隔线，并在当前标签列范围显示粗蓝条；3 行再在标签上方增加一行当前标签底色填充。窗口过矮时自动回退到 1 行，确保内容区至少保留三行。所有顶栏行的点击目标一致。
@@ -129,9 +134,20 @@ keys:
 - `appearance.detailStyle` 控制命令详情样式：`gutter`（默认，发丝细轨 + 行号槽 + 限宽命令微色面 + 芯片操作栏）、`surface`（无行号清爽微面）或 `minimal`（极简呼吸排版）。
 - `appearance.detailLineNumbers` 默认 `true`，在 `gutter` 模式下显示暗色行号，并在报错行高亮 `!` 标记。
 - `appearance.themeSync` 可选 `follow`（默认，自动跟随 OMP 当前主题换色）或 `classic`（保留经典蓝灰外壳）。
-- `appearance.accentOverride` 可选填 `#RRGGBB` 十六进制色值，覆盖当前主题的主强调色与边框微光。
+- `appearance.accentOverride` 可选填六位 `#RRGGBB` 十六进制色值（不区分大小写，保存为小写），覆盖当前主题的主强调色与边框微光。留空或设为 `none`、`default` 可恢复跟随主题；设置页的强调色行提供预设和 **跟随主题** 选项用于清除。
+- `appearance.statusEffort` 保存扩展绘制的 `effort` 思考强度分段位置：`off` 隐藏，`left` 或 `right` 放在该侧末尾，`left N` / `right N` 插入在该侧前 N 个分段之前（`N` 须为 0–99 的整数，超过该侧当前分段数量时夹到末尾）。留空（默认）放在左侧末尾。在设置页 **布局与状态栏设计器** 中切换或重排 `effort` 会写入这个键，并立即生效。
 - 设置页（**Alt+Shift+S**）新增 **主题设计** 分组：可实时切换 OMP `theme.dark` / `theme.light`（按 Enter 打开可搜索的全部主题列表，包含 OMP 全部内置主题、6 套原创及自定义主题，并显示每套主题的真实配色）、`composer.shape`、`symbolPreset`，实时预览色板与迷你命令详情，或将当前配色另存为自定义 JSON 主题写入 `~/.omp/agent/themes/`。内置 6 套原创主题：`neon-titanium`（霓虹钛玫）、`obsidian-amber`（黑曜琥珀）、`frost-linear`（极光霜蓝）、`matcha-ink`（墨玉抹茶）、`vapor-dusk`（落日赛博）、`paper-daylight`（纸墨浅色）。
 - 设置页 **OMP 个性化** 分组内置 **布局与状态栏设计器**：支持一键切换 `claude-code`（Claude Code 极简风）、`claude-model-left`（模型放左边）、`omp-powerline`、`minimal-focus`、`full-telemetry` 预设，可视化切换 `model`、`path`、`git`、`context_pct`、`cost`、`mode`（运行角色 Plan / Prewalk / Goal / Vibe / Precise / Loop）、独立的 `effort`（思考强度 high / max / auto 等）、`token_total`、`subagents`、`session_name` 的显示位置（隐藏 / 左侧 / 右侧），按 `[` / `]` 或 **Shift+←/→** 调整同侧顺序，开关供应商名 `showProvider`，并提供底部输入框与状态栏的实时预览。`effort` 由扩展绘制，默认放在左侧（Claude 形态即输入框下方），同时隐藏模型分段里的原生思考图标；位置与顺序保存到 `~/.omp/agent/omp-tabs.yml` 的 `appearance.statusEffort` 并立即生效。其他 OMP 状态栏字段无损写入 `~/.omp/agent/config.yml`，新会话或 `/reload` 生效。
+
+## 排队消息发送
+
+`queue.delivery` 控制回合忙碌时提交消息的发送方式：
+
+- `default`（默认）：不改动 OMP 自己的 `steeringMode` 和 `followUpMode`。
+- `all`：排队中的纠偏（steering）与后续消息（follow-up）在下一个回合边界一次性全部发送。
+- `one-at-a-time`：每个回合边界只发送一条排队消息。
+
+运行中的标签会通过 `.look` 载荷热更新该设置；之后新开的标签会使用生成的覆盖配置写入 `steeringMode` 与 `followUpMode`。切回 `default` 会移除这层覆盖，并恢复 OMP 在 OMP Tabs 修改前报告的发送模式。设置页入口在 **个性化 → 布局与状态栏 → 排队消息发送**。
 
 ## 快捷键
 
@@ -185,7 +201,7 @@ keys:
 
 `appearance.tabBarHeight` 可切换 1、2、3 行顶栏。1 行保留当前标签的底色、粗体和下划线。2 行在标签下方加一条贯穿整行的细分隔线，并在当前标签列范围显示粗蓝色指示条（关闭确认时用琥珀色）。3 行再在标签上方增加一行当前标签底色填充，不额外占用水平列宽。窗口过矮时自动回退为 1 行。
 
-顶栏、溢出计数和侧边栏共用七态语义状态，多个状态同时存在时最紧急的优先：**!** 等待审批或输入（琥珀）、**◆** 后台执行失败（红）、**✉** 后台收到新消息（紫）、**◉** 工作中（蓝）、**●** 后台已完成且未读（绿）、**○** 已恢复但尚未启动（暗）、**·** 空闲（暗，当前标签上略微提亮以保持对比度）。关闭确认会临时以琥珀色替换标签标题。
+顶栏、溢出计数和侧边栏共用七态语义状态，多个状态同时存在时最紧急的优先：**!** 等待审批或输入（琥珀）、**◆** 后台执行失败（红）、**✉** 后台收到新消息（紫）、**◉** 工作中（蓝）、**●** 后台已完成且未读（绿）、**○** 已恢复但尚未启动或正在预热（暗）、**·** 空闲（暗，当前标签上略微提亮以保持对比度）。关闭确认会临时以琥珀色替换标签标题。
 
 ### 标签操作：恢复、固定、重命名与移位
 
@@ -251,7 +267,7 @@ Buddy 采用紧凑上下文：系统提示、约 2,400 字符的记忆摘要（�
 
 **新 commit**：Buddy 运行期间，开启 `triggers.newCommit` 后约每 10 秒轮询当前仓库。首次观察只建立静默基线；后续新 commit 合并为一次触发（最多列出 8 条并附剩余数量），支持 detached HEAD 并附带分支名。切回旧分支上的历史提交不会触发；非 git 目录静默降级、不报错。触发按 30 秒节流，节流窗口内待发 commit 会保留到下一次发送。Buddy 关闭时不轮询，重启后重新建立基线，不补发旧提交。
 
-**定时扫描**：`triggers.schedule` 把最近扫描时间保存在 `<sessionDir>/.omp-tabs-buddy/trigger-state.json`。首次开启只建立基线、不会立即触发；重启时若已超过间隔最多补触发一次；关闭后停止扫描，再次开启会重新建立基线。`triggers.scheduleMinutes` 范围 5–1440 分钟，默认 60。
+**定时扫描**：`triggers.schedule` 把最近扫描时间保存在 `<sessionDir>/.omp-tabs-buddy/trigger-state.json`。首次开启只建立基线、不会立即触发；重启时若已超过间隔最多补触发一次；关闭后停止扫描，再次开启会重新建立基线。`triggers.scheduleMinutes` 接受 5 到 1440 之间的整数分钟（默认 60），设置页提供 5 到 1440 分钟的预设档位。
 
 **后台标签完成**：启动器知道哪个标签在前台，因此 `triggers.tabCompleted` 使用 `.state` beacon：同一窗口里非当前焦点、非 Buddy 的后台标签出现 `done` 事件时，事件写入 `<sessionDir>/.omp-tabs-buddy/triggers-inbox.jsonl`，并在后台唤醒休眠/已关闭的 Buddy。当前正在看的标签和 Buddy 自身标签不会触发；超过 10 分钟的陈旧事件、重复事件、关闭的触发类型和重复状态序号会被忽略。第一版仅覆盖同一启动器窗口内的标签。
 

@@ -51,6 +51,20 @@ func (a *app) prewarm(now time.Time) {
 	a.prewarmTab = t
 }
 
+// finishWarming ends a tab's quiet prewarm state immediately, for example
+// when the user selects or closes it. The background queue may advance after
+// the usual gap instead of waiting for the prewarm settle timeout.
+func (a *app) finishWarming(t *tab) {
+	if t == nil {
+		return
+	}
+	t.warming = false
+	if a.prewarmTab == t {
+		a.prewarmTab = nil
+		a.prewarmAt = time.Now().Add(prewarmGap)
+	}
+}
+
 // prewarmSettled reports whether a background tab has reached session start
 // (the state beacon is written after session_start), or has run long enough
 // that the queue should not wait on it forever.

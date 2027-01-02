@@ -309,3 +309,108 @@ func TestScrollBarVisibleKeepsFoldClicksWorking(t *testing.T) {
 		t.Fatalf("hover with visible scrollbar = %q, want 7", tab.cardHover)
 	}
 }
+
+func TestScrollBarReleasesCaptureOnHoverAndOtherButtons(t *testing.T) {
+	a, _ := scrollbarApp(t, 40, 10, 40)
+	a.settings.scrolling.bar = "on"
+	a.repaint(t)
+	trackX := a.total
+	yTop := a.screenY(0)
+
+	// A plain hover report means the button is no longer held.
+	a.pointer(pointer{code: 0, x: trackX, y: yTop})
+	if a.scrollDrag == nil {
+		t.Fatal("press did not capture the scrollbar")
+	}
+	a.pointer(pointer{code: 35, x: 5, y: yTop})
+	if a.scrollDrag != nil {
+		t.Fatal("hover did not release the scrollbar capture")
+	}
+
+	// Another mouse button ends the drag instead of leaving it stuck.
+	a.pointer(pointer{code: 0, x: trackX, y: yTop})
+	if a.scrollDrag == nil {
+		t.Fatal("second press did not capture the scrollbar")
+	}
+	a.pointer(pointer{code: 2, x: 5, y: yTop})
+	if a.scrollDrag != nil {
+		t.Fatal("right button did not release the scrollbar capture")
+	}
+	if a.sel != nil {
+		t.Fatal("scrollbar capture leaked into a text selection")
+	}
+}
+
+func TestScrollBarHiddenDuringFindAndStripIsInert(t *testing.T) {
+	a, tab := scrollbarApp(t, 40, 10, 30)
+	a.settings.scrolling.bar = "on"
+	a.keys = a.settings.keys
+	a.scrollBy(3)
+	hasBar := func(rows []string) bool {
+		for _, r := range rows {
+			if strings.HasSuffix(r, "┃") || strings.HasSuffix(r, "│") {
+				return true
+			}
+		}
+		return false
+	}
+	if rows := a.repaint(t); !hasBar(rows) {
+		t.Fatalf("scrollbar missing before find:\n%s", strings.Join(rows, "\n"))
+	}
+	a.openFind()
+	if a.find == nil {
+		t.Fatal("find did not open")
+	}
+	rows := a.repaint(t)
+	if hasBar(rows) {
+		t.Fatalf("scrollbar still painted while find is open:\n%s", strings.Join(rows, "\n"))
+	}
+	before := tab.scroll
+	y := a.screenY(2)
+	a.pointer(pointer{code: 0, x: a.total, y: y})
+	if a.scrollDrag != nil {
+		t.Fatal("hidden scrollbar started a drag while find is open")
+	}
+	if tab.scroll != before || a.find == nil {
+		t.Fatalf("hidden scrollbar click changed state: scroll %d -> %d find=%v", before, tab.scroll, a.find != nil)
+	}
+	a.pointer(pointer{code: 0, x: a.total, y: y, release: true})
+	if a.sel != nil {
+		t.Fatal("click on the hidden scrollbar started a selection")
+	}
+	if len(a.active.out) != 0 {
+		t.Fatalf("click on the hidden scrollbar leaked to the child: %d", len(a.active.out))
+	}
+	a.closeFind()
+	if rows := a.repaint(t); !hasBar(rows) {
+		t.Fatalf("scrollbar did not return after find closed:\n%s", strings.Join(rows, "\n"))
+	}
+}
+
+func TestScrollBarYieldsToInFlightSelectionDrag(t *testing.T) {
+	a, _ := scrollbarApp(t, 40, 10, 30)
+	a.settings.scrolling.bar = "on"
+	a.repaint(t)
+
+	a.pointer(pointer{code: 0, x: 4, y: a.screenY(2)})
+	a.pointer(pointer{code: 32, x: 12, y: a.screenY(3)})
+	if a.sel == nil || !a.sel.dragging {
+		t.Fatal("selection drag did not start")
+	}
+
+	// Crossing the scrollbar strip and releasing there belongs to the selection.
+	a.pointer(pointer{code: 32, x: a.total, y: a.screenY(4)})
+	if a.scrollDrag != nil {
+		t.Fatal("scrollbar captured an in-flight selection drag")
+	}
+	if a.sel == nil || !a.sel.dragging {
+		t.Fatal("scrollbar stole the selection drag")
+	}
+	a.pointer(pointer{code: 0, x: a.total, y: a.screenY(4), release: true})
+	if a.scrollDrag != nil {
+		t.Fatal("release on the strip started a scrollbar drag")
+	}
+	if a.sel != nil && a.sel.dragging {
+		t.Fatal("selection drag did not finish on strip release")
+	}
+}
