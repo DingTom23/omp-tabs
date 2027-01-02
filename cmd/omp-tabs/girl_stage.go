@@ -510,6 +510,24 @@ type girlStage struct {
 	petCelebrate int
 	petTargetX   int
 	nextPetAt    time.Time
+
+	// Last painted sprite hitbox & clean underlying pane rows so text selection
+	// never copies sprite pixels and mouse hover lets Shiori step aside.
+	paintedTab  *tab
+	underTop    int
+	underRows   []string
+	hitTab      *tab
+	hitLeft     int
+	hitTop      int
+	hitCols     int
+	hitRows     int
+	hoverHidden bool
+}
+
+func (g *girlStage) clearHit() {
+	g.hitTab = nil
+	g.hitLeft, g.hitTop, g.hitCols, g.hitRows = 0, 0, 0, 0
+	g.hoverHidden = false
 }
 
 func normalizeGirlMode(s string) string {
@@ -1050,6 +1068,7 @@ func (a *app) canRenderGirl(t *tab, subview bool) bool {
 func (a *app) tickGirl(now time.Time, subview bool) {
 	t := a.active
 	if !a.canRenderGirl(t, subview) {
+		a.girl.clearHit()
 		return
 	}
 	atlas := loadGirlAtlas()
@@ -1069,8 +1088,54 @@ func (a *app) tickGirl(now time.Time, subview bool) {
 		}
 		return
 	}
+	// Pause mini-mode movement while hovered so her hitbox stays steady until
+	// the pointer leaves (including during native Shift+Drag selection).
+	if a.girl.hoverHidden {
+		return
+	}
 	if a.girl.tickPet(t, now, a.w, atlas.petW, reduceMotion) {
 		a.dirty = true
+	}
+}
+
+// updateGirlHover temporarily hides mini-mode Shiori whenever the pointer moves
+// over or right beside her so obscured terminal text is immediately readable
+// and selectable without toggling /shiori off.
+func (a *app) updateGirlHover(p pointer) {
+	g := &a.girl
+	if g.hitTab == nil || g.hitTab != a.active || g.activeKind != "pet" || g.hitCols <= 0 || g.hitRows <= 0 {
+		a.clearGirlHover()
+		return
+	}
+	paneX := p.x - 1 - a.panelOffset()
+	paneY := a.paneY(p.y)
+	hit := !a.onBar(p.y) && p.x > a.panelOffset() &&
+		paneX >= g.hitLeft-2 && paneX < g.hitLeft+g.hitCols+2 &&
+		paneY >= g.hitTop-1 && paneY < g.hitTop+g.hitRows+1
+	if g.hoverHidden != hit {
+		g.hoverHidden = hit
+		a.dirty = true
+	}
+}
+
+func (a *app) clearGirlHover() {
+	if a.girl.hoverHidden {
+		a.girl.hoverHidden = false
+		a.dirty = true
+	}
+}
+
+// restoreGirlUnderneath puts the clean pre-sprite pane rows back into a freshly
+// captured selection snapshot so dragging across Shiori always copies pure text.
+func (a *app) restoreGirlUnderneath(t *tab, dst []string) {
+	if a.girl.paintedTab != t || len(a.girl.underRows) == 0 {
+		return
+	}
+	for i, raw := range a.girl.underRows {
+		y := a.girl.underTop + i
+		if y >= 0 && y < len(dst) {
+			dst[y] = raw
+		}
 	}
 }
 
@@ -1224,15 +1289,20 @@ func paintWelcomeLeftPanel(paneLines []string, stageH, artLeft int, info []strin
 // renders the Welcome stage (left OMP-TABS banner + live startup info, right
 // animated bookworm girl) directly above editorTopY.
 func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLayer {
+	a.girl.paintedTab = nil
+	a.girl.underRows = a.girl.underRows[:0]
 	if !a.canRenderGirl(t, subview) || len(paneLines) == 0 {
+		a.girl.clearHit()
 		return nil
 	}
 	atlas := loadGirlAtlas()
 	if atlas.loadErr != nil {
+		a.girl.clearHit()
 		return nil
 	}
 	editorTopY, footerY := detectEditorBounds(paneLines, a.w)
 	if editorTopY < 0 {
+		a.girl.clearHit()
 		return nil
 	}
 
@@ -1251,6 +1321,10 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 			if tierID := pickGoGirlTier(atlas, a.w, editorTopY); tierID != "" {
 				if sp := atlas.portraitSprite(tierID, frameID); sp != nil {
 					startupInfo := extractWelcomeInfoLines(paneLines[:editorTopY])
+					a.girl.paintedTab = t
+					a.girl.underTop = 0
+					a.girl.underRows = append(a.girl.underRows[:0], paneLines[:editorTopY]...)
+					a.girl.clearHit()
 
 					// Clear only the upper welcome canvas above the already-pinned editor.
 					for y := 0; y < editorTopY; y++ {
@@ -1269,12 +1343,14 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 		}
 		if a.girl.mode == girlModeWelcome {
 			a.girl.activeKind = "welcome"
+			a.girl.clearHit()
 			return nil
 		}
 	}
 
-	// Mini 16x7 Chibi Bookworm Rooftop Pet standing flush on editorTopY!
+	// Mini 16x7 Shiori standing flush on editorTopY!
 	if editorTopY < atlas.petRows {
+		a.girl.clearHit()
 		return nil
 	}
 	a.girl.activeKind = "pet"
@@ -1289,9 +1365,22 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 		sp = atlas.petRight["idle"]
 	}
 	if sp == nil {
+		a.girl.clearHit()
 		return nil
 	}
 	left := max(2, min(a.girl.petX, max(2, a.w-sp.cols-2)))
 	top := editorTopY - sp.rows
+	a.girl.hitTab = t
+	a.girl.hitLeft = left
+	a.girl.hitTop = top
+	a.girl.hitCols = sp.cols
+	a.girl.hitRows = sp.rows
+	if a.girl.hoverHidden {
+		return nil
+	}
+	end := min(len(paneLines), top+sp.rows)
+	a.girl.paintedTab = t
+	a.girl.underTop = top
+	a.girl.underRows = append(a.girl.underRows[:0], paneLines[top:end]...)
 	return &girlLayer{top: top, left: left, sprite: sp}
 }

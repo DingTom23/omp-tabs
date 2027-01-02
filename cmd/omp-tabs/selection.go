@@ -364,5 +364,6 @@ func (a *app) selectionMouse(p pointer) bool {
 	if a.activity.tab == t {
 		a.sel.lines[a.h-1] = a.activity.underneath
 	}
+	a.restoreGirlUnderneath(t, a.sel.lines)
 	return false // a plain click can still toggle a command group
 }

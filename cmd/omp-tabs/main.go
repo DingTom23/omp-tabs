@@ -1410,6 +1410,7 @@ func (a *app) clearAllHovers() {
 	a.clearPanelHover()
 	a.clearFindHover()
 	a.clearActivityHover()
+	a.clearGirlHover()
 	a.setScrollBarHover(false)
 	if a.active != nil {
 		a.setCardHover(a.active, "")
@@ -1458,6 +1459,7 @@ func (a *app) pointer(p pointer) {
 			a.clearPanelHover()
 			a.clearFindHover()
 			a.clearActivityHover()
+	a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1469,6 +1471,7 @@ func (a *app) pointer(p pointer) {
 			a.clearPanelHover()
 			a.clearFindHover()
 			a.clearActivityHover()
+	a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1480,6 +1483,7 @@ func (a *app) pointer(p pointer) {
 			a.clearPanelHover()
 			a.clearFindHover()
 			a.clearActivityHover()
+	a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1494,6 +1498,7 @@ func (a *app) pointer(p pointer) {
 			a.clearPanelHover()
 			a.clearFindHover()
 			a.clearActivityHover()
+	a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1505,6 +1510,7 @@ func (a *app) pointer(p pointer) {
 		if a.side.open && p.x <= a.side.width {
 			a.clearFindHover()
 			a.clearActivityHover()
+	a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1515,6 +1521,7 @@ func (a *app) pointer(p pointer) {
 		if a.scrollCols > 0 && p.x > a.panelOffset()+a.w {
 			a.clearFindHover()
 			a.clearActivityHover()
+	a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1522,6 +1529,7 @@ func (a *app) pointer(p pointer) {
 		}
 		if a.find != nil {
 			a.clearActivityHover()
+	a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1531,6 +1539,7 @@ func (a *app) pointer(p pointer) {
 		a.clearFindHover()
 		a.updateActivityHover(p)
 		a.updateCardHover(p)
+		a.updateGirlHover(p)
 		if t := a.active; t != nil && t.modes[1003] && a.cardFocusable(t) && !a.onBar(p.y) && p.x > a.panelOffset() {
 			if t.dock.active() || t.fill > 0 || t.scroll > 0 {
 				row := t.dock.sourceY(a.paneY(p.y) - t.scroll - t.fill)

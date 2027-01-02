@@ -220,3 +220,74 @@ func TestGirlStageYieldsToLoadHintAndPreservesScrollBarWidths(t *testing.T) {
 		t.Fatalf("expected bottom-pinned prompt row at h-3, got %q", ansi.Strip(a.frames[h-3]))
 	}
 }
+
+func TestShioriHoverDodgeAndSelectionCopiesPureText(t *testing.T) {
+	w, h := 120, 36
+	vt := cvt.NewEmulator(w, h)
+	rule := strings.Repeat("─", w)
+	// Place real terminal text directly across rows 25..31 where mini Shiori (rows 25..31) stands.
+	var seq strings.Builder
+	for r := 1; r <= 32; r++ {
+		seq.WriteString(strings.Repeat(" ", 0))
+		if r == 28 {
+			seq.WriteString("\x1b[28;1Hconst SECRET_TOKEN = \"pure-underlying-code-line-1234567890-abcdefg\";")
+		} else {
+			seq.WriteString("\x1b[" + string(rune('0'+r/10)) + string(rune('0'+r%10)) + ";1Hline")
+		}
+	}
+	seq.WriteString("\x1b[33;1H" + rule + "\x1b[34;1H> \x1b[35;1H" + rule + "\x1b[36;1H D:\\repo")
+	_, _ = vt.Write([]byte(seq.String()))
+
+	tb := &tab{vt: vt, painted: true, ready: true, girlChatted: true, label: label{number: 1, name: "One"}}
+	a := &app{w: w, h: h, total: w, fullH: h + 1, active: tb, tabs: []*tab{tb}, dirty: true, girl: newGirlStage(girlModePet)}
+	a.girl.petX = 12 // directly over SECRET_TOKEN on row 27 (0-indexed)
+	a.settings, _ = parseSettings(nil)
+
+	// 1. Initial paint: Shiori is composited over row 27 (so a.frames[27] contains sprite blocks).
+	_ = capturePaint(t, a)
+	if !strings.ContainsAny(ansi.Strip(a.frames[27]), "▀▄█") {
+		t.Fatalf("expected mini Shiori composited on row 27, got %q", ansi.Strip(a.frames[27]))
+	}
+
+	// 2. Drag-select starting from row 27 (while Shiori was visible): selection MUST restore
+	//    100% pure underlying text with zero sprite blocks!
+	a.pointer(pointer{code: 0, x: 1, y: a.screenY(27)})
+	a.pointer(pointer{code: 32, x: 70, y: a.screenY(27)})
+	if a.sel == nil || !a.sel.visible() {
+		t.Fatal("expected selection active")
+	}
+	copied := a.sel.text(a.w)
+	if !strings.Contains(copied, `const SECRET_TOKEN = "pure-underlying-code-line-1234567890-abcdefg";`) {
+		t.Fatalf("selection text corrupted by Shiori: %q", copied)
+	}
+	if strings.ContainsAny(copied, "▀▄█") {
+		t.Fatalf("selection leaked sprite blocks into copied text: %q", copied)
+	}
+	a.deselect()
+	a.dirty = true
+	_ = capturePaint(t, a)
+
+	// 3. Hovering mouse near Shiori's hitbox automatically hides her so text behind her is
+	//    immediately unobstructed (works for reading AND native Shift+Drag copy).
+	a.pointer(pointer{code: 35, x: a.girl.hitLeft + 4, y: a.screenY(27)})
+	if !a.girl.hoverHidden {
+		t.Fatal("expected Shiori to hide when pointer hovers over her hitbox")
+	}
+	_ = capturePaint(t, a)
+	if strings.ContainsAny(ansi.Strip(a.frames[27]), "▀▄█") {
+		t.Fatalf("expected row 27 completely unobstructed while hovered, got %q", ansi.Strip(a.frames[27]))
+	}
+	if !strings.Contains(ansi.Strip(a.frames[27]), "SECRET_TOKEN") {
+		t.Fatalf("expected underlying text visible while hovered, got %q", ansi.Strip(a.frames[27]))
+	}
+
+	// 4. Moving pointer away restores Shiori smoothly.
+	a.pointer(pointer{code: 35, x: 100, y: a.screenY(2)})
+	if a.girl.hoverHidden {
+		t.Fatal("expected Shiori to reappear after pointer moves away")
+	}
+	_ = capturePaint(t, a)
+	if !strings.ContainsAny(ansi.Strip(a.frames[27]), "▀▄█") {
+		t.Fatalf("expected Shiori back on row 27 after hover cleared, got %q", ansi.Strip(a.frames[27]))
+	}
+}
