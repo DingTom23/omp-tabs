@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import girlExtension, {
+  GIRL_AMBIENT,
   GIRL_ART,
   GIRL_ENTRANCE,
   GIRL_FRAMES,
@@ -52,26 +53,30 @@ test("all four size tiers decode cleanly with sparse-diff animation frames", () 
   expect(GIRL_FRAMES).toContain("shh");
   expect(GIRL_FRAMES).toContain("side_3q");
   expect(GIRL_FRAMES).toContain("side_3q_blink");
-  expect(GIRL_FRAMES).toContain("side_3q_sway");
-  expect(GIRL_FRAMES).toContain("side_3q_sway_r");
+  expect(GIRL_FRAMES).toContain("side_3q_wave0");
+  expect(GIRL_FRAMES).toContain("side_3q_wave3");
+  expect(GIRL_AMBIENT.frames.length).toBe(6);
 
   for (const tier of ["sm", "md", "lg", "xl"] as const) {
     const art = GIRL_ART[tier];
     const open = renderGirlArt(tier, "side_3q", truecolor);
     const blink = renderGirlArt(tier, "side_3q_blink", truecolor);
+    const wave0 = renderGirlArt(tier, "side_3q_wave0", truecolor);
+    const wave3 = renderGirlArt(tier, "side_3q_wave3", truecolor);
     expect(open.length).toBe(art.rows);
     expect(blink.length).toBe(art.rows);
     expect(stripAnsi(open[Math.floor(art.rows / 2)]).length).toBe(art.cols);
-    // Blink must differ from open eyes while keeping frame dimensions locked
+    // Blink & hair-breeze waves must differ while keeping frame dimensions locked
     expect(blink.join("\n")).not.toBe(open.join("\n"));
+    expect(wave3.join("\n")).not.toBe(wave0.join("\n"));
     // Uses Unicode quadrant block characters
     expect(stripAnsi(open.join("")).split("").some((ch) => GIRL_QUAD_CHARS.includes(ch) && ch !== " ")).toBe(true);
   }
 });
 
-test("tier selection picks XL/LG for wide welcome stage and MD/SM for static icon", () => {
-  expect(pickGirlTier(200, 50, "welcome")).toBe("xl");
-  expect(pickGirlTier(140, 42, "welcome")).toBe("lg");
+test("tier selection auto-fits height so head and ahoge never clip", () => {
+  expect(pickGirlTier(200, 48, "welcome")).toBe("xl");
+  expect(pickGirlTier(180, 40, "welcome")).toBe("lg");
   expect(pickGirlTier(80, 34, "welcome")).toBe("md");
   expect(pickGirlTier(50, 24, "welcome")).toBe("sm");
   expect(pickGirlTier(200, 50, "icon")).toBe("md");
@@ -118,15 +123,16 @@ test("/girl command plays entrance into living idle loop and toggles welcome/ico
   expect(component).toBeDefined();
   expect(clock.pending().length).toBe(1);
 
-  // Step through all entrance frames -> transitions into idle timer
+  // Step through all entrance frames -> transitions into continuous ambient breeze + idle timer!
   for (let i = 0; i < GIRL_ENTRANCE.length - 1; i++) {
     clock.fireNext();
   }
-  // Idle wait timer is now scheduled!
-  expect(clock.pending().length).toBe(1);
-  expect(clock.pending()[0].ms).toBeGreaterThanOrEqual(GIRL_IDLE.minIntervalMs);
+  // Both ambient wave tick and next idle action timer are scheduled
+  expect(clock.pending().length).toBe(2);
+  expect(clock.pending().some((t) => t.ms === GIRL_AMBIENT.stepMs)).toBe(true);
+  expect(clock.pending().some((t) => t.ms >= GIRL_IDLE.minIntervalMs)).toBe(true);
 
-  // Fire idle wait -> triggers first idle animation frame (blink)
+  // Fire ambient hair-breeze tick -> renders next wave frame
   clock.fireNext();
   expect(renders).toBeGreaterThan(GIRL_ENTRANCE.length - 1);
 

@@ -1,19 +1,20 @@
 #!/usr/bin/env bun
-// Interactive 2D TUI stage & animation debugger for /girl art assets.
+// Interactive 2D TUI stage & Wallpaper-Engine animation debugger for /girl.
 // Usage: bun scripts/girl-preview.ts [--icon]
 //
 // Two layout modes:
-//   - welcome (欢迎台模式): right-aligned XL/LG girl sitting directly above the
-//     bottom Prompt input bar, plays entrance (push glasses + glint -> tilt ->
-//     3/4 settle) then stays alive with gentle blink / ahoge sway / lens shimmer.
-//   - icon    (静态图标模式): medium/compact static portrait for lightweight view.
+//   - welcome (欢迎台模式): auto-fits height so head & ahoge NEVER clip! Plays
+//     entrance (peek -> front -> glasses push + glint -> shh wink -> 3/4), then
+//     runs continuous Wallpaper-Engine hair-breeze loop with organic blinks &
+//     playful idle actions on top.
+//   - icon    (静态图标模式): calm medium static portrait.
 //
 // Keys:
-//   Space          : replay entrance animation (in welcome mode)
+//   Space          : replay entrance animation (welcome mode)
 //   m              : toggle layout mode (welcome / icon)
-//   ← / → or 1..9  : step through poses/frames manually
+//   ← / → or 1..6  : step frames / jump to 6 key poses
 //   c              : toggle crop (mid 近景带书 / bust 肩领近景)
-//   + / -          : cycle size tier (sm 24 / md 30 / lg 38 / xl 44)
+//   + / -          : manually step size tier (0 resets to auto-fit + center)
 //   Tab            : toggle render mode (quad 2x2 / half 1x2)
 //   w/a/s/d        : nudge girl position (0 resets)
 //   h              : toggle HUD debug bar
@@ -30,11 +31,12 @@ const MANIFEST_PATH = resolve(ROOT, "assets/girl/manifest.json");
 const bundle = JSON.parse(gunzipSync(readFileSync(COMPILED_PATH)).toString("utf8"));
 
 const FRAME_IDS = Object.keys(bundle.frames);
-const KEY_POSES: string[] = bundle.keyPoses ?? ["front", "tilt", "side_3q"];
+const KEY_POSES: string[] = bundle.keyPoses ?? ["peek", "front", "front_push", "cheek", "shh", "side_3q"];
 const CROP_IDS = Object.keys(bundle.crops);
 const TIER_IDS = Object.keys(bundle.tiers);
 const ENTRANCE: { frame: string; ms: number }[] = bundle.entrance ?? [{ frame: "side_3q", ms: 0 }];
-const IDLE = bundle.idle ?? { baseFrame: "side_3q", sequences: [], minIntervalMs: 3000, maxIntervalMs: 4800 };
+const AMBIENT: { frames: string[]; stepMs: number } = bundle.ambient ?? { frames: ["side_3q"], stepMs: 220 };
+const IDLE = bundle.idle ?? { baseFrame: "side_3q", sequences: [], minIntervalMs: 2800, maxIntervalMs: 5000 };
 
 const LOGO = [
   " ██████╗ ███╗   ███╗██████╗       ████████╗ █████╗ ██████╗ ███████╗",
@@ -80,17 +82,19 @@ function colorLogoLine(line: string, row: number): string {
 }
 
 const args = new Set(process.argv.slice(2));
+const cfgDefaultTier = String(bundle.stage.defaultTier ?? "auto");
 const state = {
   layout: (args.has("--icon") || bundle.stage.defaultLayout === "icon" ? "icon" : "welcome") as "welcome" | "icon",
   frame: bundle.stage.defaultPose ?? "side_3q",
   cropIdx: Math.max(0, CROP_IDS.indexOf(bundle.stage.defaultCrop ?? "mid")),
-  tierIdx: Math.max(0, TIER_IDS.indexOf(bundle.stage.defaultTier ?? "xl")),
+  tierOverride: cfgDefaultTier === "auto" ? null as number | null : Math.max(0, TIER_IDS.indexOf(cfgDefaultTier)),
   iconTierIdx: Math.max(0, TIER_IDS.indexOf(bundle.stage.iconTier ?? "md")),
   mode: (bundle.stage.defaultMode === "half" ? "half" : "quad") as "quad" | "half",
   offsetX: Number(bundle.stage.offsetX ?? 0),
   offsetY: Number(bundle.stage.offsetY ?? 0),
   showHud: true,
-  animState: "idle" as "entrance" | "idle" | "manual",
+  animState: "ambient" as "entrance" | "ambient" | "idle_action" | "manual",
+  waveIdx: 0,
   toast: "",
 };
 
@@ -98,10 +102,15 @@ const out = process.stdout;
 const input = process.stdin;
 let closed = false;
 let timers: ReturnType<typeof setTimeout>[] = [];
+let ambientTimer: ReturnType<typeof setInterval> | null = null;
 
 function clearTimers() {
   for (const t of timers) clearTimeout(t);
   timers = [];
+  if (ambientTimer) {
+    clearInterval(ambientTimer);
+    ambientTimer = null;
+  }
 }
 
 function after(ms: number, fn: () => void) {
@@ -124,25 +133,42 @@ function pickIdleSequence(): { name: string; steps: { frame: string; ms: number 
   return seqs[0];
 }
 
-function scheduleNextIdle() {
+function startAmbientAndIdle() {
   clearTimers();
-  if (closed || state.layout !== "welcome" || state.animState !== "idle") return;
-  const minMs = IDLE.minIntervalMs ?? 2600;
-  const maxMs = IDLE.maxIntervalMs ?? 4600;
+  if (closed || state.layout !== "welcome") return;
+  state.animState = "ambient";
+  const waveFrames = AMBIENT.frames.length ? AMBIENT.frames : ["side_3q"];
+  state.frame = waveFrames[state.waveIdx % waveFrames.length];
+  draw();
+
+  // Continuous Wallpaper Engine gentle hair-breeze loop!
+  ambientTimer = setInterval(() => {
+    if (closed || state.animState !== "ambient" || state.layout !== "welcome") return;
+    state.waveIdx = (state.waveIdx + 1) % waveFrames.length;
+    state.frame = waveFrames[state.waveIdx];
+    draw();
+  }, AMBIENT.stepMs || 220);
+
+  // Schedule next organic idle expression (blink / playful peek / cheek / shh / glint)
+  const minMs = IDLE.minIntervalMs ?? 2800;
+  const maxMs = IDLE.maxIntervalMs ?? 5000;
   const wait = Math.round(minMs + Math.random() * (maxMs - minMs));
   after(wait, () => {
-    if (state.layout !== "welcome" || state.animState !== "idle") return;
+    if (state.layout !== "welcome" || state.animState !== "ambient") return;
     const seq = pickIdleSequence();
     if (!seq) return;
+    // Pause hair-breeze tick cleanly while the idle expression runs, then resume right back!
+    clearTimers();
+    state.animState = "idle_action";
     const runStep = (idx: number) => {
       const step = seq.steps[idx];
-      if (!step) return scheduleNextIdle();
+      if (!step) return startAmbientAndIdle();
       state.frame = step.frame;
       draw();
       if (step.ms > 0 && idx < seq.steps.length - 1) {
         after(step.ms, () => runStep(idx + 1));
       } else {
-        scheduleNextIdle();
+        startAmbientAndIdle();
       }
     };
     runStep(0);
@@ -160,22 +186,25 @@ function playEntrance() {
   state.animState = "entrance";
   const runStep = (idx: number) => {
     const step = ENTRANCE[idx];
-    if (!step) {
-      state.animState = "idle";
-      state.frame = IDLE.baseFrame ?? "side_3q";
-      draw();
-      return scheduleNextIdle();
-    }
+    if (!step) return startAmbientAndIdle();
     state.frame = step.frame;
     draw();
     if (step.ms > 0 && idx < ENTRANCE.length - 1) {
       after(step.ms, () => runStep(idx + 1));
     } else {
-      state.animState = "idle";
-      scheduleNextIdle();
+      startAmbientAndIdle();
     }
   };
   runStep(0);
+}
+
+function pickAutoTierIdx(cropId: string, termW: number, stageH: number): number {
+  // Pick the largest tier whose rows <= stageH and cols fit comfortably (never clip top of head!)
+  for (let i = TIER_IDS.length - 1; i >= 0; i--) {
+    const e = bundle.art[cropId][TIER_IDS[i]];
+    if (e.rows <= stageH && e.cols + 4 <= termW) return i;
+  }
+  return 0;
 }
 
 function padCenter(text: string, width: number): string {
@@ -200,7 +229,7 @@ function saveManifest() {
     raw.stage = {
       defaultLayout: state.layout,
       defaultCrop: CROP_IDS[state.cropIdx],
-      defaultTier: TIER_IDS[state.tierIdx],
+      defaultTier: state.tierOverride === null ? "auto" : TIER_IDS[state.tierOverride],
       iconTier: TIER_IDS[state.iconTierIdx],
       defaultMode: state.mode,
       defaultPose: KEY_POSES.includes(state.frame) ? state.frame : "side_3q",
@@ -233,22 +262,27 @@ function renderPromptBox(termW: number): string[] {
 
 function buildFrameLines(termW: number, termH: number): string[] {
   const cropId = CROP_IDS[state.cropIdx];
-  const activeTierIdx = state.layout === "icon" ? state.iconTierIdx : state.tierIdx;
-  const tierId = TIER_IDS[activeTierIdx];
+  const hudRows = state.showHud ? 2 : 0;
+  const promptRows = state.layout === "welcome" ? 3 : 0;
+  const stageH = Math.max(4, termH - hudRows - promptRows);
+
+  const resolvedTierIdx =
+    state.layout === "icon"
+      ? state.iconTierIdx
+      : state.tierOverride ?? pickAutoTierIdx(cropId, termW, stageH);
+  const tierId = TIER_IDS[resolvedTierIdx];
   const entry = bundle.art[cropId][tierId];
   const artLines: string[] = entry[state.mode][state.frame] ?? entry[state.mode].side_3q;
   const artW: number = entry.cols;
   const artH: number = entry.rows;
 
-  const hudRows = state.showHud ? 2 : 0;
-  const promptRows = state.layout === "welcome" ? 3 : 0;
-  const stageH = Math.max(4, termH - hudRows - promptRows);
   const stage: string[] = new Array(stageH).fill("");
 
   if (state.layout === "welcome") {
     const rightMargin = Math.max(2, Math.floor(termW * 0.04));
     const artX = Math.max(0, Math.min(termW - artW, termW - artW - rightMargin + state.offsetX));
-    const artY = Math.min(stageH - artH, Math.max(0, stageH - artH + state.offsetY));
+    // Anchor bottom flush above Prompt box when it fits, and NEVER let artY go negative (never chop ahoge!)
+    const artY = Math.max(0, stageH - artH + state.offsetY);
 
     const leftAreaW = Math.max(0, artX - 4);
     const leftPad = Math.max(3, Math.floor(leftAreaW * 0.10));
@@ -315,16 +349,16 @@ function buildFrameLines(termW: number, termH: number): string[] {
   }
 
   if (state.showHud) {
-    const layoutLabel = state.layout === "welcome" ? "欢迎台(动态)" : "静态图标";
+    const layoutLabel = state.layout === "welcome" ? "欢迎台(微风动态)" : "静态图标";
     const frameLabel = bundle.frames[state.frame]?.label ?? state.frame;
     const cropLabel = bundle.crops[cropId].label;
-    const tierLabel = bundle.tiers[tierId].label;
+    const tierTag = state.layout === "welcome" && state.tierOverride === null ? `自动:${tierId}` : tierId;
     const modeLabel = state.mode === "quad" ? "四分块 2×2" : "半块 1×2";
     const status = state.toast
       ? ` ✓ ${state.toast} `
-      : ` 模式:${layoutLabel} │ 帧:${frameLabel}(${state.frame}) │ 裁切:${cropLabel} │ 尺寸:${tierLabel}[${artW}×${artH}] │ 渲染:${modeLabel} │ 微调:(${state.offsetX},${state.offsetY}) │ 终端:${termW}×${termH} `;
+      : ` 模式:${layoutLabel} │ 帧:${frameLabel} │ 裁切:${cropLabel} │ 尺寸:${tierTag}[${artW}×${artH}] │ 渲染:${modeLabel} │ 微调:(${state.offsetX},${state.offsetY}) │ 终端:${termW}×${termH} `;
     const keys =
-      " [Space]重播入场  [M]欢迎台/图标  [←/→]单步帧  [C]带书/肩领  [+/-]大小  [Tab]四分块/半块  [WASD]微调  [H]藏栏  [P]保存  [Esc/Q]退出 ";
+      " [Space]重播入场  [M]欢迎台/图标  [1-6/←→]切姿势  [C]带书/肩领  [+/-]大小  [0]自适应归零  [Tab]四分块/半块  [WASD]微调  [H]藏栏  [P]保存  [Esc/Q]退出 ";
     screen.push(`\x1b[38;2;242;204;118m${padCenter(status, termW)}\x1b[39m`);
     screen.push(`\x1b[38;2;130;142;160m${padCenter(keys, termW)}\x1b[39m`);
   }
@@ -334,7 +368,7 @@ function buildFrameLines(termW: number, termH: number): string[] {
 
 function draw() {
   const termW = out.columns || 160;
-  const termH = out.rows || 48;
+  const termH = out.rows || 40;
   const lines = buildFrameLines(termW, termH);
   out.write("\x1b[H" + lines.map((l) => l + "\x1b[K").join("\r\n") + "\x1b[J");
 }
@@ -381,23 +415,29 @@ function onData(chunk: string) {
   if (chunk === "c" || chunk === "C") state.cropIdx = (state.cropIdx + 1) % CROP_IDS.length;
   else if (chunk === "+" || chunk === "=" || chunk === "]") {
     if (state.layout === "icon") state.iconTierIdx = Math.min(TIER_IDS.length - 1, state.iconTierIdx + 1);
-    else state.tierIdx = Math.min(TIER_IDS.length - 1, state.tierIdx + 1);
+    else {
+      const cur = state.tierOverride ?? pickAutoTierIdx(CROP_IDS[state.cropIdx], out.columns || 160, Math.max(4, (out.rows || 40) - (state.showHud ? 5 : 3)));
+      state.tierOverride = Math.min(TIER_IDS.length - 1, cur + 1);
+    }
   } else if (chunk === "-" || chunk === "_" || chunk === "[") {
     if (state.layout === "icon") state.iconTierIdx = Math.max(0, state.iconTierIdx - 1);
-    else state.tierIdx = Math.max(0, state.tierIdx - 1);
+    else {
+      const cur = state.tierOverride ?? pickAutoTierIdx(CROP_IDS[state.cropIdx], out.columns || 160, Math.max(4, (out.rows || 40) - (state.showHud ? 5 : 3)));
+      state.tierOverride = Math.max(0, cur - 1);
+    }
   } else if (chunk === "\t") state.mode = state.mode === "quad" ? "half" : "quad";
   else if (chunk === "a" || chunk === "A") state.offsetX -= 2;
   else if (chunk === "d" || chunk === "D") state.offsetX += 2;
   else if (chunk === "w" || chunk === "W" || chunk === "\x1b[A") state.offsetY -= 1;
   else if (chunk === "s" || chunk === "S" || chunk === "\x1b[B") state.offsetY += 1;
-  else if (chunk === "0") { state.offsetX = 0; state.offsetY = 0; }
+  else if (chunk === "0") { state.offsetX = 0; state.offsetY = 0; state.tierOverride = null; }
   else if (chunk === "h" || chunk === "H") state.showHud = !state.showHud;
   else if (chunk === "p" || chunk === "P" || chunk === "\r" || chunk === "\n") saveManifest();
   draw();
 }
 
 if (!out.isTTY || !input.isTTY) {
-  out.write(buildFrameLines(out.columns || 160, out.rows || 48).join("\n") + "\n");
+  out.write(buildFrameLines(out.columns || 180, out.rows || 40).join("\n") + "\n");
 } else {
   out.write("\x1b[?1049h\x1b[?25l");
   input.setRawMode?.(true);

@@ -6,9 +6,9 @@
 //     paired with left-side OMP-TABS title & info, sitting cleanly above the
 //     bottom prompt area.
 //   - "icon": calm medium static portrait for lightweight / compact display.
-import { GIRL_ART, GIRL_ENTRANCE, GIRL_IDLE, GIRL_KEY_POSES } from "./omp-tabs-girl-art.ts";
+import { GIRL_AMBIENT, GIRL_ART, GIRL_ENTRANCE, GIRL_IDLE, GIRL_KEY_POSES } from "./omp-tabs-girl-art.ts";
 
-export { GIRL_ART, GIRL_ENTRANCE, GIRL_IDLE, GIRL_KEY_POSES };
+export { GIRL_AMBIENT, GIRL_ART, GIRL_ENTRANCE, GIRL_IDLE, GIRL_KEY_POSES };
 
 export const GIRL_QUAD_CHARS = [
   " ", "▘", "▝", "▀",
@@ -88,7 +88,8 @@ function decodeTier(name: string) {
 }
 
 export function pickGirlTier(width: number, height: number, layout: "welcome" | "icon" = "welcome"): "sm" | "md" | "lg" | "xl" {
-  const usableH = layout === "welcome" ? Math.max(12, height - 4) : Math.max(12, height - 2);
+  // Reserve space for footer hint so her head & ahoge NEVER clip off the top edge
+  const usableH = layout === "welcome" ? Math.max(12, height - 2) : Math.max(12, height - 2);
   if (layout === "icon") {
     if (width >= GIRL_ART.md.cols + 4 && usableH >= GIRL_ART.md.rows) return "md";
     return "sm";
@@ -384,6 +385,7 @@ export function installGirl(pi: any, options: any = {}) {
           let frame: string = layout === "welcome" ? GIRL_ENTRANCE[0].frame : GIRL_IDLE.baseFrame;
           let closed = false;
           let manual = layout === "icon";
+          let waveIdx = 0;
           let timers: any[] = [];
 
           const clearTimers = () => {
@@ -398,23 +400,40 @@ export function installGirl(pi: any, options: any = {}) {
             timers.push(t);
           };
 
-          const scheduleIdle = () => {
+          const startAmbientLoop = () => {
             clearTimers();
             if (closed || layout !== "welcome" || manual) return;
-            const minMs = GIRL_IDLE.minIntervalMs ?? 2600;
-            const maxMs = GIRL_IDLE.maxIntervalMs ?? 4600;
+            const waveFrames: string[] = GIRL_AMBIENT?.frames?.length ? GIRL_AMBIENT.frames : [GIRL_IDLE.baseFrame];
+            const stepMs: number = GIRL_AMBIENT?.stepMs ?? 220;
+            frame = waveFrames[waveIdx % waveFrames.length];
+            ui.requestRender?.();
+
+            let active = true;
+            const tickWave = () => {
+              if (closed || !active || layout !== "welcome" || manual) return;
+              waveIdx = (waveIdx + 1) % waveFrames.length;
+              frame = waveFrames[waveIdx];
+              ui.requestRender?.();
+              after(stepMs, tickWave);
+            };
+            after(stepMs, tickWave);
+
+            const minMs = GIRL_IDLE.minIntervalMs ?? 2800;
+            const maxMs = GIRL_IDLE.maxIntervalMs ?? 5000;
             const wait = Math.round(minMs + rand() * (maxMs - minMs));
             after(wait, () => {
               if (layout !== "welcome" || manual) return;
               const seq = pickIdleSequence(rand);
               if (!seq) return;
+              active = false;
+              clearTimers();
               const runStep = (idx: number) => {
                 const step = seq.steps[idx];
-                if (!step) return scheduleIdle();
+                if (!step) return startAmbientLoop();
                 frame = step.frame;
                 ui.requestRender?.();
                 if (step.ms > 0 && idx < seq.steps.length - 1) after(step.ms, () => runStep(idx + 1));
-                else scheduleIdle();
+                else startAmbientLoop();
               };
               runStep(0);
             });
@@ -431,15 +450,11 @@ export function installGirl(pi: any, options: any = {}) {
             manual = false;
             const runStep = (idx: number) => {
               const step = GIRL_ENTRANCE[idx];
-              if (!step) {
-                frame = GIRL_IDLE.baseFrame;
-                ui.requestRender?.();
-                return scheduleIdle();
-              }
+              if (!step) return startAmbientLoop();
               frame = step.frame;
               ui.requestRender?.();
               if (step.ms > 0 && idx < GIRL_ENTRANCE.length - 1) after(step.ms, () => runStep(idx + 1));
-              else scheduleIdle();
+              else startAmbientLoop();
             };
             runStep(0);
           };

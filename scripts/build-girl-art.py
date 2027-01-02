@@ -413,6 +413,7 @@ def main() -> None:
     compiled_preview = {
         "stage": manifest["stage"],
         "entrance": manifest["entrance"],
+        "ambient": manifest.get("ambient", {"frames": ["side_3q"], "stepMs": 220}),
         "idle": manifest["idle"],
         "keyPoses": key_poses,
         "frames": {k: {"label": v["label"]} for k, v in manifest["frames"].items()},
@@ -570,6 +571,7 @@ def main() -> None:
         ts_lines.append("")
 
     ts_lines.append("export const GIRL_ENTRANCE = " + json.dumps(manifest["entrance"]) + ";")
+    ts_lines.append("export const GIRL_AMBIENT = " + json.dumps(manifest.get("ambient", {"frames": ["side_3q"], "stepMs": 220})) + ";")
     ts_lines.append("export const GIRL_IDLE = " + json.dumps(manifest["idle"]) + ";")
     ts_lines.append("export const GIRL_KEY_POSES = " + json.dumps(key_poses) + ";")
     ts_lines.append("export const GIRL_ART = {")
