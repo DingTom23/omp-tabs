@@ -477,13 +477,20 @@ func TestProjectTabs(t *testing.T) {
 	if !strings.Contains(header(), "×") {
 		t.Fatal("missing close button\n" + view())
 	}
+	// Short sessions have no scrollback to fill, so the Prompt editor is
+	// anchored to the viewport bottom (see dock.pinEditorToBottom).
+	pinned := false
 	for y, line := range strings.Split(view(), "\n") {
 		if strings.Contains(line, "Local Probe") {
 			t.Log("prompt row", y+1, "of", h)
-			if y >= h-4 {
-				t.Fatal("composer still pinned to bottom")
+			if y < h-4 || y >= h {
+				t.Fatalf("composer not pinned to bottom: row %d of %d", y+1, h)
 			}
+			pinned = true
 		}
+	}
+	if !pinned {
+		t.Fatalf("composer row missing\n%s", view())
 	}
 	has("项目 with space")
 	if folds {
