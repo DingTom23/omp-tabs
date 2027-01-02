@@ -510,7 +510,7 @@ def main() -> None:
                     fg_i = quantize_to_palette(fg_out, fg_v, pal_lab)
                     bg_i = quantize_to_palette(bg_out, bg_v, pal_lab)
                     q_frames[frame_id] = (m_out, fg_i, bg_i)
-                    if tier_id == "xl" and frame_id in ("front", "front_push", "front_glint2", "side_3q", "side_3q_wink", "side_3q_blink"):
+                    if tier_id == "xl" and frame_id in ("peek", "front", "front_push", "front_glint2", "cheek", "shh", "side_3q", "side_3q_blink"):
                         # Render quantized QA tile so we inspect the EXACT runtime output
                         fg_q = np.where(fg_i[:, :, None] != 255, pal_rgb[np.minimum(fg_i, len(pal_rgb) - 1)], 0)
                         bg_q = np.where(bg_i[:, :, None] != 255, pal_rgb[np.minimum(bg_i, len(pal_rgb) - 1)], 0)
@@ -580,13 +580,15 @@ def main() -> None:
 
     RUNTIME_TS_PATH.write_text("\n".join(ts_lines), encoding="utf-8")
 
-    # 3. Save quantized runtime QA contact sheet (2 rows x 3 cols: front, push, glint2 / tilt, side_3q, blink)
+    # 3. Save quantized runtime QA contact sheet (2 rows x 4 cols)
     if qa_tiles:
         pad = 12
+        cols_n = 4
+        rows_n = (len(qa_tiles) + cols_n - 1) // cols_n
         tw, th = qa_tiles[0].size
-        sheet = Image.new("RGB", (3 * tw + 4 * pad, 2 * th + 3 * pad), (12, 14, 18))
-        for i, im in enumerate(qa_tiles[:6]):
-            r_i, c_i = divmod(i, 3)
+        sheet = Image.new("RGB", (cols_n * tw + (cols_n + 1) * pad, rows_n * th + (rows_n + 1) * pad), (12, 14, 18))
+        for i, im in enumerate(qa_tiles):
+            r_i, c_i = divmod(i, cols_n)
             sheet.paste(im, (pad + c_i * (tw + pad), pad + r_i * (th + pad)))
         sheet.save(PREVIEW_DIR / "contact-sheet.png")
 

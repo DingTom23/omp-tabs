@@ -1,16 +1,23 @@
 {
-  "version": 4,
-  "description": "Bookworm girl 2D TUI art manifest: OKLab color-harmonized key poses (front, glasses-push, 3/4 glance), playful wink & bouncy ahoge idle loop, and welcome/icon modes.",
+  "version": 5,
+  "description": "Bookworm girl 2D TUI art manifest: full 6-pose cast (peek, front, glasses-push, cheek, shh-wink, 3/4 glance) with OKLab color harmony, entrance show, and living idle loop.",
   "render": {
     "saturationBoost": 1.14,
     "alphaThreshold": 0.45,
     "despeckleMinPixels": 3,
     "colorAnchorFrame": "side_3q",
-    "colorMatchStrength": 0.82,
+    "colorMatchStrength": 0.80,
     "runtimePaletteColors": 128,
     "runtimeCrop": "mid"
   },
   "frames": {
+    "peek": {
+      "label": "书后偷瞄",
+      "source": "sources/peek.png",
+      "anchor": [540, 488],
+      "unit": 480,
+      "keyPose": true
+    },
     "front": {
       "label": "正面",
       "source": "sources/front.png",
@@ -39,19 +46,25 @@
       "unit": 334,
       "diffBase": "front_push"
     },
+    "cheek": {
+      "label": "托腮浅笑",
+      "source": "sources/cheek.png",
+      "anchor": [534, 446],
+      "unit": 446,
+      "keyPose": true
+    },
+    "shh": {
+      "label": "嘘·俏皮眨眼",
+      "source": "sources/shh.png",
+      "anchor": [536, 463],
+      "unit": 460,
+      "keyPose": true
+    },
     "side_3q": {
       "label": "3/4回眸",
       "source": "sources/side_3q.png",
       "anchor": [432, 382],
       "unit": 356,
-      "keyPose": true
-    },
-    "side_3q_wink": {
-      "label": "俏皮眨眼",
-      "source": "sources/side_3q_wink.png",
-      "anchor": [432, 382],
-      "unit": 356,
-      "diffBase": "side_3q",
       "keyPose": true
     },
     "side_3q_halfblink": {
@@ -91,14 +104,13 @@
     }
   },
   "entrance": [
-    { "frame": "front", "ms": 540 },
-    { "frame": "front_push", "ms": 200 },
+    { "frame": "peek", "ms": 540 },
+    { "frame": "front", "ms": 340 },
+    { "frame": "front_push", "ms": 190 },
     { "frame": "front_glint1", "ms": 100 },
     { "frame": "front_glint2", "ms": 150 },
-    { "frame": "front_push", "ms": 200 },
-    { "frame": "front", "ms": 170 },
-    { "frame": "side_3q", "ms": 260 },
-    { "frame": "side_3q_wink", "ms": 380 },
+    { "frame": "front_push", "ms": 180 },
+    { "frame": "shh", "ms": 580 },
     { "frame": "side_3q", "ms": 0 }
   ],
   "idle": {
@@ -106,7 +118,7 @@
     "sequences": [
       {
         "name": "blink",
-        "weight": 5,
+        "weight": 6,
         "steps": [
           { "frame": "side_3q_halfblink", "ms": 60 },
           { "frame": "side_3q_blink", "ms": 110 },
@@ -118,17 +130,9 @@
         "name": "ahoge_bounce",
         "weight": 4,
         "steps": [
-          { "frame": "side_3q_sway", "ms": 190 },
-          { "frame": "side_3q_sway_r", "ms": 210 },
-          { "frame": "side_3q_sway", "ms": 170 },
-          { "frame": "side_3q", "ms": 0 }
-        ]
-      },
-      {
-        "name": "wink",
-        "weight": 2,
-        "steps": [
-          { "frame": "side_3q_wink", "ms": 340 },
+          { "frame": "side_3q_sway", "ms": 180 },
+          { "frame": "side_3q_sway_r", "ms": 200 },
+          { "frame": "side_3q_sway", "ms": 160 },
           { "frame": "side_3q", "ms": 0 }
         ]
       },
@@ -147,16 +151,40 @@
         ]
       },
       {
-        "name": "glint",
+        "name": "playful_cheek",
+        "weight": 2,
+        "steps": [
+          { "frame": "cheek", "ms": 1050 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      },
+      {
+        "name": "playful_peek",
+        "weight": 2,
+        "steps": [
+          { "frame": "peek", "ms": 1050 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      },
+      {
+        "name": "playful_shh",
         "weight": 1,
+        "steps": [
+          { "frame": "shh", "ms": 950 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      },
+      {
+        "name": "glint",
+        "weight": 2,
         "steps": [
           { "frame": "side_3q_glint", "ms": 190 },
           { "frame": "side_3q", "ms": 0 }
         ]
       }
     ],
-    "minIntervalMs": 2400,
-    "maxIntervalMs": 4200
+    "minIntervalMs": 2600,
+    "maxIntervalMs": 4600
   },
   "crops": {
     "mid": {
