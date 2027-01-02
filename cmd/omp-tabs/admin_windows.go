@@ -390,12 +390,13 @@ func exchange(pipe string, pid uint32, r adminRequest) (adminReply, error) {
 // cmd must not look for programs in the working folder before PATH: an agent
 // can write there, and a chcp.bat or python.bat of its own would run in place
 // of the command the user allowed. Terminals at the user's own privilege
-// inherit the environment unchanged.
+// inherit the environment, minus OMP Tabs' own session markers.
 func (b *broker) childEnv() []string {
+	env := withoutSessionEnv(os.Environ())
 	if b.local {
-		return nil
+		return env
 	}
-	env := withEnv(os.Environ(), "NoDefaultCurrentDirectoryInExePath", "1")
+	env = withEnv(env, "NoDefaultCurrentDirectoryInExePath", "1")
 	return withEnv(env, "PATH", strings.Join(elevatedPathDirs(envValue(env, "PATH")), string(os.PathListSeparator)))
 }
 

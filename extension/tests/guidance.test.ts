@@ -8,6 +8,8 @@ test("shell guidance points one-off commands, services and interactive terminals
   expect(text).toContain("o2ctl services");
   expect(text).toContain("proc://");
   expect(text).toContain("shell_open");
+  expect(text).toContain("shell_resize");
+  expect(text).toContain("keys");
   expect(text).not.toContain("admin_run");
   expect(shellGuidance(true)).toContain("admin_run");
 });

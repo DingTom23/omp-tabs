@@ -11,12 +11,14 @@ export const sessionVerbs = new Map([
   ["shell_read", ["读取终端", "Read terminal"]],
   ["shell_query", ["检索终端流", "Query stream"]],
   ["shell_watch", ["监控终端流", "Watch stream"]],
+  ["shell_resize", ["调整终端大小", "Resize terminal"]],
   ["shell_close", ["关闭终端", "Close terminal"]],
 ]);
 
 const key = (id) => (typeof id === "string" ? id.trim().replace(/^#/, "") : "");
 const opened = /^(Terminal|Administrator terminal|Root terminal) ([a-f0-9]{8}) started: (.*)$/;
 const closed = /^(Terminal|Administrator terminal|Root terminal) ([a-f0-9]{8}) closed$/;
+const resized = /^(Terminal|Administrator terminal|Root terminal) ([a-f0-9]{8}) resized to (\d+)x(\d+)$/;
 const exit = /^exit code (-?\d+) · ([\d.hmsµ]+) · ([\w.-]+) as (Administrator|root)$/;
 const ended = /^\[session ([a-f0-9]{8}) exited with code (-?\d+)\]$/;
 const waiting = /^\[still running after ([\d.hmsµ]+); call shell_read for more output\]$/;
@@ -63,14 +65,28 @@ export function terminalHistory() {
   };
 }
 
+export const privateText = (item) => {
+  const args = item.args ?? {};
+  if (item.name !== "shell_send" || args.ctrl_c) return "";
+  if (typeof args.paste === "string" && args.paste) return args.paste;
+  return typeof args.input === "string" ? args.input : "";
+};
 export const elevated = (item) => item.name === "admin_run" || item.terminal?.admin === true;
-export const privateInput = (item) =>
-  item.name === "shell_send" && !item.args?.ctrl_c && typeof item.args?.input === "string" && !!item.args.input;
+export const privateInput = (item) => privateText(item) !== "";
 export const concealed = (item) => privateInput(item) && !item.reveal;
 
 export function sendLabel(item) {
   const args = item.args ?? {};
   if (args.ctrl_c) return "Ctrl+C";
+  if (Array.isArray(args.keys) && args.keys.length) {
+    return args.keys.map((k) => plainLine(k, 24)).filter(Boolean).join(" ");
+  }
+  if (typeof args.paste === "string" && args.paste) {
+    const n = Array.from(args.paste).length;
+    return [(item.en ? "paste " : "粘贴 ") + n + (item.en ? " chars" : " 个字符"), args.enter === false ? "" : "↵"]
+      .filter(Boolean)
+      .join(" ");
+  }
   const input = typeof args.input === "string" ? args.input : "";
   const n = Array.from(input).length;
   return [n ? n + (item.en ? " chars" : " 个字符") : "", args.enter === false ? "" : "↵"]
@@ -136,6 +152,14 @@ export function readReceipt(item, text, history) {
       receipt.note = en ? "Terminal closed" : "终端已关闭";
     }
   }
+  if (name === "shell_resize") {
+    const match = resized.exec(raw);
+    if (match && match[2] === item.terminal?.id) {
+      item.terminal.admin ||= match[1] !== "Terminal";
+      receipt.output = "";
+      receipt.note = (en ? "Resized to " : "已调整为 ") + match[3] + "x" + match[4];
+    }
+  }
   if (sessionVerbs.has(name) && name !== "shell_close") {
     const at = receipt.output.lastIndexOf("\n");
     const tail = receipt.output.slice(at + 1);
@@ -192,6 +216,13 @@ function clockTime(ts) {
   if (!Number.isFinite(ts) || ts <= 0) return "";
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+export function resizeLabel(item) {
+  const args = item?.args ?? {};
+  const cols = plainLine(args.cols, 8);
+  const rows = plainLine(args.rows, 8);
+  return cols && rows ? `${cols}x${rows}` : "";
 }
 
 export function queryLabel(item) {

@@ -651,7 +651,7 @@ export function shellGuidance(admin = false) {
     "# Terminals and services",
     "- One-off commands: use bash.",
     "- Long-lived non-interactive services (dev servers, watchers, databases): start them with bash's name, ready and notify options, then manage them with o2ctl services, proc:// and wait; prefer ready and notify over sleep and polling.",
-    "- Interactive programs that need turn-by-turn input (REPLs, debuggers, ssh, installers, TUI programs): use shell_open, shell_send, shell_read, shell_query, shell_watch and shell_close.",
+    "- Interactive programs that need turn-by-turn input (REPLs, debuggers, ssh, installers, TUI programs): use shell_open, shell_send, shell_read, shell_query, shell_watch, shell_resize and shell_close. shell_send can type text, paste, or press named keys; shell_query mode=screen snapshots a TUI screen on demand.",
   ];
   if (admin) lines.push("- Administrator commands: use admin_run, or shell_open with admin set to true.");
   return lines.join("\n");

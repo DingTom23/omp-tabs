@@ -85,6 +85,30 @@ func TestToolRequest(t *testing.T) {
 	if err != nil || r.Enter || !r.CtrlC {
 		t.Fatalf("ctrl_c: %+v %v", r, err)
 	}
+	r, err = toolRequest("shell_send", json.RawMessage(`{"id":"1","keys":["Down","Enter"]}`))
+	if err != nil || len(r.Keys) != 2 || r.Enter || r.Input != "" {
+		t.Fatalf("keys: %+v %v", r, err)
+	}
+	r, err = toolRequest("shell_send", json.RawMessage(`{"id":"1","keys":["Down"],"enter":true}`))
+	if err != nil || !r.Enter {
+		t.Fatalf("keys with enter: %+v %v", r, err)
+	}
+	r, err = toolRequest("shell_send", json.RawMessage(`{"id":"1","paste":"one\ntwo"}`))
+	if err != nil || r.Paste != "one\ntwo" || !r.Enter {
+		t.Fatalf("paste: %+v %v", r, err)
+	}
+	r, err = toolRequest("shell_send", json.RawMessage(`{"id":"1","paste":"one","enter":false}`))
+	if err != nil || r.Enter {
+		t.Fatalf("paste without enter: %+v %v", r, err)
+	}
+	r, err = toolRequest("shell_query", json.RawMessage(`{"id":"1","mode":"screen"}`))
+	if err != nil || r.QueryMode != "screen" {
+		t.Fatalf("query screen: %+v %v", r, err)
+	}
+	r, err = toolRequest("shell_resize", json.RawMessage(`{"id":"1","cols":120,"rows":40}`))
+	if err != nil || r.Op != "resize" || r.Cols != 120 || r.Rows != 40 {
+		t.Fatalf("resize: %+v %v", r, err)
+	}
 	for name, args := range map[string]string{
 		"admin_run":     `{"command":"  "}`,
 		"shell_send":    `{"id":"1","ctrl_c":true,"input":"x"}`,
@@ -97,8 +121,29 @@ func TestToolRequest(t *testing.T) {
 			t.Fatalf("%s %s: want an error", name, args)
 		}
 	}
-	if _, err := toolRequest("shell_send", json.RawMessage(`{"id":"1","enter":false}`)); err == nil {
-		t.Fatal("sending nothing must fail")
+	for _, args := range []string{
+		`{"id":"1","enter":false}`,
+		`{"id":"1","keys":["Bogus"]}`,
+		`{"id":"1","keys":["Down"],"input":"x"}`,
+		`{"id":"1","keys":["Down"],"paste":"x"}`,
+		`{"id":"1","keys":["Down"],"ctrl_c":true}`,
+		`{"id":"1","paste":"x","input":"y"}`,
+		`{"id":"1","paste":"x\u0000y"}`,
+	} {
+		if _, err := toolRequest("shell_send", json.RawMessage(args)); err == nil {
+			t.Fatalf("shell_send %s: want an error", args)
+		}
+	}
+	for _, args := range []string{
+		`{"id":"1","cols":9,"rows":40}`,
+		`{"id":"1","cols":501,"rows":40}`,
+		`{"id":"1","cols":120,"rows":3}`,
+		`{"id":"1","cols":120,"rows":201}`,
+		`{"cols":120,"rows":40}`,
+	} {
+		if _, err := toolRequest("shell_resize", json.RawMessage(args)); err == nil {
+			t.Fatalf("shell_resize %s: want an error", args)
+		}
 	}
 }
 
@@ -293,11 +338,34 @@ func TestToolCatalog(t *testing.T) {
 		return nil
 	}
 	plain, admin := toolCatalog(false), toolCatalog(true)
-	if got := strings.Join(names(plain), " "); got != "shell_open shell_send shell_read shell_query shell_watch shell_close" {
+	if got := strings.Join(names(plain), " "); got != "shell_open shell_send shell_read shell_query shell_watch shell_resize shell_close" {
 		t.Fatalf("terminals only: %s", got)
 	}
-	if got := strings.Join(names(admin), " "); got != "admin_run shell_open shell_send shell_read shell_query shell_watch shell_close" {
+	if got := strings.Join(names(admin), " "); got != "admin_run shell_open shell_send shell_read shell_query shell_watch shell_resize shell_close" {
 		t.Fatalf("with admin: %s", got)
+	}
+	toolProps := func(tools []map[string]any, name string) map[string]any {
+		for _, tool := range tools {
+			if tool["name"] == name {
+				return tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			}
+		}
+		t.Fatalf("no %s", name)
+		return nil
+	}
+	sendProps := toolProps(plain, "shell_send")
+	if _, ok := sendProps["keys"]; !ok {
+		t.Fatal("shell_send lacks keys")
+	}
+	if _, ok := sendProps["paste"]; !ok {
+		t.Fatal("shell_send lacks paste")
+	}
+	queryModes := fmt.Sprint(toolProps(plain, "shell_query")["mode"].(map[string]any)["enum"])
+	if !strings.Contains(queryModes, "screen") {
+		t.Fatalf("shell_query lacks screen mode: %s", queryModes)
+	}
+	if _, ok := toolProps(plain, "shell_resize")["cols"]; !ok {
+		t.Fatal("shell_resize lacks cols")
 	}
 	if _, ok := openProps(plain)["admin"]; ok {
 		t.Fatal("shell_open offers admin without Administrator tools")
@@ -337,6 +405,12 @@ func TestToolCatalog(t *testing.T) {
 	}
 	if r, err := toolRequest("shell_watch", json.RawMessage(`{"id":"abcd","pattern":"ERR","mode":"continuous","wake":"passive","cooldown_ms":500}`)); err != nil || r.Op != "watch" || r.WatchAction != "add" || r.WatchMode != "continuous" || r.Wake != "passive" {
 		t.Fatalf("shell_watch: %+v %v", r, err)
+	}
+	if r, err := toolRequest("shell_resize", json.RawMessage(`{"id":"abcd","cols":100,"rows":30}`)); err != nil || r.Op != "resize" || r.Cols != 100 || r.Rows != 30 {
+		t.Fatalf("shell_resize: %+v %v", r, err)
+	}
+	if _, err := toolRequest("shell_query", json.RawMessage(`{"id":"abcd","mode":"screen","pattern":"x"}`)); err != nil {
+		t.Fatalf("shell_query screen: %v", err)
 	}
 }
 

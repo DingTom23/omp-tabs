@@ -5,8 +5,10 @@ import {
   concealed,
   elevated,
   privateInput,
+  privateText,
   queryLabel,
   readReceipt,
+  resizeLabel,
   sendLabel,
   sessionVerbs,
   terminalHistory,
@@ -1400,12 +1402,13 @@ function terminalDetail(entry, put, en) {
   if (entry.name === "shell_open") put("$ " + (args.command || shellName(entry)), muted);
   if (entry.name === "shell_query") put(queryLabel(entry), muted);
   if (entry.name === "shell_watch") put(watchLabel(entry), muted);
+  if (entry.name === "shell_resize") put(resizeLabel(entry), muted);
   if (entry.name === "shell_send") {
     if (concealed(entry)) {
       put((en ? "Input and echo hidden · " : "输入和回显已隐藏 · ") + sendLabel(entry), muted);
       return;
     }
-    if (privateInput(entry)) put(args.input + (args.enter === false ? "" : " ↵"), muted);
+    if (privateInput(entry)) put(privateText(entry) + (args.enter === false ? "" : " ↵"), muted);
     else put(sendLabel(entry), muted);
   }
   if (receipt?.output) put(receipt.output, entry.error && appearance.highlightFailures ? errorInk(receipt.output) : "text");
@@ -1893,6 +1896,7 @@ function lookSpans(entry, live) {
       }
       if (entry.name === "shell_query") sub = queryLabel(entry);
       if (entry.name === "shell_watch") sub = watchLabel(entry);
+      if (entry.name === "shell_resize") sub = resizeLabel(entry);
       if (sub) spans.push({ t: "  " + sub, c: "dim", give: 1 });
     }
   } else if (shellLike(entry.name)) {
@@ -2282,6 +2286,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     else if (name === "shell_send") sub = sendLabel(temp);
     else if (name === "shell_query") sub = queryLabel(temp);
     else if (name === "shell_watch") sub = watchLabel(temp);
+    else if (name === "shell_resize") sub = resizeLabel(temp);
     const sig = JSON.stringify([name, w, intentOf(a), terminal?.short ?? "", terminal?.admin ? "1" : "", structured(temp) ? Object.keys(a).length : "", sub]);
     return { args: a, what: w, extension, info, terminal, sig };
   }
@@ -3707,7 +3712,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (!entry.cache || entry.copyStatus || concealed(entry)) return;
     const eol = process.platform === "win32" ? "\r\n" : "\n";
     const text = privateInput(entry) && !entry.cache.clipped
-      ? formatText(entry.args.input, true).replaceAll("\n", eol)
+      ? formatText(privateText(entry), true).replaceAll("\n", eol)
       : entry.cache.plain.join(eol);
     if (!text.trim()) return;
     entry.copyStatus = en ? "Copying…" : "复制中…";
