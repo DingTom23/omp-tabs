@@ -347,7 +347,7 @@ func (a *app) fetchModelCatalogAsync(mp *modelPickerState) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, exe, "models", "--json", "--no-extensions")
 		data, err := cmd.Output()
-		events <- event{call: func() {
+		events <- event{stamp: traceStamp(), call: func() {
 			if a.modelPick != mp {
 				return
 			}

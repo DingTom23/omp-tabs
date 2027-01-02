@@ -28,6 +28,7 @@ type event struct {
 	ended bool
 	err   error
 	call  func() // work for the UI goroutine
+	stamp int64  // producer timestamp when launcher tracing is enabled
 }
 type tab struct {
 	claim        *os.File
@@ -212,6 +213,7 @@ type app struct {
 	themes            []themeEntry
 	themeStamp        string
 	appliedThemeKey   string
+	trace             *tracer
 }
 
 // Keep both sides of each PTY serviced even when another tab has focus.
@@ -239,7 +241,7 @@ func (t *tab) pump(cmd *pty.Cmd, events chan<- event) {
 		for {
 			n, err := t.p.Read(buf)
 			if n > 0 {
-				events <- event{t: t, data: bytes.Clone(buf[:n])}
+				events <- event{t: t, data: bytes.Clone(buf[:n]), stamp: traceStamp()}
 			}
 			if err != nil {
 				return
@@ -249,7 +251,7 @@ func (t *tab) pump(cmd *pty.Cmd, events chan<- event) {
 	go func() {
 		err := cmd.Wait()
 		close(t.done)
-		events <- event{t: t, ended: true, err: err}
+		events <- event{t: t, ended: true, err: err, stamp: traceStamp()}
 		_ = t.p.Close()
 	}()
 }
@@ -1931,8 +1933,18 @@ func formatSyncFrame(body string) string {
 	return b.String()
 }
 
-func writeSyncFrame(w io.Writer, body string) {
-	_, _ = io.WriteString(w, formatSyncFrame(body))
+func writeSyncFrame(w io.Writer, body string) (int, error) {
+	return io.WriteString(w, formatSyncFrame(body))
+}
+
+func (a *app) writeFrame(body string) {
+	if a.trace == nil {
+		_, _ = writeSyncFrame(os.Stdout, body)
+		return
+	}
+	start := time.Now()
+	n, _ := writeSyncFrame(os.Stdout, body)
+	a.trace.noteFrame(start, time.Since(start), len(body), n)
 }
 
 func appendCSI2(b *strings.Builder, row, col int) {
@@ -1995,6 +2007,10 @@ func (a *app) barAnimationCadence(now time.Time) time.Duration {
 
 func (a *app) paint() {
 	now := time.Now()
+	if a.trace != nil {
+		a.trace.beginPaint(now)
+		defer func() { a.trace.endPaint(time.Now()) }()
+	}
 	a.animNow = now
 	t := a.active
 	subview := t != nil && a.subviewActive(t)
@@ -2132,7 +2148,7 @@ func (a *app) paint() {
 			return
 		}
 		a.cursorVis, a.cursorValid = false, true
-		writeSyncFrame(os.Stdout, out.String())
+		a.writeFrame(out.String())
 		return
 	}
 	visibleHistory := t.scroll + t.fill
@@ -2282,7 +2298,7 @@ func (a *app) paint() {
 			out.WriteString("\x1b[?25h")
 		}
 		a.cursorRow, a.cursorCol, a.cursorVis, a.cursorValid = row, col, vis, true
-		writeSyncFrame(os.Stdout, out.String())
+		a.writeFrame(out.String())
 		return
 	}
 	pos := t.vt.CursorPosition()
@@ -2298,7 +2314,7 @@ func (a *app) paint() {
 		out.WriteString("\x1b[?25h")
 	}
 	a.cursorRow, a.cursorCol, a.cursorVis, a.cursorValid = row, col, vis, true
-	writeSyncFrame(os.Stdout, out.String())
+	a.writeFrame(out.String())
 }
 
 const version = "1.17.0"
@@ -2332,6 +2348,23 @@ func (a *app) handleEventBatch(first event, keys *parser) (bool, error) {
 	now := time.Now()
 	var batchTab *tab
 	var batchData []byte
+	tr := a.trace
+	handled := 0
+	handledBytes := 0
+	if tr != nil {
+		kind := "key"
+		switch {
+		case first.ended:
+			kind = "end"
+		case first.call != nil:
+			kind = "call"
+		case first.t != nil:
+			kind = "pty"
+		}
+		defer func() {
+			tr.noteEvent(kind, first.stamp, now, time.Since(now), max(handled, 1), handledBytes, a.dirty || a.barDirty)
+		}()
+	}
 	flush := func() error {
 		if batchTab == nil {
 			return nil
@@ -2342,6 +2375,10 @@ func (a *app) handleEventBatch(first event, keys *parser) (bool, error) {
 		return err
 	}
 	process := func(e event) (bool, error) {
+		if tr != nil {
+			handled++
+			handledBytes += len(e.data)
+		}
 		keys.keys = a.keys
 		keys.imeEnter = a.settings.imeEnter
 		if e.call == nil && e.t != nil && !e.ended {
@@ -2483,6 +2520,14 @@ func run() error {
 	stamp := fileStamp(settingsFile)
 	preferences, problems := loadSettings(settingsFile)
 	a := &app{keys: preferences.keys, forward: preferences.forward, exe: exe, cwd: cwd, folder: filepath.Base(cwd), config: config, self: self, admin: preferences.admin, w: w, h: h - 1, fullH: h, events: make(chan event, 128)}
+	a.trace = tracerFromEnv()
+	if a.trace != nil {
+		activeTracer.Store(a.trace)
+		defer func() {
+			activeTracer.Store(nil)
+			a.trace.close()
+		}()
+	}
 	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1003h\x1b[?1006h\x1b[?2004h" + askKeys + askColor)
 	defer func() {
 		fmt.Print(a.outer.restore() + terminalExitSeq)
@@ -2556,24 +2601,33 @@ func run() error {
 				return err
 			}
 		case now := <-timer.C:
+			if a.trace != nil {
+				a.trace.tick(now, a)
+			}
 			keys.keys = a.keys
 			keys.imeEnter = a.settings.imeEnter
 			keys.flush(a)
 			a.selectionTick(now)
 			if now.Sub(last) > 120*time.Millisecond {
+				pollStart := time.Now()
 				a.resize()
 				a.checkClose(now)
 				a.pollStaleSerialFiles(now)
 				a.checkSounds()
 				a.pollPresence(now)
+				panelStart := time.Now()
 				a.pollPanel()
+				panelDur := time.Since(panelStart)
 				a.prewarm(now)
 				a.pollSettings(now)
 				a.pollTheme()
 				last = now
+				if a.trace != nil {
+					a.trace.poll(time.Since(pollStart), panelDur)
+				}
 			}
 			a.paint()
-			a.relay()
+			a.tracedRelay()
 		}
 	}
 	return nil

@@ -194,7 +194,7 @@ func (g *adminGate) ui(f func()) {
 		return
 	}
 	select {
-	case g.app.events <- event{call: f}:
+	case g.app.events <- event{call: f, stamp: traceStamp()}:
 	case <-g.done:
 	}
 }

@@ -51,10 +51,10 @@ func readConsole(in chan<- event) {
 	for {
 		n, err := os.Stdin.Read(buf)
 		if n > 0 {
-			in <- event{data: bytes.Clone(buf[:n])}
+			in <- event{data: bytes.Clone(buf[:n]), stamp: traceStamp()}
 		}
 		if err != nil {
-			in <- event{ended: true, err: err}
+			in <- event{ended: true, err: err, stamp: traceStamp()}
 			return
 		}
 	}

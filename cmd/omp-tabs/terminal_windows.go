@@ -222,7 +222,7 @@ func readConsole(in chan<- event) {
 			if err == nil {
 				err = io.EOF
 			}
-			in <- event{err: err, ended: true}
+			in <- event{err: err, ended: true, stamp: traceStamp()}
 			return
 		}
 		data := buf[:n]
@@ -235,7 +235,7 @@ func readConsole(in chan<- event) {
 			data = data[:len(data)-1]
 		}
 		if len(data) > 0 {
-			in <- event{data: []byte(string(utf16.Decode(data)))}
+			in <- event{data: []byte(string(utf16.Decode(data))), stamp: traceStamp()}
 		}
 	}
 }
