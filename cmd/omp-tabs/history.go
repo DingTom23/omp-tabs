@@ -4,17 +4,11 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"charm.land/cvt"
+	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 )
-
-// While the user reads history, every row OMP pushes into it moves the text
-// being read up by one. The history length can't count those rows: a full
-// ring drops its oldest row for each new one, and a replay first clears the
-// history and then grows it again. So remember the newest rows before each
-// write and find where they ended up afterwards.
-
-// markRows is how many of the newest history rows identify its end. A mark
-// reaches further back if needed, so that blank padding alone never matches.
-const markRows = 4
 
 // A replay that never brings back the old end stops holding the view.
 const rebuildWait = 2 * time.Second
@@ -27,6 +21,11 @@ const ctrlORebuildQuiet = 120 * time.Millisecond
 // scrollback position to match against the rebuilt transcript.
 const liveReplayQuiet = 50 * time.Millisecond
 
+// markRows is how many of the newest history rows identify its end. A mark
+// reaches further back if needed, so that blank padding alone never matches.
+// Repaired replays still use it; ordinary output counts rows exactly.
+const markRows = 4
+
 type markRow struct{ text, styled string }
 
 // A native-details redraw can move the history end in either direction
@@ -34,6 +33,126 @@ type markRow struct{ text, styled string }
 // from the viewport, not the entire pre-redraw transcript.
 type readingAnchor struct {
 	rows []string // empty at the live edge, where no position needs restoring
+}
+
+// histTrack follows one scrollback ring. cvt has no eviction callback and its
+// ring keeps no counters, so tap the ring's sink: every pushed row passes
+// through it, and when the ring is full the oldest row is dropped. Repeated
+// row text cannot fool the count. cvt's sink replaces storage, so the tap
+// pushes the line into the ring again with the sink disabled.
+type histTrack struct {
+	vt       *cvt.Emulator
+	sb       *cvt.Scrollback
+	sink     func(uv.Line)
+	pushes   uint64
+	expected int
+	maxLines int
+	gen      uint64 // bumped when the ring changed behind the tap (clear/resize)
+	epoch    uint64 // bumped when history is cleared (ED 3)
+	seq      int    // progress matching ESC[3J across writes
+}
+
+func (t *tab) installHistory(sb *cvt.Scrollback) {
+	h := &t.hist
+	oldVT, epoch := h.vt, h.epoch
+	if h.sb != nil {
+		epoch++
+	}
+	*h = histTrack{vt: t.vt, sb: sb, expected: sb.Len(), maxLines: sb.MaxLines(), epoch: epoch}
+	h.sink = func(line uv.Line) {
+		hh := &t.hist
+		s := hh.sb
+		if s == nil {
+			return
+		}
+		maxLines := s.MaxLines()
+		if maxLines > 0 && s.Len() >= maxLines {
+			t.evicted++
+		}
+		hh.pushes++
+		s.SetSink(nil)
+		s.Push(line)
+		s.SetSink(hh.sink)
+		hh.expected = s.Len()
+		hh.maxLines = maxLines
+	}
+	sb.SetSink(h.sink)
+	if oldVT == t.vt {
+		return
+	}
+	vt := t.vt
+	vt.RegisterCsiHandler('J', func(params ansi.Params) bool {
+		n, _, _ := params.Param(0, 0)
+		if n == 3 && !vt.IsAltScreen() {
+			t.hist.epoch++
+		}
+		return false
+	})
+}
+
+// trackHistory ensures the scrollback sink tap is installed on t.vt.
+func (t *tab) trackHistory() {
+	if t == nil || t.vt == nil {
+		return
+	}
+	sb := t.vt.Scrollback()
+	if sb == nil {
+		return
+	}
+	if t.hist.sb == sb && t.hist.sink != nil {
+		t.syncHistory()
+		return
+	}
+	t.installHistory(sb)
+}
+
+// syncHistory catches ring changes that did not pass through the tap, such
+// as ClearScrollback or SetScrollbackSize from direct emulator calls.
+func (t *tab) syncHistory() {
+	if t == nil || t.vt == nil {
+		return
+	}
+	sb := t.vt.Scrollback()
+	if sb == nil {
+		return
+	}
+	h := &t.hist
+	if h.sb != sb || h.sink == nil {
+		t.installHistory(sb)
+		return
+	}
+	ln, maxLines := sb.Len(), sb.MaxLines()
+	if ln != h.expected || maxLines != h.maxLines {
+		h.gen++
+		if ln < h.expected || maxLines != h.maxLines {
+			h.epoch++
+		}
+		h.expected, h.maxLines = ln, maxLines
+	}
+}
+
+// noteHistoryClear advances the ESC[3J matcher even when a clear is split
+// across writes, and reports whether this data completes one. It runs before
+// vt.Write so a scrolled replay can capture historyMark before ED 2 pushes
+// the old screen rows into the ring.
+func (t *tab) noteHistoryClear(data []byte) bool {
+	const seq = "\x1b[3J"
+	h := &t.hist
+	found := false
+	for _, b := range data {
+		if b == seq[h.seq] {
+			h.seq++
+			if h.seq == len(seq) {
+				h.seq = 0
+				found = true
+			}
+		} else if b == seq[0] {
+			h.seq = 1
+		} else {
+			h.seq = 0
+		}
+	}
+	return found
 }
 
 func (t *tab) beginReadingReplay() {
@@ -83,6 +202,8 @@ func (t *tab) restoreReadingPosition() {
 	}
 }
 
+// historyMark captures the newest scrollback rows. Only replays and Ctrl+O
+// reading use it; ordinary writes count pushed and evicted rows instead.
 func (t *tab) historyMark() []markRow {
 	sb := t.vt.Scrollback()
 	var rows []markRow
@@ -120,28 +241,6 @@ func (t *tab) findMark(mark []markRow, last, first int) int {
 	return -1
 }
 
-// historyTail fingerprints the newest scrollback rows so a write that only
-// repaints the live screen (a spinner tick) is not mistaken for new history.
-func (t *tab) historyTail() string {
-	sb := t.vt.Scrollback()
-	if sb == nil {
-		return ""
-	}
-	n := sb.Len()
-	var b strings.Builder
-	for i := max(0, n-2); i < n; i++ {
-		line := sb.Line(i)
-		if line == nil {
-			continue
-		}
-		b.WriteString(line.String())
-		b.WriteByte(0)
-		b.WriteString(line.Render())
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
 func (t *tab) rebuilding(now time.Time) bool {
 	if t.reading != nil {
 		expired := now.After(t.ctrlOReplay)
@@ -176,26 +275,6 @@ func (t *tab) rebuilding(now time.Time) bool {
 	return t.rebuild != nil
 }
 
-// noteHistoryClear advances tab.histEpoch whenever a write completes an
-// erase-scrollback sequence (ESC[3J), even when split across chunks. Search
-// uses it to drop cached rows after a replay clears the history.
-func (t *tab) noteHistoryClear(data []byte) {
-	const seq = "\x1b[3J"
-	for _, b := range data {
-		if b == seq[t.histSeq] {
-			t.histSeq++
-			if t.histSeq == len(seq) {
-				t.histEpoch++
-				t.histSeq = 0
-			}
-		} else if b == seq[0] {
-			t.histSeq = 1
-		} else {
-			t.histSeq = 0
-		}
-	}
-}
-
 // output feeds what the tab's program printed to its terminal and keeps the
 // rows being read in place. A view pinned to a fold follows its own anchor.
 func (t *tab) output(data []byte, now time.Time) error {
@@ -207,130 +286,148 @@ func (t *tab) output(data []byte, now time.Time) error {
 		t.rebuild = nil
 		return t.writeTracked(data, now)
 	}
-	if t.reading != nil {
-		if t.rebuilding(now) {
-			// Do not restart the quiet period for every spinner tick: only
-			// a write that actually grows or rewrites history counts.
-			n := t.vt.ScrollbackLen()
-			before := t.historyTail()
-			t.noteHistoryClear(data)
-			_, err := t.vt.Write(data)
-			if t.vt.ScrollbackLen() != n || t.historyTail() != before {
-				t.rebuildAt = now
-			}
-			return err
+	t.trackHistory()
+	h := &t.hist
+	if t.reading != nil && t.rebuilding(now) {
+		// Do not restart the quiet period for every spinner tick: only
+		// a write that actually changes history counts.
+		n := t.vt.ScrollbackLen()
+		p0, e0, ep0 := h.pushes, t.evicted, h.epoch
+		t.noteHistoryClear(data)
+		_, err := t.vt.Write(data)
+		t.syncHistory()
+		if h.pushes != p0 || t.evicted != e0 || h.epoch != ep0 || t.vt.ScrollbackLen() != n {
+			t.rebuildAt = now
 		}
+		return err
 	}
-	n, mark := t.vt.ScrollbackLen(), t.historyMark()
-	epoch := t.histEpoch
-	t.noteHistoryClear(data)
-	if _, err := t.vt.Write(data); err != nil {
+	n := t.vt.ScrollbackLen()
+	p0, ep0 := h.pushes, h.epoch
+	hintClear := t.noteHistoryClear(data)
+	var mark []markRow
+	if t.reading != nil || t.rebuild != nil || hintClear {
+		mark = t.historyMark()
+	}
+	_, err := t.vt.Write(data)
+	t.syncHistory()
+	if err != nil {
 		return err
 	}
 	size := t.vt.ScrollbackLen()
-	// The marked rows can only have moved towards the start.
-	end := t.findMark(mark, min(n, size)-1, 0)
-	found := end >= 0 || n == 0
-	// histEpoch also catches ED 3 split across reads.
-	if t.reading != nil && (!found || epoch != t.histEpoch) {
-		t.rebuild, t.rebuildAt = mark, now
-		if t.rebuild == nil {
-			t.rebuild = []markRow{}
-		}
-		return nil
-	}
 	pushed := max(0, size-n)
-	if end >= 0 {
-		pushed = size - 1 - end
-	}
-	rebuilding := t.rebuilding(now)
-	cleared := !found && size < n
-	if cleared {
-		// OMP cleared the history to replay it. Everything up to the old end
-		// restores what was there, even past the length of a full ring.
-		if !rebuilding {
-			t.rebuild, t.rebuildUntil = mark, now.Add(rebuildWait)
+	if h.epoch != ep0 {
+		// The clear may be the start of a replay. Find where the old history
+		// end returned so only rows after it move the reading position.
+		end := -1
+		if mark != nil {
+			end = t.findMark(mark, min(n, size)-1, 0)
 		}
-		t.rebuildAt = now
-		rebuilding = true
-	}
-	if rebuilding {
-		t.rebuildAt = now
-		// Only rows after the old end are new. It can only be among the
-		// rows this write added, unless they couldn't be told apart.
-		first := size - pushed
-		if !found {
-			first = 0
-		}
-		end := t.findMark(t.rebuild, size-1, first)
-		if end < 0 {
+		found := end >= 0 || n == 0
+		if t.reading != nil {
+			t.rebuild, t.rebuildAt = mark, now
+			if t.rebuild == nil {
+				t.rebuild = []markRow{}
+			}
 			return nil
 		}
-		t.rebuild = nil
-		t.rebuildAt = time.Time{}
-		t.ctrlOReplay = time.Time{}
-		pushed = size - 1 - end
-	} else if found {
-		if evicted := n + pushed - size; evicted > 0 {
-			t.evicted += evicted
+		if end >= 0 {
+			pushed = size - 1 - end
+		}
+		rebuilding := t.rebuild != nil && t.rebuilding(now)
+		if !found && size < n {
+			// OMP cleared the history to replay it. Everything up to the old
+			// end restores what was there, even past the length of a full ring.
+			if !rebuilding {
+				t.rebuild, t.rebuildUntil = mark, now.Add(rebuildWait)
+			}
+			t.rebuildAt = now
+			rebuilding = true
+		}
+		if rebuilding {
+			t.rebuildAt = now
+			first := size - pushed
+			if !found {
+				first = 0
+			}
+			end := t.findMark(t.rebuild, size-1, first)
+			if end < 0 {
+				return nil
+			}
+			t.rebuild = nil
+			t.rebuildAt = time.Time{}
+			t.ctrlOReplay = time.Time{}
+			pushed = size - 1 - end
+		}
+	} else {
+		if t.reading != nil {
+			found := n == 0
+			if !found && mark != nil {
+				found = t.findMark(mark, min(n, size)-1, 0) >= 0
+			}
+			if !found {
+				t.rebuild, t.rebuildAt = mark, now
+				if t.rebuild == nil {
+					t.rebuild = []markRow{}
+				}
+				return nil
+			}
+		}
+		if t.rebuild != nil && t.rebuilding(now) {
+			t.rebuildAt = now
+			// Only rows after the old end are new. It can only be among the
+			// rows this write added.
+			end := t.findMark(t.rebuild, size-1, max(0, size-pushed))
+			if end < 0 {
+				// With no clear this write may have arrived in pieces; fall
+				// back to the whole ring rather than holding the view.
+				end = t.findMark(t.rebuild, size-1, 0)
+			}
+			if end < 0 {
+				return nil
+			}
+			if end < 0 {
+				return nil
+			}
+			t.rebuild = nil
+			t.rebuildAt = time.Time{}
+			t.ctrlOReplay = time.Time{}
+			pushed = size - 1 - end
+		} else {
+			pushed = max(0, int(h.pushes-p0))
 		}
 	}
-	t.scroll += pushed
+	t.scroll += min(pushed, t.vt.ScrollbackLen())
 	return nil
 }
 
 // writeTracked feeds a write that does not move the reading position and
-// records how many rows a full scrollback ring dropped. Search uses this
-// count to keep the same occurrence focused across rescans.
+// keeps the exact eviction count in tab.evicted for search and selection.
 func (t *tab) writeTracked(data []byte, now time.Time) error {
-	const clearHistory = "\x1b[3J"
-	if t.foldView != nil {
-		chunk := t.foldTail + string(data)
-		if strings.Contains(chunk, clearHistory) {
-			t.foldReplay, t.foldProgress = now, now
-		}
-		if keep := len(clearHistory) - 1; len(chunk) > keep {
-			chunk = chunk[len(chunk)-keep:]
-		}
-		t.foldTail = strings.Clone(chunk)
-	}
+	t.trackHistory()
+	h := &t.hist
 	n := t.vt.ScrollbackLen()
-	sb := t.vt.Scrollback()
 	maxLines := 0
-	if sb != nil {
-		maxLines = sb.MaxLines()
+	if h.sb != nil {
+		maxLines = h.sb.MaxLines()
 	}
 	full := maxLines > 0 && n >= maxLines
-	var mark []markRow
-	before := ""
-	if full {
-		mark = t.historyMark()
-		before = t.historyTail()
-	}
-	epoch := t.histEpoch
+	p0, e0, ep0 := h.pushes, t.evicted, h.epoch
 	t.noteHistoryClear(data)
 	_, err := t.vt.Write(data)
-	if !full && t.reading == nil {
-		return err
-	}
+	t.syncHistory()
 	size := t.vt.ScrollbackLen()
-	// ConPTY can append a whole transcript without an erase. Wait for an
-	// actual history change, including a new tail on a full scrollback ring.
-	advanced := full && t.historyTail() != before
-	if t.reading != nil && (epoch != t.histEpoch || size != n || advanced) {
+	dp := h.pushes - p0
+	de := t.evicted - e0
+	cleared := h.epoch != ep0
+	if t.foldView != nil && cleared {
+		t.foldReplay, t.foldProgress = now, now
+	}
+	if t.reading != nil && (cleared || size != n || dp > 0 || de > 0) {
 		t.rebuildAt = now
 	}
-	if !full {
-		return err
-	}
-	if end := t.findMark(mark, size-1, 0); end >= 0 && size >= n {
-		if pushed := size - 1 - end; pushed > 0 {
-			if evicted := n + pushed - size; evicted > 0 {
-				t.evicted += evicted
-			}
-		}
-	}
-	if advanced {
+	// ConPTY can append a whole transcript without an erase. Wait for an
+	// actual history change, including a new tail on a full scrollback ring.
+	if full && (cleared || size != n || dp > 0 || de > 0) {
 		t.foldProgress = now
 	}
 	return err

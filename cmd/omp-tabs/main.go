@@ -55,7 +55,6 @@ type tab struct {
 	foldView                              *foldAnchor
 	foldProgress                          time.Time // last full-ring write that advanced history during a replay
 	foldReplay                            time.Time // last ED3 clear seen while a fold anchor is pinned
-	foldTail                              string    // tail bytes of writes so a split ED3 is still seen
 	dock                                  dockLayout
 	subs                                  subsState
 	mcpLoaded                             []string
@@ -64,8 +63,7 @@ type tab struct {
 	attentionSeq                          uint64    // trigger order for Ctrl+Q pending priority
 	fill                                  int       // scrollback rows shown above the live screen at the bottom
 	evicted                               int       // scrollback rows dropped from a full ring so far
-	histEpoch                             uint64    // incremented when a write clears scrollback
-	histSeq                               int       // progress matching ESC[3J across writes
+	hist                                  histTrack // scrollback push/eviction counter
 	hits                                  scanCache // cached plain rows for card navigation
 	scroll                                int
 	rebuild                               []markRow // end of the history OMP cleared to replay while the user reads
@@ -525,6 +523,7 @@ func (a *app) startTab(t *tab) error {
 	t.p = p
 	t.vt = cvt.NewEmulator(a.w, a.h)
 	t.evicted = 0
+	t.hist = histTrack{}
 	t.modes = map[int]bool{}
 	t.keyFlags, t.otherKeys = nil, 0
 	t.windowTitle, t.progress, t.cursor = "", "", ""
@@ -541,7 +540,7 @@ func (a *app) startTab(t *tab) error {
 	t.channel = channel
 	t.ownerDir = a.controlDir
 	t.cards, t.frameCards, t.cardFocus, t.cardHover, t.detailFocus, t.foldView = nil, nil, "", "", "", nil
-	t.foldProgress, t.foldReplay, t.foldTail = time.Time{}, time.Time{}, ""
+	t.foldProgress, t.foldReplay = time.Time{}, time.Time{}
 	t.cancelReadingReplay()
 	t.stateRaw, t.stateSeq = "", 0
 	t.attentionSeq = 0
@@ -549,6 +548,7 @@ func (a *app) startTab(t *tab) error {
 	t.draft = false
 	t.stateError, t.stateMessage, t.unread = false, false, false
 	t.vt.SetScrollbackSize(4096)
+	t.trackHistory()
 	t.vt.SetCallbacks(cvt.Callbacks{
 		Bell: func() {
 			if t != a.active {
@@ -1901,7 +1901,7 @@ func (a *app) fit(w, h int) {
 		t.foldView = nil
 		t.frameCards = nil
 		t.cardHover = ""
-		t.foldProgress, t.foldReplay, t.foldTail = time.Time{}, time.Time{}, ""
+		t.foldProgress, t.foldReplay = time.Time{}, time.Time{}
 		t.dock = dockLayout{}
 		if !t.dormant && t.vt != nil {
 			t.vt.Resize(a.w, h)
