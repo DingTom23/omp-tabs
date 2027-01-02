@@ -186,3 +186,42 @@ func TestPollGirlChannelSwitchesModes(t *testing.T) {
 		t.Fatal("expected .girl signal file to be removed after read")
 	}
 }
+
+func TestGirlStageYieldsToLoadHintAndPreservesScrollBarWidths(t *testing.T) {
+	oldLang := uiLanguage
+	uiLanguage = "zh"
+	t.Cleanup(func() { uiLanguage = oldLang })
+
+	w, h := 140, 40
+	vt := cvt.NewEmulator(w, h)
+	rule := strings.Repeat("─", w)
+	_, _ = vt.Write([]byte("\x1b[2;1Homp v19.9.2\x1b[11;1H" + rule + "\x1b[12;1H> \x1b[13;1H" + rule + "\x1b[14;1H D:\\repo"))
+
+	// 1. While loadHint is active (started recently, not yet ready), girl stage yields so
+	//    the restore hint on row 1 is never overwritten.
+	tb := &tab{vt: vt, painted: true, started: time.Now(), ready: false, label: label{number: 1, name: "One"}}
+	a := &app{w: w, h: h, total: w, fullH: h + 1, active: tb, tabs: []*tab{tb}, dirty: true, girl: newGirlStage(girlModeAuto)}
+	a.settings, _ = parseSettings(nil)
+	_ = capturePaint(t, a)
+	if !strings.Contains(ansi.Strip(a.frames[1]), "正在恢复会话") {
+		t.Fatalf("expected restore hint preserved on row 1, got %q", ansi.Strip(a.frames[1]))
+	}
+	if a.girl.editorShift != 0 {
+		t.Fatalf("expected no welcome editorShift while loadHint active, got %d", a.girl.editorShift)
+	}
+
+	// 2. Once ready, welcome stage renders cleanly alongside a visible scrollbar without
+	//    corrupting row widths.
+	tb.ready = true
+	a.scrollCols = 2
+	a.total = w + a.scrollCols
+	a.settings.scrolling.bar = "on"
+	a.dirty = true
+	_ = capturePaint(t, a)
+	if a.girl.editorShift <= 0 {
+		t.Fatalf("expected welcome stage to bottom-pin editor once ready, got shift=%d", a.girl.editorShift)
+	}
+	if !strings.Contains(ansi.Strip(a.frames[h-3]), "> ") {
+		t.Fatalf("expected bottom-pinned prompt row at h-3, got %q", ansi.Strip(a.frames[h-3]))
+	}
+}

@@ -164,6 +164,8 @@ type app struct {
 	current, w, h, first      int
 	frames                    []string
 	barFrames                 []string
+	paneLines                 []string
+	paneLineW                 []int
 	outBuf                    strings.Builder
 	cursorRow, cursorCol      int
 	cursorVis, cursorValid    bool
@@ -2310,8 +2312,12 @@ func (a *app) paint() {
 				hoverRows = a.cardHoverMask(t, lines, visibleHistory)
 			}
 		}
-		paneLines := make([]string, a.h)
-		paneLineW := make([]int, a.h)
+		if cap(a.paneLines) < a.h {
+			a.paneLines = make([]string, a.h)
+			a.paneLineW = make([]int, a.h)
+		}
+		paneLines := a.paneLines[:a.h]
+		paneLineW := a.paneLineW[:a.h]
 		for y := 0; y < a.h; y++ {
 			line := ""
 			// lineW tracks the row's display width when it is known without
