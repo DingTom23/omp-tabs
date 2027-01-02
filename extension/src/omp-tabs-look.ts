@@ -242,6 +242,17 @@ export const breath = (now) => 0.5 + 0.5 * Math.sin((now / 1000) * 4.2);
 const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const cells = (text) => Bun.stringWidth(text);
 
+// Measure a span only as far as a row can ever use. Printable ASCII counts
+// one cell per code unit; wide text falls back to the grapheme measurer.
+function cappedWidth(text, cap) {
+  const n = Math.min(text.length, cap);
+  for (let i = 0; i < n; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x20 || c > 0x7e) return Math.min(cells(text), cap);
+  }
+  return text.length <= cap ? text.length : cap;
+}
+
 /**
  * Paint a sweeping highlight over `text`, coalescing adjacent characters that
  * share the same RGB color into one escape run with a single trailing reset.
@@ -297,8 +308,23 @@ export function paintShine(text, base, strong, now, accent) {
   return out;
 }
 export function cut(text, width) {
-  if (cells(text) <= width) return text;
   if (width < 1) return "";
+  // Check only the cells a cut can keep. Pure printable ASCII is one cell
+  // per character, so a long span never needs a full-width scan.
+  const n = Math.min(text.length, width + 1);
+  let ascii = true;
+  for (let i = 0; i < n; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x20 || c > 0x7e) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii) {
+    if (text.length <= width) return text;
+    return text.slice(0, width - 1).trimEnd() + "…";
+  }
+  if (cells(text) <= width) return text;
   let out = "",
     used = 0;
   for (const { segment } of segments.segment(text)) {
@@ -439,7 +465,7 @@ export function paintRows(look, width, theme, clock, wall = Date.now(), motion =
       for (const part of row.spans) {
         if (part.fx !== "clock") {
           const text = part.fx === "dot" ? DOT : part.t;
-          spans.push({ ...part, t: text, w: cells(text) });
+          spans.push({ ...part, t: text, w: cappedWidth(text, width) });
         } else if (live) {
           const text = part.t + elapsed(wall - part.since);
           spans.push({ ...part, t: text, w: cells(text), optional: true });
