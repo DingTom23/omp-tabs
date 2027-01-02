@@ -202,9 +202,11 @@ func enterTerminal() (func(), error) {
 		_ = windows.SetConsoleMode(windows.Stdout, outMode)
 		return nil, err
 	}
+	guard := startTerminalGuard(inMode, outMode)
 	return func() {
 		_ = windows.SetConsoleMode(windows.Stdin, inMode)
 		_ = windows.SetConsoleMode(windows.Stdout, outMode)
+		guard.stop()
 	}, nil
 }
 func size() (int, int, error) {

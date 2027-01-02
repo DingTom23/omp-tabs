@@ -2580,6 +2580,9 @@ func run() error {
 }
 
 func main() {
+	if handled, _ := terminalGuardMain(os.Args[1:]); handled {
+		return
+	}
 	if handled, err := adminMain(os.Args[1:]); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "OMP Tabs:", err)
