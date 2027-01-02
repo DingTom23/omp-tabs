@@ -49,7 +49,7 @@ Actions follow invocation order. File changes reported by **bash** and **eval** 
 
 Questions and approvals remain separate. Opening a detail reads recorded results without executing anything again. Only changes OMP recorded are displayed. Truncated writes are marked as previews. Detail rendering stops at about one million characters or 30,000 lines per item.
 
-**Notices and activity** use separate `#N1`, `#N2` references. Rule hits, Todo reminders and updates, background results, skills and late diagnostics start as a single row. Click for details, paging and copying. Plain hook and extension messages keep their text without the outer frame. Questions, approvals and running agents retain native controls. Rules still apply.
+**Notices and activity** use separate `#N1`, `#N2` references. Rule hits, Todo reminders and updates, background results and skills start as a single row. Click for details, paging and copying. Late diagnostics fold into the write/edit group that triggered them: its heading shows the diagnostic file and error counts, and an expanded group exposes the diagnostic as its own expando row. Plain hook and extension messages keep their text without the outer frame. Questions, approvals and running agents retain native controls. Rules still apply.
 
 In **Subagents**, click **… N more — expand** or **… show less** to resize the list. Click an agent row to inspect its live conversation and tool calls. Press **Esc** with an empty composer to return to the main session. **Ctrl+O** toggles native tool details and reveals shared context inside an agent. Leave OMP's `tui.mouse` at its default of `false` to keep drag selection and wheel scrolling in OMP Tabs.
 

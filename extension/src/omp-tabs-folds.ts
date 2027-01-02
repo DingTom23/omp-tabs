@@ -100,7 +100,7 @@ function maybeNativeWrite(name, args) {
 // no file, and OMP says so in its result.
 const isFileWrite = (entry) => entry.name === "write" && !entry.result?.details?.touchesNoFiles;
 const structured = (entry) => isMcp(entry.name) || entry.extension;
-const toolKind = (entry) => isMcp(entry.name) ? "MCP" : entry.extension ? "扩展" : families.get(entry.name);
+const toolKind = (entry) => entry.diagnostic ? "诊断" : isMcp(entry.name) ? "MCP" : entry.extension ? "扩展" : families.get(entry.name);
 const isTerminal = (name) => name === "admin_run" || sessionVerbs.has(name);
 
 function mcpName(entry) {
@@ -866,6 +866,7 @@ function recordCard(block, en, formatParty) {
       name: en ? "Diagnostics" : "诊断",
       summary: d.files.length + (en ? " files · " : " 个文件 · ") + (d.files[0].summary || d.files[0].path || "LSP"),
       ink: failed ? red : amber,
+      diagnostic: true,
       detail(put) {
         for (const file of d.files) {
           if (file.path) put(file.path, blue);
@@ -1697,6 +1698,16 @@ function diffLabel(spans, entry) {
 }
 
 function itemRow(entry, ref) {
+  if (entry.diagnostic) {
+    const failed = entry.errored || entry.card?.ink === red;
+    const c = failed ? red : amber;
+    return [
+      span((entry.open ? "▾ #" : "▸ #") + ref + "  ", blue),
+      span((failed ? "×" : "⚠") + " ", c),
+      span(entry.card?.name || (entry.en ? "Diagnostics" : "诊断"), c),
+      span("  " + clean(entry.card?.summary || ""), "#d7e1ed"),
+    ];
+  }
   const glyph = entry.error ? "×" : entry.done ? "✓" : "·";
   const c = entry.error ? red : entry.done ? green : amber;
   if (isTerminal(entry.name) || entry.extension) {
@@ -1807,11 +1818,20 @@ const phrases = {
   发送: ["发送 # 条消息", "sending # message", "sent # message"],
   扩展: ["调用 # 次扩展工具", "calling # extension tool", "called # extension tool"],
   MCP: ["调用 # 次 MCP 工具", "making # MCP call", "made # MCP call"],
+  诊断: ["诊断 # 个文件", "diagnosing # file", "diagnosed # file"],
 };
 function groupSummary(items, live, en) {
   const counts = new Map();
+  let diagnosticErrors = 0;
   for (const item of items) {
     const kind = item.name === "write" && !isFileWrite(item) ? "发送" : toolKind(item);
+    if (!kind) continue;
+    if (kind === "诊断") {
+      diagnosticErrors += item.errorCount || 0;
+      if (!counts.has(kind)) counts.set(kind, new Set());
+      for (const key of item.fileKeys?.length ? item.fileKeys : [item.id]) counts.get(kind).add(key);
+      continue;
+    }
     // The same file edited twice is still one file.
     const files = kind === "写入" || kind === "编辑" || kind === "读取";
     if (!counts.has(kind)) counts.set(kind, new Set());
@@ -1823,7 +1843,8 @@ function groupSummary(items, live, en) {
       if (!en) return n + " 个终端 · " + set.size + " 次操作";
       return n + (n === 1 ? " terminal" : " terminals") + " · " + set.size + (set.size === 1 ? " action" : " actions");
     }
-    const text = phrases[kind][en ? (live ? 1 : 2) : 0].replace("#", String(set.size));
+    let text = phrases[kind][en ? (live ? 1 : 2) : 0].replace("#", String(set.size));
+    if (kind === "诊断" && diagnosticErrors > 0) text += " · " + diagnosticErrors + " error(s)";
     return en && set.size > 1 ? text.replace(/search$/, "searche") + "s" : text;
   });
   if (!en) return (live ? "正在" : "") + parts.join("，");
@@ -1834,6 +1855,13 @@ function groupSummary(items, live, en) {
 const took = (ms) => (ms < 1000 ? Math.max(1, Math.round(ms)) + "ms" : elapsed(ms));
 
 function lookSpans(entry, live) {
+  if (entry.diagnostic) {
+    const failed = entry.errored || entry.card?.ink === red;
+    return [
+      { t: entry.card?.name || (entry.en ? "Diagnostics" : "诊断"), c: failed ? "error" : "warning" },
+      { t: "  " + clean(entry.card?.summary || ""), c: "text", give: 2 },
+    ];
+  }
   const { en } = entry;
   const intent = intentOf(entry.args);
   const running = live;
@@ -1928,7 +1956,7 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
   // Quieter than its text, so old groups recede.
   const recede = (spans) => (current ? spans : spans.map((p) => (p.c === "text" ? { ...p, c: "muted" } : p)));
   const output = (entry, lead) => {
-    if (entry.open || !(current || entry.error) || (held && active(entry))) return;
+    if (entry.diagnostic || entry.open || !(current || entry.error) || (held && active(entry))) return;
     if (!appearance.outputPreview) return;
     const lines = lastLines(entry, appearance.outputPreview);
     for (const [i, line] of lines.entries())
@@ -1983,8 +2011,9 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
     }
     const since = Math.min(...all.map((x) => x.startedAt ?? Infinity));
     if (running && since < Infinity) spans.push({ t: "  ", c: "muted", fx: "clock", since });
+    const lastTool = all.filter((x) => !x.diagnostic).at(-1) ?? all.at(-1);
     rows.push({
-      dot: running ? "run" : current ? state(all.at(-1)) : open ? "quiet" : undefined,
+      dot: running ? "run" : current ? state(lastTool) : open ? "quiet" : undefined,
       at: current ? doneAt : undefined,
       spans,
       ref: group.seq !== undefined ? String(group.seq) : undefined,
@@ -1999,14 +2028,19 @@ export function groupLook(group, en, height = process.stdout.rows || 30, held = 
         rows.push({
           spans: [
             { t: end ? "└ " : "├ ", c: "dim" },
-            { t: "", fx: "dot", state: state(entry, "work"), at: current ? entry.settledAt : undefined },
+            {
+              t: "",
+              fx: "dot",
+              state: entry.diagnostic ? (entry.errored ? "fail" : "warn") : state(entry, "work"),
+              at: current && !entry.diagnostic ? entry.settledAt : undefined,
+            },
             { t: " ", c: "dim" },
             ...recede(lookSpans(entry, active(entry))),
           ],
           ref,
           open: entry.open,
         });
-        if (!entry.draft && (entry.error || active(entry) || end)) output(entry, end ? "    " : "│   ");
+        if (!entry.draft && !entry.diagnostic && (entry.error || active(entry) || end)) output(entry, end ? "    " : "│   ");
         if (!entry.draft) details(entry, ref, end ? "    " : "  │ ");
       }
     }
@@ -2053,11 +2087,15 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const key = toolKind(entry);
     if (key === "MCP") return key;
     return en
-      ? { 终端: "Shell", 终端会话: "Terminal", 扩展: "Extension", 搜索: "Search", 读取: "Read", 执行: "Run", 写入: "Write", 编辑: "Edit" }[key]
+      ? { 终端: "Shell", 终端会话: "Terminal", 扩展: "Extension", 搜索: "Search", 读取: "Read", 执行: "Run", 写入: "Write", 编辑: "Edit", 诊断: "Diagnostics" }[key]
       : key;
   };
   const calls = new Map(),
     records = new Map(),
+    // Late diagnostics attached to their mutation's fold group, keyed by
+    // message identity, and restored hints captured while load() replays.
+    diagItems = new Map(),
+    diagHints = new Map(),
     todoErrors = new Set(),
     groups = new Map(),
     notices = new Map(),
@@ -2087,7 +2125,6 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     front, // the newest group: open by itself until something follows it
     busy = false, // a run is under way
     replied, // timestamp of the last reply that ended
-    replyState: "streaming" | "ruleAfterReply" | undefined,
     timer,
     nativeExpanded = false,
     loaded = false, // load() rebuilt the calls for this session
@@ -2834,8 +2871,13 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     }
     if (m.role !== "assistant" || !Array.isArray(m.content)) {
       // OMP draws nothing for a hidden custom message (a mid-run reminder,
-      // an injected rule), live or restored, so it never separates commands.
+      // an injected rule) or a developer-role rule reminder, live or
+      // restored, so neither separates commands.
       if ((m.role === "custom" || m.role === "hookMessage") && !m.display) return;
+      if (m.role === "developer" || m.role === "system") return;
+      // Late diagnostics join the group that caused them (or fall back to a
+      // notice); the presenter decides, so they never split a run here.
+      if (m.role === "custom" && m.customType === "lsp-late-diagnostic") return;
       last = undefined;
       return;
     }
@@ -2874,8 +2916,9 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     calls.clear();
     early.clear();
     standalone.clear();
-    replyState = undefined;
     fileCards.clear();
+    diagItems.clear();
+    diagHints.clear();
     groups.clear();
     serial = 0;
     last = front = undefined;
@@ -3065,9 +3108,35 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
               if (key) historicalIncoming.add(key);
             }
           }
+          let keepsRun = false;
+          if (entry.customType === "lsp-late-diagnostic") {
+            // Attach now, in branch order, so reloads and presenter order
+            // cannot lose or misplace the diagnostic. Keep a hint for any
+            // block the presenter sees without an eager item.
+            const files = Array.isArray(entry.details?.files) ? entry.details.files : [];
+            const group = diagnosticHost(files.map((file) => normalizedPath(file?.path)));
+            diagHints.set(diagnosticKey(entry), group ?? null);
+            if (group) {
+              const stamp = diagnosticStamp(entry);
+              const block = {
+                type: "message",
+                id: String(stamp || entry.id || ""),
+                message: {
+                  role: "custom",
+                  customType: entry.customType,
+                  content: entry.content,
+                  details: entry.details,
+                  display: entry.display,
+                  timestamp: stamp || entry.timestamp,
+                },
+              };
+              const card = recordCard(block, en, formatParty);
+              keepsRun = Boolean(card?.diagnostic && attachDiagnostic(block, card));
+            }
+          }
           if (entry.id) seenIds.add(entry.id);
-          last = undefined;
-        } else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary" || entry.type === "ttsr_injection") last = undefined;
+          if (!keepsRun) last = undefined;
+        } else if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "reset_boundary") last = undefined;
         else if (entry.type === "custom" && entry.data && typeof entry.data === "object" && entry.data.marker) last = undefined;
       }
     } finally {
@@ -3157,9 +3226,6 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     settleFront();
     busy = true;
   });
-  on("message_start", (ev) => {
-    if (ev.message?.role === "assistant") replyState = "streaming";
-  });
   on("message_end", (ev, ctx) => {
     if (ev?.message?.role === "custom") {
       const d = ev.message.details && typeof ev.message.details === "object" ? ev.message.details : {};
@@ -3172,8 +3238,6 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (ev.message?.role === "assistant") replied = ev.message.timestamp;
     message(ev.message);
     if (ev.message?.role !== "assistant") return;
-    if (replyState === "ruleAfterReply") last = undefined;
-    replyState = undefined;
     streamingText = false;
     clearDrafts(true);
     if (last) bringUp(last);
@@ -3229,7 +3293,6 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     last = undefined;
     early.clear();
     standalone.clear();
-    replyState = undefined;
     streamingText = false;
     busy = false;
     clearDrafts(true);
@@ -3241,12 +3304,6 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
   });
   on("irc_message", (ev, ctx) => {
     persistIncoming(ev?.message, ctx);
-  });
-  // OMP announces a rule while the triggering reply is still streaming,
-  // but draws its notice below that reply's calls.
-  on("ttsr_triggered", () => {
-    if (replyState) replyState = "ruleAfterReply";
-    else last = undefined;
   });
   on("todo_reminder", () => { last = undefined; });
   pi.on("agent_view_changed", () => {
@@ -3277,6 +3334,149 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       noticeKeys.set(m, key);
     }
     return key;
+  }
+  function diagnosticStamp(source, fallbackId) {
+    const raw = source?.timestamp ?? fallbackId;
+    let ts = Number(raw);
+    if (!Number.isFinite(ts)) {
+      const parsed = Date.parse(String(raw ?? ""));
+      ts = Number.isFinite(parsed) ? parsed : 0;
+    }
+    return Math.trunc(ts || 0);
+  }
+  function diagnosticHash(source) {
+    let body;
+    try {
+      body = JSON.stringify([source?.content, source?.details]);
+    } catch {
+      body = String(source?.content ?? "");
+    }
+    return Bun.hash(body ?? "").toString(36);
+  }
+  function diagnosticKey(source, fallbackId) {
+    return ["lsp-late-diagnostic", diagnosticStamp(source, fallbackId), diagnosticHash(source)].join(":");
+  }
+  function normalizedPath(value) {
+    let s = String(value ?? "").trim();
+    if (!s) return "";
+    if (/^file:\/\//i.test(s)) {
+      try {
+        s = decodeURIComponent(new URL(s).pathname);
+        if (/^\/[a-zA-Z]:\//.test(s)) s = s.slice(1);
+      } catch {}
+    }
+    s = s.replace(/\\/g, "/");
+    if (!/^[a-zA-Z]:\//.test(s) && !s.startsWith("/")) {
+      let cwd = "";
+      try {
+        cwd = String(owner?.sessionManager?.getCwd?.() || "");
+      } catch {}
+      if (cwd) s = cwd.replace(/\\/g, "/").replace(/\/+$/, "") + "/" + s;
+    }
+    const parts = [];
+    for (const part of s.split("/")) {
+      if (part === "..") parts.pop();
+      else if (part && part !== ".") parts.push(part);
+    }
+    s = (s.startsWith("/") ? "/" : "") + parts.join("/");
+    return process.platform === "win32" ? s.toLowerCase() : s;
+  }
+  function diagnosticMeta(block, card) {
+    const files = Array.isArray(block.message?.details?.files) ? block.message.details.files : [];
+    const keys = [];
+    let errors = 0;
+    for (const [index, file] of files.entries()) {
+      const key = normalizedPath(file?.path);
+      if (key) {
+        if (!keys.includes(key)) keys.push(key);
+      } else {
+        keys.push("summary:" + index + ":" + String(file?.summary ?? ""));
+      }
+      const messages = Array.isArray(file?.messages) ? file.messages : [];
+      const match = /(\d+)\s*error/i.exec(String(file?.summary ?? ""));
+      let count = match ? Number(match[1]) || 0 : messages.filter((line) => /\[error\]/i.test(String(line))).length;
+      if (!count && file?.errored) count = 1;
+      errors += count;
+    }
+    if (!keys.length) keys.push("card:" + card.summary);
+    return { keys, errors, failed: card.ink === red };
+  }
+  function diagnosticHost(fileKeys) {
+    const want = new Set(fileKeys.filter((key) => key && !key.startsWith("summary:") && !key.startsWith("card:")));
+    const list = [...groups.values()];
+    const touches = (item) => {
+      if (item.diagnostic || (item.name !== "edit" && item.name !== "write")) return false;
+      const path = normalizedPath(item.args?.path ?? item.args?.file ?? item.what);
+      if (!path) return false;
+      if (want.has(path)) return true;
+      for (const key of want) if (path.endsWith("/" + key) || key.endsWith("/" + path)) return true;
+      return false;
+    };
+    for (let i = list.length - 1; i >= 0; i--) if (list[i].items.some(touches)) return list[i];
+    for (let i = list.length - 1; i >= 0; i--)
+      if (list[i].items.some((x) => !x.diagnostic && (x.name === "edit" || x.name === "write"))) return list[i];
+    return list.at(-1);
+  }
+  function attachDiagnostic(block, card) {
+    const source = block.message ?? {};
+    const key = diagnosticKey(source, block.id);
+    const hash = diagnosticHash(source);
+    const stamp = diagnosticStamp(source, block.id);
+    const meta = diagnosticMeta(block, card);
+    let item = diagItems.get(key);
+    if (item && !(item.group && owns(item.group) && item.group.items.includes(item))) {
+      diagItems.delete(key);
+      item = undefined;
+    }
+    if (!item) {
+      // OMP can rebuild the persisted message (timestamp form, object order),
+      // so the same diagnostic may arrive under a different key.
+      for (const candidate of diagItems.values()) {
+        if (candidate.diagHash !== hash) continue;
+        if (candidate.diagStamp && stamp && candidate.diagStamp !== stamp) continue;
+        if (candidate.group && owns(candidate.group) && candidate.group.items.includes(candidate)) {
+          item = candidate;
+          diagItems.set(key, item);
+          break;
+        }
+      }
+    }
+    if (item) {
+      if (item.card?.summary !== card.summary || item.card?.ink !== card.ink) {
+        item.card = card;
+        item.errorCount = meta.errors;
+        item.errored = meta.failed;
+        item.cache = undefined;
+        refresh(item.group);
+      }
+      return item;
+    }
+    const hint = diagHints.get(key);
+    if (hint === null) return undefined;
+    const group = hint && owns(hint) && hint.items?.length ? hint : diagnosticHost(meta.keys);
+    if (!group || !owns(group)) return undefined;
+    item = {
+      id: block.id,
+      diagnostic: true,
+      name: "diagnostics",
+      en,
+      group,
+      done: true,
+      error: false,
+      open: false,
+      offset: 0,
+      card,
+      errored: meta.failed,
+      errorCount: meta.errors,
+      fileKeys: meta.keys,
+      diagHash: hash,
+      diagStamp: stamp,
+    };
+    group.items.push(item);
+    diagItems.set(key, item);
+    indexChanged();
+    refresh(group);
+    return item;
   }
 
   // OMP's transcript presenter cache compares these presentations by JSON.
@@ -3309,7 +3509,17 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       // custom_message entry gives load(). Repaints of the same block keep
       // the run intact.
       const m = block.message;
-      if (!wasSeen && block.type === "message" && m?.display && (m.role === "custom" || m.role === "hookMessage"))
+      if (
+        !wasSeen &&
+        block.type === "message" &&
+        m?.display &&
+        (m.role === "custom" || m.role === "hookMessage") &&
+        m.customType !== "lsp-late-diagnostic"
+      )
+        last = undefined;
+      // A rule notice only separates runs when OMP actually draws the event
+      // block; silent developer-role reminders leave no row between calls.
+      else if (!wasSeen && block.type === "event" && block.event?.type === "ttsr_triggered" && block.event.rules?.length)
         last = undefined;
       seenIds.add(block.id);
     }
@@ -3319,6 +3529,10 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     if (nativeExpanded && block?.id) return "full";
     const card = recordCard(block, en, formatParty);
     if (card && block.id) {
+      if (card.diagnostic) {
+        if (attachDiagnostic(block, card)) return "hidden";
+        if (!wasSeen) last = undefined;
+      }
       if (card.todoError) todoErrors.add(card.todoError);
       const key = noticeKey(block);
       let item = records.get(key);
@@ -3442,15 +3656,16 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       running = 0;
     for (const entry of g.items) {
       const k = category(entry);
-      counts.set(k, (counts.get(k) ?? 0) + 1);
+      if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
       if (entry.error) failed++;
       if (!entry.done) running++;
     }
-    const files = g.items.filter((x) => x.name === "edit" || isFileWrite(x));
+    const ops = g.items.filter((entry) => !entry.diagnostic);
+    const files = ops.filter((x) => x.name === "edit" || isFileWrite(x));
     const unit =
-      files.length || g.items.some((x) => structured(x) || sessionVerbs.has(x.name)) ? (en ? " actions" : " 项操作") : en ? " commands" : " 条命令";
+      files.length || ops.some((x) => structured(x) || sessionVerbs.has(x.name)) ? (en ? " actions" : " 项操作") : en ? " commands" : " 条命令";
     const label = [
-      span((g.open ? "▾ " : "▸ ") + g.items.length + unit, blue),
+      span((g.open ? "▾ " : "▸ ") + ops.length + unit, blue),
       span("  #" + g.seq + "  ", muted),
     ];
     if (!g.open && g.items.some(elevated)) label.push(span(en ? "Admin requested  " : "含管理员请求  ", amber));
@@ -3461,8 +3676,15 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
       diffLabel(label, files[0]);
       label.push(span("  ", muted));
     }
+    const diagErrors = g.items.reduce((n, entry) => n + (entry.diagnostic ? entry.errorCount || 0 : 0), 0);
     if (counts.size === 1) label.push(span(category(item), muted));
-    else label.push(span([...counts].map(([k, n]) => k + " " + n).join(" · "), muted));
+    else
+      label.push(
+        span(
+          [...counts].map(([k, n]) => k + " " + n).join(" · ") + (diagErrors > 0 ? " · " + diagErrors + " error(s)" : ""),
+          muted,
+        ),
+      );
     if (look?.labels) label[0].look = groupLook(g, en);
     revisioned(label);
     if (!g.open) return { compact: { label } };

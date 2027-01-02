@@ -319,7 +319,6 @@ test("rules stay one row, merge on the same id and never join a command group ac
   call("bash", "before");
   const rule = Object.freeze({ name: "ts-no-tiny-functions", description: "Use inline expressions" });
   const event = { type: "ttsr_triggered", rules: [rule] };
-  fire(event.type, event);
   const view = (value = event) => draw({ type: "event", id: "ttsr_triggered:3", event: value });
   expect(labelText(view())).toContain("⚠ 规则  ts-no-tiny-functions");
   expect(view().compact.rows).toBeUndefined();
@@ -754,28 +753,41 @@ test("starting a standalone card does not split the commands already placed afte
   }
 });
 
-test("a rule raised during a reply separates the following commands from the triggering edit", () => {
+test("a silent rule reminder never splits a run; only a visible rule notice does", () => {
   const before = run(["before"]);
   const edit = { role: "assistant", content: [{ type: "toolCall", id: "edit", name: "edit", arguments: { path: "sample.ts" } }] };
   const after = run(["after"]);
+  const reminder = { role: "developer", content: [{ type: "text", text: "rule reminder" }], timestamp: 21 };
   const live = setup("en");
   live.fire("message_end", { message: before });
-  live.fire("message_start", { message: edit });
-  live.fire("ttsr_triggered", { rules: [{ name: "sample" }] });
   live.fire("message_end", { message: edit });
   live.call("edit", "edit");
+  live.fire("message_end", { message: reminder });
   live.fire("message_end", { message: after });
   const history = [
     { type: "message", message: before }, { type: "message", message: edit },
-    { type: "ttsr_injection", injectedRules: ["sample"] }, { type: "message", message: after },
+    { type: "ttsr_injection", injectedRules: ["sample"] }, { type: "message", message: reminder },
+    { type: "message", message: after },
   ];
   const restored = setup("en", { getBranch: () => history });
   for (const s of [live, restored]) {
-    expect(labelText(s.show("bash", "before"))).toContain("2 actions  #1");
+    expect(labelText(s.show("bash", "before"))).toContain("3 actions  #1");
     expect(s.show("edit", "edit")).toBe("hidden");
-    expect(labelText(s.show("bash", "after"))).toContain("#2.1");
+    expect(s.show("bash", "after")).toBe("hidden");
     s.fire("session_shutdown");
   }
+  // A rule notice that is actually drawn still keeps following calls in a
+  // new group below it.
+  const shown = setup("en");
+  shown.fire("message_end", { message: before });
+  shown.fire("message_end", { message: edit });
+  shown.call("edit", "edit");
+  const notice = shown.draw({ type: "event", id: "ttsr_triggered:1", event: { type: "ttsr_triggered", rules: [{ name: "sample" }] } });
+  expect(labelText(notice)).toContain("Rule");
+  shown.fire("message_end", { message: after });
+  expect(labelText(shown.show("bash", "before"))).toContain("2 actions  #1");
+  expect(labelText(shown.show("bash", "after"))).toContain("#2.1");
+  shown.fire("session_shutdown");
 });
 
 // OMP draws nothing for a hidden custom message (a mid-run todo nudge, an
@@ -791,6 +803,95 @@ test("a hidden custom message never splits a run, live or restored, while a visi
     expect(heads(live.show, ["a", "b", "c"])).toEqual(expected);
     expect(heads(restored.show, ["a", "b", "c"])).toEqual(expected);
   }
+});
+
+test("late diagnostics fold into the mutation's group as an expandable item, live and restored", () => {
+  const writeCall = {
+    role: "assistant",
+    timestamp: 10,
+    content: [{ type: "toolCall", id: "w", name: "write", arguments: { path: "src/a.ts", content: "x" } }],
+  };
+  const writeResult = {
+    role: "toolResult",
+    toolCallId: "w",
+    toolName: "write",
+    content: [{ type: "text", text: "written" }],
+    timestamp: 11,
+  };
+  const diagnostic = {
+    role: "custom",
+    customType: "lsp-late-diagnostic",
+    display: true,
+    content: "fix these",
+    timestamp: 20,
+    details: {
+      files: [
+        { path: "src/a.ts", summary: "11 error(s)", errored: true, messages: ["src/a.ts:1:1 [error] bad type"] },
+      ],
+    },
+  };
+  const block = { type: "message", id: "20", message: diagnostic };
+  const messages = [writeCall, writeResult, diagnostic];
+  const live = setup("en");
+  live.fire("message_end", { message: writeCall });
+  live.fire("message_end", { message: writeResult });
+  const restored = restore(messages);
+  for (const s of [live, restored]) {
+    // Attached diagnostics leave no standalone notice row.
+    expect(s.draw(block)).toBe("hidden");
+    expect(labelText(s.show("write", "w"))).toContain("Diagnostics 1");
+    expect(labelText(s.show("write", "w"))).toContain("11 error(s)");
+    expect(labelText(s.show("write", "w"))).not.toContain("#N");
+    s.toggle("1");
+    const open = bodyText(s.show("write", "w"));
+    expect(open).toContain("#1.2");
+    expect(open).toContain("Diagnostics");
+    expect(open).toContain("11 error(s)");
+    expect(open).not.toContain("bad type");
+    s.toggle("1.2");
+    expect(bodyText(s.show("write", "w"))).toContain("bad type");
+    s.fire("session_shutdown");
+  }
+});
+
+test("a folded late diagnostic keeps following commands in the same run, live and restored", () => {
+  const diagnostic = {
+    role: "custom",
+    customType: "lsp-late-diagnostic",
+    display: true,
+    timestamp: 20,
+    details: { files: [{ path: "src/a.ts", summary: "2 error(s)", errored: true, messages: ["src/a.ts:1:1 [error] bad"] }] },
+  };
+  const live = setup();
+  live.fire("tool_execution_start", { toolCallId: "w", toolName: "write", args: { path: "src/a.ts", content: "x" } });
+  live.fire("tool_execution_end", { toolCallId: "w", result: { content: [{ type: "text", text: "ok" }] } });
+  expect(live.draw({ type: "message", id: "20", message: diagnostic })).toBe("hidden");
+  live.call("bash", "b");
+  expect(live.show("bash", "b")).toBe("hidden");
+  expect(labelText(live.show("write", "w"))).toContain("诊断 1");
+  live.toggle("1");
+  const open = bodyText(live.show("write", "w"));
+  expect(open).toContain("#1.2");
+  expect(open).toContain("#1.3");
+  live.fire("session_shutdown");
+  const history = [
+    { role: "assistant", timestamp: 10, content: [{ type: "toolCall", id: "w", name: "write", arguments: { path: "src/a.ts", content: "x" } }] },
+    { role: "toolResult", toolCallId: "w", toolName: "write", content: [{ type: "text", text: "ok" }], timestamp: 11 },
+    diagnostic,
+    { role: "assistant", timestamp: 22, content: [{ type: "toolCall", id: "b", name: "bash", arguments: { command: "echo b" } }] },
+    { role: "toolResult", toolCallId: "b", toolName: "bash", content: [{ type: "text", text: "b" }], timestamp: 23 },
+  ];
+  const restored = restore(history);
+  // load() attaches restored diagnostics before the message block is asked
+  // for, so a reload or retained presenter cache cannot drop the item.
+  expect(labelText(restored.show("write", "w"))).toContain("Diagnostics 1");
+  expect(restored.draw({ type: "message", id: "20", message: diagnostic })).toBe("hidden");
+  expect(restored.show("bash", "b")).toBe("hidden");
+  restored.toggle("1");
+  const rows = bodyText(restored.show("write", "w"));
+  expect(rows).toContain("#1.2");
+  expect(rows).toContain("#1.3");
+  restored.fire("session_shutdown");
 });
 
 // Buddy's stay-silent tool registers empty native renderers, so the fold

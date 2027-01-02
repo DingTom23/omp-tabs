@@ -790,3 +790,37 @@ test("streaming draft guards: held groups stay untouched, ambiguous writes stay 
   expect(s.refreshed).not.toContain("w2");
   s.fire("session_shutdown");
 });
+
+test("late diagnostics fold into the group and paint as a row with a header summary", async () => {
+  const s = setup("zh");
+  await s.fire("session_start");
+  s.fire("tool_execution_start", { toolCallId: "w", toolName: "write", args: { path: "src/a.ts", content: "x" } });
+  s.fire("tool_execution_end", { toolCallId: "w", result: { content: [{ type: "text", text: "ok" }] } });
+  s.fire("tool_execution_start", { toolCallId: "b", toolName: "bash", args: { command: "go test ./..." } });
+  s.fire("tool_execution_end", { toolCallId: "b", result: { content: [{ type: "text", text: "ok" }] } });
+  const diagnostic = {
+    role: "custom",
+    customType: "lsp-late-diagnostic",
+    display: true,
+    timestamp: 20,
+    content: "fix",
+    details: { files: [{ path: "src/a.ts", summary: "11 error(s)", errored: true, messages: ["src/a.ts:1:1 [error] bad type"] }] },
+  };
+  expect(s.present({ type: "message", id: "20", message: diagnostic })).toBe("hidden");
+  const open = s.text("w").join("\n");
+  expect(open).toContain("写入 1 个文件");
+  expect(open).toContain("运行 1 条命令");
+  expect(open).toContain("诊断 1 个文件 · 11 error(s)");
+  expect(open).toContain("#1 ▾");
+  expect(open).toContain("诊断  1 个文件 · 11 error(s)");
+  expect(open).toContain("#1.3 ▸");
+  expect(open).not.toContain("#N");
+  s.toggle("1");
+  expect(s.text("w").join("\n")).toContain("诊断 1 个文件 · 11 error(s)  src/a.ts  #1 ▸");
+  s.toggle("1");
+  s.toggle("1.3");
+  const detail = s.text("w").join("\n");
+  expect(detail).toContain("src/a.ts");
+  expect(detail).toContain("bad type");
+  s.fire("session_shutdown");
+});
