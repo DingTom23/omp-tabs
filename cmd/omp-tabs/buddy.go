@@ -516,6 +516,7 @@ func (a *app) retryCachedBuddy(now time.Time) bool {
 		a.buddyRetryAt = now.Add(delay)
 		return false
 	}
+	b.attached = true
 	a.noteBuddyInsertedLeft(false)
 	a.tabs = slices.Insert(a.tabs, 0, b)
 	if a.active != nil {

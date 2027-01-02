@@ -1973,6 +1973,23 @@ func TestBuddyActiveCheckpointAndDirectRestore(t *testing.T) {
 	if rOrd.tabs[0].id != cfg.SessionID || !rOrd.tabs[0].cachedBuddy {
 		t.Fatalf("deferred Buddy tab = %+v", rOrd.tabs[0])
 	}
+	// The background-started Buddy must be attached when inserted into the
+	// tab list: flushTabOutput drops PTY bytes for unattached tabs, so a
+	// missing flag leaves Buddy's pane permanently blank.
+	buddyTab := rOrd.tabs[0]
+	if !buddyTab.attached {
+		t.Fatalf("deferred Buddy tab was inserted unattached: %+v", buddyTab)
+	}
+	rOrd.active = buddyTab
+	rOrd.dirty = false
+	if err := rOrd.flushTabOutput(buddyTab, []byte("buddy-visible-render"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !buddyTab.painted || !rOrd.dirty || !strings.Contains(buddyTab.vt.Render(), "buddy-visible-render") {
+		t.Fatalf("deferred Buddy output was dropped: painted=%v dirty=%v render=%q", buddyTab.painted, rOrd.dirty, buddyTab.vt.Render())
+	}
+	rOrd.active = rOrd.tabs[1]
+	rOrd.dirty = false
 	// learnBuddySessionDir with the same directory stays a no-op for a healthy
 	// Buddy.
 	rOrd.learnBuddySessionDir(sessionDir)
