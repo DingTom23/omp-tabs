@@ -1459,7 +1459,7 @@ func (a *app) pointer(p pointer) {
 			a.clearPanelHover()
 			a.clearFindHover()
 			a.clearActivityHover()
-	a.clearGirlHover()
+			a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1471,7 +1471,7 @@ func (a *app) pointer(p pointer) {
 			a.clearPanelHover()
 			a.clearFindHover()
 			a.clearActivityHover()
-	a.clearGirlHover()
+			a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1483,7 +1483,7 @@ func (a *app) pointer(p pointer) {
 			a.clearPanelHover()
 			a.clearFindHover()
 			a.clearActivityHover()
-	a.clearGirlHover()
+			a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1498,7 +1498,7 @@ func (a *app) pointer(p pointer) {
 			a.clearPanelHover()
 			a.clearFindHover()
 			a.clearActivityHover()
-	a.clearGirlHover()
+			a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1510,7 +1510,7 @@ func (a *app) pointer(p pointer) {
 		if a.side.open && p.x <= a.side.width {
 			a.clearFindHover()
 			a.clearActivityHover()
-	a.clearGirlHover()
+			a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1521,7 +1521,7 @@ func (a *app) pointer(p pointer) {
 		if a.scrollCols > 0 && p.x > a.panelOffset()+a.w {
 			a.clearFindHover()
 			a.clearActivityHover()
-	a.clearGirlHover()
+			a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
@@ -1529,7 +1529,7 @@ func (a *app) pointer(p pointer) {
 		}
 		if a.find != nil {
 			a.clearActivityHover()
-	a.clearGirlHover()
+			a.clearGirlHover()
 			if a.active != nil {
 				a.setCardHover(a.active, "")
 			}
