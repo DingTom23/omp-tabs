@@ -47,10 +47,11 @@ test("all four size tiers decode cleanly with sparse-diff animation frames", () 
   expect(GIRL_FRAMES).toContain("front");
   expect(GIRL_FRAMES).toContain("front_push");
   expect(GIRL_FRAMES).toContain("front_glint2");
-  expect(GIRL_FRAMES).toContain("tilt");
   expect(GIRL_FRAMES).toContain("side_3q");
+  expect(GIRL_FRAMES).toContain("side_3q_wink");
   expect(GIRL_FRAMES).toContain("side_3q_blink");
   expect(GIRL_FRAMES).toContain("side_3q_sway");
+  expect(GIRL_FRAMES).toContain("side_3q_sway_r");
 
   for (const tier of ["sm", "md", "lg", "xl"] as const) {
     const art = GIRL_ART[tier];
@@ -143,5 +144,5 @@ test("default export installs /girl for standalone extension usage", () => {
   const registered: string[] = [];
   expect(girlExtension({ registerCommand: (name: string) => registered.push(name) })).toBe(true);
   expect(registered).toEqual(["girl"]);
-  expect(GIRL_KEY_POSES).toEqual(["front", "tilt", "side_3q"]);
+  expect(GIRL_KEY_POSES).toEqual(["front", "front_push", "side_3q", "side_3q_wink"]);
 });

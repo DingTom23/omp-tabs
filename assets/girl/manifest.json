@@ -1,10 +1,12 @@
 {
-  "version": 3,
-  "description": "Bookworm girl 2D TUI art manifest: aligned key poses, glasses-push glint & idle blink/sway frames, camera crops, size tiers up to XL, and welcome/icon modes.",
+  "version": 4,
+  "description": "Bookworm girl 2D TUI art manifest: OKLab color-harmonized key poses (front, glasses-push, 3/4 glance), playful wink & bouncy ahoge idle loop, and welcome/icon modes.",
   "render": {
     "saturationBoost": 1.14,
     "alphaThreshold": 0.45,
     "despeckleMinPixels": 3,
+    "colorAnchorFrame": "side_3q",
+    "colorMatchStrength": 0.82,
     "runtimePaletteColors": 128,
     "runtimeCrop": "mid"
   },
@@ -20,7 +22,8 @@
       "label": "扶眼镜",
       "source": "sources/front_push.png",
       "anchor": [440, 395],
-      "unit": 334
+      "unit": 334,
+      "keyPose": true
     },
     "front_glint1": {
       "label": "镜片反光1",
@@ -36,18 +39,19 @@
       "unit": 334,
       "diffBase": "front_push"
     },
-    "tilt": {
-      "label": "歪头",
-      "source": "sources/tilt.png",
-      "anchor": [530, 433],
-      "unit": 468,
-      "keyPose": true
-    },
     "side_3q": {
       "label": "3/4回眸",
       "source": "sources/side_3q.png",
       "anchor": [432, 382],
       "unit": 356,
+      "keyPose": true
+    },
+    "side_3q_wink": {
+      "label": "俏皮眨眼",
+      "source": "sources/side_3q_wink.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q",
       "keyPose": true
     },
     "side_3q_halfblink": {
@@ -65,8 +69,15 @@
       "diffBase": "side_3q"
     },
     "side_3q_sway": {
-      "label": "呆毛微晃",
+      "label": "呆毛左晃",
       "source": "sources/side_3q_sway.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_sway_r": {
+      "label": "呆毛右晃",
+      "source": "sources/side_3q_sway_r.png",
       "anchor": [432, 382],
       "unit": 356,
       "diffBase": "side_3q"
@@ -80,13 +91,14 @@
     }
   },
   "entrance": [
-    { "frame": "front", "ms": 620 },
-    { "frame": "front_push", "ms": 220 },
-    { "frame": "front_glint1", "ms": 110 },
-    { "frame": "front_glint2", "ms": 140 },
-    { "frame": "front_push", "ms": 240 },
-    { "frame": "front", "ms": 220 },
-    { "frame": "tilt", "ms": 460 },
+    { "frame": "front", "ms": 540 },
+    { "frame": "front_push", "ms": 200 },
+    { "frame": "front_glint1", "ms": 100 },
+    { "frame": "front_glint2", "ms": 150 },
+    { "frame": "front_push", "ms": 200 },
+    { "frame": "front", "ms": 170 },
+    { "frame": "side_3q", "ms": 260 },
+    { "frame": "side_3q_wink", "ms": 380 },
     { "frame": "side_3q", "ms": 0 }
   ],
   "idle": {
@@ -96,9 +108,27 @@
         "name": "blink",
         "weight": 5,
         "steps": [
-          { "frame": "side_3q_halfblink", "ms": 65 },
-          { "frame": "side_3q_blink", "ms": 115 },
-          { "frame": "side_3q_halfblink", "ms": 65 },
+          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "side_3q_blink", "ms": 110 },
+          { "frame": "side_3q_halfblink", "ms": 60 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      },
+      {
+        "name": "ahoge_bounce",
+        "weight": 4,
+        "steps": [
+          { "frame": "side_3q_sway", "ms": 190 },
+          { "frame": "side_3q_sway_r", "ms": 210 },
+          { "frame": "side_3q_sway", "ms": 170 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      },
+      {
+        "name": "wink",
+        "weight": 2,
+        "steps": [
+          { "frame": "side_3q_wink", "ms": 340 },
           { "frame": "side_3q", "ms": 0 }
         ]
       },
@@ -107,20 +137,12 @@
         "weight": 2,
         "steps": [
           { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q_blink", "ms": 90 },
+          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q", "ms": 130 },
+          { "frame": "side_3q_halfblink", "ms": 55 },
           { "frame": "side_3q_blink", "ms": 95 },
           { "frame": "side_3q_halfblink", "ms": 55 },
-          { "frame": "side_3q", "ms": 140 },
-          { "frame": "side_3q_halfblink", "ms": 55 },
-          { "frame": "side_3q_blink", "ms": 100 },
-          { "frame": "side_3q_halfblink", "ms": 55 },
-          { "frame": "side_3q", "ms": 0 }
-        ]
-      },
-      {
-        "name": "sway",
-        "weight": 3,
-        "steps": [
-          { "frame": "side_3q_sway", "ms": 520 },
           { "frame": "side_3q", "ms": 0 }
         ]
       },
@@ -128,13 +150,13 @@
         "name": "glint",
         "weight": 1,
         "steps": [
-          { "frame": "side_3q_glint", "ms": 180 },
+          { "frame": "side_3q_glint", "ms": 190 },
           { "frame": "side_3q", "ms": 0 }
         ]
       }
     ],
-    "minIntervalMs": 2600,
-    "maxIntervalMs": 4600
+    "minIntervalMs": 2400,
+    "maxIntervalMs": 4200
   },
   "crops": {
     "mid": {

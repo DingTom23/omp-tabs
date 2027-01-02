@@ -57,6 +57,55 @@ def srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
     return np.stack([L, a, b_], axis=-1)
 
 
+def oklab_to_srgb(lab: np.ndarray) -> np.ndarray:
+    L, a, b_ = lab[..., 0], lab[..., 1], lab[..., 2]
+    l_ = L + 0.3963377774 * a + 0.2158037573 * b_
+    m_ = L - 0.1055613458 * a - 0.0638541728 * b_
+    s_ = L - 0.0894841775 * a - 1.2914855480 * b_
+    l = l_ ** 3
+    m = m_ ** 3
+    s = s_ ** 3
+    r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    lin = np.clip(np.stack([r, g, b], axis=-1), 0.0, 1.0)
+    return np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * (lin ** (1.0 / 2.4)) - 0.055)
+
+
+def compute_oklab_stats(img: Image.Image) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.asarray(img.convert("RGBA"), dtype=np.float32)
+    vis = arr[:, :, 3] >= 180
+    lab = srgb_to_oklab(arr[vis, :3] / 255.0)
+    return lab.mean(axis=0), np.maximum(lab.std(axis=0), 1e-4)
+
+
+def harmonize_oklab_color(
+    img: Image.Image, target_mean: np.ndarray, target_std: np.ndarray, strength: float
+) -> Image.Image:
+    """Gently align a frame's exposure and color temperature to the anchor frame in OKLab."""
+    if strength <= 0.0:
+        return img
+    arr = np.asarray(img.convert("RGBA"), dtype=np.float32)
+    vis = arr[:, :, 3] >= 20
+    if not np.any(vis):
+        return img
+    src_mean, src_std = compute_oklab_stats(img)
+    lab = srgb_to_oklab(arr[:, :, :3] / 255.0)
+    # Match chroma shift & lightness mean/contrast softly so frames never pop in color temperature
+    scale = np.array([
+        1.0 + strength * 0.65 * ((target_std[0] / src_std[0]) - 1.0),
+        1.0 + strength * 0.50 * ((target_std[1] / src_std[1]) - 1.0),
+        1.0 + strength * 0.50 * ((target_std[2] / src_std[2]) - 1.0),
+    ], dtype=np.float32)
+    shift = strength * (target_mean - src_mean)
+    adj = (lab - src_mean[None, None, :]) * scale[None, None, :] + src_mean[None, None, :] + shift[None, None, :]
+    adj[:, :, 0] = np.clip(adj[:, :, 0], 0.0, 1.0)
+    rgb = np.clip(oklab_to_srgb(adj) * 255.0, 0.0, 255.0)
+    out = arr.copy()
+    out[vis, :3] = rgb[vis]
+    return Image.fromarray(out.astype(np.uint8), "RGBA")
+
+
 def despeckle_mask(mask: np.ndarray, min_pixels: int) -> np.ndarray:
     if min_pixels <= 1:
         return mask
@@ -356,6 +405,9 @@ def main() -> None:
     for frame_id, fcfg in manifest["frames"].items():
         sources[frame_id] = Image.open(ASSET_DIR / fcfg["source"]).convert("RGBA")
 
+    color_anchor = manifest["render"].get("colorAnchorFrame")
+    color_strength = float(manifest["render"].get("colorMatchStrength", 0.0))
+
     key_poses = [fid for fid, fcfg in manifest["frames"].items() if fcfg.get("keyPose")]
 
     compiled_preview = {
@@ -380,9 +432,40 @@ def main() -> None:
 
         cropped_by_frame: dict[str, Image.Image] = {}
         for frame_id, fcfg in manifest["frames"].items():
-            cropped = aligned_crop(sources[frame_id], tuple(fcfg["anchor"]), float(fcfg["unit"]), ccfg)
+            cropped_by_frame[frame_id] = aligned_crop(sources[frame_id], tuple(fcfg["anchor"]), float(fcfg["unit"]), ccfg)
+
+        # Harmonize exposure & color temperature across distinct source illustrations in OKLab
+        if color_anchor and color_anchor in cropped_by_frame and color_strength > 0.0:
+            anchor_mean, anchor_std = compute_oklab_stats(cropped_by_frame[color_anchor])
+            # Reuse the base frame's exact stats for diff-derived frames so diff cells stay pixel-locked!
+            base_stats: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            for frame_id, fcfg in manifest["frames"].items():
+                if not fcfg.get("diffBase"):
+                    base_stats[frame_id] = compute_oklab_stats(cropped_by_frame[frame_id])
+            for frame_id, fcfg in manifest["frames"].items():
+                base_id = fcfg.get("diffBase") or frame_id
+                if base_id == color_anchor:
+                    continue
+                src_m, src_s = base_stats[base_id]
+                # Apply the exact same OKLab transform as its base frame
+                arr = np.asarray(cropped_by_frame[frame_id].convert("RGBA"), dtype=np.float32)
+                vis = arr[:, :, 3] >= 20
+                lab = srgb_to_oklab(arr[:, :, :3] / 255.0)
+                scale = np.array([
+                    1.0 + color_strength * 0.65 * ((anchor_std[0] / src_s[0]) - 1.0),
+                    1.0 + color_strength * 0.50 * ((anchor_std[1] / src_s[1]) - 1.0),
+                    1.0 + color_strength * 0.50 * ((anchor_std[2] / src_s[2]) - 1.0),
+                ], dtype=np.float32)
+                shift = color_strength * (anchor_mean - src_m)
+                adj = (lab - src_m[None, None, :]) * scale[None, None, :] + src_m[None, None, :] + shift[None, None, :]
+                adj[:, :, 0] = np.clip(adj[:, :, 0], 0.0, 1.0)
+                rgb = np.clip(oklab_to_srgb(adj) * 255.0, 0.0, 255.0)
+                out = arr.copy()
+                out[vis, :3] = rgb[vis]
+                cropped_by_frame[frame_id] = Image.fromarray(out.astype(np.uint8), "RGBA")
+
+        for frame_id, cropped in cropped_by_frame.items():
             cropped.save(crop_dir / f"{frame_id}.png")
-            cropped_by_frame[frame_id] = cropped
 
         for tier_id, tcfg in manifest["tiers"].items():
             rows = int(tcfg["rows"])
@@ -427,7 +510,7 @@ def main() -> None:
                     fg_i = quantize_to_palette(fg_out, fg_v, pal_lab)
                     bg_i = quantize_to_palette(bg_out, bg_v, pal_lab)
                     q_frames[frame_id] = (m_out, fg_i, bg_i)
-                    if tier_id == "xl" and frame_id in ("front", "front_push", "front_glint2", "tilt", "side_3q", "side_3q_blink"):
+                    if tier_id == "xl" and frame_id in ("front", "front_push", "front_glint2", "side_3q", "side_3q_wink", "side_3q_blink"):
                         # Render quantized QA tile so we inspect the EXACT runtime output
                         fg_q = np.where(fg_i[:, :, None] != 255, pal_rgb[np.minimum(fg_i, len(pal_rgb) - 1)], 0)
                         bg_q = np.where(bg_i[:, :, None] != 255, pal_rgb[np.minimum(bg_i, len(pal_rgb) - 1)], 0)

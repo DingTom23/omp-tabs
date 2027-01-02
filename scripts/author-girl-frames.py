@@ -112,11 +112,15 @@ def lens_ring_mask(h: int, w: int, lenses: list[tuple[float, float, float, float
     return ring
 
 
-def synthesize_side_blink(base_img: Image.Image, closure: float) -> Image.Image:
-    """Synthesize pixel-locked eyelid closure on side_3q.png (closure in 0..1).
+def synthesize_side_eyes(base_img: Image.Image, left_mode: str, right_mode: str, sparkle_wink: bool = False) -> Image.Image:
+    """Synthesize pixel-locked eye expressions on side_3q.png.
 
-    Preserves foreground reddish-brown hair strands and ONLY the actual gold wire
-    rim ring so eyelids close cleanly with zero iris or old-lash bleed.
+    Modes per eye ('left' = far eye on image left, 'right' = near eye on image right):
+      - 'open'  : untouched original open eye
+      - 'half'  : smooth half-closed blink in-between
+      - 'blink' : peaceful relaxed downward-arc closed blink
+      - 'wink'  : playful happy upward-curved anime wink (^ arc + soft blush boost)
+    Preserves foreground chestnut hair bangs and the thin gold glasses rim on top.
     """
     orig = np.asarray(base_img.convert("RGBA"), dtype=np.float32)
     h, w, _ = orig.shape
@@ -128,59 +132,69 @@ def synthesize_side_blink(base_img: Image.Image, closure: float) -> Image.Image:
         (439.0, 391.0, 47.0, 26.0, -6.0),
     ]
     in_rim_ring = lens_ring_mask(h, w, side_lenses)
-    # Metallic gold rim ONLY within the lens wire band (plus bridge between lenses)
-    in_bridge = (np.mgrid[0:h, 0:w][0] >= 378) & (np.mgrid[0:h, 0:w][0] <= 406) & (np.mgrid[0:h, 0:w][1] >= 348) & (np.mgrid[0:h, 0:w][1] <= 400)
-    is_gold_rim = (in_rim_ring | in_bridge) & ((r - b) > 35) & ((g - b) > 25) & (r > 85) & (r < 235)
+    yy_i, xx_i = np.mgrid[0:h, 0:w]
+    in_bridge = (yy_i >= 378) & (yy_i <= 406) & (xx_i >= 348) & (xx_i <= 400)
+    # Warm metallic gold has R > G (unlike olive-green iris where G >= R)
+    is_gold_rim = (in_rim_ring | in_bridge) & (r > g * 1.04) & ((r - b) > 35) & ((g - b) > 22) & (r > 95) & (r < 235)
 
-    eyes = [
+    eye_defs = [
         # Far eye (left side of image)
         {
+            "mode": left_mode,
             "x0": 284, "x1": 356,
             "y_top": 344, "y_bot": 394,
-            "y_closed": 376, "arch": -4.0, "wing_l": -4.0, "wing_r": -1.0,
+            "y_closed": 376, "y_wink": 368,
+            "arch": -4.0, "wink_arch": 11.5,
+            "wing_l": -4.0, "wing_r": -1.0,
             "lash_w": 6.5, "crease_dy": -13.0,
+            "blush_c": (318.0, 408.0),
         },
         # Near eye (right side of image)
         {
+            "mode": right_mode,
             "x0": 420, "x1": 518,
             "y_top": 329, "y_bot": 385,
-            "y_closed": 365, "arch": -5.0, "wing_l": -2.0, "wing_r": -6.0,
-            "lash_w": 7.5, "crease_dy": -15.0,
+            "y_closed": 365, "y_wink": 358,
+            "arch": -5.0, "wink_arch": 13.5,
+            "wing_l": -2.0, "wing_r": -6.0,
+            "lash_w": 7.8, "crease_dy": -15.0,
+            "blush_c": (468.0, 398.0),
         },
     ]
 
     lash_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     ed = ImageDraw.Draw(lash_layer)
 
-    # Exact warm peach skin tones sampled from side_3q upper eyelid & cheek
     skin_top = np.array([220.0, 168.0, 148.0])
     skin_mid = np.array([239.0, 194.0, 175.0])
     skin_low = np.array([238.0, 185.0, 166.0])
 
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
 
-    for eye in eyes:
+    for eye in eye_defs:
+        mode = eye["mode"]
+        if mode == "open":
+            continue
+        closure = 0.52 if mode == "half" else 1.0
+        is_wink = mode == "wink"
+
         x0, x1 = eye["x0"], eye["x1"]
         y_top, y_bot = eye["y_top"], eye["y_bot"]
-        y_closed = eye["y_closed"]
+        y_target = eye["y_wink"] if is_wink else eye["y_closed"]
         cx = 0.5 * (x0 + x1)
         rx = 0.5 * (x1 - x0)
 
-        y_lid_curr = y_top + closure * (y_closed - y_top)
-
+        y_lid_curr = y_top + closure * (y_target - y_top)
         t = (xx - cx) / max(rx, 1.0)
         in_x = np.abs(t) <= 1.10
-        # Cover cleanly above the entire original dark upper eyelash arch
         y_socket_top = (y_top - 11.0) + 22.0 * (t ** 2)
-        arch_amp = (1.0 - closure) * 14.0 + closure * eye["arch"]
-        tilt_wing = np.where(t < 0, eye["wing_l"] * (-t), eye["wing_r"] * t) * closure
+        arch_amp = eye["wink_arch"] if is_wink else ((1.0 - closure) * 14.0 + closure * eye["arch"])
+        tilt_wing = 0.0 if is_wink else (np.where(t < 0, eye["wing_l"] * (-t), eye["wing_r"] * t) * closure)
         y_lid_edge = y_lid_curr - arch_amp * (1.0 - t ** 2) + tilt_wing
         y_socket_bot = (y_bot + 4.0) - 10.0 * (t ** 2)
-
-        y_cover_bot = np.where(closure >= 0.90, np.maximum(y_lid_edge + 18.0, y_socket_bot), y_lid_edge + 2.0)
+        y_cover_bot = np.where(closure >= 0.90, np.maximum(y_lid_edge + 20.0, y_socket_bot), y_lid_edge + 2.0)
 
         in_lid = in_x & (yy >= y_socket_top) & (yy <= y_cover_bot)
-        # Protect ONLY genuine chestnut bangs (mid-bright reddish-brown, NOT dark eyelashes)
         is_bang_hair = (yy < y_top + 10) & (r > 82) & ((r - g) > 28) & (r < 175) & (g < 120)
         in_lid &= (~is_bang_hair)
 
@@ -191,12 +205,21 @@ def synthesize_side_blink(base_img: Image.Image, closure: float) -> Image.Image:
         )
 
         edge_dist = np.minimum(yy - y_socket_top, y_cover_bot - yy)
-        x_fade = np.clip((1.08 - np.abs(t)) / 0.18, 0.0, 1.0)
+        x_fade = np.clip((1.10 - np.abs(t)) / 0.18, 0.0, 1.0)
         patch_alpha = np.where(in_lid, np.clip(edge_dist / 4.5, 0.0, 1.0) * x_fade, 0.0)
         patch_alpha = np.where(is_gold_rim, 0.0, patch_alpha)
 
         for c in range(3):
             out[:, :, c] = out[:, :, c] * (1.0 - patch_alpha) + lid_rgb[:, :, c] * patch_alpha
+
+        # Subtle extra rosy cheek blush underneath a playful wink!
+        if is_wink:
+            bx, by = eye["blush_c"]
+            blush_g = np.exp(-(((xx - bx) / 42.0) ** 2 + ((yy - by) / 22.0) ** 2)) * 0.22
+            blush_g = np.where(is_gold_rim | (orig[:, :, 3] < 200), 0.0, blush_g)
+            blush_rgb = np.array([235.0, 128.0, 128.0])
+            for c in range(3):
+                out[:, :, c] = out[:, :, c] * (1.0 - blush_g) + blush_rgb[c] * blush_g
 
         steps = 44
         pts_top = []
@@ -204,23 +227,27 @@ def synthesize_side_blink(base_img: Image.Image, closure: float) -> Image.Image:
         for i in range(steps + 1):
             ti = -1.00 + 2.00 * (i / steps)
             xi = cx + ti * rx
-            arch_val = (1.0 - closure) * 14.0 + closure * eye["arch"]
-            wing = (eye["wing_l"] * (-ti) if ti < 0 else eye["wing_r"] * ti) * closure
-            yi = y_lid_curr - arch_val * (1.0 - ti * ti) + wing
-            profile = max(0.12, math.sin(math.pi * (i / steps)) ** 0.72)
-            half_t = eye["lash_w"] * 0.5 * profile
+            if is_wink:
+                # Playful happy curved "^" wink arc (slightly lifted outer tip!)
+                yi = y_lid_curr - eye["wink_arch"] * (1.0 - ti * ti) - 3.0 * ti
+            else:
+                arch_val = (1.0 - closure) * 14.0 + closure * eye["arch"]
+                wing = (eye["wing_l"] * (-ti) if ti < 0 else eye["wing_r"] * ti) * closure
+                yi = y_lid_curr - arch_val * (1.0 - ti * ti) + wing
+            profile = max(0.14, math.sin(math.pi * (i / steps)) ** 0.72)
+            half_t = eye["lash_w"] * (0.58 if is_wink else 0.50) * profile
             pts_top.append((xi, yi - half_t))
             pts_bot.append((xi, yi + half_t))
 
-        ed.polygon(pts_top + list(reversed(pts_bot)), fill=(48, 28, 26, 245))
-        # Soft thin double-eyelid crease above lash
+        ed.polygon(pts_top + list(reversed(pts_bot)), fill=(48, 28, 26, 248))
+        # Cute subtle crease above closed/winked lash
         crease_pts = []
         for i in range(5, steps - 4):
             ti = -1.0 + 2.0 * (i / steps)
-            xi = cx + ti * rx * 0.82
-            yi = y_lid_curr + eye["crease_dy"] - 5.0 * (1.0 - ti * ti)
+            xi = cx + ti * rx * 0.78
+            yi = y_lid_curr + eye["crease_dy"] - (9.0 if is_wink else 5.0) * (1.0 - ti * ti)
             crease_pts.append((xi, yi))
-        ed.line(crease_pts, fill=(182, 134, 116, 135), width=2)
+        ed.line(crease_pts, fill=(182, 134, 116, 125), width=2)
 
     lash_layer = lash_layer.filter(ImageFilter.GaussianBlur(radius=0.7))
     lash_arr = np.asarray(lash_layer, dtype=np.float32)
@@ -229,7 +256,29 @@ def synthesize_side_blink(base_img: Image.Image, closure: float) -> Image.Image:
     for c in range(3):
         out[:, :, c] = out[:, :, c] * (1.0 - la) + lash_arr[:, :, c] * la
 
-    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGBA")
+    img_out = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGBA")
+
+    # Add a tiny playful warm-gold star sparkle beside the winking eye!
+    if sparkle_wink:
+        sx, sy = 530.0, 344.0
+        star = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(star)
+        glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        gd.ellipse([sx - 18, sy - 18, sx + 18, sy + 18], fill=(255, 232, 150, 135))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=7.0))
+        img_out.alpha_composite(glow)
+        r_big, r_mid = 20.0, 4.5
+        pts = [
+            (sx, sy - r_big), (sx + r_mid, sy - r_mid),
+            (sx + r_big, sy), (sx + r_mid, sy + r_mid),
+            (sx, sy + r_big), (sx - r_mid, sy + r_mid),
+            (sx - r_big, sy), (sx - r_mid, sy - r_mid),
+        ]
+        d.polygon(pts, fill=(255, 250, 224, 248))
+        img_out.alpha_composite(star)
+
+    return img_out
 
 
 def synthesize_ahoge_sway(base_img: Image.Image, angle_deg: float = -4.2) -> Image.Image:
@@ -271,15 +320,19 @@ def main() -> None:
     g1.save(SRC_DIR / "front_glint1.png")
     g2.save(SRC_DIR / "front_glint2.png")
 
-    # 2. Side 3/4 blink (halfblink + full blink)
-    hb = synthesize_side_blink(side_3q, closure=0.52)
-    bl = synthesize_side_blink(side_3q, closure=1.0)
+    # 2. Side 3/4 blink (halfblink + full blink) & playful one-eye wink!
+    hb = synthesize_side_eyes(side_3q, "half", "half")
+    bl = synthesize_side_eyes(side_3q, "blink", "blink")
+    wink = synthesize_side_eyes(side_3q, "open", "wink", sparkle_wink=True)
     hb.save(SRC_DIR / "side_3q_halfblink.png")
     bl.save(SRC_DIR / "side_3q_blink.png")
+    wink.save(SRC_DIR / "side_3q_wink.png")
 
-    # 3. Side 3/4 gentle idle ahoge sway + soft lens shimmer
-    sway = synthesize_ahoge_sway(side_3q, angle_deg=-4.2)
-    sway.save(SRC_DIR / "side_3q_sway.png")
+    # 3. Side 3/4 playful ahoge spring bounce (left & right) + soft lens shimmer
+    sway_l = synthesize_ahoge_sway(side_3q, angle_deg=-5.8)
+    sway_r = synthesize_ahoge_sway(side_3q, angle_deg=4.2)
+    sway_l.save(SRC_DIR / "side_3q_sway.png")
+    sway_r.save(SRC_DIR / "side_3q_sway_r.png")
 
     side_lenses = [
         (314.0, 404.0, 41.0, 25.0, -5.0),
@@ -296,8 +349,8 @@ def main() -> None:
         ("side_open", side_3q, (220, 260, 580, 500)),
         ("side_half", hb, (220, 260, 580, 500)),
         ("side_blink", bl, (220, 260, 580, 500)),
+        ("side_wink", wink, (220, 260, 580, 500)),
         ("side_glint", sglint, (220, 260, 580, 500)),
-        ("side_sway", sway, (180, 10, 560, 260)),
     ]
     tw, th = 360, 240
     cols = 4
@@ -311,7 +364,7 @@ def main() -> None:
         sheet.paste(bg.convert("RGB"), (10 + c_idx * (tw + 10), 10 + r_idx * (th + 10)))
     qa_path = PREVIEW_DIR / "anim-qa.png"
     sheet.save(qa_path)
-    print(f"Authored 6 animation frames & saved QA sheet: {qa_path}")
+    print(f"Authored 8 animation frames & saved QA sheet: {qa_path}")
 
 
 if __name__ == "__main__":

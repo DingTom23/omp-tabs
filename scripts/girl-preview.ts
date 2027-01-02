@@ -372,7 +372,7 @@ function onData(chunk: string) {
   }
   if (chunk === "\x1b[D" || chunk === "\x1bOD" || chunk === ",") return stepManualFrame(-1);
   if (chunk === "\x1b[C" || chunk === "\x1bOC" || chunk === ".") return stepManualFrame(1);
-  if (chunk >= "1" && chunk <= "3") {
+  if (chunk >= "1" && chunk <= "4") {
     clearTimers();
     state.animState = "manual";
     state.frame = KEY_POSES[Number(chunk) - 1] ?? "side_3q";
