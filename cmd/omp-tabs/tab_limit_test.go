@@ -409,7 +409,7 @@ func TestRetireTabOnlyConfirmsWhenApproved(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			tb := &tab{channel: filepath.Join(dir, "tab.close"), done: make(chan struct{})}
+			tb := &tab{process: &os.Process{Pid: -1}, channel: filepath.Join(dir, "tab.close"), done: make(chan struct{})}
 			var mu sync.Mutex
 			confirmed := false
 			stop := make(chan struct{})
@@ -439,11 +439,9 @@ func TestRetireTabOnlyConfirmsWhenApproved(t *testing.T) {
 					time.Sleep(10 * time.Millisecond)
 				}
 			}()
-			retireTab(tb, allow)
+			waited := waitForTabExit(tb, 500*time.Millisecond, allow, nil)
 			if allow {
-				select {
-				case <-tb.done:
-				case <-time.After(1500 * time.Millisecond):
+				if !waited {
 					t.Fatal("approved retirement never confirmed the busy session")
 				}
 				mu.Lock()
@@ -454,7 +452,9 @@ func TestRetireTabOnlyConfirmsWhenApproved(t *testing.T) {
 				}
 				return
 			}
-			time.Sleep(350 * time.Millisecond)
+			if waited {
+				t.Fatal("unapproved retirement exited without confirmation")
+			}
 			mu.Lock()
 			got := confirmed
 			mu.Unlock()

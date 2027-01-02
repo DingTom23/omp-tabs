@@ -109,7 +109,7 @@ func (a *app) evictTab(victim *tab, confirmed bool) int {
 			_ = victim.vt.Close()
 		}
 		if victim.process != nil {
-			retireTab(victim, confirmed)
+			a.retireTab(victim, confirmed)
 		} else {
 			victim.removeChannel()
 		}

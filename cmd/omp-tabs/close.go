@@ -53,7 +53,11 @@ func (a *app) requestTabClose(i int, allowConfirm bool) {
 	a.barDirty = true
 }
 func (a *app) checkClose(now time.Time) {
+	a.pollRetirements()
 	for _, t := range a.tabs {
+		if a.isRetiring(t) {
+			continue
+		}
 		if !t.confirm.IsZero() && now.After(t.confirm) {
 			t.confirm = time.Time{}
 			t.closeHint = ""
@@ -126,8 +130,39 @@ func (a *app) handleX(p pointer) bool {
 }
 
 func (a *app) cleanup() {
-	releaseTabs(a.tabs)
-	shutdownTabs(a.tabs)
+	visible := make([]*tab, 0, len(a.tabs))
+	for _, t := range a.tabs {
+		if t != nil && !a.isRetiring(t) {
+			visible = append(visible, t)
+		}
+	}
+	releaseTabs(visible)
+	pending := make([]*tab, 0, len(a.tabs)+len(a.retiring))
+	seen := make(map[*tab]bool, len(a.tabs)+len(a.retiring))
+	add := func(t *tab) {
+		if t != nil && !seen[t] {
+			seen[t] = true
+			pending = append(pending, t)
+		}
+	}
+	for _, t := range a.tabs {
+		add(t)
+	}
+	for t, job := range a.retiring {
+		job.requestForce()
+		add(t)
+	}
+	_ = shutdownTabs(pending)
+	for _, job := range a.retiring {
+		<-job.done
+	}
+	// Release claims/channels only for tabs whose process tree is gone.
+	for _, t := range pending {
+		if processTreeStopped(t) && (t.channel != "" || t.claim != nil || t.resume != nil) {
+			t.removeChannel()
+		}
+	}
+	a.retiring = nil
 	// Delete only control files created for this instance.
 	for _, t := range a.tabs {
 		if filepath.Dir(t.channel) == a.controlDir {
@@ -140,49 +175,9 @@ func (a *app) cleanup() {
 	_ = os.Remove(a.controlDir)
 }
 
-// retireTab stops a tab that was replaced at the tab limit. It first asks the
-// extension to close normally so OMP can dispose the session cleanly, and
-// falls back to stopping the process tree if the session does not exit in
-// time. Only when allowConfirm reports that the user explicitly approved
-// replacing this tab does it confirm an active turn or draft; an unconfirmed
-// busy reply is never auto-confirmed. The channel and claim are released after
-// the process is gone, so a later open of the same session cannot race it.
-func retireTab(t *tab, allowConfirm bool) {
-	go func() {
-		if t.channel != "" {
-			_ = os.WriteFile(t.channel, []byte(fmt.Sprintf("close %d", time.Now().UnixMilli())), 0600)
-		}
-		confirmed := false
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			select {
-			case <-t.done:
-				t.removeChannel()
-				return
-			default:
-			}
-			if allowConfirm && !confirmed && t.channel != "" {
-				if b, err := os.ReadFile(t.channel); err == nil {
-					if s := string(b); s == "working" || s == "draft" {
-						_ = os.WriteFile(t.channel, []byte(fmt.Sprintf("confirm %d", time.Now().UnixMilli())), 0600)
-						confirmed = true
-					}
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		shutdownTabs([]*tab{t})
-		if t.process != nil {
-			_ = t.process.Kill()
-		}
-		select {
-		case <-t.done:
-		case <-time.After(500 * time.Millisecond):
-		}
-		t.removeChannel()
-	}()
-}
-
+// Tab-limit and Buddy retirement live in terminate.go. A replacement only
+// confirms a busy reply or draft when the user explicitly approved replacing
+// that tab (allowConfirm); an unapproved retirement never auto-confirms.
 // releaseWait covers one close-channel poll (the host checks every 120ms), a
 // confirm round trip when the session is busy, and the following shutdown.
 const releaseWait = 3 * time.Second
@@ -193,7 +188,7 @@ const releaseWait = 3 * time.Second
 // a session that already finished (including one whose last line is a
 // successful buddy_stay_silent) is not reopened as "Previous OMP process
 // exited before completing the turn." A session that does not answer in time
-// is left for shutdownTabs.
+// is left to the shared shutdownTabs fallback.
 func releaseTabs(tabs []*tab) {
 	deadline := time.Now().Add(releaseWait)
 	pending := make([]*tab, 0, len(tabs))
