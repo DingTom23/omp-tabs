@@ -1414,48 +1414,211 @@ function terminalDetail(entry, put, en) {
   else if (!receipt?.output && !entry.error) put(en ? "No new output" : "无新输出", muted);
 }
 
-function detailLines(entry, width, en) {
-  const tall = (process.stdout.rows || 26) >= 30;
-  if (entry.cache?.width === width && entry.cache.tall === tall) return entry.cache.lines;
-  let lines = [];
-  const plain = [];
-  let head = [],
-    outputStart = 0;
-  let remaining = 1024 * 1024;
-  function put(raw, color, prefix, label?) {
-    if (remaining <= 0) return;
-    const s = formatText(String(raw).slice(0, remaining));
-    remaining -= String(raw).length;
-    let lineIndex = 0;
-    for (const line of s.split("\n")) {
-      const lead = prefix?.(lineIndex++) ?? "";
-      const ink = typeof color === "function" ? color(line) : color;
-      const wrapped = wrapLine(lead + line, width);
-      const available = 30000 - lines.length;
-      // Copy the visible detail across pages, without soft wraps, card
-      // borders or ANSI styling. Never include data beyond the preview.
-      const shown = wrapped.length > available ? wrapped.slice(0, available) : wrapped;
-      if (shown.length) plain.push(shown.join(""));
-      if (ink === "rule") lines.push(span("─".repeat(Math.min(width, 16)), "dim"));
-      else if (ink === "shell" && line.length && line.length <= 8192) {
-        const body = line.startsWith("$ ") ? line.slice(2) : line;
-        const first = line.startsWith("$ ") ? "$ " : "";
-        const bodyWidth = Math.max(1, width - Bun.stringWidth(first));
-        wrapSpans(shellRows([body])[0] ?? [], bodyWidth).forEach((row, i) => {
-          lines.push(i === 0 && first ? [span(first, "dim"), ...row] : row);
-        });
-      } else {
-        for (const part of shown) {
-          if (label && part.startsWith(label)) {
-            lines.push([span(label, "key"), span(part.slice(label.length), ink)]);
-            label = undefined;
-          } else lines.push(span(part || " ", ink === "shell" ? "#dce5ef" : ink));
+const DETAIL_MAX_CHARS = 1024 * 1024;
+const DETAIL_MAX_LINES = 30000;
+// Only characters that formatText would change need the full pass.
+const DETAIL_SPECIAL = /[\x1b\r\t\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
+const DETAIL_PLAIN_ASCII = /^[\x20-\x7e\n]*$/;
+const DETAIL_ASCII = /^[\x20-\x7e]*$/;
+const DETAIL_OVERSCAN = 32;
+const DETAIL_PAGE = 256;
+
+function detailWrapChunks(text, width, ascii) {
+  if (text.length <= width && (ascii || Bun.stringWidth(text) <= width)) return [text];
+  if (ascii || DETAIL_ASCII.test(text)) {
+    const out = [];
+    for (let i = 0; i < text.length; i += width) out.push(text.slice(i, i + width));
+    if (!out.length) out.push("");
+    return out;
+  }
+  return wrapLine(text, width);
+}
+
+function detailWrapCount(text, width, ascii) {
+  if (ascii) return text.length <= width ? 1 : Math.ceil(text.length / width);
+  if (DETAIL_ASCII.test(text)) return text.length <= width ? 1 : Math.ceil(text.length / width);
+  return wrapLine(text, width).length;
+}
+
+// Match `wrapped.slice(0, available).length` including negative available.
+function detailShownCount(wrapped, available) {
+  if (wrapped <= available) return wrapped;
+  return available >= 0 ? available : Math.max(0, wrapped + available);
+}
+
+function detailShellRows(line, width) {
+  const body = line.startsWith("$ ") ? line.slice(2) : line;
+  const first = line.startsWith("$ ") ? "$ " : "";
+  const bodyWidth = Math.max(1, width - Bun.stringWidth(first));
+  return wrapSpans(shellRows([body])[0] ?? [], bodyWidth).map((row, i) =>
+    i === 0 && first ? [span(first, "dim"), ...row] : row
+  );
+}
+
+// Count one detail block without building its spans or copy text. Periodic
+// checkpoints let a window jump into a huge block without scanning its head.
+function detailBlock(textInput, color, prefix, label, width, availableStart, blockAscii) {
+  const block = {
+    text: textInput,
+    color,
+    prefix,
+    label,
+    ascii: blockAscii,
+    availableStart,
+    rows: 0,
+    plainRows: 0,
+    clipped: false,
+    labelActiveInitial: Boolean(label),
+  };
+  const checkpoints = [];
+  const len = textInput.length;
+  const dynamicColor = typeof color === "function";
+  // A constant color and ASCII text need only widths here; strings and spans
+  // are built later for the visible window.
+  const fast = blockAscii && !dynamicColor && !label && !prefix && color !== "rule" && color !== "shell";
+  if (fast) {
+    // Plain ASCII output with one colour: only line widths matter until a
+    // visible window is rendered or copied.
+    let rows = 0,
+      plainRows = 0,
+      clipped = false,
+      pos = 0,
+      lineIndex = 0,
+      endChar = 0;
+    while (true) {
+      const nl = textInput.indexOf("\n", pos);
+      const lineEnd = nl < 0 ? len : nl;
+      if (lineIndex > 0 && lineIndex % 32 === 0) checkpoints.push({ ch: pos, rows, line: lineIndex, labelActive: false });
+      const lineLen = lineEnd - pos;
+      const columns = lineLen <= width ? 1 : Math.ceil(lineLen / width);
+      const available = availableStart - rows;
+      const shown = detailShownCount(columns, available);
+      if (shown > 0) plainRows++;
+      rows += shown;
+      lineIndex++;
+      if (columns > available) {
+        clipped = true;
+        endChar = lineEnd;
+        break;
+      }
+      if (nl < 0) break;
+      pos = nl + 1;
+    }
+    if (clipped) block.text = endChar === len ? textInput : textInput.slice(0, endChar);
+    if (checkpoints.length) block.checkpoints = checkpoints;
+    block.rows = rows;
+    block.plainRows = plainRows;
+    block.clipped = clipped;
+    return block;
+  }
+  let rows = 0,
+    plainRows = 0,
+    labelActive = Boolean(label),
+    clipped = false,
+    pos = 0,
+    lineIndex = 0,
+    endChar = 0;
+  while (true) {
+    const nl = textInput.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? len : nl;
+    if (lineIndex > 0 && lineIndex % 32 === 0)
+      checkpoints.push({ ch: pos, rows, line: lineIndex, labelActive });
+    const lineLen = lineEnd - pos;
+    const lead = prefix ? prefix(lineIndex) ?? "" : "";
+    const leadAscii = DETAIL_ASCII.test(lead);
+    if (blockAscii && leadAscii && !dynamicColor && color !== "rule" && color !== "shell") {
+      const columns = lead.length + lineLen;
+      const wrapped = columns <= width ? 1 : Math.ceil(columns / width);
+      const available = availableStart - rows;
+      const shown = detailShownCount(wrapped, available);
+      if (shown > 0) plainRows++;
+      if (labelActive && shown > 0) {
+        const parts = detailWrapChunks(lead + textInput.slice(pos, lineEnd), width, true);
+        for (let p = 0; p < shown && p < parts.length; p++) {
+          if (parts[p].startsWith(label)) {
+            labelActive = false;
+            break;
+          }
         }
       }
-      if (shown.length !== wrapped.length) {
-        remaining = 0;
-        return;
+      rows += shown;
+      lineIndex++;
+      if (wrapped > available) {
+        clipped = true;
+        endChar = lineEnd;
+        break;
       }
+      if (nl < 0) break;
+      pos = nl + 1;
+      continue;
+    }
+    const line = textInput.slice(pos, lineEnd);
+    const ink = dynamicColor ? color(line) : color;
+    const wrapped = detailWrapCount(lead + line, width, blockAscii && leadAscii);
+    const rule = ink === "rule";
+    const shell = !rule && ink === "shell" && lineLen > 0 && lineLen <= 8192;
+    const available = availableStart - rows;
+    const shown = detailShownCount(wrapped, available);
+    const lineRows = rule ? 1 : shell ? detailShellRows(line, width).length : shown;
+    // The copy preview keeps one row per source line that showed anything.
+    if (shown > 0) plainRows++;
+    if (labelActive && !rule && !shell && shown > 0) {
+      const parts = wrapLine(lead + line, width);
+      for (let p = 0; p < shown && p < parts.length; p++) {
+        if (parts[p].startsWith(label)) {
+          labelActive = false;
+          break;
+        }
+      }
+    }
+    rows += lineRows;
+    lineIndex++;
+    if (wrapped > available) {
+      clipped = true;
+      endChar = lineEnd;
+      break;
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  if (clipped) block.text = endChar === len ? textInput : textInput.slice(0, endChar);
+  if (checkpoints.length) block.checkpoints = checkpoints;
+  block.rows = rows;
+  block.plainRows = plainRows;
+  block.clipped = clipped;
+  return block;
+}
+
+function detailCache(entry, width, en) {
+  const tall = (process.stdout.rows || 26) >= 30;
+  if (entry.cache?.width === width && entry.cache.tall === tall && Array.isArray(entry.cache.blocks)) return entry.cache;
+  const blocks = [];
+  let head = [],
+    outputStart = 0,
+    linesCount = 0,
+    plainCount = 0,
+    remaining = DETAIL_MAX_CHARS,
+    copyOriginal,
+    copyEnvelope;
+  function put(raw, color, prefix, label?) {
+    if (remaining <= 0) return;
+    const rawStr = String(raw);
+    const sliced = rawStr.length > remaining ? rawStr.slice(0, remaining) : rawStr;
+    let text = sliced;
+    let ascii = DETAIL_PLAIN_ASCII.test(sliced);
+    if (!ascii && DETAIL_SPECIAL.test(sliced)) {
+      text = formatText(sliced);
+      ascii = DETAIL_PLAIN_ASCII.test(text);
+    }
+    remaining -= rawStr.length;
+    const block = detailBlock(text, color, prefix, label, width, DETAIL_MAX_LINES - linesCount, ascii);
+    block.start = linesCount;
+    linesCount += block.rows;
+    blocks.push(block);
+    plainCount += block.plainRows;
+    if (block.clipped) {
+      remaining = 0;
+      return;
     }
     return true;
   }
@@ -1477,17 +1640,26 @@ function detailLines(entry, width, en) {
         .join("\n");
     const original = (shell ? "$ " : "") + (command || entry.what);
     put(original, shell ? "shell" : muted);
+    const originalBlock = blocks.pop();
+    linesCount -= originalBlock.rows;
+    plainCount -= originalBlock.plainRows;
     // Keep the original separators, tabs and trailing whitespace on copy.
-    if (remaining > 0) plain.splice(0, plain.length, ...formatText(original, true).split("\n"));
+    const replaced = remaining > 0;
+    plainCount += replaced ? formatText(original, true).split("\n").length : originalBlock.plainRows;
+    copyOriginal = { original, replaced, block: originalBlock };
     const brief = commandHead(entry, formatText((command || entry.what).slice(0, 1024 * 1024)).trimEnd(), width, en);
     if (entry.full) {
+      originalBlock.start = 0;
+      blocks.push(originalBlock);
+      linesCount += originalBlock.rows;
       head = [[span(en ? "Short command" : "收起命令", blue)]];
-      lines.push(span(" ", muted));
+      blocks.push({ fixedRows: [span(" ", muted)], rows: 1, plainRows: 0, start: linesCount });
+      linesCount += 1;
     } else {
       head = brief.rows;
-      lines = [];
+      linesCount = 0;
     }
-    outputStart = lines.length;
+    outputStart = linesCount;
     const result = entry.result;
     const diff = result?.details?.diff;
     if (typeof diff === "string" && diff) {
@@ -1495,7 +1667,7 @@ function detailLines(entry, width, en) {
       put(diff, "#c5dece");
     }
     const receipt = entry.receipt;
-    const copyStart = plain.length;
+    const copyStart = plainCount;
     if (receipt && !entry.raw) {
       if (receipt.code) put((en ? "Exit code " : "退出码 ") + receipt.code, red);
       if (receipt.cleanup) put((en ? "Cleanup unconfirmed · " : "清理未确认 · ") + receipt.cleanup, red);
@@ -1516,20 +1688,238 @@ function detailLines(entry, width, en) {
               : "[" + (clean(p?.type, 24) || "media") + "]";
         if (!body) continue;
         const ink = entry.error && appearance.highlightFailures ? errorInk(body) : "#c6ced8";
-        put(body, (line) => (brief.rules.has(line.trim()) ? "rule" : typeof ink === "function" ? ink(line) : ink));
+        if (!brief.rules.size) put(body, ink);
+        else put(body, (line) => (brief.rules.has(line.trim()) ? "rule" : typeof ink === "function" ? ink(line) : ink));
       }
     } else
       put(entry.done ? (en ? "(no text output)" : "（无文本输出）") : en ? "Running…" : "执行中…", muted);
     // Keep the broker envelope in a copy even in the quiet, parsed view.
     if (receipt && remaining > 0 && !entry.raw && receipt.raw !== receipt.output) {
-      plain.splice(copyStart);
-      plain.push(formatText(receipt.raw, true).replaceAll("\n", process.platform === "win32" ? "\r\n" : "\n"));
+      copyEnvelope = {
+        start: copyStart,
+        text: formatText(receipt.raw, true).replaceAll("\n", process.platform === "win32" ? "\r\n" : "\n"),
+      };
     }
   }
-  if (remaining <= 0)
-    lines.push(span(en ? "… " + appearance.nativeHint + " for the native card" : "… 按 " + appearance.nativeHint + " 查看原生详情", amber));
-  entry.cache = { width, tall, head, lines, plain, outputStart, clipped: remaining <= 0 };
-  return lines;
+  if (remaining <= 0) {
+    blocks.push({
+      fixedRows: [span(en ? "… " + appearance.nativeHint + " for the native card" : "… 按 " + appearance.nativeHint + " 查看原生详情", amber)],
+      rows: 1,
+      plainRows: 0,
+      start: linesCount,
+      hint: true,
+    });
+    linesCount += 1;
+  }
+  const cache = {
+    width,
+    tall,
+    head,
+    outputStart,
+    blocks,
+    total: linesCount,
+    clipped: remaining <= 0,
+    plain: undefined,
+    win: undefined,
+    copyOriginal,
+    copyEnvelope,
+  };
+  entry.cache = cache;
+  return cache;
+}
+
+function detailRenderBlock(cache, block, from, to, out) {
+  if (from >= to) return;
+  const width = cache.width;
+  const text = block.text;
+  const len = text.length;
+  const { color, prefix, label } = block;
+  let cp;
+  const cps = block.checkpoints;
+  if (cps?.length) {
+    let lo = 0,
+      hi = cps.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cps[mid].rows <= from) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) cp = cps[lo - 1];
+  }
+  let pos = cp ? cp.ch : 0,
+    localRows = cp ? cp.rows : 0,
+    lineIndex = cp ? cp.line : 0,
+    labelActive = cp ? cp.labelActive : block.labelActiveInitial;
+  while (true) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? len : nl;
+    const line = text.slice(pos, lineEnd);
+    const lead = prefix ? prefix(lineIndex) ?? "" : "";
+    const ink = typeof color === "function" ? color(line) : color;
+    const leadLine = lead + line;
+    const ascii = block.ascii && DETAIL_ASCII.test(lead);
+    const wrappedCount = detailWrapCount(leadLine, width, ascii);
+    const available = block.availableStart - localRows;
+    const shownCount = detailShownCount(wrappedCount, available);
+    const rule = ink === "rule";
+    const shell = !rule && ink === "shell" && line.length > 0 && line.length <= 8192;
+    const lineRows = rule ? 1 : shell ? detailShellRows(line, width).length : shownCount;
+    const rowLo = localRows,
+      rowHi = localRows + lineRows;
+    if (rowHi > from && rowLo < to) {
+      const a = Math.max(from, rowLo),
+        z = Math.min(to, rowHi);
+      if (rule) out.push(span("─".repeat(Math.min(width, 16)), "dim"));
+      else if (shell) {
+        const rows = detailShellRows(line, width);
+        for (let r = a - rowLo; r < z - rowLo; r++) out.push(rows[r]);
+      } else {
+        const wrapped = detailWrapChunks(leadLine, width, ascii);
+        const shown = wrapped.length > shownCount ? wrapped.slice(0, shownCount) : wrapped;
+        let active = labelActive;
+        for (let p = 0; p < shown.length; p++) {
+          const part = shown[p];
+          // Later rows only need the label state, not the spans.
+          if (rowLo + p < from || rowLo + p >= to) {
+            if (active && label && part.startsWith(label)) active = false;
+            continue;
+          }
+          let row;
+          if (active && label && part.startsWith(label)) {
+            row = [span(label, "key"), span(part.slice(label.length), ink)];
+            active = false;
+          } else row = [span(part || " ", ink === "shell" ? "#dce5ef" : ink)];
+          out.push(row);
+        }
+      }
+    }
+    if (labelActive && !rule && !shell && shownCount > 0) {
+      const parts = ascii ? detailWrapChunks(leadLine, width, true) : wrapLine(leadLine, width);
+      for (let p = 0; p < shownCount && p < parts.length; p++) {
+        if (parts[p].startsWith(label)) {
+          labelActive = false;
+          break;
+        }
+      }
+    }
+    localRows = rowHi;
+    if (localRows >= to || nl < 0) break;
+    pos = nl + 1;
+    lineIndex++;
+  }
+}
+
+function detailRender(cache, from, to) {
+  if (!(to > from)) return [];
+  const rows = [];
+  const blocks = cache.blocks;
+  let lo = 0,
+    hi = blocks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const b = blocks[mid];
+    if (b.start + b.rows > from) hi = mid;
+    else lo = mid + 1;
+  }
+  for (let i = lo; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.start >= to) break;
+    if (b.rows <= 0) continue;
+    const a = Math.max(from, b.start),
+      z = Math.min(to, b.start + b.rows);
+    if (a >= z) continue;
+    if (b.fixedRows) {
+      for (let r = a - b.start; r < z - b.start; r++) rows.push(b.fixedRows[r]);
+    } else detailRenderBlock(cache, b, a - b.start, z - b.start, rows);
+  }
+  return rows;
+}
+
+function detailRows(cache, from, to) {
+  if (!(to > from)) return [];
+  const win = cache.win;
+  if (win && from >= win.from && to <= win.to) return win.rows.slice(from - win.from, to - win.from);
+  // Page-aligned overscan lets small wheel steps reuse one rendered window.
+  const total = cache.total;
+  const a = Math.floor(Math.max(0, from - DETAIL_OVERSCAN) / DETAIL_PAGE) * DETAIL_PAGE;
+  const z = Math.min(total, Math.ceil(Math.min(total, to + DETAIL_OVERSCAN) / DETAIL_PAGE) * DETAIL_PAGE);
+  const rows = detailRender(cache, a, z);
+  cache.win = { from: a, to: z, rows };
+  return rows.slice(from - a, to - a);
+}
+
+function detailLastTrouble(cache, from) {
+  const total = cache.total;
+  const CHUNK = 256;
+  for (let hi = total; hi > from; ) {
+    const lo = Math.max(from, hi - CHUNK);
+    const rows = detailRender(cache, lo, hi);
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const raw = rows[i];
+      const text = Array.isArray(raw) ? raw.map((p) => p.t).join("") : raw.t;
+      if (trouble.test(text)) return lo + i;
+    }
+    hi = lo;
+  }
+  return -1;
+}
+
+function detailPlainBlock(cache, block) {
+  const out = [];
+  if (!block || block.fixedRows || !block.plainRows) return out;
+  const width = cache.width;
+  const text = block.text;
+  const len = text.length;
+  const { color, prefix } = block;
+  let pos = 0,
+    lineIndex = 0,
+    localRows = 0;
+  while (true) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? len : nl;
+    const line = text.slice(pos, lineEnd);
+    const lead = prefix ? prefix(lineIndex) ?? "" : "";
+    const ink = typeof color === "function" ? color(line) : color;
+    const leadLine = lead + line;
+    const ascii = block.ascii && DETAIL_ASCII.test(lead);
+    const wrappedCount = detailWrapCount(leadLine, width, ascii);
+    const available = block.availableStart - localRows;
+    const shownCount = detailShownCount(wrappedCount, available);
+    if (shownCount > 0) {
+      const wrapped = detailWrapChunks(leadLine, width, ascii);
+      out.push((wrapped.length > shownCount ? wrapped.slice(0, shownCount) : wrapped).join(""));
+    }
+    const rule = ink === "rule";
+    const shell = !rule && ink === "shell" && line.length > 0 && line.length <= 8192;
+    localRows += rule ? 1 : shell ? detailShellRows(line, width).length : shownCount;
+    if (wrappedCount > available || nl < 0) break;
+    pos = nl + 1;
+    lineIndex++;
+  }
+  return out;
+}
+
+function detailPlain(entry) {
+  const cache = entry.cache;
+  if (!cache) return [];
+  if (cache.plain) return cache.plain;
+  const out = [];
+  const co = cache.copyOriginal;
+  if (co) {
+    if (co.replaced) out.push(...formatText(co.original, true).split("\n"));
+    else out.push(...detailPlainBlock(cache, co.block));
+  }
+  for (const block of cache.blocks) {
+    if (co && block === co.block) continue;
+    if (block.fixedRows || block.hint) continue;
+    out.push(...detailPlainBlock(cache, block));
+  }
+  if (cache.copyEnvelope) {
+    out.splice(cache.copyEnvelope.start);
+    out.push(cache.copyEnvelope.text);
+  }
+  cache.plain = out;
+  return out;
 }
 
 // An open command grows out of its own row: a rail under its dot, the command
@@ -1547,23 +1937,23 @@ function paintDetails(rows, entry, ref, en, lead = "", outer = 2, reserve = 0) {
   const prefix = Bun.stringWidth(lead) + 2 + outer;
   const width = Math.max(8, (process.stdout.columns || 80) - prefix);
   const contentWidth = Math.max(8, width - gutterW);
-  const lines = detailLines(entry, contentWidth, en);
-  const { head, outputStart } = entry.cache;
+  const cache = detailCache(entry, contentWidth, en);
+  const { head, outputStart, total } = cache;
   const height = process.stdout.rows || 26;
   const room = Math.max(3, height - head.length - 5 - reserve);
   let limit = Math.min(room, appearance.detailRows || Math.max(3, Math.min(16, Math.floor(height / 3))));
   // Automatic sizing can spare the reader a page for a row or two.
-  if (!appearance.detailRows && lines.length <= Math.min(room, limit + 2)) limit = lines.length;
+  if (!appearance.detailRows && total <= Math.min(room, limit + 2)) limit = total;
   entry.limit = limit;
   if (entry.seek) {
     // A failure opens where it says what went wrong.
     entry.seek = false;
-    const text = (line) => (Array.isArray(line) ? line.map((p) => p.t).join("") : line.t);
-    const at = lines.findLastIndex((line, i) => i >= outputStart && trouble.test(text(line)));
-    entry.offset = at < 0 ? lines.length : at - Math.floor((limit * 2) / 3);
+    const at = detailLastTrouble(cache, outputStart);
+    entry.offset = at < 0 ? total : at - Math.floor((limit * 2) / 3);
   }
-  entry.offset = Math.max(0, Math.min(entry.offset || 0, Math.max(0, lines.length - limit)));
-  const last = Math.min(lines.length, entry.offset + limit);
+  entry.offset = Math.max(0, Math.min(entry.offset || 0, Math.max(0, total - limit)));
+  const last = Math.min(total, entry.offset + limit);
+  const lines = detailRows(cache, entry.offset, last);
   const isError = Boolean(entry.error || entry.card?.ink === red);
   const running = !isError && entry.done === false;
   const railTone = isError ? red : "borderMuted";
@@ -1617,7 +2007,8 @@ function paintDetails(rows, entry, ref, en, lead = "", outer = 2, reserve = 0) {
   const numDigits = showLineNums ? Math.max(2, String(last).length) : 0;
   const isDiffEntry = entry.name === "edit" || entry.name === "write";
   for (let i = entry.offset; i < last; i++) {
-    const raw = Array.isArray(lines[i]) ? lines[i] : [lines[i]];
+    const line = lines[i - entry.offset];
+    const raw = Array.isArray(line) ? line : [line];
     const lineText = raw.map((p) => p.t).join("");
     const lineErr = isError && appearance.highlightFailures && trouble.test(lineText);
     const out = [];
@@ -1641,10 +2032,10 @@ function paintDetails(rows, entry, ref, en, lead = "", outer = 2, reserve = 0) {
   }
 
   const details = entry.result?.details;
-  const above = entry.offset, below = lines.length - last;
-  const preview = entry.cache.clipped || entry.writeDiff?.clipped || details?.truncation?.truncated;
+  const above = entry.offset, below = total - last;
+  const preview = cache.clipped || entry.writeDiff?.clipped || details?.truncation?.truncated;
   const copy = entry.copyStatus || (preview ? (en ? "Copy preview" : "复制预览") : en ? "Copy" : "复制");
-  const rangeText = lines.length > 0 ? `${entry.offset + 1}–${last}/${lines.length}` : "";
+  const rangeText = total > 0 ? `${entry.offset + 1}–${last}/${total}` : "";
   // Keep the reference and page controls intact when the sidebar narrows a tab.
   const footer = (compact, short = false) => {
     const spans = [];
@@ -3708,7 +4099,7 @@ export function installFolds(pi, lang = process.env.OMP_TABS_LANG, copyText = co
     const eol = process.platform === "win32" ? "\r\n" : "\n";
     const text = privateInput(entry) && !entry.cache.clipped
       ? formatText(entry.args.input, true).replaceAll("\n", eol)
-      : entry.cache.plain.join(eol);
+      : detailPlain(entry).join(eol);
     if (!text.trim()) return;
     entry.copyStatus = en ? "Copying…" : "复制中…";
     entry.copyFailed = false;

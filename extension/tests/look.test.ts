@@ -791,6 +791,35 @@ test("streaming draft guards: held groups stay untouched, ambiguous writes stay 
   s.fire("session_shutdown");
 });
 
+test("large details paint only their visible window and follow scrolling", async () => {
+  const saved = appearance.detailRows;
+  const s = setup("en");
+  try {
+    appearance.detailRows = 4;
+    await s.fire("session_start");
+    const lines = Array.from({ length: 3000 }, (_, i) => "row " + i + " " + "x".repeat(20));
+    s.start("big", { command: "echo big" });
+    s.end("big", lines.join("\n"));
+    s.toggle("1.1");
+    const body = () => s.text("big").join("\n");
+    expect(s.look("big").rows.length).toBeLessThan(30);
+    expect(body()).toContain("row 0 ");
+    expect(body()).not.toContain("row 1500 ");
+    expect(body()).toContain("1–4/3000");
+    expect(body()).toContain("2996 more ↓");
+    s.toggle("1.1:down99");
+    expect(body()).toContain("row 99 ");
+    expect(body()).not.toContain("row 0 ");
+    expect(body()).toContain("100–103/3000");
+    s.toggle("1.1:prev");
+    expect(body()).toContain("row 95 ");
+    expect(body()).toContain("96–99/3000");
+  } finally {
+    appearance.detailRows = saved;
+    s.fire("session_shutdown");
+  }
+});
+
 test("late diagnostics fold into the group and paint as a row with a header summary", async () => {
   const s = setup("zh");
   await s.fire("session_start");
