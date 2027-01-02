@@ -170,7 +170,7 @@ return await pipeline(
 
 Ultra 模式是仿照 Claude Code `ultracode` 的会话级编排策略，不改变思考强度：开启后扩展会在系统提示词末尾附加一段指令，要求模型对实质任务默认拆解成动态 workflow 和并行子代理，而不是全部在主上下文里串行完成。
 
-- 用 `/ultra on`、`/ultra off` 或 `/ultra`（切换）开关；`/ultra status` 查看状态。设置记录在会话分支上，恢复/分叉会保留，`/new` 和 `/clear` 则从关闭开始。
+- 用 `/ultra on`、`/ultra off` 或 `/ultra`（切换）开关；`/ultra status` 查看状态。设置记录在会话分支上，`/clear`、恢复/分叉都会保留（清空聊天不改变工作模式），`/new` 则从关闭开始。
 - 在单条提示里写 `ultracode` 关键词可只对这一条请求启用（会话开关仍关闭时也有效）；反引号内或代码块里的 `ultracode` 不算触发。
 - 开启时，附加块会列出已保存的 workflow、说明 `workflow` 与 `subsession`/`task` 各自何时使用、给出 workflow 脚本速查示例，并要求模型用独立代理交叉验证结果；状态栏显示 `⚡ Ultra mode`。
 - `workflow` 工具描述也会说明何时该用它；不带 `name`/`script`/`path` 调用 `workflow` 会列出已保存脚本。

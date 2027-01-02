@@ -289,7 +289,7 @@ Buddy 采用紧凑上下文：系统提示、约 2,400 字符的记忆摘要（�
 
 Ultra 模式是仿照 Claude Code `ultracode` 的会话级编排策略，和思考强度相互独立。扩展通过 `before_agent_start` 在系统提示词末尾附加一段 `# Ultra mode` 指令（不修改 OMP 自带的提示词模板），要求模型对实质任务默认拆解成动态 workflow 与并行子代理，并保留主上下文用于规划、判断和与用户沟通。
 
-- `/ultra [on | off | status]`：无参数切换开关，`on`/`off` 显式设置，`status` 报告当前状态。设置以自定义会话 entry（`omp-tabs-ultra`）记录在当前会话分支上：恢复、分叉会保留；`/new`、`/clear` 后从关闭开始。
+- `/ultra [on | off | status]`：无参数切换开关，`on`/`off` 显式设置，`status` 报告当前状态。设置以自定义会话 entry（`omp-tabs-ultra`）记录在当前会话分支上：`/clear`、恢复、分叉都会保留（清空聊天不改变工作模式）；`/new` 后从关闭开始。
 - 提示词关键词：在单条用户消息中包含独立的 `ultracode` 词（不区分大小写，反引号内联代码和 fenced 代码块除外）时，只对该条请求注入 Ultra 指令，不改变会话开关。
 - 注入内容：先判断任务是否值得编排（琐碎请求直接做）；实质任务优先用 `workflow` 做大规模扇出、多阶段或交叉验证，用 `subsession`（不可用时 `task`）做少量需要对话或长时运行的并行分片；附带 workflow 脚本速查与示例、当前已保存 workflow 列表（最多 20 个）以及用独立代理验证结果的质量要求。
 - 状态提示：开启时通过 `ctx.ui.setStatus("ultra", "⚡ Ultra mode")` 在状态栏显示 `⚡ Ultra mode`；子代理不继承该模式。

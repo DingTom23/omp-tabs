@@ -58,13 +58,17 @@ function host({ cwd = dir(), home = dir(), env = {} } = {}) {
   return { pi, ctx, commands, notices, statuses, branch, fire };
 }
 
-test("ultra state reads the newest session entry and resets when the branch clears", () => {
+test("ultra state reads the newest session entry and survives a /clear reset boundary", () => {
   expect(ultraEnabled(undefined)).toBe(false);
   expect(ultraEnabled({ getBranch: () => [] })).toBe(false);
   const branch = [
     { type: "custom", customType: ULTRA_ENTRY, data: { on: true } },
     { type: "custom", customType: "other", data: { on: false } },
   ];
+  expect(ultraEnabled({ getBranch: () => branch })).toBe(true);
+  // OMP's /clear keeps the branch and appends a reset_boundary; the session
+  // work mode carries across it, so scanning past it must still find the entry.
+  branch.push({ type: "reset_boundary" });
   expect(ultraEnabled({ getBranch: () => branch })).toBe(true);
   branch.push({ type: "custom", customType: ULTRA_ENTRY, data: { on: false } });
   expect(ultraEnabled({ getBranch: () => branch })).toBe(false);
@@ -98,6 +102,28 @@ test("/ultra toggles, reports status and persists on the session branch", async 
 
   await command.handler("on", { ...h.ctx, agent: { kind: "sub" } });
   expect(h.branch.length).toBe(2);
+});
+
+test("/clear appends a reset_boundary and keeps the session's Ultra setting", async () => {
+  const h = host();
+  const command = h.commands.get("ultra");
+  await command.handler("on", h.ctx);
+  h.branch.push({ type: "reset_boundary" });
+  h.fire("session_clear");
+  expect(h.statuses.at(-1)).toEqual(["ultra", "⚡ Ultra mode"]);
+
+  await command.handler("status", h.ctx);
+  expect(h.notices.at(-1).text).toContain("ON");
+
+  const injected = h.fire("before_agent_start", { systemPrompt: ["base"], prompt: "hello" });
+  expect(injected.systemPrompt.length).toBe(2);
+  expect(injected.systemPrompt[1]).toContain(ULTRA_MARKER);
+
+  // The next toggle sees ON and switches off rather than re-enabling.
+  await command.handler("", h.ctx);
+  expect(h.branch.at(-1)).toEqual({ type: "custom", customType: ULTRA_ENTRY, data: { on: false } });
+  expect(h.statuses.at(-1)).toEqual(["ultra", undefined]);
+  expect(h.notices.at(-1).text).toContain("OFF");
 });
 
 test("session events mirror the persisted setting into the status line", () => {

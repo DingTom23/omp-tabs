@@ -14,8 +14,10 @@ export const ULTRA_MARKER = "<!-- omp-tabs-ultra -->";
 export const ULTRA_STATUS_KEY = "ultra";
 export const ULTRA_KEYWORD_RE = /\bultracode\b/i;
 
-// The newest omp-tabs-ultra entry on the conversation's branch wins; /new and
-// /clear start without one, while resume/fork keep the recorded setting.
+// The newest omp-tabs-ultra entry on the conversation's branch wins. Ultra is a
+// session-scoped work mode: /clear appends a reset_boundary but keeps the
+// branch history, so the setting survives /clear as it does resume/fork; only
+// /new (a fresh branch with no entry) starts off.
 export function ultraEnabled(sessionManager) {
   try {
     const branch = sessionManager?.getBranch?.();
