@@ -287,7 +287,7 @@ func terminalLaunch(shell, command string, elevated bool) (launch, error) {
 func (b *broker) childEnv() []string {
 	const term = "TERM=xterm-256color"
 	if b.local {
-		return append(os.Environ(), term)
+		return append(withoutSessionEnv(os.Environ()), term)
 	}
 	home := "/root"
 	if u, err := user.LookupId("0"); err == nil && u.HomeDir != "" {

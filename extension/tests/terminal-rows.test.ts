@@ -270,6 +270,48 @@ test("shell_query and shell_watch bind to terminal short names and show concise 
   s.stop();
 });
 
+test("shell_send keys and paste stay concise, and paste input stays hidden until revealed", async () => {
+  const s = await setup();
+  s.start("a", "shell_open", { command: "omp-tabs" });
+  s.end("a", "Terminal abcdef00 started: omp-tabs");
+  s.start("b", "shell_send", { id: "abcdef00", keys: ["Down", "Tab"] });
+  s.end("b", "(no new output)");
+  s.start("c", "shell_send", { id: "abcdef00", paste: "line1\nCANARY", enter: false });
+  s.end("c", "pasted");
+  const view = () => s.rows("a", "shell_open").join(" ");
+  expect(view()).toContain("T1  输入  Down Tab");
+  expect(view()).toContain("粘贴 12 个字符");
+  expect(view()).not.toContain("CANARY");
+  s.toggle("1.2");
+  expect(view()).not.toContain("显示输入");
+  s.toggle("1.2");
+  s.toggle("1.3");
+  expect(view()).toContain("显示输入");
+  s.toggle("1.3:input");
+  expect(view()).toContain("CANARY");
+  await s.toggle("1.3:copy");
+  expect(s.copied).toEqual(["line1" + EOL + "CANARY"]);
+  s.stop();
+});
+
+test("shell_resize and shell_query screen bind to terminal short names", async () => {
+  const s = await setup();
+  s.start("a", "shell_open", { command: "omp-tabs" });
+  s.end("a", "Terminal abcdef00 started: omp-tabs");
+  s.start("b", "shell_resize", { id: "abcdef00", cols: 120, rows: 36 });
+  s.end("b", "Terminal abcdef00 resized to 120x36");
+  s.start("c", "shell_query", { id: "abcdef00", mode: "screen" });
+  s.end("c", "[screen 120x36 · alt-screen · cursor row 2 col 1]\nhello");
+  const rows = () => s.rows("a", "shell_open").join("\n");
+  expect(rows()).toContain("T1  调整终端大小  120x36");
+  expect(rows()).toContain("T1  检索终端流  screen");
+  s.toggle("1.2");
+  const view = s.rows("a", "shell_open").join(" ");
+  expect(view).toContain("已调整为 120x36");
+  expect(view).not.toContain("resized to 120x36");
+  s.stop();
+});
+
 test("shell_query and shell_watch labels strip control characters from raw args", async () => {
   const s = await setup();
   s.start("a", "shell_open", { command: "gdb" });

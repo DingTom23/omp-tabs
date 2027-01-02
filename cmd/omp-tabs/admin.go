@@ -38,37 +38,41 @@ import (
 
 // adminRequest travels from the MCP server to the broker, one per pipe connection.
 type adminRequest struct {
-	ID            string `json:"id"`
-	Op            string `json:"op"` // run, open, send, read, close, cancel
-	Client        string `json:"client,omitempty"`
-	Command       string `json:"command,omitempty"`
-	Shell         string `json:"shell,omitempty"`
-	Cwd           string `json:"cwd,omitempty"`
-	Timeout       int    `json:"timeout,omitempty"` // seconds
-	Session       string `json:"session,omitempty"`
-	Input         string `json:"input,omitempty"`
-	Enter         bool   `json:"enter,omitempty"`
-	CtrlC         bool   `json:"ctrl_c,omitempty"`
-	WaitFor       string `json:"wait_for,omitempty"`
-	IdleMs        int    `json:"idle_ms,omitempty"`
-	SpoolFile     string `json:"spool_file,omitempty"`
-	QueryMode     string `json:"query_mode,omitempty"`
-	Pattern       string `json:"pattern,omitempty"`
-	Exclude       string `json:"exclude,omitempty"`
-	FromLine      int64  `json:"from_line,omitempty"`
-	ToLine        int64  `json:"to_line,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
-	Context       int    `json:"context,omitempty"`
-	WatchAction   string `json:"watch_action,omitempty"`
-	WatchID       string `json:"watch_id,omitempty"`
-	Label         string `json:"label,omitempty"`
-	OnExit        bool   `json:"on_exit,omitempty"`
-	WatchMode     string `json:"watch_mode,omitempty"`
-	Wake          string `json:"wake,omitempty"`
-	ContextBefore int    `json:"context_before,omitempty"`
-	ContextAfter  int    `json:"context_after,omitempty"`
-	CooldownMs    int    `json:"cooldown_ms,omitempty"`
-	Admin         bool   `json:"-"` // shell_open as Administrator; decides the side, never sent
+	ID            string   `json:"id"`
+	Op            string   `json:"op"` // run, open, send, read, close, cancel
+	Client        string   `json:"client,omitempty"`
+	Command       string   `json:"command,omitempty"`
+	Shell         string   `json:"shell,omitempty"`
+	Cwd           string   `json:"cwd,omitempty"`
+	Timeout       int      `json:"timeout,omitempty"` // seconds
+	Session       string   `json:"session,omitempty"`
+	Input         string   `json:"input,omitempty"`
+	Enter         bool     `json:"enter,omitempty"`
+	CtrlC         bool     `json:"ctrl_c,omitempty"`
+	Keys          []string `json:"keys,omitempty"`
+	Paste         string   `json:"paste,omitempty"`
+	WaitFor       string   `json:"wait_for,omitempty"`
+	IdleMs        int      `json:"idle_ms,omitempty"`
+	SpoolFile     string   `json:"spool_file,omitempty"`
+	QueryMode     string   `json:"query_mode,omitempty"`
+	Pattern       string   `json:"pattern,omitempty"`
+	Exclude       string   `json:"exclude,omitempty"`
+	FromLine      int64    `json:"from_line,omitempty"`
+	ToLine        int64    `json:"to_line,omitempty"`
+	Limit         int      `json:"limit,omitempty"`
+	Context       int      `json:"context,omitempty"`
+	WatchAction   string   `json:"watch_action,omitempty"`
+	WatchID       string   `json:"watch_id,omitempty"`
+	Label         string   `json:"label,omitempty"`
+	OnExit        bool     `json:"on_exit,omitempty"`
+	WatchMode     string   `json:"watch_mode,omitempty"`
+	Wake          string   `json:"wake,omitempty"`
+	ContextBefore int      `json:"context_before,omitempty"`
+	ContextAfter  int      `json:"context_after,omitempty"`
+	CooldownMs    int      `json:"cooldown_ms,omitempty"`
+	Cols          int      `json:"cols,omitempty"`
+	Rows          int      `json:"rows,omitempty"`
+	Admin         bool     `json:"-"` // shell_open as Administrator; decides the side, never sent
 }
 
 // Control data is returned only to the private extension, outside the transcript.
@@ -128,6 +132,11 @@ const (
 	maxSessions    = 16
 	sessionColumns = 200
 	sessionRows    = 50
+
+	minSessionColumns = 10
+	maxSessionColumns = 500
+	minSessionRows    = 4
+	maxSessionRows    = 200
 )
 
 // toolCatalog lists the tools a server offers: interactive terminals always,
@@ -159,7 +168,7 @@ func toolCatalog(admin bool) []map[string]any {
 	open := "Open an interactive terminal (PTY), either a shell or a program such as " + examples + ", and return its id and first screen. " +
 		"Use it for programs that need an interactive terminal and turn-by-turn input, such as REPLs, debuggers, ssh, installers or TUI programs. " +
 		"For one-off commands use the bash tool; for long-lived non-interactive services (dev servers, watchers, databases) use the bash tool's name, ready and notify options, then o2ctl services, proc:// and wait. " +
-		"Type into it with shell_send, collect later output with shell_read, inspect history without consuming screen deltas using shell_query, attach async regex/exit triggers with shell_watch, and end it with shell_close. It also ends when the server serving you stops."
+		"Type into it with shell_send, collect later output with shell_read, inspect history without consuming screen deltas using shell_query, attach async regex/exit triggers with shell_watch, change its size with shell_resize, and end it with shell_close. It also ends when the server serving you stops."
 	if admin {
 		openProps["admin"] = prop("boolean", "Run the terminal as "+adminName+". Default false.")
 		open += " It runs with your normal privileges unless admin is true. Opening a terminal as " + adminName + " and typing into it may require user approval."
@@ -169,12 +178,20 @@ func toolCatalog(admin bool) []map[string]any {
 		{
 			"name": "shell_send",
 			"description": "Type into a terminal and return the output that follows. " +
+				"Give input text, a bracketed paste, or a sequence of named keys. " +
 				"It returns when the program waits at a prompt, when wait_for matches, when output has been quiet for idle_ms, when the program exits or at timeout_sec. " +
 				"Call shell_read for output that arrives later.",
 			"inputSchema": object(waitProps(map[string]any{
-				"input":  prop("string", "Text to type."),
-				"enter":  prop("boolean", "Press Enter after the text. Default true."),
+				"input":  prop("string", "Text to type. Cannot be combined with keys or paste."),
+				"enter":  prop("boolean", "Press Enter after the payload. Default true for input or paste, false for keys."),
 				"ctrl_c": prop("boolean", "Send Ctrl+C instead of text."),
+				"keys": map[string]any{
+					"type":  "array",
+					"items": map[string]any{"type": "string"},
+					"description": "Named keys pressed in order, e.g. [\"Down\",\"Enter\"] or [\"Ctrl+O\"]. Supports Up, Down, Left, Right, Home, End, PageUp, PageDown, Insert, Delete, Enter, Esc, Tab, Shift+Tab, Backspace, Space, F1-F12, single characters, Ctrl+<letter>, Alt+<key> and modifier combinations on navigation keys. " +
+						"Cannot be combined with input, paste or ctrl_c.",
+				},
+				"paste": prop("string", "Text sent as a bracketed paste (ESC[200~ … ESC[201~), so multi-line text is inserted instead of submitted line by line. Cannot be combined with input, keys or ctrl_c."),
 			}), "id"),
 		},
 		{
@@ -184,11 +201,11 @@ func toolCatalog(admin bool) []map[string]any {
 		},
 		{
 			"name": "shell_query",
-			"description": "Query the terminal's ANSI-stripped, line-numbered output stream without blocking or consuming shell_read deltas. " +
-				"Use mode=tail for recent lines, slice for a line range [from_line, to_line], search for Go regex matches with context, or stats for stream/watch status.",
+			"description": "Query the terminal without blocking or consuming shell_read deltas. " +
+				"Use mode=tail for recent ANSI-stripped stream lines, slice for a line range [from_line, to_line], search for Go regex matches with context, stats for stream/watch status, or screen for the current rendered screen with its size, cursor and alternate-screen state.",
 			"inputSchema": object(map[string]any{
 				"id":        idProp,
-				"mode":      map[string]any{"type": "string", "enum": []string{"tail", "slice", "search", "stats"}, "description": "Query mode. Default tail."},
+				"mode":      map[string]any{"type": "string", "enum": []string{"tail", "slice", "search", "stats", "screen"}, "description": "Query mode. Default tail. screen snapshots the rendered screen."},
 				"pattern":   prop("string", "Go regular expression to match (required for search, optional filter for tail)."),
 				"exclude":   prop("string", "Go regular expression for lines to exclude."),
 				"from_line": limit(prop("integer", "1-based start line number (0 means start of stream)."), 0, 1000000000),
@@ -215,6 +232,15 @@ func toolCatalog(admin bool) []map[string]any {
 				"context_after":  limit(prop("integer", "Lines of context after match (0..10). Default 2."), 0, stream.MaxContext),
 				"cooldown_ms":    limit(prop("integer", "Coalescing window in ms for continuous mode (200..60000). Default 1500."), stream.MinCoolMs, stream.MaxCoolMs),
 			}, "id"),
+		},
+		{
+			"name":        "shell_resize",
+			"description": "Resize a terminal's pseudo console to cols columns by rows rows. Use it so a TUI program can lay out at a readable size.",
+			"inputSchema": object(map[string]any{
+				"id":   idProp,
+				"cols": limit(prop("integer", "Columns (10..500)."), minSessionColumns, maxSessionColumns),
+				"rows": limit(prop("integer", "Rows (4..200)."), minSessionRows, maxSessionRows),
+			}, "id", "cols", "rows"),
 		},
 		{
 			"name":        "shell_close",
@@ -273,33 +299,37 @@ func object(props map[string]any, required ...string) map[string]any {
 // toolRequest checks the agent's arguments before anything is elevated.
 func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 	var a struct {
-		Command       string  `json:"command"`
-		Shell         string  `json:"shell"`
-		Cwd           string  `json:"cwd"`
-		TimeoutSec    int     `json:"timeout_sec"`
-		ID            string  `json:"id"`
-		Input         *string `json:"input"`
-		Enter         *bool   `json:"enter"`
-		CtrlC         bool    `json:"ctrl_c"`
-		WaitFor       string  `json:"wait_for"`
-		IdleMs        int     `json:"idle_ms"`
-		Admin         bool    `json:"admin"`
-		SpoolFile     string  `json:"spool_file"`
-		Mode          string  `json:"mode"`
-		Pattern       string  `json:"pattern"`
-		Exclude       string  `json:"exclude"`
-		FromLine      int64   `json:"from_line"`
-		ToLine        int64   `json:"to_line"`
-		Limit         int     `json:"limit"`
-		Context       int     `json:"context"`
-		Action        string  `json:"action"`
-		WatchID       string  `json:"watch_id"`
-		Label         string  `json:"label"`
-		OnExit        bool    `json:"on_exit"`
-		Wake          string  `json:"wake"`
-		ContextBefore *int    `json:"context_before"`
-		ContextAfter  *int    `json:"context_after"`
-		CooldownMs    int     `json:"cooldown_ms"`
+		Command       string   `json:"command"`
+		Shell         string   `json:"shell"`
+		Cwd           string   `json:"cwd"`
+		TimeoutSec    int      `json:"timeout_sec"`
+		ID            string   `json:"id"`
+		Input         *string  `json:"input"`
+		Enter         *bool    `json:"enter"`
+		CtrlC         bool     `json:"ctrl_c"`
+		Keys          []string `json:"keys"`
+		Paste         *string  `json:"paste"`
+		WaitFor       string   `json:"wait_for"`
+		IdleMs        int      `json:"idle_ms"`
+		Admin         bool     `json:"admin"`
+		SpoolFile     string   `json:"spool_file"`
+		Mode          string   `json:"mode"`
+		Pattern       string   `json:"pattern"`
+		Exclude       string   `json:"exclude"`
+		FromLine      int64    `json:"from_line"`
+		ToLine        int64    `json:"to_line"`
+		Limit         int      `json:"limit"`
+		Context       int      `json:"context"`
+		Action        string   `json:"action"`
+		WatchID       string   `json:"watch_id"`
+		Label         string   `json:"label"`
+		OnExit        bool     `json:"on_exit"`
+		Wake          string   `json:"wake"`
+		ContextBefore *int     `json:"context_before"`
+		ContextAfter  *int     `json:"context_after"`
+		CooldownMs    int      `json:"cooldown_ms"`
+		Cols          int      `json:"cols"`
+		Rows          int      `json:"rows"`
 	}
 	if len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -309,8 +339,8 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 	if a.Shell != "" && !slices.Contains(shellNames, a.Shell) {
 		return adminRequest{}, fmt.Errorf("shell must be one of %s", strings.Join(shellNames, ", "))
 	}
-	if strings.ContainsAny(a.Command+a.Cwd+a.SpoolFile, "\x00") || a.Input != nil && strings.ContainsRune(*a.Input, 0) {
-		return adminRequest{}, errors.New("NUL is not allowed in a command, directory, spool_file or input")
+	if strings.ContainsAny(a.Command+a.Cwd+a.SpoolFile, "\x00") || a.Input != nil && strings.ContainsRune(*a.Input, 0) || a.Paste != nil && strings.ContainsRune(*a.Paste, 0) {
+		return adminRequest{}, errors.New("NUL is not allowed in a command, directory, spool_file, input or paste")
 	}
 	if a.IdleMs > 600000 {
 		return adminRequest{}, errors.New("idle_ms exceeds 600000")
@@ -345,16 +375,36 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 		if a.Input != nil {
 			r.Input = *a.Input
 		}
+		hasKeys := len(a.Keys) > 0
+		hasPaste := a.Paste != nil && *a.Paste != ""
 		r.Enter = a.Enter == nil || *a.Enter
+		if hasKeys && a.Enter == nil {
+			r.Enter = false
+		}
 		r.CtrlC = a.CtrlC
-		if r.CtrlC && (r.Input != "" || a.Enter != nil && *a.Enter) {
-			return r, errors.New("ctrl_c cannot be combined with input or enter")
+		if r.CtrlC && (r.Input != "" || a.Enter != nil && *a.Enter || hasKeys || hasPaste) {
+			return r, errors.New("ctrl_c cannot be combined with input, enter, keys or paste")
 		}
 		if r.CtrlC {
 			r.Enter = false
 		}
-		if r.Input == "" && !r.Enter && !r.CtrlC {
-			return r, errors.New("nothing to send: give input, enter or ctrl_c")
+		if hasKeys {
+			if r.Input != "" || hasPaste {
+				return r, errors.New("keys cannot be combined with input or paste")
+			}
+			if _, err := encodeKeys(a.Keys); err != nil {
+				return r, err
+			}
+			r.Keys = a.Keys
+		}
+		if r.Input != "" && hasPaste {
+			return r, errors.New("input and paste cannot be combined")
+		}
+		if hasPaste {
+			r.Paste = *a.Paste
+		}
+		if r.Input == "" && !hasPaste && !hasKeys && !r.Enter && !r.CtrlC {
+			return r, errors.New("nothing to send: give input, paste, keys, enter or ctrl_c")
 		}
 		r.Timeout = clampSeconds(a.TimeoutSec, shellTimeout, maxShellWait)
 		return r, needID()
@@ -371,8 +421,8 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 		if mode == "" {
 			mode = "tail"
 		}
-		if !slices.Contains([]string{"tail", "slice", "search", "stats"}, mode) {
-			return r, fmt.Errorf("mode must be one of tail, slice, search, stats")
+		if !slices.Contains([]string{"tail", "slice", "search", "stats", "screen"}, mode) {
+			return r, fmt.Errorf("mode must be one of tail, slice, search, stats, screen")
 		}
 		if mode == "search" && a.Pattern == "" {
 			return r, errors.New("pattern is required for search mode")
@@ -458,6 +508,19 @@ func toolRequest(name string, raw json.RawMessage) (adminRequest, error) {
 				return r, errors.New("watch_id is required when action=remove")
 			}
 		}
+		return r, nil
+	case "shell_resize":
+		r.Op = "resize"
+		if err := needID(); err != nil {
+			return r, err
+		}
+		if a.Cols < minSessionColumns || a.Cols > maxSessionColumns {
+			return r, fmt.Errorf("cols must be between %d and %d", minSessionColumns, maxSessionColumns)
+		}
+		if a.Rows < minSessionRows || a.Rows > maxSessionRows {
+			return r, fmt.Errorf("rows must be between %d and %d", minSessionRows, maxSessionRows)
+		}
+		r.Cols, r.Rows = a.Cols, a.Rows
 		return r, nil
 	case "shell_close":
 		r.Op = "close"
@@ -907,6 +970,7 @@ func clip(b []byte) string {
 // only lines that changed, starting from the first line that differs.
 type screenLog struct {
 	vt      *cvt.Emulator
+	title   string
 	pending []string // scrolled off since the last read
 	dropped int
 	shown   []string // the screen at the last read
@@ -916,6 +980,7 @@ const pendingLimit = 5000
 
 func newScreenLog(w, h int) *screenLog {
 	s := &screenLog{vt: cvt.NewEmulator(w, h)}
+	s.vt.SetCallbacks(cvt.Callbacks{Title: func(name string) { s.title = name }})
 	s.vt.SetScrollbackSize(1)
 	s.vt.Scrollback().SetSink(func(l uv.Line) {
 		s.pending = append(s.pending, strings.TrimRight(l.String(), " "))
@@ -950,6 +1015,42 @@ func (s *screenLog) screen() []string {
 		last = cur
 	}
 	return rows[:last]
+}
+
+// snapshot renders the visible screen with its geometry and cursor state.
+// It changes nothing shell_read would later return.
+func (s *screenLog) snapshot() string {
+	w, h := s.vt.Width(), s.vt.Height()
+	pos := s.vt.CursorPosition()
+	mode := "normal-screen"
+	if s.vt.IsAltScreen() {
+		mode = "alt-screen"
+	}
+	cursor := fmt.Sprintf("cursor row %d col %d", pos.Y+1, pos.X+1)
+	if s.vt.CursorHidden() {
+		cursor += " hidden"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[screen %dx%d · %s · %s", w, h, mode, cursor)
+	if s.title != "" {
+		fmt.Fprintf(&b, " · title %q", shorten(s.title, 120))
+	}
+	b.WriteString("]")
+	rows := s.screen()
+	if len(rows) == 0 {
+		b.WriteString("\n(blank screen)")
+		return b.String()
+	}
+	const limit = 32 << 10
+	for i, row := range rows {
+		if b.Len()+len(row)+1 > limit {
+			fmt.Fprintf(&b, "\n… %d more rows omitted …", len(rows)-i)
+			break
+		}
+		b.WriteByte('\n')
+		b.WriteString(row)
+	}
+	return b.String()
 }
 
 // delta returns what changed since the last committed read.
@@ -1008,7 +1109,14 @@ type waitPlan struct {
 func planFor(r adminRequest, compile func(string) (func(string) bool, error)) (waitPlan, error) {
 	p := waitPlan{fresh: r.Op == "send" || r.Op == "open", timeout: time.Duration(clampSeconds(r.Timeout, shellTimeout, maxShellWait)) * time.Second, idle: shellIdle * time.Millisecond}
 	if r.Op == "send" && !r.CtrlC {
-		p.typed = r.Input
+		switch {
+		case len(r.Keys) > 0:
+			p.typed = ""
+		case r.Paste != "":
+			p.typed = r.Paste
+		default:
+			p.typed = r.Input
+		}
 	}
 	if r.IdleMs > 0 {
 		p.idle = time.Duration(r.IdleMs) * time.Millisecond

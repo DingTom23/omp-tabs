@@ -197,6 +197,8 @@ func (b *broker) dispatch(r adminRequest) (reply adminReply) {
 		return b.query(ctx, r)
 	case "watch":
 		return b.watch(ctx, r)
+	case "resize":
+		return b.resize(ctx, r)
 	case "close":
 		if err := b.authorize(ctx, r, fmt.Sprintf(local("关闭%s终端？", "Close %s terminal?"), adminLabel()), r.Session); err != nil {
 			return refusal(err)
@@ -215,8 +217,8 @@ func (b *broker) authorize(ctx context.Context, r adminRequest, instruction, det
 	}
 	var err error
 	decision := "private"
-	// A private read, query, watch or close touches only this conversation's own terminals.
-	if !b.private || r.Op != "read" && r.Op != "close" && r.Op != "query" && r.Op != "watch" {
+	// A private read, query, watch, resize or close touches only this conversation's own terminals.
+	if !b.private || r.Op != "read" && r.Op != "close" && r.Op != "query" && r.Op != "watch" && r.Op != "resize" {
 		decision, err = b.approve(ctx, r, instruction, detail)
 	}
 	if e := b.record(r, decision); e != nil {
@@ -673,14 +675,9 @@ func (b *broker) talk(ctx context.Context, r adminRequest) adminReply {
 			return failed("terminal %s has exited with code %d; close it with shell_close", s.id, s.code)
 		default:
 		}
-		data, shown := "\x03", "Ctrl+C"
-		if !r.CtrlC {
-			data = strings.ReplaceAll(strings.ReplaceAll(r.Input, "\r\n", "\r"), "\n", "\r")
-			shown = r.Input
-			if r.Enter {
-				data += "\r"
-				shown += " ⏎"
-			}
+		data, shown, err := sendPayload(r)
+		if err != nil {
+			return failed("%v", err)
 		}
 		err = b.authorize(ctx, r, fmt.Sprintf(local("允许 agent 向%s终端 #%s（%s）输入吗？", "Allow the agent to type into %s terminal #%s (%s)?"), adminLabel(), s.id, shorten(s.title, 60)), shown)
 		if err != nil {
@@ -773,8 +770,14 @@ func (b *broker) query(ctx context.Context, r adminRequest) adminReply {
 	if s == nil {
 		return failed("no %s %q; open one with shell_open", b.noun(), r.Session)
 	}
-	if err := b.authorize(ctx, r, fmt.Sprintf(local("检索%s终端流？", "Query %s terminal stream?"), adminLabel()), s.id); err != nil {
+	if err := b.authorize(ctx, r, fmt.Sprintf(local("查询%s终端？", "Query %s terminal?"), adminLabel()), s.id); err != nil {
 		return refusal(err)
+	}
+	if r.QueryMode == "screen" {
+		s.mu.Lock()
+		text := s.log.snapshot()
+		s.mu.Unlock()
+		return adminReply{Text: text}
 	}
 	if s.stream == nil {
 		return failed("stream log unavailable for %s", s.id)
@@ -877,6 +880,39 @@ func (b *broker) watch(ctx context.Context, r adminRequest) adminReply {
 	}
 }
 
+func (b *broker) resize(ctx context.Context, r adminRequest) adminReply {
+	s := b.find(r.Session)
+	if s == nil {
+		return failed("no %s %q; open one with shell_open", b.noun(), r.Session)
+	}
+	if err := b.authorize(ctx, r, fmt.Sprintf(local("调整%s终端 #%s 的大小？", "Resize %s terminal #%s?"), adminLabel(), s.id), fmt.Sprintf("%dx%d", r.Cols, r.Rows)); err != nil {
+		return refusal(err)
+	}
+	if ctx.Err() != nil {
+		return failed("cancelled")
+	}
+	if err := s.resize(r.Cols, r.Rows); err != nil {
+		return failed("could not resize terminal %s: %v", s.id, err)
+	}
+	return adminReply{Text: fmt.Sprintf("%s %s resized to %dx%d", capital(b.noun()), s.id, r.Cols, r.Rows)}
+}
+
+// resize changes the pseudo console and the emulator that watches it. The
+// emulator changes first so the program's redraw is captured at the new size.
+func (s *session) resize(cols, rows int) error {
+	s.mu.Lock()
+	oldW, oldH := s.log.vt.Width(), s.log.vt.Height()
+	s.log.vt.Resize(cols, rows)
+	if err := s.p.Resize(cols, rows); err != nil {
+		s.log.vt.Resize(oldW, oldH)
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
+	s.poke()
+	return nil
+}
+
 func (s *session) stop() error {
 	s.closing.Do(func() {
 		s.stopErr = endTerminal(s.job, s.p)
@@ -914,6 +950,22 @@ func (b *broker) closeAll() {
 		s.stop()
 		delete(b.sessions, id)
 	}
+}
+
+// withoutSessionEnv drops OMP Tabs' session markers. A program started in a
+// terminal must not inherit the tab's channel or ACTIVE flag: otherwise an
+// `omp-tabs` started there is refused as already running, and a nested `omp`
+// could mistake itself for the outer tab's extension host.
+func withoutSessionEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(name), "OMP_TABS_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // localTerminals serves interactive terminals at the caller's own privilege,

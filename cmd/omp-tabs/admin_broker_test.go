@@ -27,6 +27,26 @@ func sampleScreen(t *testing.T) *session {
 	return s
 }
 
+func TestBrokerScreenQueryDoesNotConsumeDelta(t *testing.T) {
+	s := sampleScreen(t)
+	s.id = "abcd1234"
+	b := &broker{local: true, private: true, sessions: map[string]*session{s.id: s}}
+	out := b.dispatch(adminRequest{ID: "q1", Op: "query", Session: s.id, QueryMode: "screen"})
+	if out.Error || !strings.Contains(out.Text, "[screen 64x8 · normal-screen") || !strings.Contains(out.Text, "sample user-visible result") {
+		t.Fatalf("screen query: %+v", out)
+	}
+	if d := s.log.delta(true); !strings.Contains(d, "sample user-visible result") {
+		t.Fatalf("screen query consumed the delta: %q", d)
+	}
+}
+
+func TestWithoutSessionEnvStripsOMPTabs(t *testing.T) {
+	env := withoutSessionEnv([]string{"OMP_TABS_ACTIVE=1", "omp_tabs_lang=zh", "PATH=/bin", "HOME=/home/x"})
+	if got := strings.Join(env, "|"); got != "PATH=/bin|HOME=/home/x" {
+		t.Fatalf("env: %q", got)
+	}
+}
+
 func TestAdminCancelledRead(t *testing.T) {
 	s := sampleScreen(t)
 	ctx, stop := context.WithCancel(context.Background())

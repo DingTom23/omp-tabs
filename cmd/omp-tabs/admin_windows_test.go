@@ -404,9 +404,20 @@ func TestAdminElevatedIgnoresPlantedPrograms(t *testing.T) {
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("a program planted in the working folder ran in the elevated helper")
 	}
-	// Terminals at the user's own privilege keep the environment they inherit.
-	if env := (&broker{local: true}).childEnv(); env != nil {
-		t.Fatalf("local terminals got their own environment: %d entries", len(env))
+	// Terminals at the user's own privilege keep the inherited environment,
+	// except OMP Tabs' own session markers so a nested launcher starts clean.
+	t.Setenv("OMP_TABS_ACTIVE", "1")
+	t.Setenv("OMP_TABS_PROBE", "1")
+	t.Setenv("OMP_TABS_KEEP_PROBE", "1")
+	env := (&broker{local: true}).childEnv()
+	if env == nil {
+		t.Fatal("local terminals did not get an environment block")
+	}
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(name), "OMP_TABS_") {
+			t.Fatalf("local terminal inherited %s", name)
+		}
 	}
 }
 
