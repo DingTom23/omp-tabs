@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """Fast vectorized 2D TUI art asset compiler for the /girl bookworm character.
 
-Reads assets/girl/manifest.json + assets/girl/sources/*.png, cleans isolated
-alpha speckles, aligns every pose via (anchor, unit), exports editable PNGs
-under assets/girl/frames/<crop>/<pose>.png, encodes both 2x2 Quadrant and 1x2
-Half-Block ANSI grids in perceptual OKLab space, and writes:
-  - assets/girl/compiled-preview.json.gz
-  - assets/girl/art-preview/contact-sheet.png
+Reads assets/girl/manifest.json + assets/girl/sources/*.png and produces:
+  1. assets/girl/frames/<crop>/<frame>.png   (aligned editable sprite frames)
+  2. assets/girl/compiled-preview.json.gz    (full truecolor quad+half for scripts/girl-preview.ts)
+  3. extension/src/omp-tabs-girl-art.ts      (compact palette-indexed + sparse-diff quadrant runtime data)
+  4. assets/girl/art-preview/contact-sheet.png (visual QA sheet of runtime frames)
 """
 from __future__ import annotations
 
+import base64
 from collections import deque
 import gzip
 import json
 from pathlib import Path
 import shutil
 import time
+import zlib
 import numpy as np
 from PIL import Image
 
@@ -24,7 +25,8 @@ ASSET_DIR = ROOT / "assets" / "girl"
 MANIFEST_PATH = ASSET_DIR / "manifest.json"
 FRAMES_DIR = ASSET_DIR / "frames"
 PREVIEW_DIR = ASSET_DIR / "art-preview"
-COMPILED_PATH = ASSET_DIR / "compiled-preview.json.gz"
+COMPILED_PREVIEW_PATH = ASSET_DIR / "compiled-preview.json.gz"
+RUNTIME_TS_PATH = ROOT / "extension" / "src" / "omp-tabs-girl-art.ts"
 
 QUAD_CHARS = [
     " ", "▘", "▝", "▀",
@@ -33,12 +35,11 @@ QUAD_CHARS = [
     "▄", "▙", "▟", "█",
 ]
 
-# Precomputed 7 non-trivial bipartitions of the 4 subpixels (TL, TR, BL, BR)
 PART_MASKS = np.array([1, 2, 3, 4, 5, 6, 7], dtype=np.int32)
-PART_FG_W = np.array([[(m >> i) & 1 for i in range(4)] for m in PART_MASKS], dtype=np.float32)  # (7, 4)
+PART_FG_W = np.array([[(m >> i) & 1 for i in range(4)] for m in PART_MASKS], dtype=np.float32)
 PART_BG_W = 1.0 - PART_FG_W
-PART_FG_N = PART_FG_W.sum(axis=1, keepdims=True)  # (7, 1)
-PART_BG_N = PART_BG_W.sum(axis=1, keepdims=True)  # (7, 1)
+PART_FG_N = PART_FG_W.sum(axis=1, keepdims=True)
+PART_BG_N = PART_BG_W.sum(axis=1, keepdims=True)
 
 
 def srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
@@ -57,7 +58,6 @@ def srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
 
 
 def despeckle_mask(mask: np.ndarray, min_pixels: int) -> np.ndarray:
-    """Remove tiny disconnected alpha islands (8-connected) so stray specks never float."""
     if min_pixels <= 1:
         return mask
     h, w = mask.shape
@@ -123,13 +123,9 @@ def anime_downsample(
     return Image.fromarray(out, "RGBA")
 
 
-def encode_quadrant_ansi(img_2x: Image.Image):
-    """Vectorized OKLab 2x2 optimal quadrant solver -> (ansi_lines, mask_arr, fg_arr, bg_arr, bg_valid)."""
+def solve_quadrant_cells(img_2x: Image.Image):
+    """Vectorized OKLab 2x2 optimal quadrant solver -> (mask, fg_rgb, bg_rgb, fg_valid, bg_valid)."""
     arr = np.asarray(img_2x.convert("RGBA"), dtype=np.float32)
-    H, W, _ = arr.shape
-    rows, cols = H // 2, W // 2
-
-    # Reshape into (rows, cols, 4, 3) for [TL, TR, BL, BR]
     rgb4 = np.stack([
         arr[0::2, 0::2, :3],
         arr[0::2, 1::2, :3],
@@ -143,8 +139,7 @@ def encode_quadrant_ansi(img_2x: Image.Image):
         arr[1::2, 1::2, 3] >= 128,
     ], axis=2)
     lab4 = srgb_to_oklab(rgb4 / 255.0)
-
-    n_vis = vis4.sum(axis=2)  # (rows, cols)
+    n_vis = vis4.sum(axis=2)
     vis_mask = (
         vis4[:, :, 0].astype(np.int32)
         | (vis4[:, :, 1].astype(np.int32) << 1)
@@ -152,20 +147,17 @@ def encode_quadrant_ansi(img_2x: Image.Image):
         | (vis4[:, :, 3].astype(np.int32) << 3)
     )
 
-    # Vectorized error for all 7 partitions across all cells:
-    # lab4: (R, C, 4, 3), PART_FG_W: (7, 4) -> means: (R, C, 7, 3)
     fg_mean = np.einsum("rcik,pi->rcpk", lab4, PART_FG_W) / PART_FG_N[None, None, :, :]
     bg_mean = np.einsum("rcik,pi->rcpk", lab4, PART_BG_W) / PART_BG_N[None, None, :, :]
-
-    diff_fg = lab4[:, :, None, :, :] - fg_mean[:, :, :, None, :]  # (R, C, 7, 4, 3)
+    diff_fg = lab4[:, :, None, :, :] - fg_mean[:, :, :, None, :]
     diff_bg = lab4[:, :, None, :, :] - bg_mean[:, :, :, None, :]
     err = (
         np.sum((diff_fg ** 2) * PART_FG_W[None, None, :, :, None], axis=(3, 4))
         + np.sum((diff_bg ** 2) * PART_BG_W[None, None, :, :, None], axis=(3, 4))
-    )  # (R, C, 7)
+    )
 
-    best_p = np.argmin(err, axis=2)  # (R, C) in 0..6
-    best_fg_w = PART_FG_W[best_p]    # (R, C, 4)
+    best_p = np.argmin(err, axis=2)
+    best_fg_w = PART_FG_W[best_p]
     best_bg_w = PART_BG_W[best_p]
 
     opaque_fg_rgb = np.round(
@@ -174,8 +166,6 @@ def encode_quadrant_ansi(img_2x: Image.Image):
     opaque_bg_rgb = np.round(
         np.sum(rgb4 * best_bg_w[:, :, :, None], axis=2) / np.sum(best_bg_w, axis=2, keepdims=True)
     ).astype(np.int32)
-
-    # Partial cells (1..3 visible): bg transparent, fg = mean of visible subpixels
     vis_f = vis4.astype(np.float32)
     partial_fg_rgb = np.round(
         np.sum(rgb4 * vis_f[:, :, :, None], axis=2) / np.maximum(n_vis[:, :, None], 1)
@@ -184,12 +174,16 @@ def encode_quadrant_ansi(img_2x: Image.Image):
     is_opaque = n_vis == 4
     is_partial = (n_vis > 0) & (n_vis < 4)
 
-    mask_out = np.where(is_opaque, PART_MASKS[best_p], np.where(is_partial, vis_mask, 0))
-    fg_out = np.where(is_opaque[:, :, None], opaque_fg_rgb, partial_fg_rgb)
-    bg_out = opaque_bg_rgb
+    mask_out = np.where(is_opaque, PART_MASKS[best_p], np.where(is_partial, vis_mask, 0)).astype(np.uint8)
+    fg_out = np.where(is_opaque[:, :, None], opaque_fg_rgb, partial_fg_rgb).astype(np.uint8)
+    bg_out = opaque_bg_rgb.astype(np.uint8)
     fg_valid = n_vis > 0
     bg_valid = is_opaque
+    return mask_out, fg_out, bg_out, fg_valid, bg_valid
 
+
+def quad_cells_to_ansi(mask_out, fg_out, bg_out, fg_valid, bg_valid) -> list[str]:
+    rows, cols = mask_out.shape
     lines: list[str] = []
     for r in range(rows):
         parts: list[str] = []
@@ -211,8 +205,7 @@ def encode_quadrant_ansi(img_2x: Image.Image):
             parts.append(QUAD_CHARS[m])
         parts.append("\x1b[39;49m")
         lines.append("".join(parts))
-
-    return lines, mask_out, fg_out, bg_out, fg_valid, bg_valid
+    return lines
 
 
 def encode_halfblock_ansi(img_1x: Image.Image) -> list[str]:
@@ -255,17 +248,82 @@ def encode_halfblock_ansi(img_1x: Image.Image) -> list[str]:
     return lines
 
 
+def build_oklab_palette(rgb_samples: np.ndarray, k: int) -> np.ndarray:
+    """Fast deterministic k-means palette in OKLab space with reserved anime anchor colors."""
+    # Reserve key anime highlight/feature anchors so they never wash out
+    anchors = np.array([
+        [255, 255, 250],  # glint pure warm white
+        [244, 214, 128],  # bright gold glasses / hairpin
+        [198, 158, 76],   # mid gold rim
+        [176, 192, 92],   # olive-green iris bright
+        [136, 154, 68],   # olive-green iris mid
+        [168, 52, 66],    # crimson ribbon bright
+        [124, 34, 46],    # crimson ribbon dark
+        [36, 20, 20],     # crisp lash dark
+    ], dtype=np.uint8)
+
+    rng = np.random.default_rng(1729)
+    uniq = np.unique(rgb_samples.reshape(-1, 3), axis=0)
+    if len(uniq) <= k:
+        return uniq
+
+    # Subsample up to 16000 pixels for fast k-means
+    pts = rgb_samples.reshape(-1, 3)
+    if len(pts) > 16000:
+        idx = rng.choice(len(pts), size=16000, replace=False)
+        pts = pts[idx]
+    pts_lab = srgb_to_oklab(pts.astype(np.float32) / 255.0)
+
+    n_free = k - len(anchors)
+    init_idx = rng.choice(len(pts), size=n_free, replace=False)
+    centers_lab = np.vstack([
+        srgb_to_oklab(anchors.astype(np.float32) / 255.0),
+        pts_lab[init_idx],
+    ])
+    centers_rgb = np.vstack([anchors.astype(np.float32), pts[init_idx].astype(np.float32)])
+
+    # 12 iterations of mini k-means in OKLab (keeping anchors fixed!)
+    for _ in range(12):
+        # Compute squared distances in chunks to keep memory small
+        dists = np.sum((pts_lab[:, None, :] - centers_lab[None, :, :]) ** 2, axis=2)
+        labels = np.argmin(dists, axis=1)
+        for ci in range(len(anchors), k):
+            m = labels == ci
+            if np.any(m):
+                centers_lab[ci] = pts_lab[m].mean(axis=0)
+                centers_rgb[ci] = pts[m].mean(axis=0)
+
+    return np.clip(np.round(centers_rgb), 0, 255).astype(np.uint8)
+
+
+def quantize_to_palette(rgb_arr: np.ndarray, valid_mask: np.ndarray, pal_lab: np.ndarray) -> np.ndarray:
+    """Map (R, C, 3) uint8 RGB array to nearest OKLab palette index (255 = transparent)."""
+    h, w, _ = rgb_arr.shape
+    out = np.full((h, w), 255, dtype=np.uint8)
+    ys, xs = np.where(valid_mask)
+    if len(ys) == 0:
+        return out
+    pts_lab = srgb_to_oklab(rgb_arr[ys, xs].astype(np.float32) / 255.0)
+    # Chunked nearest neighbor
+    best = np.empty(len(ys), dtype=np.uint8)
+    chunk = 2048
+    for i in range(0, len(ys), chunk):
+        sub = pts_lab[i:i + chunk]
+        d = np.sum((sub[:, None, :] - pal_lab[None, :, :]) ** 2, axis=2)
+        best[i:i + chunk] = np.argmin(d, axis=1).astype(np.uint8)
+    out[ys, xs] = best
+    return out
+
+
 def render_quad_image(mask_out, fg_out, bg_out, fg_valid, bg_valid, cell_w=6, cell_h=12, bg_rgb=(16, 18, 22)) -> Image.Image:
     rows, cols = mask_out.shape
     bg_arr = np.array(bg_rgb, dtype=np.uint8)
     fg_c = np.where(fg_valid[:, :, None], fg_out.astype(np.uint8), bg_arr)
     bg_c = np.where(bg_valid[:, :, None], bg_out.astype(np.uint8), bg_arr)
-
     tl = np.where((mask_out & 1)[:, :, None] != 0, fg_c, bg_c)
     tr = np.where((mask_out & 2)[:, :, None] != 0, fg_c, bg_c)
     bl = np.where((mask_out & 4)[:, :, None] != 0, fg_c, bg_c)
     br = np.where((mask_out & 8)[:, :, None] != 0, fg_c, bg_c)
-
     sub = np.zeros((rows * 2, cols * 2, 3), dtype=np.uint8)
     sub[0::2, 0::2] = tl
     sub[0::2, 1::2] = tr
@@ -274,12 +332,20 @@ def render_quad_image(mask_out, fg_out, bg_out, fg_valid, bg_valid, cell_w=6, ce
     return Image.fromarray(sub, "RGB").resize((cols * cell_w, rows * cell_h), Image.Resampling.NEAREST)
 
 
+def encode_ts_blob(obj: dict) -> list[str]:
+    raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    b64 = base64.b64encode(zlib.compress(raw, level=9)).decode("ascii")
+    return [b64[i:i + 100] for i in range(0, len(b64), 100)]
+
+
 def main() -> None:
     t0 = time.perf_counter()
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     sat = float(manifest["render"]["saturationBoost"])
     alpha_thresh = float(manifest["render"]["alphaThreshold"])
     despeckle = int(manifest["render"].get("despeckleMinPixels", 3))
+    pal_k = int(manifest["render"].get("runtimePaletteColors", 128))
+    runtime_crop = manifest["render"].get("runtimeCrop", "mid")
 
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
     if FRAMES_DIR.exists():
@@ -287,77 +353,167 @@ def main() -> None:
     FRAMES_DIR.mkdir(parents=True, exist_ok=True)
 
     sources: dict[str, Image.Image] = {}
-    for pose_id, pcfg in manifest["poses"].items():
-        sources[pose_id] = Image.open(ASSET_DIR / pcfg["source"]).convert("RGBA")
+    for frame_id, fcfg in manifest["frames"].items():
+        sources[frame_id] = Image.open(ASSET_DIR / fcfg["source"]).convert("RGBA")
 
-    compiled = {
+    key_poses = [fid for fid, fcfg in manifest["frames"].items() if fcfg.get("keyPose")]
+
+    compiled_preview = {
         "stage": manifest["stage"],
-        "poses": {k: {"label": v["label"]} for k, v in manifest["poses"].items()},
+        "entrance": manifest["entrance"],
+        "idle": manifest["idle"],
+        "keyPoses": key_poses,
+        "frames": {k: {"label": v["label"]} for k, v in manifest["frames"].items()},
         "crops": {k: {"label": v["label"]} for k, v in manifest["crops"].items()},
         "tiers": {k: {"label": v["label"], "rows": v["rows"]} for k, v in manifest["tiers"].items()},
         "art": {},
     }
 
-    sheet_tiles: list[list[Image.Image]] = []
-    preview_tier = "xl" if "xl" in manifest["tiers"] else list(manifest["tiers"].keys())[-1]
+    runtime_tiers: dict[str, dict] = {}
+    qa_tiles: list[Image.Image] = []
 
     for crop_id, ccfg in manifest["crops"].items():
         crop_aspect = (2.0 * ccfg["halfWidth"]) / (ccfg["bottom"] - ccfg["top"])
         crop_dir = FRAMES_DIR / crop_id
         crop_dir.mkdir(parents=True, exist_ok=True)
-        compiled["art"][crop_id] = {}
+        compiled_preview["art"][crop_id] = {}
 
-        cropped_by_pose: dict[str, Image.Image] = {}
-        for pose_id, pcfg in manifest["poses"].items():
-            cropped = aligned_crop(sources[pose_id], tuple(pcfg["anchor"]), float(pcfg["unit"]), ccfg)
-            cropped.save(crop_dir / f"{pose_id}.png")
-            cropped_by_pose[pose_id] = cropped
+        cropped_by_frame: dict[str, Image.Image] = {}
+        for frame_id, fcfg in manifest["frames"].items():
+            cropped = aligned_crop(sources[frame_id], tuple(fcfg["anchor"]), float(fcfg["unit"]), ccfg)
+            cropped.save(crop_dir / f"{frame_id}.png")
+            cropped_by_frame[frame_id] = cropped
 
-        row_tiles: list[Image.Image] = []
         for tier_id, tcfg in manifest["tiers"].items():
             rows = int(tcfg["rows"])
             cols = max(16, int(round(rows * 2 * crop_aspect)))
             if cols % 2:
                 cols += 1
-            compiled["art"][crop_id][tier_id] = {
+
+            compiled_preview["art"][crop_id][tier_id] = {
                 "cols": cols,
                 "rows": rows,
                 "quad": {},
                 "half": {},
             }
-            for pose_id, cropped in cropped_by_pose.items():
+
+            solved: dict[str, tuple] = {}
+            all_rgb_samples: list[np.ndarray] = []
+
+            for frame_id, cropped in cropped_by_frame.items():
                 img_half = anime_downsample(cropped, cols, rows * 2, sat, alpha_thresh, despeckle)
                 img_quad = anime_downsample(cropped, cols * 2, rows * 2, sat, alpha_thresh, despeckle)
-                compiled["art"][crop_id][tier_id]["half"][pose_id] = encode_halfblock_ansi(img_half)
-                q_lines, m_out, fg_out, bg_out, fg_v, bg_v = encode_quadrant_ansi(img_quad)
-                compiled["art"][crop_id][tier_id]["quad"][pose_id] = q_lines
-                if tier_id == preview_tier:
-                    row_tiles.append(render_quad_image(m_out, fg_out, bg_out, fg_v, bg_v, cell_w=6, cell_h=12))
-        sheet_tiles.append(row_tiles)
+                compiled_preview["art"][crop_id][tier_id]["half"][frame_id] = encode_halfblock_ansi(img_half)
+                res = solve_quadrant_cells(img_quad)
+                solved[frame_id] = res
+                mask_out, fg_out, bg_out, fg_v, bg_v = res
+                compiled_preview["art"][crop_id][tier_id]["quad"][frame_id] = quad_cells_to_ansi(
+                    mask_out, fg_out, bg_out, fg_v, bg_v
+                )
+                if crop_id == runtime_crop:
+                    if np.any(fg_v):
+                        all_rgb_samples.append(fg_out[fg_v])
+                    if np.any(bg_v):
+                        all_rgb_samples.append(bg_out[bg_v])
 
-    COMPILED_PATH.write_bytes(gzip.compress(json.dumps(compiled, ensure_ascii=False).encode("utf-8"), compresslevel=9))
+            # Build compact quantized runtime tier for runtime_crop
+            if crop_id == runtime_crop:
+                pal_rgb = build_oklab_palette(np.vstack(all_rgb_samples), pal_k)
+                pal_lab = srgb_to_oklab(pal_rgb.astype(np.float32) / 255.0)
+                pal_hex = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in pal_rgb]
 
-    pad = 16
-    max_w = max(im.width for row in sheet_tiles for im in row)
-    row_h = max(im.height for row in sheet_tiles for im in row)
-    sheet_w = pad + len(manifest["poses"]) * (max_w + pad)
-    sheet_h = pad + len(sheet_tiles) * (row_h + pad)
-    sheet = Image.new("RGB", (sheet_w, sheet_h), (12, 14, 18))
-    for r, row in enumerate(sheet_tiles):
-        for c, im in enumerate(row):
-            ox = pad + c * (max_w + pad) + (max_w - im.width) // 2
-            oy = pad + r * (row_h + pad) + (row_h - im.height) // 2
-            sheet.paste(im, (ox, oy))
-    sheet_path = PREVIEW_DIR / "contact-sheet.png"
-    sheet.save(sheet_path)
+                q_frames: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+                for frame_id, (m_out, fg_out, bg_out, fg_v, bg_v) in solved.items():
+                    fg_i = quantize_to_palette(fg_out, fg_v, pal_lab)
+                    bg_i = quantize_to_palette(bg_out, bg_v, pal_lab)
+                    q_frames[frame_id] = (m_out, fg_i, bg_i)
+                    if tier_id == "xl" and frame_id in ("front", "front_push", "front_glint2", "tilt", "side_3q", "side_3q_blink"):
+                        # Render quantized QA tile so we inspect the EXACT runtime output
+                        fg_q = np.where(fg_i[:, :, None] != 255, pal_rgb[np.minimum(fg_i, len(pal_rgb) - 1)], 0)
+                        bg_q = np.where(bg_i[:, :, None] != 255, pal_rgb[np.minimum(bg_i, len(pal_rgb) - 1)], 0)
+                        qa_tiles.append(render_quad_image(m_out, fg_q, bg_q, fg_i != 255, bg_i != 255, cell_w=5, cell_h=10))
+
+                # Encode base frames as flat base64 byte triples (mask, fg, bg) and derived frames as sparse diffs!
+                packed_frames: dict[str, dict] = {}
+                for frame_id, fcfg in manifest["frames"].items():
+                    m_out, fg_i, bg_i = q_frames[frame_id]
+                    base_id = fcfg.get("diffBase")
+                    if base_id and base_id in q_frames:
+                        bm, bfg, bbg = q_frames[base_id]
+                        diff = (m_out != bm) | (fg_i != bfg) | (bg_i != bbg)
+                        ys, xs = np.where(diff)
+                        patches = [
+                            [int(y * cols + x), int(m_out[y, x]), int(fg_i[y, x]), int(bg_i[y, x])]
+                            for y, x in zip(ys, xs)
+                        ]
+                        packed_frames[frame_id] = {"base": base_id, "p": patches}
+                    else:
+                        triples = np.stack([m_out, fg_i, bg_i], axis=-1).reshape(-1).astype(np.uint8)
+                        packed_frames[frame_id] = {"raw": base64.b64encode(triples.tobytes()).decode("ascii")}
+
+                runtime_tiers[tier_id] = {
+                    "cols": cols,
+                    "rows": rows,
+                    "palette": pal_hex,
+                    "frames": packed_frames,
+                }
+
+    # 1. Save full preview bundle for scripts/girl-preview.ts
+    COMPILED_PREVIEW_PATH.write_bytes(
+        gzip.compress(json.dumps(compiled_preview, ensure_ascii=False).encode("utf-8"), compresslevel=9)
+    )
+
+    # 2. Emit compact runtime TypeScript asset module: extension/src/omp-tabs-girl-art.ts
+    ts_lines = [
+        "// Generated by scripts/build-girl-art.py from assets/girl/manifest.json.",
+        "// Do not hand-edit: tweak assets/girl/ sources or manifest and re-run the compiler.",
+        "// Format: zlib-compressed JSON per tier ({ cols, rows, palette, frames }) using",
+        "// 2x2 Unicode quadrant cells (mask 0..15, fg index, bg index; 255 = transparent)",
+        "// with sparse cell diffs for animation frames.",
+        'import { inflateSync } from "node:zlib";',
+        "",
+        "function inflateTier(blob: string) {",
+        '  return JSON.parse(inflateSync(Buffer.from(blob, "base64")).toString("utf8"));',
+        "}",
+        "",
+    ]
+    for tier_id, tier_obj in runtime_tiers.items():
+        const_name = f"TIER_{tier_id.upper()}"
+        chunks = encode_ts_blob(tier_obj)
+        ts_lines.append(f"const {const_name} = [")
+        for ch in chunks:
+            ts_lines.append(f'  "{ch}",')
+        ts_lines.append('].join("");')
+        ts_lines.append("")
+
+    ts_lines.append("export const GIRL_ENTRANCE = " + json.dumps(manifest["entrance"]) + ";")
+    ts_lines.append("export const GIRL_IDLE = " + json.dumps(manifest["idle"]) + ";")
+    ts_lines.append("export const GIRL_KEY_POSES = " + json.dumps(key_poses) + ";")
+    ts_lines.append("export const GIRL_ART = {")
+    for tier_id in runtime_tiers:
+        ts_lines.append(f"  {tier_id}: inflateTier(TIER_{tier_id.upper()}),")
+    ts_lines.append("};")
+    ts_lines.append("")
+
+    RUNTIME_TS_PATH.write_text("\n".join(ts_lines), encoding="utf-8")
+
+    # 3. Save quantized runtime QA contact sheet (2 rows x 3 cols: front, push, glint2 / tilt, side_3q, blink)
+    if qa_tiles:
+        pad = 12
+        tw, th = qa_tiles[0].size
+        sheet = Image.new("RGB", (3 * tw + 4 * pad, 2 * th + 3 * pad), (12, 14, 18))
+        for i, im in enumerate(qa_tiles[:6]):
+            r_i, c_i = divmod(i, 3)
+            sheet.paste(im, (pad + c_i * (tw + pad), pad + r_i * (th + pad)))
+        sheet.save(PREVIEW_DIR / "contact-sheet.png")
 
     dt = time.perf_counter() - t0
-    size_kb = COMPILED_PATH.stat().st_size / 1024
-    print(f"Built {COMPILED_PATH.relative_to(ROOT)} ({size_kb:.1f} KB) in {dt:.2f}s")
-    print(f"Saved {sheet_path.relative_to(ROOT)} ({sheet.size[0]}x{sheet.size[1]})")
-    for crop_id, tiers in compiled["art"].items():
-        dims = ", ".join(f"{t}:{v['cols']}x{v['rows']}" for t, v in tiers.items())
-        print(f"  crop={crop_id:4s} -> {dims}")
+    prev_kb = COMPILED_PREVIEW_PATH.stat().st_size / 1024
+    rt_kb = RUNTIME_TS_PATH.stat().st_size / 1024
+    print(f"Built preview ({prev_kb:.1f} KB) + runtime TS ({rt_kb:.1f} KB) in {dt:.2f}s")
+    for tier_id, t_obj in runtime_tiers.items():
+        diff_counts = {k: len(v["p"]) for k, v in t_obj["frames"].items() if "p" in v}
+        print(f"  runtime {tier_id}: {t_obj['cols']}x{t_obj['rows']} ({len(t_obj['palette'])} colors) diffs={diff_counts}")
 
 
 if __name__ == "__main__":

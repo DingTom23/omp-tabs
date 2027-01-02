@@ -1,30 +1,140 @@
 {
-  "version": 2,
-  "description": "Bookworm girl 2D TUI art manifest: alignment anchors, close-book & icon crops, size tiers up to XL, and welcome/icon stage modes.",
+  "version": 3,
+  "description": "Bookworm girl 2D TUI art manifest: aligned key poses, glasses-push glint & idle blink/sway frames, camera crops, size tiers up to XL, and welcome/icon modes.",
   "render": {
     "saturationBoost": 1.14,
     "alphaThreshold": 0.45,
-    "despeckleMinPixels": 3
+    "despeckleMinPixels": 3,
+    "runtimePaletteColors": 128,
+    "runtimeCrop": "mid"
   },
-  "poses": {
+  "frames": {
     "front": {
       "label": "正面",
       "source": "sources/front.png",
       "anchor": [560, 433],
-      "unit": 430
+      "unit": 430,
+      "keyPose": true
+    },
+    "front_push": {
+      "label": "扶眼镜",
+      "source": "sources/front_push.png",
+      "anchor": [440, 395],
+      "unit": 334
+    },
+    "front_glint1": {
+      "label": "镜片反光1",
+      "source": "sources/front_glint1.png",
+      "anchor": [440, 395],
+      "unit": 334,
+      "diffBase": "front_push"
+    },
+    "front_glint2": {
+      "label": "镜片反光2",
+      "source": "sources/front_glint2.png",
+      "anchor": [440, 395],
+      "unit": 334,
+      "diffBase": "front_push"
     },
     "tilt": {
       "label": "歪头",
       "source": "sources/tilt.png",
       "anchor": [530, 433],
-      "unit": 468
+      "unit": 468,
+      "keyPose": true
     },
     "side_3q": {
       "label": "3/4回眸",
       "source": "sources/side_3q.png",
       "anchor": [432, 382],
-      "unit": 356
+      "unit": 356,
+      "keyPose": true
+    },
+    "side_3q_halfblink": {
+      "label": "半眨眼",
+      "source": "sources/side_3q_halfblink.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_blink": {
+      "label": "眨眼",
+      "source": "sources/side_3q_blink.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_sway": {
+      "label": "呆毛微晃",
+      "source": "sources/side_3q_sway.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
+    },
+    "side_3q_glint": {
+      "label": "微光",
+      "source": "sources/side_3q_glint.png",
+      "anchor": [432, 382],
+      "unit": 356,
+      "diffBase": "side_3q"
     }
+  },
+  "entrance": [
+    { "frame": "front", "ms": 620 },
+    { "frame": "front_push", "ms": 220 },
+    { "frame": "front_glint1", "ms": 110 },
+    { "frame": "front_glint2", "ms": 140 },
+    { "frame": "front_push", "ms": 240 },
+    { "frame": "front", "ms": 220 },
+    { "frame": "tilt", "ms": 460 },
+    { "frame": "side_3q", "ms": 0 }
+  ],
+  "idle": {
+    "baseFrame": "side_3q",
+    "sequences": [
+      {
+        "name": "blink",
+        "weight": 5,
+        "steps": [
+          { "frame": "side_3q_halfblink", "ms": 65 },
+          { "frame": "side_3q_blink", "ms": 115 },
+          { "frame": "side_3q_halfblink", "ms": 65 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      },
+      {
+        "name": "double_blink",
+        "weight": 2,
+        "steps": [
+          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q_blink", "ms": 95 },
+          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q", "ms": 140 },
+          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q_blink", "ms": 100 },
+          { "frame": "side_3q_halfblink", "ms": 55 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      },
+      {
+        "name": "sway",
+        "weight": 3,
+        "steps": [
+          { "frame": "side_3q_sway", "ms": 520 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      },
+      {
+        "name": "glint",
+        "weight": 1,
+        "steps": [
+          { "frame": "side_3q_glint", "ms": 180 },
+          { "frame": "side_3q", "ms": 0 }
+        ]
+      }
+    ],
+    "minIntervalMs": 2600,
+    "maxIntervalMs": 4600
   },
   "crops": {
     "mid": {
