@@ -365,6 +365,14 @@ func (a *app) learnBuddySessionDir(sessionDir string) {
 	if sessionDir == a.buddySessionDir {
 		return
 	}
+	// A Buddy started from the checkpoint's cached SessionDir may now be on
+	// a stale directory. Relaunch it from the directory OMP reported; its old
+	// process must exit before the new one can take the session.
+	var stale *tab
+	if t := a.buddyTab(); t != nil && t.cachedBuddy {
+		stale = t
+		t.cachedBuddy = false
+	}
 	a.buddySessionDir = sessionDir
 	a.buddyDir = buddyStateDirFor(sessionDir)
 	a.buddyLoaded = true
@@ -381,6 +389,19 @@ func (a *app) learnBuddySessionDir(sessionDir string) {
 			t.buddyPaused = a.buddy.Paused
 			t.number = 0
 		}
+	}
+	if stale != nil {
+		a.buddyBootstrapped = true
+		a.buddyResetPending = a.buddyEnabled()
+		if stale.dormant {
+			a.remove(stale, nil)
+		} else {
+			a.buddyRequestClose(stale)
+		}
+		a.checkpoint()
+		a.writeRoster()
+		a.barDirty, a.dirty = true, true
+		return
 	}
 	a.maybeRestoreBuddy()
 	a.checkpoint()

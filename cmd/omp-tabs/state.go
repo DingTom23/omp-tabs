@@ -170,6 +170,10 @@ func (a *app) applyStateBeacon(t *tab, b []byte) {
 	changed := false
 	var doc tabStateDoc
 	if json.Unmarshal(b, &doc) == nil && doc.V == 1 && doc.Seq > 0 {
+		if !t.ready {
+			t.ready = true
+			changed = true
+		}
 		for _, entry := range doc.Recent {
 			if entry.Seq <= t.stateSeq {
 				continue

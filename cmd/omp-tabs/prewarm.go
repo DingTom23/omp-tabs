@@ -72,7 +72,7 @@ func (a *app) prewarmSettled(t *tab, now time.Time) bool {
 	if t == nil || t.dormant || !slices.Contains(a.tabs, t) {
 		return true
 	}
-	if t.stateSeq > 0 {
+	if t.ready || t.stateSeq > 0 {
 		return true
 	}
 	return !t.started.IsZero() && now.Sub(t.started) >= prewarmSettleTimeout

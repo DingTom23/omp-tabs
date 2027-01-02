@@ -402,43 +402,49 @@ func (a *app) restore(saved checkpoint) (err error) {
 	})
 	a.renumberTabs()
 	wantBuddyActive := saved.Buddy != "" && saved.Active == saved.Buddy
-	if wantBuddyActive && saved.SessionDir != "" {
-		if cfg, ok := loadBuddyConfig(saved.SessionDir); ok && cfg.Enabled && sessionUUID.MatchString(cfg.SessionID) {
-			a.buddySessionDir = saved.SessionDir
-			a.buddyDir = buddyStateDirFor(saved.SessionDir)
-			a.buddy = cfg
-			a.buddyLoaded = true
-			a.buddyBootstrapped = true
-			owned, ownErr := a.ownedElsewhere(cfg.SessionID)
-			switch {
-			case ownErr != nil:
+	var buddyCfg buddyConfig
+	buddyCached := false
+	if saved.Buddy != "" && saved.SessionDir != "" {
+		if cfg, ok := loadBuddyConfig(saved.SessionDir); ok && cfg.Enabled && sessionUUID.MatchString(cfg.SessionID) && cfg.SessionID == saved.Buddy {
+			buddyCfg, buddyCached = cfg, true
+		}
+	}
+	if wantBuddyActive && buddyCached {
+		a.buddySessionDir = saved.SessionDir
+		a.buddyDir = buddyStateDirFor(saved.SessionDir)
+		a.buddy = buddyCfg
+		a.buddyLoaded = true
+		a.buddyBootstrapped = true
+		owned, ownErr := a.ownedElsewhere(buddyCfg.SessionID)
+		switch {
+		case ownErr != nil:
+			placeholder := a.newBuddyTab(true)
+			placeholder.failed, placeholder.stateError = true, true
+			a.tabs = slices.Insert(a.tabs, 0, placeholder)
+			a.renumberTabs()
+			a.alert(local("无法检查 Buddy 是否被占用（I/O 错误）：", "Could not check whether Buddy is open elsewhere (I/O error): ") + ownErr.Error())
+		case owned:
+			a.tabs = slices.Insert(a.tabs, 0, a.newBuddyTab(true))
+			a.renumberTabs()
+			a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
+		default:
+			b := a.newBuddyTab(false)
+			b.cachedBuddy = true
+			if err := a.startTab(b); err == nil {
+				a.tabs = slices.Insert(a.tabs, 0, b)
+				a.renumberTabs()
+				a.selectTab(0)
+				return nil
+			} else {
 				placeholder := a.newBuddyTab(true)
 				placeholder.failed, placeholder.stateError = true, true
 				a.tabs = slices.Insert(a.tabs, 0, placeholder)
 				a.renumberTabs()
-				a.alert(local("无法检查 Buddy 是否被占用（I/O 错误）：", "Could not check whether Buddy is open elsewhere (I/O error): ") + ownErr.Error())
-			case owned:
-				a.tabs = slices.Insert(a.tabs, 0, a.newBuddyTab(true))
-				a.renumberTabs()
-				a.alert(local("Buddy 已在另一个窗口打开", "Buddy is open in another window"))
-			default:
-				b := a.newBuddyTab(false)
-				if err := a.startTab(b); err == nil {
-					a.tabs = slices.Insert(a.tabs, 0, b)
-					a.renumberTabs()
-					a.selectTab(0)
-					return nil
+				if lockBusyErr(err) || errors.Is(err, lockBusy) {
+					placeholder.stateError = false
+					a.alert(local("Buddy 的会话被占用（锁忙）：", "Buddy session is busy (lock held): ") + err.Error())
 				} else {
-					placeholder := a.newBuddyTab(true)
-					placeholder.failed, placeholder.stateError = true, true
-					a.tabs = slices.Insert(a.tabs, 0, placeholder)
-					a.renumberTabs()
-					if lockBusyErr(err) || errors.Is(err, lockBusy) {
-						placeholder.stateError = false
-						a.alert(local("Buddy 的会话被占用（锁忙）：", "Buddy session is busy (lock held): ") + err.Error())
-					} else {
-						a.alert(local("Buddy 启动失败，已改开普通标签：", "Buddy failed to start; opened an ordinary tab instead: ") + err.Error())
-					}
+					a.alert(local("Buddy 启动失败，已改开普通标签：", "Buddy failed to start; opened an ordinary tab instead: ") + err.Error())
 				}
 			}
 		}
@@ -463,6 +469,22 @@ func (a *app) restore(saved checkpoint) (err error) {
 	for i := range a.tabs {
 		if i != sel && !a.tabs[i].buddy {
 			order = append(order, i)
+		}
+	}
+	// The checkpoint already knows where Buddy lives, so start it in the
+	// background right after the selected ordinary tab instead of waiting for
+	// the extension's .tree report.
+	startCachedBuddy := func() {
+		if !buddyCached || wantBuddyActive || a.buddyTab() != nil {
+			return
+		}
+		a.buddySessionDir = saved.SessionDir
+		a.buddyDir = buddyStateDirFor(saved.SessionDir)
+		a.buddy = buddyCfg
+		a.buddyLoaded = true
+		a.buddyBootstrapped = true
+		if b := a.openBuddyTab(false); b != nil {
+			b.cachedBuddy = true
 		}
 	}
 	for _, i := range order {
@@ -502,6 +524,7 @@ func (a *app) restore(saved checkpoint) (err error) {
 		if len(skipped) > 0 {
 			a.alertRestoreFallback(t, skipped[0])
 		}
+		startCachedBuddy()
 		return nil
 	}
 	// Nothing in the saved layout can run right now. When no candidate could
@@ -511,6 +534,7 @@ func (a *app) restore(saved checkpoint) (err error) {
 		if a.ordinaryTabCount() < maxOpenTabs {
 			if err := a.spawn(); err == nil {
 				a.alertRestoreFallback(a.active, skipped[0])
+				startCachedBuddy()
 				return nil
 			} else if skipped[len(skipped)-1].detail != "" {
 				return err

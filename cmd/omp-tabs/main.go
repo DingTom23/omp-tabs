@@ -36,6 +36,7 @@ type tab struct {
 	caption      string
 	dormant      bool
 	warming      bool   // started by the background prewarm queue; stay quiet until settled
+	cachedBuddy  bool   // Buddy was started from the checkpoint's cached session directory
 	failed       bool   // its process ended on an error in this window; not restarted on its own
 	missingModel string // saved session model OMP could not restore on exit
 	closing      bool   // OMP acknowledged a close request
@@ -90,10 +91,12 @@ type tab struct {
 	// Last values OMP set. The active tab's reach the terminal if configured.
 	windowTitle, progress, cursor string
 
-	out     chan []byte
-	done    chan struct{}
-	started time.Time
-	painted bool
+	out       chan []byte
+	done      chan struct{}
+	started   time.Time
+	painted   bool
+	ready     bool   // extension reported session_start (state beacon or session id)
+	hintShown string // load hint currently painted in the pane
 	// Overflow input kept in order when the PTY stops reading. The UI
 	// goroutine must never block on a stuck child process.
 	pendingMu    sync.Mutex
@@ -532,6 +535,8 @@ func (a *app) startTab(t *tab) error {
 	t.wake = make(chan struct{}, 1)
 	t.done = make(chan struct{})
 	t.started = time.Now()
+	t.ready = false
+	t.hintShown = ""
 	t.dormant, t.failed = false, false
 	t.channel = channel
 	t.ownerDir = a.controlDir
@@ -561,6 +566,32 @@ func (a *app) startTab(t *tab) error {
 	t.pump(cmd, a.events)
 	a.writeRoster()
 	return nil
+}
+
+const (
+	loadHintStartLimit   = 2 * time.Second
+	loadHintRestoreLimit = 10 * time.Second
+)
+
+// loadHint is the one-line status shown while the active tab starts or
+// resumes its session. It clears once the extension reports session_start,
+// and disappears after a timeout so a broken extension cannot leave it on
+// screen forever.
+func (t *tab) loadHint(now time.Time) string {
+	if t == nil || t.dormant || t.ready || t.started.IsZero() {
+		return ""
+	}
+	age := now.Sub(t.started)
+	if !t.painted {
+		if age >= loadHintStartLimit {
+			return ""
+		}
+		return local("正在启动 OMP…", "Starting OMP…")
+	}
+	if age >= loadHintRestoreLimit {
+		return ""
+	}
+	return local("正在恢复会话…", "Restoring session…")
 }
 
 // retitle reads the run state and name OMP keeps in its window title.
@@ -1965,6 +1996,15 @@ func (a *app) barAnimationCadence(now time.Time) time.Duration {
 func (a *app) paint() {
 	now := time.Now()
 	a.animNow = now
+	t := a.active
+	subview := t != nil && a.subviewActive(t)
+	hint := ""
+	if t != nil && !subview {
+		hint = t.loadHint(now)
+		if hint != t.hintShown {
+			a.dirty = true
+		}
+	}
 	a.trackPrompt(now)
 	if !a.copiedUntil.IsZero() && now.After(a.copiedUntil) {
 		a.copiedUntil = time.Time{}
@@ -1983,7 +2023,6 @@ func (a *app) paint() {
 		a.barDirty = true
 		a.lastBarAnim = now
 	}
-	subview := a.active != nil && a.subviewActive(a.active)
 	if subview {
 		interval := 500 * time.Millisecond
 		sub := subByID(a.active.subs.data, a.active.subs.view)
@@ -2000,7 +2039,6 @@ func (a *app) paint() {
 	if !a.barDirty && !a.dirty {
 		return
 	}
-	t := a.active
 	if a.find != nil && (a.find.tab != t || t == nil || t.vt == nil) {
 		a.find = nil
 	}
@@ -2181,8 +2219,8 @@ func (a *app) paint() {
 					line = paintCardHover(line, a.w)
 				}
 			}
-			if !t.painted && now.Sub(t.started) < 2*time.Second && y == 1 && subRows == nil {
-				line = muted + "  Starting omp…" + reset
+			if y == 1 && subRows == nil && hint != "" {
+				line = muted + "  " + hint + reset
 			}
 			if subRows == nil && !subview && a.sel.visible() {
 				line = a.sel.line(a.sel.top+y, a.w, true)
@@ -2226,6 +2264,7 @@ func (a *app) paint() {
 			}
 		}
 		t.frameCards = t.cards
+		t.hintShown = hint
 		a.dirty = false
 	}
 	if subview {

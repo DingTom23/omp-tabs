@@ -213,6 +213,77 @@ func TestRestoreKeepsAtMostMaxOpenTabs(t *testing.T) {
 	}
 }
 
+func TestLoadHintLifecycle(t *testing.T) {
+	oldLang := uiLanguage
+	uiLanguage = "zh"
+	t.Cleanup(func() { uiLanguage = oldLang })
+
+	base := time.Now()
+	tb := &tab{started: base}
+	if got := tb.loadHint(base.Add(100 * time.Millisecond)); got != "正在启动 OMP…" {
+		t.Fatalf("initial hint = %q", got)
+	}
+	if got := tb.loadHint(base.Add(loadHintStartLimit)); got != "" {
+		t.Fatalf("start hint did not expire: %q", got)
+	}
+	// Once the first PTY bytes arrive the hint switches to session restore and
+	// keeps showing past the old 2s window.
+	tb.painted = true
+	if got := tb.loadHint(base.Add(3 * time.Second)); got != "正在恢复会话…" {
+		t.Fatalf("restore hint = %q", got)
+	}
+	tb.ready = true
+	if got := tb.loadHint(base.Add(3 * time.Second)); got != "" {
+		t.Fatalf("ready tab kept hint: %q", got)
+	}
+	tb.ready, tb.started = false, base.Add(3*time.Second)
+	if got := tb.loadHint(base.Add(3*time.Second + loadHintRestoreLimit)); got != "" {
+		t.Fatalf("restore hint did not expire: %q", got)
+	}
+	if got := (&tab{dormant: true, started: base}).loadHint(base); got != "" {
+		t.Fatalf("dormant tab showed hint: %q", got)
+	}
+}
+
+func TestStateBeaconAndSessionIDMarkReady(t *testing.T) {
+	dir := t.TempDir()
+	channel := filepath.Join(dir, "1.close")
+	tb := &tab{id: newID(), channel: channel, started: time.Now(), label: label{number: 1}}
+	a, _ := loadTestApp(t, []*tab{tb}, tb)
+	beacon := `{"v":1,"seq":1,"state":"idle","mode":"idle","recent":[{"seq":1,"state":"idle"}]}`
+	a.applyStateBeacon(tb, []byte(beacon))
+	if !tb.ready {
+		t.Fatal("state beacon did not mark tab ready")
+	}
+
+	// A plain error state or an invalid document is not a readiness signal.
+	other := &tab{id: newID(), channel: filepath.Join(dir, "2.close"), started: time.Now()}
+	if err := os.WriteFile(other.channel+".state", []byte("working"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.applyStateBeacon(other, []byte("working"))
+	if other.ready {
+		t.Fatal("plain state text marked tab ready")
+	}
+	a.applyStateBeacon(other, []byte(`{"v":1,"seq":0}`))
+	if other.ready {
+		t.Fatal("zero-seq beacon marked tab ready")
+	}
+
+	// .id written at session_start also marks the tab ready, and keeps its old
+	// id-mismatch handling for /resume switches.
+	idTab := &tab{id: newID(), channel: filepath.Join(a.controlDir, "3.close"), started: time.Now()}
+	a.tabs = []*tab{idTab}
+	a.active = idTab
+	if err := os.WriteFile(idTab.channel+".id", []byte(idTab.id), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.pollPanel()
+	if !idTab.ready {
+		t.Fatal(".id did not mark tab ready")
+	}
+}
+
 func TestPrewarmSlowQueue(t *testing.T) {
 	dir := t.TempDir()
 	active := &tab{id: newID(), painted: true, channel: filepath.Join(dir, "active.close"), label: label{number: 1}}
