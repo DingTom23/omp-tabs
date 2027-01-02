@@ -461,30 +461,56 @@ func compositeTransparentRuns(base string, left int, runs []girlSpan, totalW int
 	return b.String()
 }
 
-// detectEditorTopRow locates the top horizontal border rule of OMP's inline
-// Prompt editor so sprites stand directly on the editor roof (and ride upward
-// automatically when the user types a multi-line prompt).
-func detectEditorTopRow(lines []string, totalW int) int {
-	if len(lines) < 4 || totalW < 16 {
-		return -1
+func isRuleRow(line string, totalW int) bool {
+	plain := ansi.Strip(line)
+	minRule := max(10, totalW/4)
+	count := 0
+	for _, r := range plain {
+		switch r {
+		case '─', '━', '═', '―', '⎯', '╌', '┄', '┈':
+			count++
+		}
 	}
-	minRule := max(10, totalW/3)
-	rules := 0
-	firstRule := -1
-	start := len(lines) - 1
-	stop := max(0, len(lines)-20)
-	for y := start; y >= stop; y-- {
-		plain := ansi.Strip(lines[y])
-		if strings.Count(plain, "─")+strings.Count(plain, "━") >= minRule {
-			rules++
-			if rules == 1 {
-				firstRule = y
-			} else if rules == 2 {
-				return y
+	return count >= minRule
+}
+
+// detectEditorBounds locates the top horizontal border rule (editorTopY) and
+// the last occupied content row (footerY) of OMP's inline Prompt editor across
+// the entire pane — even on short fresh inline sessions where rows below the
+// editor are blank.
+func detectEditorBounds(lines []string, totalW int) (editorTopY, footerY int) {
+	if len(lines) < 4 || totalW < 16 {
+		return -1, -1
+	}
+	lastContent := -1
+	for y := len(lines) - 1; y >= 0; y-- {
+		if !blankRow(lines[y]) {
+			lastContent = y
+			break
+		}
+	}
+	if lastContent < 2 {
+		return -1, lastContent
+	}
+	// Scan upward from the last non-blank content row to find the editor's
+	// bottom rule and matching top rule (supports multi-line prompts).
+	bottomRule := -1
+	stop := max(0, lastContent-24)
+	for y := lastContent; y >= stop; y-- {
+		if isRuleRow(lines[y], totalW) {
+			if bottomRule < 0 {
+				bottomRule = y
+			} else {
+				return y, lastContent
 			}
 		}
 	}
-	return firstRule
+	return bottomRule, lastContent
+}
+
+func detectEditorTopRow(lines []string, totalW int) int {
+	top, _ := detectEditorBounds(lines, totalW)
+	return top
 }
 
 // regionHasText reports whether any non-whitespace character occupies the
@@ -1066,8 +1092,8 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 	if atlas.loadErr != nil {
 		return nil
 	}
-	editorTopY := detectEditorTopRow(paneLines, a.w)
-	if editorTopY < 7 {
+	editorTopY, footerY := detectEditorBounds(paneLines, a.w)
+	if editorTopY < 0 {
 		return nil
 	}
 
@@ -1077,26 +1103,35 @@ func (a *app) buildGirlLayer(t *tab, paneLines []string, subview bool) *girlLaye
 	useWelcome := a.girl.mode == girlModeWelcome || (a.girl.mode == girlModeAuto && !t.girlChatted)
 
 	if useWelcome {
-		// Fit portrait cleanly in the right half above editorTopY so ahoge never clips
-		// and OMP's left/center startup header stays completely unobstructed.
-		tierID := pickGoGirlTier(atlas, a.w/2, editorTopY)
-		if tierID != "" {
-			frameID := a.girl.welcomeFrame
-			if frameID == "" {
-				frameID = "side_3q"
-			}
-			sp := atlas.portraitSprite(tierID, frameID)
-			if sp != nil {
+		frameID := a.girl.welcomeFrame
+		if frameID == "" {
+			frameID = "side_3q"
+		}
+		// 1) Prefer placing the welcome portrait directly above editorTopY on the empty right half
+		if tierID := pickGoGirlTier(atlas, a.w/2, editorTopY); tierID != "" {
+			if sp := atlas.portraitSprite(tierID, frameID); sp != nil {
 				rightMargin := max(2, a.w/25)
 				left := max(0, a.w-sp.cols-rightMargin)
 				top := max(0, editorTopY-sp.rows)
-				// Guarantee zero text overlap with any real content on the right half
 				if !regionHasText(paneLines, top, left, sp.cols, sp.rows) {
 					return &girlLayer{top: top, left: left, sprite: sp}
 				}
 			}
 		}
-		// If window is too narrow or right side has content, gracefully fall back to pet in auto mode
+		// 2) On short fresh inline sessions (editor sits near row 12-16 with large empty canvas below),
+		// place the welcome portrait cleanly in the empty right canvas below the footer!
+		belowStart := footerY + 2
+		belowAvail := len(paneLines) - belowStart
+		if tierID := pickGoGirlTier(atlas, a.w/2, belowAvail); tierID != "" {
+			if sp := atlas.portraitSprite(tierID, frameID); sp != nil {
+				rightMargin := max(2, a.w/25)
+				left := max(0, a.w-sp.cols-rightMargin)
+				top := max(belowStart, len(paneLines)-sp.rows)
+				if !regionHasText(paneLines, top, left, sp.cols, sp.rows) {
+					return &girlLayer{top: top, left: left, sprite: sp}
+				}
+			}
+		}
 		if a.girl.mode == girlModeWelcome {
 			return nil
 		}

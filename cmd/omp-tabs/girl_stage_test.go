@@ -82,6 +82,17 @@ func TestDetectEditorTopRowHandlesSingleAndMultiLineEditors(t *testing.T) {
 	if got := detectEditorTopRow(multi, w); got != 33 {
 		t.Fatalf("multi-line editorTopRow = %d, want 33", got)
 	}
+
+	// Short inline session (rows 0..17 populated, rows 18..44 blank)
+	shortInline := make([]string, 45)
+	shortInline[1] = "        omp v19.9.2"
+	shortInline[14] = strings.Repeat("─", 50) + " DeepSeek V4.1 Flash " + strings.Repeat("─", 29)
+	shortInline[15] = "> What's in this project?"
+	shortInline[16] = rule
+	shortInline[17] = " D:\\Home\\pengyou  max"
+	if got := detectEditorTopRow(shortInline, w); got != 14 {
+		t.Fatalf("short inline editorTopRow = %d, want 14", got)
+	}
 }
 
 func TestGirlStageAutoTransitionsFromWelcomeToChibiPet(t *testing.T) {
