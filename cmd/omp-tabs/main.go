@@ -343,7 +343,9 @@ func (a *app) openTab(id string) error {
 			return nil
 		}
 	}
-	if a.storage.ownedElsewhere(id) {
+	if owned, err := a.ownedElsewhere(id); err != nil {
+		return fmt.Errorf(local("无法检查会话占用（I/O 错误）：%w", "Could not check session ownership (I/O error): %w"), err)
+	} else if owned {
 		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
 	}
 	victim, confirmed, pending, err := a.guardTabLimit(func() error { return a.openTab(id) })
@@ -376,7 +378,9 @@ func (a *app) openTabInBackground(id, model, effort string) error {
 		if !t.dormant {
 			return nil
 		}
-		if a.storage != nil && a.storage.ownedElsewhere(id) {
+		if owned, err := a.ownedElsewhere(id); err != nil {
+			return fmt.Errorf(local("无法检查会话占用（I/O 错误）：%w", "Could not check session ownership (I/O error): %w"), err)
+		} else if owned {
 			return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
 		}
 		if err := a.startTab(t); err != nil {
@@ -388,7 +392,9 @@ func (a *app) openTabInBackground(id, model, effort string) error {
 		a.barDirty, a.dirty = true, true
 		return nil
 	}
-	if a.storage != nil && a.storage.ownedElsewhere(id) {
+	if owned, err := a.ownedElsewhere(id); err != nil {
+		return fmt.Errorf(local("无法检查会话占用（I/O 错误）：%w", "Could not check session ownership (I/O error): %w"), err)
+	} else if owned {
 		return errors.New(local("会话已在另一个窗口打开", "Session open in another window"))
 	}
 	if a.ordinaryTabCount() >= maxOpenTabs {
@@ -604,12 +610,20 @@ func (a *app) selectTab(i int) {
 			a.openModelPicker(t, t.missingModel)
 			return
 		}
-		if a.storage.ownedElsewhere(t.id) {
+		if owned, err := a.ownedElsewhere(t.id); err != nil {
+			a.alert(local("无法检查会话占用（I/O 错误）：", "Could not check session ownership (I/O error): ") + err.Error())
+			return
+		} else if owned {
 			a.alert(local("会话已在另一个窗口打开", "Session open in another window"))
 			return
 		}
 		if err := a.startTab(t); err != nil {
-			a.alert(err.Error())
+			t.failed, t.stateError = true, true
+			if lockBusyErr(err) || errors.Is(err, lockBusy) {
+				a.alert(local("会话被占用（锁忙）：", "Session is busy (lock held): ") + err.Error())
+			} else {
+				a.alert(local("启动失败：", "Failed to start: ") + err.Error())
+			}
 			return
 		}
 	}

@@ -99,7 +99,7 @@ func (a *app) nextDormantTab() *tab {
 		if t == nil || t.buddy || !t.dormant || t.failed || t.missingModel != "" {
 			continue
 		}
-		if a.storage != nil && a.storage.ownedElsewhere(t.id) {
+		if owned, err := a.ownedElsewhere(t.id); err != nil || owned {
 			continue
 		}
 		return t
