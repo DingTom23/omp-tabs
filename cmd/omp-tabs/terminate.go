@@ -233,6 +233,7 @@ func (a *app) pollRetirements() {
 		if err != nil {
 			t.closeSent = time.Time{}
 			t.closeHint = ""
+			a.invalidateBarLayout()
 			a.barDirty = true
 			a.alert(local("无法终止 Buddy 进程：", "Could not stop Buddy process: ") + err.Error())
 			continue

@@ -15,7 +15,7 @@ func newTestApp(t *testing.T) (*app, *tab, string) {
 	dir := t.TempDir()
 	vt := cvt.NewEmulator(90, 26)
 	t.Cleanup(func() { _ = vt.Close() })
-	front := &tab{id: testSession, vt: vt, modes: map[int]bool{}, out: make(chan []byte, 64), done: make(chan struct{}), channel: filepath.Join(dir, "1.close")}
+	front := &tab{id: testSession, vt: vt, modes: map[int]bool{}, out: make(chan []byte, 64), done: make(chan struct{}), channel: filepath.Join(dir, "1.close"), attached: true}
 	s, issues := parseSettings(nil)
 	if len(issues) > 0 {
 		t.Fatalf("test settings: %v", issues)

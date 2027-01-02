@@ -277,11 +277,7 @@ func (a *app) pollPanel() {
 				}
 			}
 			if sessionUUID.MatchString(id) && id != t.id {
-				if err := a.switchClaim(t, id); err != nil {
-					a.alert(local("会话已被占用，请停止同时写入", "Session already claimed. Avoid concurrent writes."))
-				}
-				t.id = id
-				t.caption = ""
+				a.setTabID(t, id)
 				// Also warn on switches that did not go through the resume hook.
 				if i := slices.IndexFunc(a.tabs, func(o *tab) bool { return o != t && o.id == id }); i >= 0 {
 					a.alert(fmt.Sprintf(local("标签 %d 也是这个会话，两边会同时写入", "Tab %d has this session too. Both would write to it."), i+1))
@@ -349,6 +345,7 @@ func (a *app) pollPanel() {
 						}
 					}
 				}
+				a.invalidateBarLayout()
 				a.sortHistory()
 			}
 			a.barDirty = true

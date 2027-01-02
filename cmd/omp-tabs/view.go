@@ -35,6 +35,22 @@ func (t *tab) releaseReservation() {
 	}
 }
 
+// setTabID switches a tab to a newly reported session id: it claims the new
+// session, clears the stale caption, drops the cached bar layout and publishes
+// the roster immediately so extensions never route work to the old id.
+func (a *app) setTabID(t *tab, id string) {
+	if t == nil {
+		return
+	}
+	if err := a.switchClaim(t, id); err != nil {
+		a.alert(local("会话已被占用，请停止同时写入", "Session already claimed. Avoid concurrent writes."))
+	}
+	t.id = id
+	t.caption = ""
+	a.invalidateBarLayout()
+	a.writeRoster()
+}
+
 func (a *app) switchClaim(t *tab, id string) error {
 	var next *os.File
 	var err error

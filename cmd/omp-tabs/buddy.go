@@ -294,6 +294,7 @@ func (a *app) tabExtraEnv(t *tab) []string {
 }
 
 func (a *app) renumberTabs() {
+	a.invalidateBarLayout()
 	n := 0
 	for _, t := range a.tabs {
 		if t == nil {
@@ -388,6 +389,7 @@ func (a *app) learnBuddySessionDir(sessionDir string) {
 			t.customName = a.buddyDisplayName()
 			t.buddyPaused = a.buddy.Paused
 			t.number = 0
+			a.invalidateBarLayout()
 		}
 	}
 	if stale != nil {
@@ -432,6 +434,7 @@ func (a *app) maybeRestoreBuddy() {
 	if a.storage != nil && a.storage.ownedElsewhere(a.buddy.SessionID) {
 		t := a.newBuddyTab(true)
 		a.noteBuddyInsertedLeft(false)
+		t.attached = true
 		a.tabs = slices.Insert(a.tabs, 0, t)
 		if a.active != nil {
 			if idx := slices.Index(a.tabs, a.active); idx >= 0 {
@@ -465,6 +468,7 @@ func (a *app) openBuddyTab(selectIt bool) *tab {
 	if a.storage != nil && a.storage.ownedElsewhere(a.buddy.SessionID) {
 		t := a.newBuddyTab(true)
 		a.noteBuddyInsertedLeft(selectIt)
+		t.attached = true
 		a.tabs = slices.Insert(a.tabs, 0, t)
 		if a.active != nil {
 			if idx := slices.Index(a.tabs, a.active); idx >= 0 {
@@ -484,6 +488,7 @@ func (a *app) openBuddyTab(selectIt bool) *tab {
 		return nil
 	}
 	a.noteBuddyInsertedLeft(selectIt)
+	t.attached = true
 	a.tabs = slices.Insert(a.tabs, 0, t)
 	if selectIt {
 		a.selectTab(0)
@@ -606,6 +611,7 @@ func (a *app) buddyRequestClose(t *tab) {
 	}
 	t.closeSent = now
 	t.closeHint = ""
+	a.invalidateBarLayout()
 	a.barDirty = true
 	if t.process == nil {
 		// No live process in this window: drop the tab only when it could
@@ -619,6 +625,7 @@ func (a *app) buddyRequestClose(t *tab) {
 		// A dead or missing channel cannot be asked politely; the tracked
 		// retirement force-stops the live process before releasing its claim.
 		t.closeHint = local("正在关闭…", "Closing…")
+		a.invalidateBarLayout()
 	}
 	a.retireTrackedTab(t, asked)
 }

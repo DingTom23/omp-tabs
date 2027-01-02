@@ -98,17 +98,27 @@ func (a *app) writeRoster() {
 		return
 	}
 	dst := filepath.Join(a.controlDir, rosterFile)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	if err := replaceFileAtomic(dst, data); err != nil {
+		// Leave the last published roster in place and keep the temp file for
+		// the next write to replace; never write the destination in place,
+		// because readers could observe a half-written JSON document.
 		return
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		if err := os.WriteFile(dst, data, 0600); err != nil {
-			return
-		}
-	}
 	a.rosterLast = encoded
+}
+
+// replaceFileAtomic writes data to a sibling temp file and renames it over
+// dst. On failure the temp file is kept (not removed) so a diagnostic can
+// inspect it, and dst is left untouched.
+func replaceFileAtomic(dst string, data []byte) error {
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (a *app) removeRoster() {

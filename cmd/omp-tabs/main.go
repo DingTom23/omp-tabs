@@ -91,10 +91,14 @@ type tab struct {
 	// Last values OMP set. The active tab's reach the terminal if configured.
 	windowTitle, progress, cursor string
 
-	out       chan []byte
-	done      chan struct{}
-	started   time.Time
-	painted   bool
+	out     chan []byte
+	done    chan struct{}
+	started time.Time
+	painted bool
+	// attached is true while the tab is in app.tabs; the UI goroutine sets it
+	// on insertion and clears it on removal so output flushes avoid scanning
+	// the whole slice for every batched PTY chunk.
+	attached  bool
 	ready     bool   // extension reported session_start (state beacon or session id)
 	hintShown string // load hint currently painted in the pane
 	// Overflow input kept in order when the PTY stops reading. The UI
@@ -102,7 +106,11 @@ type tab struct {
 	pendingMu    sync.Mutex
 	pending      [][]byte
 	pendingBytes int
-	wake         chan struct{}
+	// sendDropped and sendDroppedBytes count chunks discarded because the
+	// non-blocking backlog bound was exceeded; the UI reports them.
+	sendDropped      int
+	sendDroppedBytes int
+	wake             chan struct{}
 }
 type app struct {
 	storage                   *workspace
@@ -207,6 +215,8 @@ type app struct {
 	buddyReturn       *tab
 	retiring          map[*tab]*retireJob
 	rosterLast        string
+	barLayout         barLayoutCache
+	barLayoutGen      uint64
 	ompCfg            ompAppearanceConfig
 	runtimeTheme      *runtimeThemeReport
 	themes            []themeEntry
@@ -258,33 +268,40 @@ func (t *tab) pump(cmd *pty.Cmd, events chan<- event) {
 // single larger paste is still queued once; later chunks wait for the drain.
 const maxSendBacklog = 8 << 20
 
-func (t *tab) send(data []byte) {
+// send queues input for the tab's PTY without blocking the UI. It returns
+// false when the chunk was dropped: the session is closed, or the pending
+// backlog already holds data and accepting the chunk would exceed
+// maxSendBacklog. A single paste larger than the bound is still queued once
+// when the backlog is empty. Dropped chunks are counted so the UI can report
+// them instead of losing input silently.
+func (t *tab) send(data []byte) bool {
 	if len(data) == 0 {
-		return
+		return false
 	}
 	if t.done != nil {
 		select {
 		case <-t.done:
-			return
+			return false
 		default:
 		}
 	}
-	data = bytes.Clone(data)
 	t.pendingMu.Lock()
 	defer t.pendingMu.Unlock()
 	// Once the channel is full, keep all following chunks behind the
 	// overflow queue so input order is preserved.
 	if len(t.pending) == 0 {
 		select {
-		case t.out <- data:
-			return
+		case t.out <- bytes.Clone(data):
+			return true
 		default:
 		}
 	}
 	if t.pendingBytes > 0 && t.pendingBytes+len(data) > maxSendBacklog {
-		return
+		t.sendDropped++
+		t.sendDroppedBytes += len(data)
+		return false
 	}
-	t.pending = append(t.pending, data)
+	t.pending = append(t.pending, bytes.Clone(data))
 	t.pendingBytes += len(data)
 	if t.wake != nil {
 		select {
@@ -292,6 +309,16 @@ func (t *tab) send(data []byte) {
 		default:
 		}
 	}
+	return true
+}
+
+// takeSendDropped returns and clears the overflow counters for this tab.
+func (t *tab) takeSendDropped() (chunks, bytes int) {
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	chunks, bytes = t.sendDropped, t.sendDroppedBytes
+	t.sendDropped, t.sendDroppedBytes = 0, 0
+	return chunks, bytes
 }
 
 func (t *tab) takePending() [][]byte {
@@ -413,6 +440,7 @@ func (a *app) openTabInBackground(id, model, effort string) error {
 	if err := a.startTab(t); err != nil {
 		return err
 	}
+	t.attached = true
 	a.tabs = append(a.tabs, t)
 	a.renumberTabs()
 	a.checkpoint()
@@ -615,6 +643,7 @@ func (a *app) retitle(t *tab, raw string) {
 	prevName := t.name
 	t.name, t.busy, t.waiting = name, busy, wait
 	if prevName != name {
+		a.invalidateBarLayout()
 		a.writeRoster()
 	}
 	if !t.warming && ((wait && !wasWaiting) || newlyUnread) {
@@ -815,6 +844,27 @@ func (a *app) action(i int) {
 		a.selectTab(i)
 	}
 }
+
+// reportSendOverflow surfaces any input chunks dropped by a tab's non-blocking
+// send bound so queued keystrokes or pastes never vanish silently. Call it
+// from the UI goroutine on the periodic tick, before the next paint.
+func (a *app) reportSendOverflow() {
+	var chunks, bytes int
+	for _, t := range a.tabs {
+		if t == nil {
+			continue
+		}
+		c, b := t.takeSendDropped()
+		chunks += c
+		bytes += b
+	}
+	if chunks == 0 {
+		return
+	}
+	msg := fmt.Sprintf(local("输入积压超过 8 MiB，已丢弃 %d 块（%d 字节）", "Input backlog exceeded 8 MiB; dropped %d chunks (%d bytes)"), chunks, bytes)
+	a.alert(msg)
+}
+
 func (a *app) alert(s string) {
 	a.flash = ""
 	a.flashStyle = ""
@@ -1686,7 +1736,8 @@ func (a *app) exited(t *tab, err error) {
 	missingModel := detectMissingModel(t, time.Now())
 	t.removeChannel()
 	_ = t.vt.Close()
-	parked := &tab{id: t.id, dormant: true, failed: true, missingModel: missingModel, visited: t.visited, caption: t.caption, role: t.role, label: t.label}
+	t.attached = false
+	parked := &tab{id: t.id, dormant: true, failed: true, missingModel: missingModel, visited: t.visited, caption: t.caption, role: t.role, label: t.label, attached: true}
 	parked.busy, parked.waiting, parked.asking = false, false, false
 	parked.working, parked.stateWaiting = false, false
 	parked.draft = false
@@ -1811,6 +1862,7 @@ func (a *app) remove(t *tab, err error) {
 		_ = t.vt.Close()
 	}
 	a.cycle = nil
+	t.attached = false
 	a.tabs = slices.Delete(a.tabs, idx, idx+1)
 	a.renumberTabs()
 	if a.buddyReturn == t {
@@ -1883,6 +1935,7 @@ func (a *app) fit(w, h int) {
 	}
 	a.scrollCols = a.scrollBarReserve(w - a.panelOffset())
 	a.w = w - a.panelOffset() - a.scrollCols
+	a.invalidateBarLayout()
 	a.side.frames = nil
 	a.side.top = 0
 	a.h = h
@@ -2043,37 +2096,47 @@ func (a *app) paint() {
 		a.find = nil
 	}
 	var lines []string
+	var dock dockLayout
+	// While a replay is rebuilding the rows being read, or a pinned fold has
+	// not arrived yet, the pane keeps its previous frame and hit targets. The
+	// bar and sidebar still update: copied/flash/notice feedback and the
+	// animation must not be delayed until the replay finishes.
+	skipPane := false
 	if a.dirty && !subview {
 		if t.reading != nil && t.rebuilding(now) && a.frames != nil {
-			return
-		}
-		a.syncCardIndex(t)
-		lines = strings.Split(t.vt.Render(), "\n")
-		dock, fill := t.layoutDock(lines, a.w), 0
-		if !t.vt.IsAltScreen() {
-			fill = liveFill(lines, dock.visibleY(t.vt.CursorPosition().Y), t.vt.ScrollbackLen())
-		}
-		previous := t.fill
-		t.fill = fill
-		if t.foldView != nil && !t.vt.IsAltScreen() {
-			if !t.alignFold(lines, now) {
-				// The replay hasn't reached this row yet. Keep the previous
-				// frame and its hit targets until the next paint tick.
-				t.fill = previous
-				return
+			skipPane = true
+		} else {
+			a.syncCardIndex(t)
+			lines = strings.Split(t.vt.Render(), "\n")
+			var fill int
+			dock, fill = t.layoutDock(lines, a.w), 0
+			if !t.vt.IsAltScreen() {
+				fill = liveFill(lines, dock.visibleY(t.vt.CursorPosition().Y), t.vt.ScrollbackLen())
 			}
-		} else if t.scroll > 0 {
-			// Keep the rows being read in place when the live screen grows
-			// into its blank rows or a collapse below adds more of them.
-			t.scroll = max(0, t.scroll-fill+previous)
+			previous := t.fill
+			t.fill = fill
+			if t.foldView != nil && !t.vt.IsAltScreen() {
+				if !t.alignFold(lines, now) {
+					// The replay hasn't reached this row yet. Keep the previous
+					// frame and its hit targets until the next paint tick.
+					t.fill = previous
+					skipPane = true
+				}
+			} else if t.scroll > 0 {
+				// Keep the rows being read in place when the live screen grows
+				// into its blank rows or a collapse below adds more of them.
+				t.scroll = max(0, t.scroll-fill+previous)
+			}
+			if !skipPane {
+				t.dock = dock
+			}
 		}
-		t.dock = dock
 	}
 	// A partial replay may not contain the selected match yet.
-	if a.find != nil && a.find.stale {
+	if !skipPane && a.find != nil && a.find.stale {
 		a.findUpdate(a.find, false)
 	}
-	if !subview {
+	if !subview && !skipPane {
 		if t.vt.IsAltScreen() {
 			t.bottom()
 		} else {
@@ -2127,7 +2190,9 @@ func (a *app) paint() {
 		a.paintPanel(out)
 	}
 	if a.side.width == a.total {
-		a.dirty = false
+		if !skipPane {
+			a.dirty = false
+		}
 		if out.Len() == 0 && a.cursorValid && !a.cursorVis {
 			return
 		}
@@ -2139,7 +2204,7 @@ func (a *app) paint() {
 	// Until a replay reaches the rows being read, keep the previous frame
 	// and its targets. Only a rebuild leaves the view above the history.
 	waiting := !subview && a.frames != nil && visibleHistory > t.vt.ScrollbackLen()
-	if a.dirty && !waiting {
+	if a.dirty && !skipPane && !waiting {
 		if a.frames == nil {
 			a.frames = make([]string, a.h)
 			for i := range a.frames {
@@ -2187,6 +2252,9 @@ func (a *app) paint() {
 		}
 		for y := 0; y < a.h; y++ {
 			line := ""
+			// lineW tracks the row's display width when it is known without
+			// measuring the styled string; -1 means withScrollBar must measure.
+			lineW := -1
 			// While searching, slot 0 is the bar and the pane keeps its
 			// height by dropping one edge row from the shortened window.
 			pane := y
@@ -2200,59 +2268,91 @@ func (a *app) paint() {
 			} else if pane < visibleHistory && !subview {
 				index := t.vt.ScrollbackLen() - visibleHistory + pane
 				if row := t.vt.Scrollback().Line(index); row != nil {
-					line = cut(row.Render(), a.w)
+					line, lineW = cutWidthMeasured(row.Render(), a.w, "…", uvLineWidth(row))
 					if findOn {
-						line = a.findHighlight(t, line, index)
+						if hl := a.findHighlight(t, line, index); hl != line {
+							line, lineW = hl, -1
+						}
 					}
+				} else {
+					lineW = 0
 				}
 			} else if !subview && pane-visibleHistory < len(lines) && pane >= visibleHistory {
 				source := pane - visibleHistory
 				line = strings.TrimSuffix(lines[source], "\r")
+				// Every rendered live row is exactly the pane width; packStatus
+				// and packDock keep untouched rows intact and only rewrite the
+				// joined status row and cleared tail, which stay unknown.
+				if dock == (dockLayout{}) && t.vt.Width() == a.w {
+					lineW = a.w
+				}
 				if findOn {
-					line = a.findHighlight(t, line, findBase+t.dock.sourceY(source))
+					if hl := a.findHighlight(t, line, findBase+t.dock.sourceY(source)); hl != line {
+						line, lineW = hl, -1
+					}
 				}
 			}
 			if subRows == nil && !subview && !(findOn && y == 0) {
 				if focusRows[pane] {
-					line = paintCardFocus(line, a.w)
+					if styled := paintCardFocus(line, a.w); styled != line {
+						line, lineW = styled, -1
+					}
 				} else if hoverRows[pane] {
-					line = paintCardHover(line, a.w)
+					if styled := paintCardHover(line, a.w); styled != line {
+						line, lineW = styled, -1
+					}
 				}
 			}
 			if y == 1 && subRows == nil && hint != "" {
-				line = muted + "  " + hint + reset
+				line, lineW = muted+"  "+hint+reset, -1
 			}
 			if subRows == nil && !subview && a.sel.visible() {
-				line = a.sel.line(a.sel.top+y, a.w, true)
+				line, lineW = a.sel.line(a.sel.top+y, a.w, true), -1
 			}
 			if subRows == nil && !subview && y == a.h-1 {
-				line = a.activityRow(line)
+				if over := a.activityRow(line); over != line {
+					line, lineW = over, -1
+				}
 			}
 			if page != nil {
-				line = page[y]
+				if v := page[y]; v != line {
+					line, lineW = v, -1
+				}
 			}
 			if subRows == nil {
 				if i := y - a.h + len(overlay); i >= 0 {
-					line = overlay[i]
+					if v := overlay[i]; v != line {
+						line, lineW = v, -1
+					}
 				}
 			}
 			if findOn && y == 0 {
-				line = a.findBar()
+				if v := a.findBar(); v != line {
+					line, lineW = v, -1
+				}
 			}
 			if mpBox != nil {
-				line = mpBox.apply(y, line, a.w)
+				if v := mpBox.apply(y, line, a.w); v != line {
+					line, lineW = v, -1
+				}
 			}
 			if swBox != nil {
-				line = swBox.apply(y, line, a.w)
+				if v := swBox.apply(y, line, a.w); v != line {
+					line, lineW = v, -1
+				}
 			}
 			if menuBox != nil {
-				line = menuBox.apply(y, line, a.w)
+				if v := menuBox.apply(y, line, a.w); v != line {
+					line, lineW = v, -1
+				}
 			}
 			if replaceBox != nil {
-				line = replaceBox.apply(y, line, a.w)
+				if v := replaceBox.apply(y, line, a.w); v != line {
+					line, lineW = v, -1
+				}
 			}
 			if a.scrollCols > 0 {
-				line = a.withScrollBar(line, y, sbGeom, sbOn)
+				line = a.withScrollBar(line, y, sbGeom, sbOn, lineW)
 			}
 			if a.frames[y] != line {
 				if offset == 0 {
@@ -2285,6 +2385,20 @@ func (a *app) paint() {
 		writeSyncFrame(os.Stdout, out.String())
 		return
 	}
+	if skipPane {
+		// Keep dirty set so the pane retries on the next tick; the bar and
+		// sidebar rows collected above still go out now. Row writes leave the
+		// terminal cursor on the last updated row, so put a previously visible
+		// pane cursor back where the next non-skipped frame expects it.
+		if out.Len() > 0 {
+			if a.cursorValid && a.cursorVis {
+				appendCSI2(out, a.cursorRow, a.cursorCol)
+				out.WriteString("\x1b[?25h")
+			}
+			writeSyncFrame(os.Stdout, out.String())
+		}
+		return
+	}
 	pos := t.vt.CursorPosition()
 	pos.Y = t.dock.visibleY(pos.Y) + t.fill
 	row := max(a.barRows()+1, min(a.barRows()+a.h, a.screenY(pos.Y)))
@@ -2309,7 +2423,7 @@ const (
 )
 
 func (a *app) flushTabOutput(t *tab, data []byte, now time.Time) error {
-	if t == nil || len(data) == 0 || !slices.Contains(a.tabs, t) {
+	if t == nil || len(data) == 0 || !t.attached {
 		return nil
 	}
 	if err := t.output(data, now); err != nil {
@@ -2570,6 +2684,7 @@ func run() error {
 				a.prewarm(now)
 				a.pollSettings(now)
 				a.pollTheme()
+				a.reportSendOverflow()
 				last = now
 			}
 			a.paint()
