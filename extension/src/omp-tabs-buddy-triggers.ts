@@ -2,7 +2,7 @@
 // receipts, new commits, scheduled checks and launcher-reported tab
 // completions. Hook-back metadata lives in shared task files so the outbound
 // message body and the native IRC card stay unchanged.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync,
@@ -139,31 +139,38 @@ export function listTasks(root) {
   return tasks;
 }
 
-function sleepBriefly(ms = 5) {
-  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch {}
-}
+const TASK_UPDATE_ATTEMPTS = 40;
+const TASK_UPDATE_DELAY_MS = 5;
+const TASK_UPDATE_MAX_DELAY_MS = 50;
 
-function withTaskLock(file, fn) {
+// One non-blocking attempt at the task lock. Callers must never run their
+// read-modify-write callback unless the lock was actually acquired; retries
+// and backoff live in the trigger hub's serialized update queue.
+export function withTaskLock(file, fn, ops = {}) {
   const lock = file + ".lock";
+  const open = typeof ops.open === "function" ? ops.open : openSync;
+  const close = typeof ops.close === "function" ? ops.close : closeSync;
+  const unlink = typeof ops.unlink === "function" ? ops.unlink : unlinkSync;
+  const mkdir = typeof ops.mkdir === "function" ? ops.mkdir : mkdirSync;
+  try { mkdir(dirname(file), { recursive: true, mode: 0o700 }); } catch {}
   let fd;
-  try { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); } catch {}
-  for (let i = 0; i < 40; i++) {
-    try { fd = openSync(lock, "wx", 0o600); break; } catch (error) {
-      if (error?.code !== "EEXIST") break;
-      sleepBriefly(5);
-    }
+  try {
+    fd = open(lock, "wx", 0o600);
+  } catch (error) {
+    const code = String(error?.code || "");
+    return { ok: false, reason: code === "EEXIST" ? "locked" : "lock-error", code, error };
   }
   try {
-    return fn();
+    return { ok: true, value: fn() };
+  } catch (error) {
+    return { ok: false, reason: "callback-error", code: String(error?.code || ""), error };
   } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch {}
-      try { unlinkSync(lock); } catch {}
-    }
+    try { close(fd); } catch {}
+    try { unlink(lock); } catch {}
   }
 }
 
-function updateTask(root, id, mutate) {
+export function updateTaskResult(root, id, mutate, ops = {}) {
   const file = taskFilePath(root, id);
   return withTaskLock(file, () => {
     const current = readTaskFile(file);
@@ -172,7 +179,12 @@ function updateTask(root, id, mutate) {
     if (!next) return null;
     writeTaskFile(root, next);
     return next;
-  });
+  }, ops);
+}
+
+export function updateTask(root, id, mutate, ops = {}) {
+  const result = updateTaskResult(root, id, mutate, ops);
+  return result.ok ? result.value : null;
 }
 
 function removeTaskFile(file) {
@@ -265,9 +277,62 @@ function defaultRunGit(cwd, args) {
   });
 }
 
+function defaultRunGitAsync(cwd, args) {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timer = null;
+    const done = (status) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    };
+    let child;
+    try {
+      child = spawn("git", ["-C", cwd, ...args], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      resolve({ status: -1, stdout: "", stderr: String(error ?? "") });
+      return;
+    }
+    timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      done(-1);
+    }, 4000);
+    timer.unref?.();
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 1024 * 1024) stdout += chunk;
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 16 * 1024) stderr += chunk;
+    });
+    child.on("error", (error) => {
+      stderr += String(error ?? "");
+      done(-1);
+    });
+    child.on("close", (code) => done(Number.isFinite(Number(code)) ? Number(code) : -1));
+  });
+}
+
 function gitResult(run, cwd, args) {
   try {
     const result = run(cwd, args);
+    return {
+      status: Number(result?.status ?? (result?.error ? -1 : 0)),
+      stdout: String(result?.stdout ?? ""),
+      stderr: String(result?.stderr ?? ""),
+    };
+  } catch (error) {
+    return { status: -1, stdout: "", stderr: String(error ?? "") };
+  }
+}
+
+async function gitResultAsync(run, cwd, args) {
+  try {
+    const result = await run(cwd, args);
     return {
       status: Number(result?.status ?? (result?.error ? -1 : 0)),
       stdout: String(result?.stdout ?? ""),
@@ -298,39 +363,146 @@ function parseCommitLog(text) {
   return out;
 }
 
+// One `git log` carries the commit list, HEAD and its decorations. `%D` marks
+// an attached branch as "HEAD -> name" and a detached HEAD as a bare "HEAD"
+// entry, so no second `symbolic-ref` call is needed on the normal path.
+function parseSnapshotLog(text) {
+  const commits = [];
+  let head = "";
+  let decorations = "";
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 5) continue;
+    const [hash, short, iso, refs, ...rest] = parts;
+    const timeMs = Date.parse(iso);
+    if (!/^[0-9a-f]{7,64}$/i.test(hash) || !Number.isFinite(timeMs)) continue;
+    const normalized = hash.toLowerCase();
+    const isFirst = commits.length === 0;
+    if (isFirst) {
+      head = normalized;
+      decorations = refs;
+    }
+    commits.push({
+      hash: normalized,
+      short: short.trim() || normalized.slice(0, 7),
+      iso,
+      timeMs,
+      subject: clipLine(rest.join("\t"), 160),
+    });
+  }
+  return { commits, head, decorations };
+}
+
+function branchFromDecorations(decorations, head) {
+  const text = String(decorations ?? "");
+  // git separates decorations with ", "; ref names themselves cannot contain
+  // spaces, so splitting on that keeps commas inside a ref name intact.
+  for (const raw of text.split(", ")) {
+    const part = raw.trim();
+    if (part.startsWith("HEAD -> ")) {
+      const name = part.slice("HEAD -> ".length).trim();
+      if (name) return { branch: name, detached: false };
+    }
+  }
+  if (/\bHEAD\b/.test(text)) {
+    return { branch: `detached@${head.slice(0, 7)}`, detached: true };
+  }
+  return null;
+}
+
+const GIT_LOG_FORMAT = "--format=%H%x09%h%x09%cI%x09%D%x09%s";
+const GIT_LOG_ARGS = ["log", "-n", "30", "--decorate=short", "--no-color", "--no-show-signature", GIT_LOG_FORMAT];
+
+// Non-repository and bare-repository detection without a second log call:
+// only reached when `git log` fails, e.g. an unborn repository with no commits.
+function inspectGitDir(run, cwd) {
+  const inside = gitResult(run, cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (inside.status !== 0) return { isRepo: false };
+  if (inside.stdout.trim() !== "true") return { isRepo: false };
+  return { isRepo: true };
+}
+
+async function inspectGitDirAsync(run, cwd) {
+  const inside = await gitResultAsync(run, cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (inside.status !== 0 || inside.stdout.trim() !== "true") return { isRepo: false };
+  return { isRepo: true };
+}
+
+function unbornBranch(run, cwd) {
+  const branchResult = gitResult(run, cwd, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  const name = branchResult.status === 0 ? branchResult.stdout.trim() : "";
+  return name || "(unborn)";
+}
+
+async function unbornBranchAsync(run, cwd) {
+  const branchResult = await gitResultAsync(run, cwd, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  const name = branchResult.status === 0 ? branchResult.stdout.trim() : "";
+  return name || "(unborn)";
+}
+
+function branchFallback(run, cwd, head) {
+  const branchResult = gitResult(run, cwd, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  const name = branchResult.status === 0 ? branchResult.stdout.trim() : "";
+  if (name) return { branch: name, detached: false };
+  return head
+    ? { branch: `detached@${head.slice(0, 7)}`, detached: true }
+    : { branch: "(unborn)", detached: false };
+}
+
+async function branchFallbackAsync(run, cwd, head) {
+  const branchResult = await gitResultAsync(run, cwd, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  const name = branchResult.status === 0 ? branchResult.stdout.trim() : "";
+  if (name) return { branch: name, detached: false };
+  return head
+    ? { branch: `detached@${head.slice(0, 7)}`, detached: true }
+    : { branch: "(unborn)", detached: false };
+}
+
 export function readGitSnapshot(cwd, options = {}) {
   const run = options.runGit ?? defaultRunGit;
   if (!cwd) return { isRepo: false, cwd: "" };
-  const inside = gitResult(run, cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (inside.status !== 0 || inside.stdout.trim() !== "true") return { isRepo: false, cwd };
-  const headResult = gitResult(run, cwd, ["rev-parse", "--verify", "HEAD"]);
-  const head = headResult.status === 0 ? headResult.stdout.trim().toLowerCase() : "";
-  let branch = "(unborn)";
-  let detached = false;
-  if (head) {
-    const branchResult = gitResult(run, cwd, ["symbolic-ref", "--short", "-q", "HEAD"]);
-    if (branchResult.status === 0 && branchResult.stdout.trim()) {
-      branch = branchResult.stdout.trim();
-    } else {
-      branch = `detached@${head.slice(0, 7)}`;
-      detached = true;
-    }
+  const log = gitResult(run, cwd, GIT_LOG_ARGS);
+  if (log.status === 0) {
+    const parsed = parseSnapshotLog(log.stdout);
+    const resolved = parsed.head
+      ? (branchFromDecorations(parsed.decorations, parsed.head) ?? branchFallback(run, cwd, parsed.head))
+      : { branch: "(unborn)", detached: false };
+    return { isRepo: true, cwd, head: parsed.head, branch: resolved.branch, detached: resolved.detached, commits: parsed.commits };
   }
-  let commits = [];
-  if (head) {
-    const log = gitResult(run, cwd, ["log", "-n", "30", "--format=%H%x09%h%x09%cI%x09%s"]);
-    if (log.status === 0) commits = parseCommitLog(log.stdout);
-  }
-  return { isRepo: true, cwd, head, branch, detached, commits };
+  // `git log` exits non-zero for an unborn repository (and for non-repos).
+  if (!inspectGitDir(run, cwd).isRepo) return { isRepo: false, cwd };
+  return { isRepo: true, cwd, head: "", branch: unbornBranch(run, cwd), detached: false, commits: [] };
 }
 
-function commitCandidates(cwd, baseline, snapshot, run) {
-  let candidates = [];
-  if (baseline.head && snapshot.head) {
-    const range = gitResult(run, cwd, ["log", "--format=%H%x09%h%x09%cI%x09%s", `${baseline.head}..${snapshot.head}`]);
-    if (range.status === 0) candidates = parseCommitLog(range.stdout);
+export async function readGitSnapshotAsync(cwd, options = {}) {
+  const run = options.runGitAsync ?? options.runGit ?? defaultRunGitAsync;
+  if (!cwd) return { isRepo: false, cwd: "" };
+  const log = await gitResultAsync(run, cwd, GIT_LOG_ARGS);
+  if (log.status === 0) {
+    const parsed = parseSnapshotLog(log.stdout);
+    const resolved = parsed.head
+      ? (branchFromDecorations(parsed.decorations, parsed.head) ?? await branchFallbackAsync(run, cwd, parsed.head))
+      : { branch: "(unborn)", detached: false };
+    return { isRepo: true, cwd, head: parsed.head, branch: resolved.branch, detached: resolved.detached, commits: parsed.commits };
   }
-  if (!candidates.length) candidates = snapshot.commits ?? [];
+  if (!(await inspectGitDirAsync(run, cwd)).isRepo) return { isRepo: false, cwd };
+  return { isRepo: true, cwd, head: "", branch: await unbornBranchAsync(run, cwd), detached: false, commits: [] };
+}
+
+const GIT_RANGE_FORMAT = "--format=%H%x09%h%x09%cI%x09%s";
+
+// The snapshot already lists every commit reachable from HEAD. Only when the
+// changed head is not inside that 30-commit window (or the baseline head is
+// not an ancestor) do we ask git for the exact range instead.
+function rangeNeeded(baseline, snapshot) {
+  if (!baseline || !snapshot || baseline.cwd !== snapshot.cwd) return false;
+  if (!baseline.head || !snapshot.head) return false;
+  if (baseline.head === snapshot.head) return false;
+  return !(snapshot.commits ?? []).some((commit) => commit.hash === baseline.head);
+}
+
+function filterCommitCandidates(baseline, snapshot, candidates) {
   const seen = baseline.seen instanceof Set ? baseline.seen : new Set(baseline.seen ?? []);
   const branchChanged = Boolean(baseline.branch !== snapshot.branch || Boolean(baseline.detached) !== Boolean(snapshot.detached));
   const floor = branchChanged && Number(baseline.at) > 0 ? Number(baseline.at) - 5_000 : 0;
@@ -343,17 +515,31 @@ function commitCandidates(cwd, baseline, snapshot, run) {
   return out;
 }
 
+function commitCandidates(cwd, baseline, snapshot, run, precomputed = null) {
+  const listed = snapshot.commits ?? [];
+  let candidates = precomputed;
+  if (!candidates) {
+    candidates = [];
+    if (rangeNeeded(baseline, snapshot)) {
+      const range = gitResult(run, cwd, ["log", GIT_RANGE_FORMAT, `${baseline.head}..${snapshot.head}`]);
+      if (range.status === 0) candidates = parseCommitLog(range.stdout);
+    }
+  }
+  if (!candidates.length) candidates = listed;
+  return filterCommitCandidates(baseline, snapshot, candidates);
+}
+
 export function createCommitMonitor(options = {}) {
   const now = typeof options.now === "function" ? options.now : () => Date.now();
   const cwdOf = typeof options.cwd === "function" ? options.cwd : () => options.cwd;
   const run = options.runGit ?? defaultRunGit;
+  // Respect an injected sync runner when no async runner is supplied (tests
+  // and embedders), while the real default stays fully asynchronous.
+  const runAsync = options.runGitAsync ?? (options.runGit ? (cwd, args) => Promise.resolve(run(cwd, args)) : defaultRunGitAsync);
   let baseline = null;
+  let epoch = 0;
 
-  function poll(atInput) {
-    const at = Number.isFinite(Number(atInput)) ? Number(atInput) : now();
-    const cwd = String(cwdOf() ?? "").trim();
-    if (!cwd) { baseline = null; return null; }
-    const snapshot = typeof options.snapshot === "function" ? options.snapshot(cwd) : readGitSnapshot(cwd, { runGit: run });
+  function applyPoll(snapshot, at, rangeRun, precomputed = null) {
     if (!snapshot?.isRepo) { baseline = null; return null; }
     if (!baseline || baseline.cwd !== snapshot.cwd) {
       baseline = {
@@ -371,7 +557,7 @@ export function createCommitMonitor(options = {}) {
       baseline = { ...baseline, branch: snapshot.branch || baseline.branch, detached: Boolean(snapshot.detached), seen: new Set([...seen].slice(-200)), at };
       return null;
     }
-    const commits = commitCandidates(snapshot.cwd, baseline, snapshot, run);
+    const commits = commitCandidates(snapshot.cwd, baseline, snapshot, rangeRun, precomputed);
     const previousHead = baseline.head;
     const seen = new Set([...baseline.seen, ...(snapshot.commits ?? []).map((commit) => commit.hash), ...commits.map((commit) => commit.hash)]);
     baseline = {
@@ -393,7 +579,34 @@ export function createCommitMonitor(options = {}) {
     };
   }
 
-  return { poll, reset() { baseline = null; } };
+  function poll(atInput) {
+    const at = Number.isFinite(Number(atInput)) ? Number(atInput) : now();
+    const cwd = String(cwdOf() ?? "").trim();
+    if (!cwd) { baseline = null; return null; }
+    const snapshot = typeof options.snapshot === "function" ? options.snapshot(cwd) : readGitSnapshot(cwd, { runGit: run });
+    return applyPoll(snapshot, at, run);
+  }
+
+  async function pollAsync(atInput) {
+    const at = Number.isFinite(Number(atInput)) ? Number(atInput) : now();
+    const cwd = String(cwdOf() ?? "").trim();
+    if (!cwd) { baseline = null; return null; }
+    const startedEpoch = epoch;
+    const snapshot = typeof options.snapshotAsync === "function"
+      ? await options.snapshotAsync(cwd)
+      : (typeof options.snapshot === "function" ? options.snapshot(cwd) : await readGitSnapshotAsync(cwd, { runGitAsync: runAsync }));
+    if (startedEpoch !== epoch) return null;
+    let precomputed = null;
+    // Keep the rare rewritten-history fallback off the main thread too.
+    if (rangeNeeded(baseline, snapshot)) {
+      const range = await gitResultAsync(runAsync, snapshot.cwd, ["log", GIT_RANGE_FORMAT, `${baseline.head}..${snapshot.head}`]);
+      if (startedEpoch !== epoch) return null;
+      precomputed = range.status === 0 ? parseCommitLog(range.stdout) : [];
+    }
+    return applyPoll(snapshot, at, run, precomputed);
+  }
+
+  return { poll, pollAsync, reset() { epoch++; baseline = null; } };
 }
 
 export function createTriggerHub(options = {}) {
@@ -465,7 +678,9 @@ export function createTriggerHub(options = {}) {
     cwd: () => cwdOf(ctxNow()),
     now: clock,
     runGit: options.runGit,
+    runGitAsync: options.runGitAsync,
     snapshot: options.snapshot,
+    snapshotAsync: options.snapshotAsync,
   });
   const commitPollMs = Math.max(250, Number(options.commitPollMs) || 10_000);
   const schedulePollMs = Math.max(100, Number(options.schedulePollMs) || 1000);
@@ -485,6 +700,69 @@ export function createTriggerHub(options = {}) {
     inflight.add(promise);
     promise.finally(() => inflight.delete(promise));
     return promise;
+  }
+
+  const taskUpdateAttempts = Math.max(1, Number(options.taskUpdateAttempts) || TASK_UPDATE_ATTEMPTS);
+  const taskUpdateDelayMs = Math.max(0, Number(options.taskUpdateDelayMs ?? TASK_UPDATE_DELAY_MS));
+  const taskUpdateMaxDelayMs = Math.max(taskUpdateDelayMs, Number(options.taskUpdateMaxDelayMs) || TASK_UPDATE_MAX_DELAY_MS);
+  const taskLockOps = isObj(options.taskLockOps) ? options.taskLockOps : {};
+  const taskUpdateSleep = typeof options.taskUpdateSleep === "function"
+    ? options.taskUpdateSleep
+    : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+  // Runs one read-modify-write under the task lock. If the lock is busy (or
+  // cannot be opened) the callback is skipped and retried asynchronously with
+  // a bounded backoff instead of blocking the session event loop. `onApplied`
+  // receives the persisted task; sync callers keep their immediate return.
+  function updateTaskRetry(id, mutate, hooks = {}) {
+    const attempt = () => updateTaskResult(taskRoot, id, mutate, taskLockOps);
+    let result;
+    try { result = attempt(); } catch (error) {
+      result = { ok: false, reason: "lock-error", code: String(error?.code || ""), error };
+    }
+    if (result.ok) {
+      if (result.value) hooks.onApplied?.(result.value);
+      else hooks.onSkipped?.();
+      return { applied: true, value: result.value ?? null, pending: false, promise: null };
+    }
+    if (result.reason === "callback-error") {
+      log("hook-back", { action: "task-update-skipped", task: id, reason: "callback-error", error: clipLine(result.error instanceof Error ? result.error.message : String(result.error ?? ""), 160), attempts: 1 });
+      hooks.onSkipped?.();
+      return { applied: false, value: null, pending: false, promise: null };
+    }
+    const promise = (async () => {
+      let last = result;
+      for (let i = 1; i <= taskUpdateAttempts; i++) {
+        const delay = Math.min(taskUpdateMaxDelayMs, taskUpdateDelayMs * i);
+        if (delay > 0) await taskUpdateSleep(delay);
+        try { last = attempt(); } catch (error) {
+          last = { ok: false, reason: "lock-error", code: String(error?.code || ""), error };
+        }
+        if (last.ok) {
+          if (last.value) hooks.onApplied?.(last.value);
+          else hooks.onSkipped?.();
+          return last.value ?? null;
+        }
+        if (last.reason === "callback-error") break;
+      }
+      log("hook-back", {
+        action: "task-update-skipped",
+        task: id,
+        reason: last?.reason || "locked",
+        code: last?.code || "",
+        attempts: taskUpdateAttempts,
+      });
+      hooks.onExhausted?.(last);
+      return null;
+    })();
+    trackPromise(promise);
+    return { applied: false, value: null, pending: true, promise };
+  }
+
+  async function updateTaskAwait(id, mutate) {
+    const res = updateTaskRetry(id, mutate, {});
+    if (res.pending) return await res.promise;
+    return res.value;
   }
 
   function detachInput() {
@@ -545,9 +823,14 @@ export function createTriggerHub(options = {}) {
       (Number(task.createdAt) || 0) <= at + 15_000);
     const picked = candidates[0];
     if (!picked) return null;
-    const status = turnOpen ? "running" : "received";
-    const updated = updateTask(taskRoot, picked.id, (task) => {
+    // message_end and irc_message can both report the same delivery; while
+    // a retry for this task is already queued, keep that single attempt.
+    if (activeTasks.has(picked.id)) return null;
+    const mutate = (task) => {
       if (task.finalized || !["delivering", "awaiting-receive"].includes(task.status)) return null;
+      // Resolve the status when the write actually lands, so a delayed retry
+      // after agent_start still records the task as running.
+      const status = turnOpen ? "running" : "received";
       return {
         ...task,
         status,
@@ -556,19 +839,41 @@ export function createTriggerHub(options = {}) {
         incomingId: details.id ? String(details.id) : task.incomingId || "",
         updatedAt: at,
       };
+    };
+    const incomingId = details.id ? String(details.id) : picked.incomingId || "";
+    // Optimistic in-memory entry keeps agent_start/agent_end able to settle
+    // the task while its first disk write is still waiting for the lock.
+    const optimistic = {
+      ...picked,
+      status: turnOpen ? "running" : "received",
+      receivedAt: at,
+      ...(turnOpen ? { startedAt: picked.startedAt || at } : {}),
+      incomingId,
+      updatedAt: at,
+    };
+    const entry = { id: picked.id, task: optimistic, applied: false };
+    const applied = updateTaskRetry(picked.id, mutate, {
+      onApplied: (updated) => {
+        entry.task = updated;
+        entry.applied = true;
+        activeTasks.set(updated.id, entry);
+        log("hook-back", {
+          action: "received",
+          task: updated.id,
+          target: updated.targetSessionId || updated.targetPid,
+          incomingId: updated.incomingId || "",
+          mode: updated.mode,
+          status: updated.status,
+          at,
+        });
+      },
+      onSkipped: () => {
+        if (!entry.applied && activeTasks.get(entry.id) === entry) activeTasks.delete(entry.id);
+      },
     });
-    if (!updated) return null;
-    activeTasks.set(updated.id, { id: updated.id, task: updated });
-    log("hook-back", {
-      action: "received",
-      task: updated.id,
-      target: updated.targetSessionId || updated.targetPid,
-      incomingId: updated.incomingId || "",
-      mode: updated.mode,
-      status,
-      at,
-    });
-    return updated;
+    if (applied.applied) return applied.value;
+    activeTasks.set(entry.id, entry);
+    return null;
   }
 
   function onMessageEnd(message, ctx, atInput) {
@@ -582,16 +887,20 @@ export function createTriggerHub(options = {}) {
     paused = false;
     stopped = false;
     const at = atOf(atInput);
-    for (const entry of activeTasks.values()) {
+    for (const entry of [...activeTasks.values()]) {
       if (entry.task?.status !== "received") continue;
-      const updated = updateTask(taskRoot, entry.id, (task) => {
+      const optimistic = { ...entry.task, status: "running", startedAt: entry.task.startedAt || at, updatedAt: at };
+      const applied = updateTaskRetry(entry.id, (task) => {
         if (task.finalized || task.status !== "received") return null;
         return { ...task, status: "running", startedAt: task.startedAt || at, updatedAt: at };
+      }, {
+        onApplied: (updated) => {
+          entry.task = updated;
+          log("hook-back", { action: "started", task: updated.id, target: updated.targetSessionId || updated.targetPid, at });
+        },
       });
-      if (updated) {
-        entry.task = updated;
-        log("hook-back", { action: "started", task: updated.id, target: updated.targetSessionId || updated.targetPid, at });
-      }
+      if (applied.pending) entry.task = optimistic;
+      else if (applied.applied && !applied.value && !entry.applied) activeTasks.delete(entry.id);
     }
   }
 
@@ -620,7 +929,7 @@ export function createTriggerHub(options = {}) {
     ].join("\n");
     let ok = false;
     try { ok = wake(prompt, { type: "hookBack", key: task.id, local: true }) !== false; } catch { ok = false; }
-    updateTask(taskRoot, task.id, (current) => ({
+    updateTaskRetry(task.id, (current) => ({
       ...current,
       localFallbackAt: at,
       localFallbackWoke: ok,
@@ -633,7 +942,7 @@ export function createTriggerHub(options = {}) {
   async function finalizeTask(entry, result, ctx, at) {
     const summary = clipLine(result.summary || result.error || "(no summary)", HOOK_BACK_SUMMARY_CHARS);
     const error = result.error ? clipLine(result.error, 300) : "";
-    const updated = updateTask(taskRoot, entry.id, (task) => {
+    const updated = await updateTaskAwait(entry.id, (task) => {
       if (task.finalized || TERMINAL_TASK_STATUS[task.status]) return null;
       return {
         ...task,
@@ -656,13 +965,13 @@ export function createTriggerHub(options = {}) {
       at,
     });
     if (!getConfig().hookBack) {
-      updateTask(taskRoot, updated.id, (task) => ({ ...task, receiptSkipped: true, updatedAt: atOf() }));
+      await updateTaskAwait(updated.id, (task) => ({ ...task, receiptSkipped: true, updatedAt: atOf() }));
       log("hook-back", { action: "receipt-skipped-disabled", task: updated.id, at: atOf() });
       return updated;
     }
     const senderPid = Number(updated.senderPid) || 0;
     if (!senderPid) {
-      updateTask(taskRoot, updated.id, (task) => ({ ...task, receiptSkipped: true, updatedAt: atOf() }));
+      await updateTaskAwait(updated.id, (task) => ({ ...task, receiptSkipped: true, updatedAt: atOf() }));
       log("hook-back", { action: "receipt-skipped-no-sender", task: updated.id, at: atOf() });
       return updated;
     }
@@ -673,7 +982,7 @@ export function createTriggerHub(options = {}) {
     try {
       await sendFn(`agent://${senderPid}`, receipt, undefined);
       const sentAt = atOf();
-      const sent = updateTask(taskRoot, updated.id, (task) => ({
+      const sent = await updateTaskAwait(updated.id, (task) => ({
         ...task,
         receiptSent: true,
         receiptSentAt: sentAt,
@@ -684,7 +993,7 @@ export function createTriggerHub(options = {}) {
     } catch (errorSend) {
       const detail = clipLine(errorSend instanceof Error ? errorSend.message : String(errorSend ?? ""), 240);
       const sentAt = atOf();
-      updateTask(taskRoot, updated.id, (task) => ({ ...task, receiptError: detail, updatedAt: sentAt }));
+      await updateTaskAwait(updated.id, (task) => ({ ...task, receiptError: detail, updatedAt: sentAt }));
       log("hook-back", { action: "receipt-failed", task: updated.id, error: detail, at: sentAt });
       return updated;
     }
@@ -728,7 +1037,12 @@ export function createTriggerHub(options = {}) {
     } else {
       result = { status: "completed", summary: text || "(no reply text)" };
     }
-    const tasks = [...activeTasks.values()].filter((entry) => entry.task?.status === "running");
+    // A pending agent_start disk write can leave a task marked received (or
+    // optimistically running) while turnOpen is still true; both belong to the
+    // turn that just ended. Tasks from an idle end never reach here because
+    // !turnOpen returned above.
+    const tasks = [...activeTasks.values()].filter((entry) =>
+      entry.task?.status === "running" || entry.task?.status === "received");
     activeTasks.clear();
     turnOpen = false;
     paused = false;
@@ -827,7 +1141,7 @@ export function createTriggerHub(options = {}) {
     const handle = info.before;
     if (!handle?.id) return;
     const at = atOf();
-    updateTask(taskRoot, handle.id, (task) => {
+    updateTaskRetry(handle.id, (task) => {
       if (task.finalized) return null;
       return {
         ...task,
@@ -953,11 +1267,30 @@ export function createTriggerHub(options = {}) {
     }
   }
 
+  let commitInFlight = false;
+  let commitEpoch = 0;
+
+  function applyCommitEvent(event, at) {
+    if (!event) return;
+    for (const commit of event.commits) pendingCommits.set(commit.hash, commit);
+    commitContext = { cwd: event.cwd, branch: event.branch, detached: event.detached };
+    log("new-commit", {
+      action: "detected",
+      count: event.commits.length,
+      head: event.head,
+      branch: event.branch,
+      detached: event.detached,
+      commits: event.commits.slice(0, 8).map((commit) => `${commit.short} ${commit.subject}`),
+      at,
+    });
+  }
+
   function pollCommit(at, ctx) {
     if (!buddy) return;
     const cfg = getConfig();
     if (!cfg.newCommit) {
       if (commitWasEnabled) {
+        commitEpoch++;
         commitMonitor.reset();
         pendingCommits.clear();
         commitContext = null;
@@ -967,6 +1300,7 @@ export function createTriggerHub(options = {}) {
       return;
     }
     if (!commitWasEnabled) {
+      commitEpoch++;
       commitMonitor.reset();
       pendingCommits.clear();
       commitContext = null;
@@ -977,23 +1311,33 @@ export function createTriggerHub(options = {}) {
       if (pendingCommits.size) tryDispatchCommit(at);
       return;
     }
+    // Never overlap git polls; a slow async snapshot keeps the previous
+    // baseline until it resolves and the next due tick resumes.
+    if (commitInFlight) return;
     lastCommitPoll = at;
     const cwd = cwdOf(ctx);
     if (!cwd) return;
-    const event = commitMonitor.poll(at);
-    if (event) {
-      for (const commit of event.commits) pendingCommits.set(commit.hash, commit);
-      commitContext = { cwd: event.cwd, branch: event.branch, detached: event.detached };
-      log("new-commit", {
-        action: "detected",
-        count: event.commits.length,
-        head: event.head,
-        branch: event.branch,
-        detached: event.detached,
-        commits: event.commits.slice(0, 8).map((commit) => `${commit.short} ${commit.subject}`),
-        at,
+    const epoch = commitEpoch;
+    if (typeof commitMonitor.pollAsync === "function") {
+      commitInFlight = true;
+      const promise = commitMonitor.pollAsync(at).then((event) => {
+        commitInFlight = false;
+        if (epoch !== commitEpoch || !getConfig().newCommit) return;
+        applyCommitEvent(event, at);
+        if (pendingCommits.size) tryDispatchCommit(at);
+      }).catch((error) => {
+        commitInFlight = false;
+        log("trigger", { action: "poll-error", error: clipLine(error instanceof Error ? error.message : String(error ?? ""), 240), at });
       });
+      trackPromise(promise);
+      return;
     }
+    let event = null;
+    try { event = commitMonitor.poll(at); } catch (error) {
+      log("trigger", { action: "poll-error", error: clipLine(error instanceof Error ? error.message : String(error ?? ""), 240), at });
+      return;
+    }
+    applyCommitEvent(event, at);
     if (pendingCommits.size) tryDispatchCommit(at);
   }
 
@@ -1091,7 +1435,12 @@ export function createTriggerHub(options = {}) {
       const updated = Number(task.updatedAt) || created;
       if (!task.finalized) {
         if (mine && created && at - created >= timeoutMs) {
-          const timedOut = updateTask(taskRoot, task.id, (current) => {
+          const finishTimeout = (timedOut) => {
+            if (!timedOut) return;
+            log("hook-back", { action: "timeout", task: timedOut.id, target: timedOut.targetSessionId || timedOut.targetPid, at });
+            sendFallbackReceipt(timedOut, at);
+          };
+          updateTaskRetry(task.id, (current) => {
             if (current.finalized || TERMINAL_TASK_STATUS[current.status]) return null;
             return {
               ...current,
@@ -1102,18 +1451,19 @@ export function createTriggerHub(options = {}) {
               finalized: true,
               updatedAt: at,
             };
-          });
-          if (timedOut) {
-            log("hook-back", { action: "timeout", task: timedOut.id, target: timedOut.targetSessionId || timedOut.targetPid, at });
-            sendFallbackReceipt(timedOut, at);
-          }
+          }, { onApplied: finishTimeout });
           continue;
         }
         const targetPid = Number(task.targetPid) || 0;
         const targetGone = mine && targetPid > 0 && targetPid !== selfPid && !isPidAlive(targetPid) &&
           ["delivering", "awaiting-receive", "received", "running"].includes(task.status);
         if (targetGone) {
-          const closed = updateTask(taskRoot, task.id, (current) => {
+          const finishGone = (closed) => {
+            if (!closed) return;
+            log("hook-back", { action: "target-gone", task: closed.id, target: closed.targetSessionId || closed.targetPid, at });
+            sendFallbackReceipt(closed, at);
+          };
+          updateTaskRetry(task.id, (current) => {
             if (current.finalized || TERMINAL_TASK_STATUS[current.status]) return null;
             return {
               ...current,
@@ -1125,11 +1475,7 @@ export function createTriggerHub(options = {}) {
               finalized: true,
               updatedAt: at,
             };
-          });
-          if (closed) {
-            log("hook-back", { action: "target-gone", task: closed.id, target: closed.targetSessionId || closed.targetPid, at });
-            sendFallbackReceipt(closed, at);
-          }
+          }, { onApplied: finishGone });
           continue;
         }
       } else if (mine && !task.receiptSent && !task.receiptSkipped && !task.localFallbackAt) {
