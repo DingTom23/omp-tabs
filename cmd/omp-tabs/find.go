@@ -580,11 +580,6 @@ func overlapRows(oldRows, newRows []string) int {
 // scanCache remembers the plain rows of a scan so the next one only reads
 // the rows that were appended or rewritten.
 type scanCache struct {
-	rows    []string
-	base    int    // scrollback length at the last scan
-	evicted int    // tab.evicted at the last scan
-	epoch   uint64 // tab history-clear counter at the last scan
-	w, h    int    // terminal size at the last scan
 	rows     []string
 	base     int    // scrollback length at the last scan
 	evicted  int    // tab.evicted at the last scan
