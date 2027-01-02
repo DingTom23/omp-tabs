@@ -107,6 +107,17 @@ export function trimMessageFrame(block, cx, { stripEscapes, visibleWidth, sliceC
 // so every reload agrees on which wrapper is ours and what native painter is beneath.
 const COMPACT_PAINTERS_KEY = Symbol.for("omp-tabs.compactMessages.registries.v1");
 
+// One polling timer per control channel across extension module reloads.
+const HOST_TIMERS_KEY = Symbol.for("omp-tabs.host.timers.v1");
+function activeHostTimers() {
+  let timers = Reflect.get(globalThis, HOST_TIMERS_KEY);
+  if (!(timers instanceof Map)) {
+    timers = new Map();
+    Reflect.set(globalThis, HOST_TIMERS_KEY, timers);
+  }
+  return timers;
+}
+
 function compactPainterStore(painters, helpers) {
   let registries = Reflect.get(globalThis, COMPACT_PAINTERS_KEY);
   if (!registries) {
@@ -925,16 +936,27 @@ export default function tabHost(pi) {
     refreshPeers(ctx);
     if (timer) return;
     ctx.ui?.addAutocompleteProvider?.((provider) => withTabMentions(provider, dirname(channel)));
-    timer = setInterval(() => {
-      progress();
-      workspace?.();
-      library();
-      subsessions?.poll();
-      buddyHandle?.poll?.();
-      projectMcp.poll();
-      state.sync();
-      const look = channel + ".look";
-      if (existsSync(look)) {
+    const timers = activeHostTimers();
+    clearInterval(timers.get(channel));
+    const safe = (fn) => {
+      try {
+        return fn();
+      } catch {
+        // One subsystem failure must not starve the rest of this tick.
+        return undefined;
+      }
+    };
+    const handle = setInterval(() => {
+      safe(() => progress());
+      safe(() => workspace?.());
+      safe(() => library());
+      safe(() => subsessions?.poll());
+      safe(() => buddyHandle?.poll?.());
+      safe(() => projectMcp.poll());
+      safe(() => state.sync());
+      safe(() => {
+        const look = channel + ".look";
+        if (!existsSync(look)) return;
         try {
           renameSync(look, look + ".read");
           const data = readFileSync(look + ".read", "utf8");
@@ -943,11 +965,12 @@ export default function tabHost(pi) {
         } catch {
           // The window can disappear while we read.
         }
-      }
-      toggle?.resize();
-      toggle?.syncExpanded?.();
-      toggle?.publishIndex?.();
-      if (toggle && existsSync(foldPath)) {
+      });
+      safe(() => toggle?.resize());
+      safe(() => toggle?.syncExpanded?.());
+      safe(() => toggle?.publishIndex?.());
+      safe(() => {
+        if (!toggle || !existsSync(foldPath)) return;
         try {
           const packet = foldPath + ".read";
           renameSync(foldPath, packet);
@@ -957,44 +980,51 @@ export default function tabHost(pi) {
         } catch {
           /* The tab may have closed. */
         }
-      }
-      if (!existsSync(channel)) return;
-      try {
-        const [op, stamp] = readFileSync(channel, "utf8").split(" ");
-        if (op !== "close" && op !== "confirm") return;
-        if (!Number.isFinite(Number(stamp)) || Math.abs(Date.now() - Number(stamp)) > 4000) return;
-        const running =
-          !active.isIdle() ||
-          active.hasPendingMessages() ||
-          active.getAsyncJobSnapshot()?.running?.length ||
-          subsessions?.busy?.() ||
-          active.getPendingToolApprovals()?.length ||
-          active.getPendingPlanReview();
-        const draft = active.ui.getEditorText().length > 0;
-        if ((running || draft) && !(op === "confirm" && Date.now() < confirmUntil)) {
-          confirmUntil = Date.now() + 5000;
-          writeFileSync(channel, running ? "working" : "draft");
-          return;
+      });
+      safe(() => {
+        if (!existsSync(channel)) return;
+        try {
+          const [op, stamp] = readFileSync(channel, "utf8").split(" ");
+          if (op !== "close" && op !== "confirm") return;
+          if (!Number.isFinite(Number(stamp)) || Math.abs(Date.now() - Number(stamp)) > 4000) return;
+          const running =
+            !active.isIdle() ||
+            active.hasPendingMessages() ||
+            active.getAsyncJobSnapshot()?.running?.length ||
+            subsessions?.busy?.() ||
+            active.getPendingToolApprovals()?.length ||
+            active.getPendingPlanReview();
+          const draft = active.ui.getEditorText().length > 0;
+          if ((running || draft) && !(op === "confirm" && Date.now() < confirmUntil)) {
+            confirmUntil = Date.now() + 5000;
+            writeFileSync(channel, running ? "working" : "draft");
+            return;
+          }
+          writeFileSync(channel, "closing");
+          resetChimes?.();
+          // A run paused on background work is idle but still open, and OMP
+          // defers shutdown until it ends. Interrupting it ends the run too.
+          if (running) active.abort();
+          active.shutdown();
+          // Keep polling until session_shutdown. A deferred exit still needs
+          // progress, history and folds, and a later close request.
+        } catch {
+          // A missing channel can mean the terminal was closed during the read.
+          // No partial or malformed message is ever sufficient to exit.
         }
-        writeFileSync(channel, "closing");
-        resetChimes?.();
-        // A run paused on background work is idle but still open, and OMP
-        // defers shutdown until it ends. Interrupting it ends the run too.
-        if (running) active.abort();
-        active.shutdown();
-        // Keep polling until session_shutdown. A deferred exit still needs
-        // progress, history and folds, and a later close request.
-      } catch {
-        // A missing channel can mean the terminal was closed during the read.
-        // No partial or malformed message is ever sufficient to exit.
-      }
+      });
     }, 120);
+    timer = handle;
+    timers.set(channel, handle);
     timer.unref?.();
   }
   pi.on("session_start", bind);
   pi.on("session_switch", bind);
   pi.on("session_shutdown", () => {
-    clearInterval(timer);
+    const handle = timer;
     timer = undefined;
+    clearInterval(handle);
+    const timers = activeHostTimers();
+    if (timers.get(channel) === handle) timers.delete(channel);
   });
 }

@@ -1,7 +1,7 @@
 // Native AgentMesh (OMP IRC) routing and address helpers. Each OMP process
 // joins the mesh under its own pid; child sessions learn the parent's pid and
 // their siblings through a small routes.json inside their private bridge dir.
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 export const ROUTES_FILE = "routes.json";
@@ -73,29 +73,67 @@ export function writePendingReport(bridgeDir, value) {
   }
 }
 
-/** Read and remove the marker for the parent-launched turn, if any. */
-export function consumePendingReport(bridgeDir) {
+const CLAIM_RE = /^pending-report\.json\.claim-/;
+
+/**
+ * Atomically claim and remove the marker for the parent-launched turn, if any.
+ * Concurrent parent/child consumers each try to rename the same source; only
+ * one rename can succeed, so a marker is delivered at most once. A claim whose
+ * turnId does not match expectedTurnId is put back for its real turn.
+ */
+export function consumePendingReport(bridgeDir, expectedTurnId) {
   if (!bridgeDir) return undefined;
   const file = pendingReportPath(bridgeDir);
-  let raw;
+  const claim = `${file}.claim-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   try {
-    raw = readFileSync(file, "utf8");
-    unlinkSync(file);
+    renameSync(file, claim);
   } catch {
     return undefined;
   }
+  let raw;
   try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    raw = readFileSync(claim, "utf8");
   } catch {
-    return {};
+    raw = "";
   }
+  let parsed;
+  try {
+    const value = JSON.parse(raw);
+    parsed = value && typeof value === "object" ? value : {};
+  } catch {
+    parsed = {};
+  }
+  if (expectedTurnId && parsed.turnId && parsed.turnId !== expectedTurnId) {
+    // Do not steal a marker written for a different turn; restore it.
+    try {
+      renameSync(claim, file);
+    } catch {
+      try {
+        unlinkSync(claim);
+      } catch {}
+    }
+    return undefined;
+  }
+  try {
+    unlinkSync(claim);
+  } catch {}
+  return parsed;
 }
 
 export function clearPendingReport(bridgeDir) {
   if (!bridgeDir) return;
+  const file = pendingReportPath(bridgeDir);
   try {
-    unlinkSync(pendingReportPath(bridgeDir));
+    unlinkSync(file);
+  } catch {}
+  try {
+    for (const name of readdirSync(bridgeDir)) {
+      if (name.startsWith("pending-report.json.claim-") || CLAIM_RE.test(name)) {
+        try {
+          unlinkSync(join(bridgeDir, name));
+        } catch {}
+      }
+    }
   } catch {}
 }
 

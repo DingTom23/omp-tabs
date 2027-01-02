@@ -12,6 +12,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -45,6 +46,13 @@ const WIDGET_KEY = "omp-tabs-subsessions";
 const MAX_BLOCKS = 140;
 const MAX_TOOL_ROWS = 16;
 const MAX_ROWS_SHOWN = 5;
+const MAX_RECEIPTS = 512;
+const RECEIPT_TTL_MS = 10 * 60 * 1000;
+const MAX_WRAPPER_JOBS = 200;
+const MAX_PENDING_REPORTS = 32;
+const MAX_OUTBOX_ACKS = 256;
+const BRIDGE_PREFIX = "omp-tabs-sub-";
+const TEARDOWN_WAIT_MS = 1500;
 
 const C = {
   reset: "\x1b[0m",
@@ -203,6 +211,50 @@ export function parentEffort(ctx, pi) {
   // undefined lets the child resolve the same OMP default instead of treating
   // getThinkingLevel()'s auto-resolved value as the user's choice.
   return undefined;
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+/** Best-effort cleanup of bridge dirs left behind by dead/past processes. */
+function scavengeStaleBridges() {
+  let names = [];
+  try {
+    names = readdirSync(tmpdir()).filter((name) => name.startsWith(BRIDGE_PREFIX));
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    const path = join(tmpdir(), name);
+    try {
+      const stat = statSync(path);
+      if (!stat.isDirectory()) continue;
+      const owner = /^(\d+)-/.exec(name.slice(BRIDGE_PREFIX.length));
+      if (owner) {
+        const pid = Number(owner[1]);
+        if (pid && pid !== process.pid && processAlive(pid)) continue;
+        if (pid && pid !== process.pid) {
+          try {
+            rmSync(path, { recursive: true, force: true });
+          } catch {}
+          continue;
+        }
+      }
+      if (now - stat.mtimeMs > 24 * 60 * 60 * 1000) {
+        try {
+          rmSync(path, { recursive: true, force: true });
+        } catch {}
+      }
+    } catch {}
+  }
 }
 
 export function hiddenChildSessions(sessionDir) {
@@ -507,7 +559,8 @@ function markQueuedDelivered(sub, text) {
   for (let i = sub.blocks.length - 1; i >= 0; i--) {
     const block = sub.blocks[i];
     if (block.k !== "msg" || block.state !== "queued") continue;
-    if (!block.raw || text.includes(block.raw) || text.includes(block.text)) {
+    const match = block.raw || block.text;
+    if (!match || text.includes(match)) {
       block.state = "delivered";
       delete block.raw;
     }
@@ -515,9 +568,15 @@ function markQueuedDelivered(sub, text) {
 }
 function pruneBlocks(sub) {
   if (sub.blocks.length <= MAX_BLOCKS) return;
-  sub.blocks = sub.blocks.slice(-MAX_BLOCKS);
-  sub.groupIndex = -1;
-  sub.lastSayIndex = -1;
+  const drop = sub.blocks.length - MAX_BLOCKS;
+  sub.blocks = sub.blocks.slice(drop);
+  sub.groupIndex = sub.groupIndex >= drop ? sub.groupIndex - drop : -1;
+  sub.lastSayIndex = sub.lastSayIndex >= drop ? sub.lastSayIndex - drop : -1;
+}
+function pushBlock(sub, block) {
+  sub.blocks.push(block);
+  pruneBlocks(sub);
+  return block;
 }
 function sanitizeBlock(block) {
   if (!block || typeof block !== "object") return null;
@@ -582,6 +641,31 @@ function normalizeHydratedBlock(block) {
   if (typeof out.tone === "string") out.tone = sanitizeSubText(out.tone, 40);
   return out;
 }
+function pruneReceipts(sub) {
+  if (!sub.receipts?.size) return;
+  const cutoff = Date.now() - RECEIPT_TTL_MS;
+  for (const [id, entry] of sub.receipts) {
+    if (!entry || entry.at < cutoff) sub.receipts.delete(id);
+  }
+  while (sub.receipts.size > MAX_RECEIPTS) {
+    const oldest = sub.receipts.keys().next().value;
+    if (oldest === undefined) break;
+    sub.receipts.delete(oldest);
+  }
+}
+function rememberReceipt(sub, id, reply) {
+  if (!sub.receipts) sub.receipts = new Map();
+  sub.receipts.delete(id);
+  sub.receipts.set(id, { reply: { ...reply }, at: Date.now() });
+  pruneReceipts(sub);
+}
+function receiptFor(sub, id) {
+  pruneReceipts(sub);
+  const entry = sub.receipts.get(id);
+  if (!entry) return undefined;
+  entry.at = Date.now();
+  return { ...entry.reply };
+}
 function sanitizePrompt(prompt) {
   if (!prompt || typeof prompt !== "object" || Array.isArray(prompt)) return null;
   const out = { ...prompt };
@@ -636,7 +720,9 @@ function hydrate(saved) {
     report: sanitizeSubText(errorText(saved.report)),
     error: sanitizeSubText(errorText(saved.error)),
     prompt: sanitizePrompt(saved.prompt),
-    blocks: Array.isArray(saved.blocks) ? saved.blocks.map(normalizeHydratedBlock).filter(Boolean) : [],
+    blocks: Array.isArray(saved.blocks)
+      ? saved.blocks.map(normalizeHydratedBlock).filter(Boolean).slice(-MAX_BLOCKS)
+      : [],
     stream: "",
     promoted: saved.promoted === true,
     pid: 0,
@@ -644,16 +730,48 @@ function hydrate(saved) {
     bridgeDir: "",
     turn: null,
     starting: false,
+    finalized: false,
+    runToken: 0,
+    finishedRuns: [],
     outgoing: [],
     stopRequested: false,
     externAborted: false,
     receipts: new Map(),
+    pendingAcks: new Map(),
+    pendingReports: [],
+    disposing: null,
+    ensuring: null,
+    cancelStart: null,
     toolArgs: new Map(),
     groupIndex: -1,
     lastSayIndex: -1,
     lastAssistantText: "",
     flushing: false,
   };
+}
+function rememberRunResult(sub, token, result) {
+  if (!token) return;
+  const list = Array.isArray(sub.finishedRuns) ? sub.finishedRuns : (sub.finishedRuns = []);
+  const index = list.findIndex((entry) => entry.token === token);
+  if (index >= 0) list.splice(index, 1);
+  list.push({ token, ...result });
+  if (list.length > 4) list.splice(0, list.length - 4);
+}
+function resultForToken(sub, token) {
+  const found = (sub.finishedRuns || []).find((entry) => entry.token === token);
+  if (found) {
+    return found.status === "failed"
+      ? { status: "failed", error: found.error || found.text || "" }
+      : { status: found.status || "cancelled", text: found.text || "" };
+  }
+  if (sub.state === "failed") return { status: "failed", error: sub.error || "" };
+  if (sub.state === "completed") return { status: "completed", text: sub.report || "" };
+  return { status: "cancelled", text: "" };
+}
+function finalizedResult(sub) {
+  if (sub.state === "failed") return { status: "failed", error: sub.error || sub.report || "" };
+  if (sub.state === "completed") return { status: "completed", text: sub.report || "" };
+  return { status: "cancelled", text: sub.report || "" };
 }
 
 export function buildWidgetLines(subs, en, now = Date.now()) {
@@ -691,6 +809,7 @@ export function installSubsessions(pi, channel, options = {}) {
   if (!channel || !pi?.registerTool || !pi?.typebox?.Type) {
     return { poll() {}, resolveName: () => undefined, busy: () => false, waiting: () => false };
   }
+  scavengeStaleBridges();
   const ircSink = options.irc ?? null;
   const onMessage = typeof options.onMessage === "function" ? options.onMessage : undefined;
 
@@ -714,7 +833,15 @@ export function installSubsessions(pi, channel, options = {}) {
     crossInstance: false,
   };
   const wrapperJobs = new Map();
+  const pendingBySession = new Map();
   const dockRestore = [];
+  function pruneWrapperJobs() {
+    while (wrapperJobs.size > MAX_WRAPPER_JOBS) {
+      const oldest = wrapperJobs.keys().next().value;
+      if (oldest === undefined) break;
+      wrapperJobs.delete(oldest);
+    }
+  }
   let dockDecorated = false;
   let hidTask = false;
   let hidTaskSession = "";
@@ -887,14 +1014,38 @@ export function installSubsessions(pi, channel, options = {}) {
   // Only take over an unclaimed marker, never repeat a native delivery.
   function finishReport(sub, text) {
     if (!S.crossInstance || sub.externAborted) return;
-    if (sub.turn && !consumePendingReport(sub.bridgeDir)) {
-      processOutbox(sub);
-      return;
+    if (sub.turn) {
+      const marker = consumePendingReport(sub.bridgeDir, sub.turn.id);
+      if (!marker) {
+        processOutbox(sub);
+        return;
+      }
     }
     try {
       sendParentMessage(sub, text);
     } catch (error) {
       S.notice = { text: errorText(error), at: Date.now() };
+      if (S.subs.includes(sub)) {
+        if (!Array.isArray(sub.pendingReports)) sub.pendingReports = [];
+        sub.pendingReports.push({ text, at: Date.now() });
+        if (sub.pendingReports.length > MAX_PENDING_REPORTS) {
+          sub.pendingReports.splice(0, sub.pendingReports.length - MAX_PENDING_REPORTS);
+        }
+        sync(sub, { persist: true });
+      }
+    }
+  }
+  function deliverPendingReports(sub) {
+    if (!S.subs.includes(sub) || !Array.isArray(sub.pendingReports) || !sub.pendingReports.length) return;
+    while (sub.pendingReports.length) {
+      const item = sub.pendingReports[0];
+      try {
+        sendParentMessage(sub, item.text);
+      } catch (error) {
+        S.notice = { text: errorText(error), at: Date.now() };
+        break;
+      }
+      sub.pendingReports.shift();
     }
   }
 
@@ -1170,7 +1321,10 @@ export function installSubsessions(pi, channel, options = {}) {
       subs: S.subs.map(publicSub),
       notice: S.notice,
     });
-    if (!force && body === S.lastPublished) return;
+    if (!force && body === S.lastPublished) {
+      S.dirty = false;
+      return;
+    }
     try {
       writeFileSync(channel + ".subs.tmp", body);
       renameSync(channel + ".subs.tmp", channel + ".subs");
@@ -1315,35 +1469,86 @@ export function installSubsessions(pi, channel, options = {}) {
       if (block.k !== "group") continue;
       for (const row of block.rows) if (row.state === "running" || row.state === "waiting") row.state = "quiet";
     }
-    sub.blocks.push({ k: "note", tone: finalState === "failed" ? "error" : "muted", text });
-    if (finalState === "cancelled") sub.blocks.push({ k: "say", text, report: true });
+    pushBlock(sub, { k: "note", tone: finalState === "failed" ? "error" : "muted", text });
+    if (finalState === "cancelled") pushBlock(sub, { k: "say", text, report: true });
     if (S.subs.includes(sub)) S.saved.set(sub.id, publicSub(sub));
   }
 
-  async function disposeChild(sub) {
+  function waitForPending(pending) {
+    if (!pending.length) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      }, TEARDOWN_WAIT_MS);
+      Promise.allSettled(pending).then(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  function disposeChild(sub) {
+    if (sub.disposing) return sub.disposing;
     if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     const { child, bridgeDir } = sub;
+    const generation = S.gen;
     sub.child = null;
     sub.bridgeDir = "";
     sub.pid = 0;
-    if (bridgeDir) {
-      try {
-        writeRoutes(bridgeDir, { ...meshRoutesFor(sub), autoReport: false });
-      } catch {}
-      clearPendingReport(bridgeDir);
+    if (sub.cancelStart) {
+      const cancel = sub.cancelStart;
+      sub.cancelStart = null;
+      try { cancel(); } catch {}
     }
-    if (child) {
-      try { child.send({ type: "abort" }); } catch {}
-      await child.dispose().catch(() => {});
+    sub.pendingAcks?.clear?.();
+    sub.toolArgs?.clear?.();
+    const task = (async () => {
+      if (bridgeDir) {
+        try {
+          writeRoutes(bridgeDir, { ...meshRoutesFor(sub), autoReport: false });
+        } catch {}
+        clearPendingReport(bridgeDir);
+      }
+      if (child) {
+        try { child.send({ type: "abort" }); } catch {}
+        await child.dispose().catch(() => {});
+      }
+      if (bridgeDir) {
+        try { rmSync(bridgeDir, { recursive: true, force: true }); } catch {}
+      }
+      // A late continuation from a retired session must never rewrite the
+      // routes of the replacement session's subsessions.
+      if (generation === S.gen && S.subs.length) updateRoutes();
+    })();
+    const tracked = task.finally(() => {
+      if (sub.disposing === tracked) sub.disposing = null;
+      if (sub.sessionId && pendingBySession.get(sub.sessionId) === tracked) {
+        pendingBySession.delete(sub.sessionId);
+      }
+    });
+    sub.disposing = tracked;
+    if (sub.sessionId) {
+      const prior = pendingBySession.get(sub.sessionId);
+      if (prior && prior !== tracked) {
+        const combined = Promise.allSettled([prior, tracked]).then(() => undefined);
+        pendingBySession.set(sub.sessionId, combined);
+        combined.finally(() => {
+          if (pendingBySession.get(sub.sessionId) === combined) pendingBySession.delete(sub.sessionId);
+        });
+      } else {
+        pendingBySession.set(sub.sessionId, tracked);
+      }
     }
-    if (bridgeDir) {
-      try { rmSync(bridgeDir, { recursive: true, force: true }); } catch {}
-    }
-    if (S.subs.length) updateRoutes();
+    return tracked;
   }
 
   function leaveSession(reason) {
-    if (!S.ctx && !S.subs.length) return;
+    if (!S.ctx && !S.subs.length) return Promise.resolve();
     const oldCtx = S.ctx;
     const oldSubs = S.subs;
     // Persist interrupted state under the old parent before dropping its context.
@@ -1353,10 +1558,12 @@ export function installSubsessions(pi, channel, options = {}) {
     }
     if (oldCtx && S.saved.size) writeState();
     S.gen++;
+    const pending = [];
     for (const sub of oldSubs) {
       sub.stopRequested = true;
       sub.externAborted = true;
-      void disposeChild(sub);
+      pending.push(disposeChild(sub));
+      if (sub.ensuring) pending.push(sub.ensuring.catch(() => {}));
     }
     try {
       oldCtx?.ui?.setWidget?.(WIDGET_KEY, undefined);
@@ -1386,6 +1593,7 @@ export function installSubsessions(pi, channel, options = {}) {
         renameSync(channel + ".subs.tmp", channel + ".subs");
       } catch {}
     }
+    return waitForPending(pending);
   }
 
   function loadSession(ctx, force = false) {
@@ -1412,12 +1620,14 @@ export function installSubsessions(pi, channel, options = {}) {
     const promotedID = (sessionId) => Boolean(sessionId && tree.overrides[sessionId]?.promoted === true);
     for (const pub of saved.subs) {
       if (!pub?.id) continue;
+      if (Array.isArray(pub.blocks) && pub.blocks.length > MAX_BLOCKS) S.stateDirty = true;
       const marked = pub.promoted === true || promotedID(pub.sessionId);
       const entry = marked ? { ...pub, promoted: true } : pub;
       S.saved.set(pub.id, entry);
       if (Number(pub.ref) >= S.nextRef) S.nextRef = Number(pub.ref) + 1;
     }
     const active = [];
+    const anchorIds = new Set();
     let legacyOwners;
     for (const anchor of anchors(ctx)) {
       try {
@@ -1429,6 +1639,7 @@ export function installSubsessions(pi, channel, options = {}) {
           const original = legacyOwners.get(anchor.sessionId)?.parentId;
           if (original && original !== id) continue;
         }
+        anchorIds.add(anchor.id);
         if (promotedID(anchor.sessionId)) continue;
         const prior = S.saved.get(anchor.id);
         if (prior?.promoted) continue;
@@ -1465,6 +1676,18 @@ export function installSubsessions(pi, channel, options = {}) {
         S.stateDirty = true;
       }
     }
+    // Rewinds, branches and /clear can drop anchors. Keep only persisted rows
+    // that still belong to a live anchor (plus promoted tombstones) so stale
+    // transcripts are not rewritten on every save.
+    const trimmed = new Map();
+    for (const sub of active) trimmed.set(sub.id, publicSub(sub));
+    for (const [id, entry] of S.saved) {
+      if (entry?.promoted && anchorIds.has(id)) trimmed.set(id, entry);
+    }
+    if (trimmed.size !== S.saved.size || [...S.saved.keys()].some((id) => !trimmed.has(id))) {
+      S.stateDirty = true;
+    }
+    S.saved = trimmed;
     S.subs = active;
     S.notice = null;
     parentStatus = "";
@@ -1474,7 +1697,7 @@ export function installSubsessions(pi, channel, options = {}) {
     publish(true);
     if (S.stateDirty) {
       S.stateDirty = false;
-      writeState();
+      if (!writeState()) S.stateDirty = true;
     }
     // The built-in task tool would compete with subsession for delegation.
     selectSubsessionTools();
@@ -1493,7 +1716,7 @@ export function installSubsessions(pi, channel, options = {}) {
     return env;
   }
   function makeBridgeDir() {
-    const dir = mkdtempSync(join(tmpdir(), "omp-tabs-sub-"));
+    const dir = mkdtempSync(join(tmpdir(), `${BRIDGE_PREFIX}${process.pid}-`));
     mkdirSync(join(dir, "outbox"), { recursive: true });
     mkdirSync(join(dir, "ack"), { recursive: true });
     return dir;
@@ -1543,7 +1766,29 @@ export function installSubsessions(pi, channel, options = {}) {
   }
   async function ensureChild(sub) {
     if (sub.child && !sub.child.exited && !sub.child.disposed) return sub.child;
-    if (sub.bridgeDir) void disposeChild(sub);
+    if (sub.ensuring) return sub.ensuring;
+    const task = ensureChildOnce(sub);
+    sub.ensuring = task;
+    try {
+      return await task;
+    } finally {
+      if (sub.ensuring === task) sub.ensuring = null;
+    }
+  }
+  async function ensureChildOnce(sub) {
+    if (sub.disposing) await sub.disposing.catch(() => {});
+    if (sub.bridgeDir) await disposeChild(sub).catch(() => {});
+    // Wait until any previous child for this OMP session id has finished
+    // exiting. Two OMP processes writing one session JSONL corrupt it.
+    for (let i = 0; i < 8; i++) {
+      const pending = sub.sessionId ? pendingBySession.get(sub.sessionId) : null;
+      if (!pending) break;
+      await pending.catch(() => {});
+      if (pendingBySession.get(sub.sessionId) === pending) break;
+    }
+    if (sub.stopRequested || sub.externAborted) {
+      throw new Error(en ? "Subsession startup was stopped." : "子会话启动已停止。");
+    }
     if (!S.ctx) throw new Error(en ? "No active parent session." : "当前没有可用的主会话。");
     sub.bridgeDir = makeBridgeDir();
     writeRoutesFor(sub);
@@ -1563,6 +1808,10 @@ export function installSubsessions(pi, channel, options = {}) {
         ...(sub.effort ? ["--thinking", sub.effort] : []),
       ];
     let child;
+    const start = Promise.withResolvers();
+    start.promise.catch(() => {});
+    const cancelStart = () => start.reject(new Error(en ? "Subsession startup was stopped." : "子会话启动已停止。"));
+    sub.cancelStart = cancelStart;
     try {
       const env = childEnv(sub.bridgeDir);
       env.OMP_TABS_SUB_ID = sub.id || "";
@@ -1581,32 +1830,54 @@ export function installSubsessions(pi, channel, options = {}) {
       child.onEvent = (frame) => handleFrame(sub, child, frame);
       child.onExit = (code, signal, message) => handleChildExit(sub, child, code, signal, message);
       updateRoutes();
-      await child.ready;
-      const stateResp = await child.request({ type: "get_state" }, 15000);
+      await Promise.race([child.ready, start.promise]);
+      if (sub.child !== child || sub.stopRequested || sub.externAborted) {
+        throw new Error(en ? "Subsession startup was stopped." : "子会话启动已停止。");
+      }
+      const stateResp = await Promise.race([child.request({ type: "get_state" }, 15000), start.promise]);
+      if (sub.child !== child || sub.stopRequested || sub.externAborted) {
+        throw new Error(en ? "Subsession startup was stopped." : "子会话启动已停止。");
+      }
       const state = stateResp?.data ?? {};
       validateChildState(sub, state);
       return child;
     } catch (error) {
-      await disposeChild(sub);
+      if (!sub.child || sub.child === child) await disposeChild(sub).catch(() => {});
       const message = error instanceof Error ? error.message : String(error);
       const detail = plain(child?.stderr || "", 300);
       const reason = [message, detail].filter(Boolean).join(": ");
       throw new Error(
         (en ? `Could not start subsession with model "${sub.modelKey}": ` : `无法用模型 "${sub.modelKey}" 启动子会话：`) + reason,
       );
+    } finally {
+      if (sub.cancelStart === cancelStart) sub.cancelStart = null;
     }
   }
   function handleChildExit(sub, child, code, signal, message) {
     if (sub.child !== child) return;
     sub.child = null;
     sub.pid = 0;
+    sub.toolArgs?.clear?.();
     updateRoutes();
-    if (S.gen && S.subs.includes(sub) && sub.state === "waiting" && sub.prompt) {
+    const reason = message || "subsession process exited";
+    const turnId = sub.turn?.id || "";
+    if (turnId) {
+      child.resolveWait?.(turnId, { type: "prompt_result", id: turnId, status: "failed", error: reason, exited: true });
+    }
+    if (S.gen && S.subs.includes(sub) && sub.state === "waiting") {
       sub.prompt = null;
     }
-    if (S.subs.includes(sub) && !sub.turn && sub.state === "running" && !sub.starting) {
-      // An idle-looking child died outside a tracked prompt.
-      failTurnFrame(sub, message || "subsession process exited", S.gen);
+    if (
+      S.subs.includes(sub) &&
+      !sub.starting &&
+      !sub.finalized &&
+      !sub.stopRequested &&
+      !sub.externAborted &&
+      (sub.state === "running" || sub.state === "waiting")
+    ) {
+      // The process died mid-turn or while waiting for approval. Settle now
+      // so busy()/waiting() and the snapshot never stay stuck on a dead child.
+      failTurnFrame(sub, reason, S.gen, sub.runToken);
     }
   }
 
@@ -1699,8 +1970,7 @@ export function installSubsessions(pi, channel, options = {}) {
         const entry = extractIrcFromMessage(msg, en, (id) => resolveSubAddress(sub, id));
         if (entry) ircSink.record({ ...entry, kind: "incoming", to: sub.name || entry.to }, { show: true });
       }
-      sub.blocks.push({ k: "msg", from: sender, text: body, state: "delivered" });
-      pruneBlocks(sub);
+      pushBlock(sub, { k: "msg", from: sender, text: body, state: "delivered" });
       sync(sub, { persist: true });
       return;
     }
@@ -1744,12 +2014,11 @@ export function installSubsessions(pi, channel, options = {}) {
         sub.stream = "";
         sub.groupIndex = -1;
         if (text) {
-          sub.blocks.push({ k: "say", text });
+          pushBlock(sub, { k: "say", text });
           sub.lastSayIndex = sub.blocks.length - 1;
           sub.lastAssistantText = text;
           sub.activity = firstLine(text) || sub.activity;
         }
-        pruneBlocks(sub);
         sync(sub);
       }
       return;
@@ -1764,6 +2033,7 @@ export function installSubsessions(pi, channel, options = {}) {
       if (name === "message_session" || name === "send_message") return;
       if (sub.groupIndex < 0 || !sub.blocks[sub.groupIndex] || sub.blocks[sub.groupIndex].k !== "group") {
         sub.blocks.push({ k: "group", rows: [] });
+        pruneBlocks(sub);
         sub.groupIndex = sub.blocks.length - 1;
       }
       const row = {
@@ -1775,12 +2045,12 @@ export function installSubsessions(pi, channel, options = {}) {
         since: Date.now(),
         lines: [],
       };
-      sub.blocks[sub.groupIndex].rows.push(row);
-      if (sub.blocks[sub.groupIndex].rows.length > MAX_TOOL_ROWS) {
-        sub.blocks[sub.groupIndex].rows.splice(0, sub.blocks[sub.groupIndex].rows.length - MAX_TOOL_ROWS);
+      const group = sub.blocks[sub.groupIndex];
+      group?.rows.push(row);
+      if (group?.rows.length > MAX_TOOL_ROWS) {
+        group.rows.splice(0, group.rows.length - MAX_TOOL_ROWS);
       }
       sub.activity = `${row.label}${row.target ? " " + row.target : ""}`;
-      pruneBlocks(sub);
       sync(sub);
       return;
     }
@@ -1823,8 +2093,7 @@ export function installSubsessions(pi, channel, options = {}) {
               { show: true },
             );
             if (to === mainLabel() && S.subs.includes(sub)) {
-              sub.blocks.push({ k: "out", text, state: frame.isError ? "failed" : "delivered" });
-              pruneBlocks(sub);
+              pushBlock(sub, { k: "out", text, state: frame.isError ? "failed" : "delivered" });
               sub.activity = en ? "Messaged the main session" : "已发消息给主会话";
               sync(sub, { persist: true });
             }
@@ -1868,7 +2137,7 @@ export function installSubsessions(pi, channel, options = {}) {
         return;
       }
     }
-    sub.blocks.push({ k: "say", text: trimmed, report: true });
+    pushBlock(sub, { k: "say", text: trimmed, report: true });
     sub.lastSayIndex = sub.blocks.length - 1;
   }
   function quietRunningRows(sub, state, note) {
@@ -1903,8 +2172,12 @@ export function installSubsessions(pi, channel, options = {}) {
       ? `Subsession "${sub.name}" was stopped. Its context is kept; send another message to continue.`
       : `子会话「${sub.name}」已停止。上下文已保留，可以继续发消息恢复。`;
   }
-  function failTurnFrame(sub, error, expectedGen) {
+  function failTurnFrame(sub, error, expectedGen, expectedRun) {
     if (expectedGen !== S.gen || !S.subs.includes(sub)) return { status: "failed", error: sanitizeSubText(errorText(error)) };
+    if (expectedRun !== undefined && expectedRun !== sub.runToken) return resultForToken(sub, expectedRun);
+    if (sub.finalized) return finalizedResult(sub);
+    sub.finalized = true;
+    const token = expectedRun ?? sub.runToken;
     if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     const text = sanitizeSubText(errorText(error), 4000).trim() || (en ? "Subsession failed." : "子会话执行失败。");
     finishReport(sub, (en ? "Subsession failed: " : "子会话失败：") + text);
@@ -1918,16 +2191,25 @@ export function installSubsessions(pi, channel, options = {}) {
     sub.activity = en ? "Failed" : "已失败";
     sub.error = text;
     sub.report = text;
+    sub.stopRequested = false;
+    sub.externAborted = false;
+    sub.toolArgs?.clear?.();
     quietRunningRows(sub, "fail", en ? "failed" : "失败");
-    sub.blocks.push({ k: "say", text, report: true, error: true });
+    pushBlock(sub, { k: "say", text, report: true, error: true });
     sync(sub, { persist: true, immediate: true });
-    return { status: "failed", error: text };
+    const result = { status: "failed", error: text };
+    rememberRunResult(sub, token, result);
+    return result;
   }
-  async function settleTurn(sub, frame, expectedGen) {
+  async function settleTurn(sub, frame, expectedGen, expectedRun) {
     if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     if (expectedGen !== S.gen || !S.subs.includes(sub)) {
       return { status: "cancelled", text: "" };
     }
+    if (expectedRun !== undefined && expectedRun !== sub.runToken) return resultForToken(sub, expectedRun);
+    if (sub.finalized) return finalizedResult(sub);
+    sub.finalized = true;
+    const token = expectedRun ?? sub.runToken;
     const finish = (text) => {
       finishReport(sub, text);
       sub.turn = null;
@@ -1948,15 +2230,19 @@ export function installSubsessions(pi, channel, options = {}) {
       sub.error = "";
       sub.stopRequested = false;
       sub.externAborted = false;
+      sub.toolArgs?.clear?.();
       refreshMeta(sub);
       sync(sub, { persist: true, immediate: true });
-      void flushOutgoing(sub);
-      return { status: "completed", text };
+      const result = { status: "completed", text };
+      rememberRunResult(sub, token, result);
+      void flushOutgoing(sub).catch(() => {});
+      return result;
     }
     if (status === "aborted" || status === "cancelled" || sub.stopRequested || sub.externAborted) {
       sub.outgoing = [];
       if (frame?.exited && !sub.stopRequested && !sub.externAborted) {
-        return failTurnFrame(sub, frame.error || (en ? "Subsession process exited unexpectedly." : "子会话进程异常退出。"), expectedGen);
+        sub.finalized = false;
+        return failTurnFrame(sub, frame.error || (en ? "Subsession process exited unexpectedly." : "子会话进程异常退出。"), expectedGen, token);
       }
       const text = cancellationReport(sub);
       finish(text);
@@ -1968,32 +2254,64 @@ export function installSubsessions(pi, channel, options = {}) {
       sub.error = "";
       sub.stopRequested = false;
       sub.externAborted = false;
+      sub.toolArgs?.clear?.();
       quietRunningRows(sub, "quiet", en ? "stopped" : "已停止");
-      sub.blocks.push({ k: "say", text, report: true });
+      pushBlock(sub, { k: "say", text, report: true });
       sub.lastSayIndex = sub.blocks.length - 1;
       refreshMeta(sub);
       sync(sub, { persist: true, immediate: true });
-      return { status: "cancelled", text };
+      const result = { status: "cancelled", text };
+      rememberRunResult(sub, token, result);
+      return result;
     }
+    sub.finalized = false;
     return failTurnFrame(
       sub,
       errorText(frame?.error ?? frame?.message) || (en ? "Subsession failed." : "子会话执行失败。"),
       expectedGen,
+      token,
     );
   }
-  async function runTurn(sub, modelText, expectedGen) {
+  async function runTurn(sub, modelText, expectedGen, token) {
+    if (expectedGen !== S.gen || !S.subs.includes(sub)) {
+      await disposeChild(sub).catch(() => {});
+      return { status: "cancelled", text: "" };
+    }
+    if (sub.runToken !== token) return resultForToken(sub, token);
+    if (sub.finalized) return resultForToken(sub, token);
+    if (sub.stopRequested || sub.externAborted) {
+      await disposeChild(sub).catch(() => {});
+      return settleTurn(sub, { status: "aborted" }, expectedGen, token);
+    }
     let child;
     try {
       child = await ensureChild(sub);
     } catch (error) {
-      return failTurnFrame(sub, error instanceof Error ? error.message : String(error), expectedGen);
+      if (expectedGen !== S.gen || !S.subs.includes(sub)) {
+        await disposeChild(sub).catch(() => {});
+        return { status: "cancelled", text: "" };
+      }
+      if (sub.runToken !== token) return resultForToken(sub, token);
+      if (sub.finalized) return resultForToken(sub, token);
+      if (sub.stopRequested || sub.externAborted) {
+        await disposeChild(sub).catch(() => {});
+        return settleTurn(sub, { status: "aborted" }, expectedGen, token);
+      }
+      return failTurnFrame(sub, error instanceof Error ? error.message : String(error), expectedGen, token);
     }
-    if (expectedGen !== S.gen || !S.subs.includes(sub)) return { status: "cancelled", text: "" };
-    const turnId = "turn-" + (++S.turnSeq);
+    if (expectedGen !== S.gen || !S.subs.includes(sub)) {
+      await disposeChild(sub).catch(() => {});
+      return { status: "cancelled", text: "" };
+    }
+    if (sub.runToken !== token) return resultForToken(sub, token);
+    if (sub.finalized) return resultForToken(sub, token);
     if (sub.stopRequested || sub.externAborted) {
-      // Stopped while the process was starting.
-      return settleTurn(sub, { status: "aborted" }, expectedGen);
+      // Stopped while the process was starting: drop the idle RPC process so
+      // no child/listener/bridge state survives the cancelled turn.
+      await disposeChild(sub).catch(() => {});
+      return settleTurn(sub, { status: "aborted" }, expectedGen, token);
     }
+    const turnId = "turn-" + (++S.turnSeq);
     const done = child.waitPrompt(turnId);
     if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     sub.turn = { id: turnId };
@@ -2005,7 +2323,7 @@ export function installSubsessions(pi, channel, options = {}) {
       if (!writePendingReport(sub.bridgeDir, { turnId, at: Date.now() })) {
         child.cancelWait(turnId);
         sub.turn = null;
-        return failTurnFrame(sub, "Could not prepare subsession report", expectedGen);
+        return failTurnFrame(sub, "Could not prepare subsession report", expectedGen, token);
       }
     }
     try {
@@ -2013,7 +2331,13 @@ export function installSubsessions(pi, channel, options = {}) {
       if (resp?.success === false) throw new Error(String(resp.error || "prompt rejected"));
     } catch (error) {
       child.cancelWait(turnId);
-      return failTurnFrame(sub, error instanceof Error ? error.message : String(error), expectedGen);
+      if (expectedGen !== S.gen || !S.subs.includes(sub)) return { status: "cancelled", text: "" };
+      if (sub.runToken !== token) return resultForToken(sub, token);
+      if (sub.finalized) return resultForToken(sub, token);
+      if (sub.stopRequested || sub.externAborted) {
+        return settleTurn(sub, { status: "aborted" }, expectedGen, token);
+      }
+      return failTurnFrame(sub, error instanceof Error ? error.message : String(error), expectedGen, token);
     }
     sub.activity = en ? "Waiting for the model…" : "等待模型响应…";
     sync(sub);
@@ -2023,18 +2347,35 @@ export function installSubsessions(pi, channel, options = {}) {
       } catch {}
     }
     const frame = await done;
-    return settleTurn(sub, frame, expectedGen);
+    if (expectedGen !== S.gen || !S.subs.includes(sub)) return { status: "cancelled", text: "" };
+    if (sub.runToken !== token) return resultForToken(sub, token);
+    return settleTurn(sub, frame, expectedGen, token);
   }
   async function launchTurn(sub, { modelText, first = false, block = null }) {
     const ctx = S.ctx;
     if (!ctx) throw new Error(en ? "No active parent session." : "当前没有可用的主会话。");
     if (sub.starting || sub.turn) throw new Error(en ? "Subsession is already running a turn." : "子会话已经在运行一个回合。");
+    if (sub.stopRequested || sub.externAborted) {
+      throw new Error(en ? "Subsession is stopping." : "子会话正在停止。");
+    }
+    // Check capabilities before mutating the visible state: a finished worker
+    // asked to continue must stay intact (not stuck in "running/starting")
+    // when this host cannot expose startAsyncJob.
+    if (!S.crossInstance && typeof ctx.startAsyncJob !== "function") {
+      throw new Error(
+        en ? "This OMP version does not expose startAsyncJob; subsessions cannot report back." : "当前 OMP 没有提供 startAsyncJob，无法自动交付子会话结果。",
+      );
+    }
     // A later turn reuses the child. Retain only the fields the older
     // report needs when OMP repaints it (not the child's full transcript).
     if (sub.wrapperJob) {
       const { name, ref, state, startedAt, endedAt, report } = sub;
       wrapperJobs.set(String(sub.wrapperJob), { name, ref, state, startedAt, endedAt, report });
+      pruneWrapperJobs();
     }
+    const token = (Number(sub.runToken) || 0) + 1;
+    sub.runToken = token;
+    sub.finalized = false;
     sub.starting = true;
     if (sub.stopWatchdog) { clearTimeout(sub.stopWatchdog); sub.stopWatchdog = 0; }
     const expectedGen = S.gen;
@@ -2053,26 +2394,21 @@ export function installSubsessions(pi, channel, options = {}) {
     sub.lastSayIndex = -1;
     sub.groupIndex = -1;
     sub.activity = first ? (en ? "Starting…" : "正在开始…") : en ? "Continuing…" : "继续处理…";
-    if (block && !sub.blocks.includes(block)) sub.blocks.push(block);
+    if (block && !sub.blocks.includes(block)) pushBlock(sub, block);
     sync(sub, { persist: true, immediate: true });
     if (S.crossInstance) {
       // Native IRC: the child bridge reports completion itself, so running
       // the turn outside startAsyncJob avoids a duplicate async-result card.
       void (async () => {
         try {
-          await runTurn(sub, modelText, expectedGen);
+          await runTurn(sub, modelText, expectedGen, token);
         } catch (error) {
-          if (expectedGen === S.gen && S.subs.includes(sub)) {
-            failTurnFrame(sub, error instanceof Error ? error.message : String(error), expectedGen);
+          if (expectedGen === S.gen && S.subs.includes(sub) && sub.runToken === token) {
+            failTurnFrame(sub, error instanceof Error ? error.message : String(error), expectedGen, token);
           }
         }
       })();
       return { id: "", jobId: "" };
-    }
-    if (!ctx.startAsyncJob) {
-      throw new Error(
-        en ? "This OMP version does not expose startAsyncJob; subsessions cannot report back." : "当前 OMP 没有提供 startAsyncJob，无法自动交付子会话结果。",
-      );
     }
     const label = clipText(`Subsession · ${sub.name}`, 120);
     try {
@@ -2081,9 +2417,17 @@ export function installSubsessions(pi, channel, options = {}) {
         async (job) => {
           const jobIdText = String(job?.jobId ?? "");
           if (expectedGen !== S.gen || !S.subs.includes(sub)) return "";
-          if (jobIdText) wrapperJobs.set(jobIdText, sub);
+          if (sub.runToken !== token) {
+            const stale = resultForToken(sub, token);
+            if (stale.status === "failed") throw new Error(stale.error || "Subsession failed.");
+            return stale.text || "";
+          }
+          if (jobIdText) {
+            wrapperJobs.set(jobIdText, sub);
+            pruneWrapperJobs();
+          }
           const onAbort = () => {
-            if (sub.stopRequested) return;
+            if (sub.stopRequested || sub.runToken !== token) return;
             sub.externAborted = true;
             try {
               void sub.child?.request({ type: "abort" }, 5000).catch(() => {});
@@ -2092,7 +2436,7 @@ export function installSubsessions(pi, channel, options = {}) {
           if (job?.signal?.aborted) onAbort();
           else job?.signal?.addEventListener?.("abort", onAbort, { once: true });
           try {
-            const result = await runTurn(sub, modelText, expectedGen);
+            const result = await runTurn(sub, modelText, expectedGen, token);
             if (result.status === "completed" || result.status === "cancelled") return result.text;
             throw new Error(result.error || "Subsession failed.");
           } finally {
@@ -2103,10 +2447,13 @@ export function installSubsessions(pi, channel, options = {}) {
       );
       sub.wrapperJob = jobId;
       wrapperJobs.set(String(jobId), sub);
+      pruneWrapperJobs();
       return { id: jobId, jobId };
     } catch (error) {
-      if (expectedGen === S.gen) {
+      if (expectedGen === S.gen && sub.runToken === token) {
         sub.starting = false;
+        sub.finalized = true;
+        if (block && block.state === "queued") block.state = "failed";
         if (sub.state === "running" && !sub.turn) {
           // startAsyncJob itself refused (job limit, unsupported host). No
           // report will be delivered, so surface the failure in the snapshot.
@@ -2116,7 +2463,9 @@ export function installSubsessions(pi, channel, options = {}) {
           sub.report = text;
           sub.endedAt = Date.now();
           sub.activeSince = 0;
-          sub.blocks.push({ k: "note", tone: "error", text });
+          sub.activity = en ? "Failed" : "已失败";
+          pushBlock(sub, { k: "note", tone: "error", text });
+          rememberRunResult(sub, token, { status: "failed", error: text });
           sync(sub, { persist: true, immediate: true });
         }
       }
@@ -2155,7 +2504,7 @@ export function installSubsessions(pi, channel, options = {}) {
       } catch (error) {
         item.block.state = "failed";
         const text = error instanceof Error ? error.message : String(error);
-        sub.blocks.push({ k: "note", tone: "error", text });
+        pushBlock(sub, { k: "note", tone: "error", text });
         sub.state = "failed";
         sub.error = text;
         sub.report = text;
@@ -2167,31 +2516,68 @@ export function installSubsessions(pi, channel, options = {}) {
   }
 
   // --- outbox (subsession -> parent messages) ----------------
-  function processOutbox(sub) {
-    if (!sub.bridgeDir) return;
-    const dir = join(sub.bridgeDir, "outbox");
-    let names = [];
+  function writeOutboxAck(bridgeDir, id, reply) {
+    const ackDir = join(bridgeDir, "ack");
+    mkdirSync(ackDir, { recursive: true });
+    const ack = join(ackDir, id + ".json");
+    const tmp = `${ack}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     try {
-      names = readdirSync(dir).filter((name) => name.endsWith(".json") && !name.endsWith(".tmp")).sort();
+      writeFileSync(tmp, JSON.stringify(reply), { mode: 0o600 });
+      renameSync(tmp, ack);
+    } catch (error) {
+      try { unlinkSync(tmp); } catch {}
+      throw error;
+    }
+  }
+  function rememberPendingAck(sub, id, reply) {
+    if (!sub.pendingAcks) sub.pendingAcks = new Map();
+    sub.pendingAcks.delete(id);
+    sub.pendingAcks.set(id, { ...reply });
+    while (sub.pendingAcks.size > MAX_OUTBOX_ACKS) {
+      const oldest = sub.pendingAcks.keys().next().value;
+      if (oldest === undefined) break;
+      sub.pendingAcks.delete(oldest);
+    }
+  }
+  function processPendingAcks(sub) {
+    if (!sub.bridgeDir || !sub.pendingAcks?.size) return;
+    const bridgeDir = sub.bridgeDir;
+    for (const [id, reply] of [...sub.pendingAcks]) {
+      try {
+        writeOutboxAck(bridgeDir, id, reply);
+        if (sub.bridgeDir === bridgeDir) sub.pendingAcks.delete(id);
+      } catch {
+        break;
+      }
+    }
+  }
+  function processOutboxItem(sub, dir, name) {
+    const id = name.slice(0, -5);
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return;
+    const path = join(dir, name);
+    const processing = join(
+      dir,
+      `${name}.processing-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+    try {
+      renameSync(path, processing);
     } catch {
       return;
     }
-    for (const name of names) {
-      const path = join(dir, name);
+    try {
       let item;
       try {
-        item = JSON.parse(readFileSync(path, "utf8"));
+        item = JSON.parse(readFileSync(processing, "utf8"));
       } catch {
-        continue;
+        return;
       }
-      const id = name.slice(0, -5);
-      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id) || item?.id !== id) continue;
+      if (item?.id !== id) return;
       const text = String(item?.text ?? "").trim();
-      const previous = sub.receipts.get(id);
+      const previous = receiptFor(sub, id);
       let reply = previous ?? { ok: false, error: "parent session unavailable" };
       if (!previous && text && S.subs.includes(sub) && S.ctx && ((sub.turn && !sub.stopRequested) || item.report === true) && !sub.externAborted) {
         const block = { k: "out", text, state: "queued" };
-        sub.blocks.push(block);
+        pushBlock(sub, block);
         try {
           sendParentMessage(sub, text);
           block.state = "delivered";
@@ -2203,14 +2589,34 @@ export function installSubsessions(pi, channel, options = {}) {
         }
         sync(sub, { persist: true, immediate: false });
       }
+      rememberReceipt(sub, id, reply);
+      const bridgeDir = sub.bridgeDir;
+      if (bridgeDir) {
+        try {
+          writeOutboxAck(bridgeDir, id, reply);
+        } catch {
+          rememberPendingAck(sub, id, reply);
+        }
+      }
+    } finally {
+      try { unlinkSync(processing); } catch {}
+    }
+  }
+  function processOutbox(sub) {
+    if (!sub.bridgeDir) return;
+    processPendingAcks(sub);
+    const bridgeDir = sub.bridgeDir;
+    const dir = join(bridgeDir, "outbox");
+    let names = [];
+    try {
+      names = readdirSync(dir).filter((name) => name.endsWith(".json") && !name.endsWith(".tmp")).sort();
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (sub.bridgeDir !== bridgeDir) break;
       try {
-        sub.receipts.set(id, reply);
-        const ack = join(sub.bridgeDir, "ack", id + ".json");
-        writeFileSync(ack + ".tmp", JSON.stringify(reply));
-        renameSync(ack + ".tmp", ack);
-      } catch {}
-      try {
-        unlinkSync(path);
+        processOutboxItem(sub, dir, name);
       } catch {}
     }
   }
@@ -2288,14 +2694,18 @@ export function installSubsessions(pi, channel, options = {}) {
       await launchTurn(sub, { modelText: prompt, first: true });
     } catch (error) {
       // Nothing will report for a wrapper that never started. Remove the
-      // newly added worker so the tool call fails cleanly.
-      S.subs = S.subs.filter((candidate) => candidate !== sub);
-      S.saved.delete(sub.id);
+      // newly added worker so the tool call fails cleanly. A reload that
+      // already retired the generation owns the new state file; do not delete
+      // or rewrite its saved rows from this stale spawn.
       sub.stopRequested = true;
       sub.externAborted = true;
       await disposeChild(sub);
-      writeState();
-      publish(true);
+      if (expectedGen === S.gen) {
+        S.subs = S.subs.filter((candidate) => candidate !== sub);
+        S.saved.delete(sub.id);
+        writeState();
+        publish(true);
+      }
       throw error;
     }
     if (S.gen !== expectedGen) throw new Error(en ? "Parent session changed." : "父会话已切换。");
@@ -2342,7 +2752,7 @@ export function installSubsessions(pi, channel, options = {}) {
       : body;
     const block = { k: "msg", from: fromParent ? "主会话" : "你", text: body, raw: body, state: "queued" };
     if (sub.state === "running" || sub.state === "waiting") {
-      sub.blocks.push(block);
+      pushBlock(sub, block);
       sync(sub, { persist: true, immediate: true });
       if (sub.state === "running" && sub.turn && sub.child && !sub.child.exited && !sub.child.disposed) {
         try {
@@ -2361,6 +2771,9 @@ export function installSubsessions(pi, channel, options = {}) {
     // launchTurn claims the turn synchronously before runTurn opens the RPC
     // process. Other messages arriving during startup must join its queue.
     await launchTurn(sub, { modelText, block });
+    // Let a completed prior disposal release its microtask before reporting
+    // the resumed turn so callers observe the new child handle immediately.
+    await Promise.resolve();
     return { status: "started" };
   }
   async function actionStop(id) {
@@ -2369,10 +2782,25 @@ export function installSubsessions(pi, channel, options = {}) {
     if (sub.state !== "running" && sub.state !== "waiting") {
       throw new Error(en ? `Subsession "${sub.name}" is not running.` : `子会话「${sub.name}」当前没有运行。`);
     }
+    const token = sub.runToken;
     sub.stopRequested = true;
     sub.outgoing = [];
     for (const block of sub.blocks) if (block.k === "msg" && block.state === "queued") block.state = "cancelled";
     if (sub.prompt) sub.prompt = null;
+    if (sub.starting && !sub.turn) {
+      // The RPC child is still starting. Dispose it right away (cancelling
+      // any pending ready/get_state wait) so no process, listener or bridge
+      // directory survives; settle the turn once as cancelled.
+      sub.activity = en ? "Stopping…" : "正在停止…";
+      sync(sub, { immediate: true });
+      await disposeChild(sub).catch(() => {});
+      if (S.subs.includes(sub) && sub.runToken === token && !sub.finalized) {
+        await settleTurn(sub, { status: "aborted" }, S.gen, token);
+      }
+      const ensuring = sub.ensuring;
+      if (ensuring) await ensuring.catch(() => {});
+      return sub;
+    }
     let abortOk = true;
     if (sub.child && !sub.child.exited && !sub.child.disposed) {
       try {
@@ -2382,7 +2810,7 @@ export function installSubsessions(pi, channel, options = {}) {
         abortOk = false;
       }
     }
-    if (!sub.stopRequested || !S.subs.includes(sub)) return sub;
+    if (!sub.stopRequested || !S.subs.includes(sub) || sub.runToken !== token) return sub;
     const turnId = sub.turn?.id || "";
     const finishAbortedNow = async () => {
       const child = sub.child;
@@ -2394,19 +2822,18 @@ export function installSubsessions(pi, channel, options = {}) {
           await new Promise((resolve) => setTimeout(resolve, 0));
         } else {
           child?.cancelWait?.(turnId);
-          await settleTurn(sub, { status: "aborted" }, S.gen);
+          await settleTurn(sub, { status: "aborted" }, S.gen, token);
         }
-        if (sub.child && !sub.child.exited && !sub.child.disposed) void disposeChild(sub);
+        if (sub.child && !sub.child.exited && !sub.child.disposed) await disposeChild(sub).catch(() => {});
         return;
       }
       if (sub.starting) {
-        // launchTurn observes stopRequested once the child finishes starting.
-        sub.activity = en ? "Stopping…" : "正在停止…";
-        sync(sub, { immediate: true });
+        await disposeChild(sub).catch(() => {});
+        await settleTurn(sub, { status: "aborted" }, S.gen, token);
         return;
       }
-      await settleTurn(sub, { status: "aborted" }, S.gen);
-      if (sub.child && !sub.child.exited && !sub.child.disposed) void disposeChild(sub);
+      await settleTurn(sub, { status: "aborted" }, S.gen, token);
+      if (sub.child && !sub.child.exited && !sub.child.disposed) await disposeChild(sub).catch(() => {});
     };
     if (!abortOk || !sub.child || sub.child.exited || sub.child.disposed) {
       // The child is gone or refused/timed out on abort. Finish locally so the
@@ -2421,7 +2848,7 @@ export function installSubsessions(pi, channel, options = {}) {
       if (sub.stopWatchdog) clearTimeout(sub.stopWatchdog);
       sub.stopWatchdog = setTimeout(() => {
         sub.stopWatchdog = 0;
-        if (!S.subs.includes(sub) || sub.turn?.id !== turnId || !sub.stopRequested) return;
+        if (!S.subs.includes(sub) || sub.turn?.id !== turnId || !sub.stopRequested || sub.runToken !== token) return;
         void finishAbortedNow();
       }, 5000);
       sub.stopWatchdog.unref?.();
@@ -2463,7 +2890,7 @@ export function installSubsessions(pi, channel, options = {}) {
     if (!child.send(frame)) throw new Error(en ? "Subsession disconnected." : "子会话已断开连接。");
     sub.prompt = null;
     if (sub.state === "waiting") sub.state = sub.turn ? "running" : "completed";
-    sub.blocks.push({ k: "note", tone: "muted", text: note });
+    pushBlock(sub, { k: "note", tone: "muted", text: note });
     sync(sub, { persist: true, immediate: true });
     void flushOutgoing(sub);
   }
@@ -2541,14 +2968,28 @@ export function installSubsessions(pi, channel, options = {}) {
     }
   }
   function poll() {
-    if (!S.ctx || S.ctx.sessionManager.getSessionId() !== S.sessionId) return;
-    publishParentStatus();
-    processCommands();
-    for (const sub of S.subs) {
-      if (sub.bridgeDir) processOutbox(sub);
-      void flushOutgoing(sub);
+    let activeSessionId = "";
+    try {
+      activeSessionId = S.ctx?.sessionManager?.getSessionId?.() ?? "";
+    } catch {
+      return;
     }
-    flushState(Date.now());
+    if (!S.ctx || activeSessionId !== S.sessionId) return;
+    try { publishParentStatus(); } catch {}
+    try { processCommands(); } catch {}
+    for (const sub of [...S.subs]) {
+      try {
+        if (sub.bridgeDir) processOutbox(sub);
+      } catch {}
+      try {
+        deliverPendingReports(sub);
+      } catch {}
+      try {
+        const pending = flushOutgoing(sub);
+        if (pending && typeof pending.catch === "function") pending.catch(() => {});
+      } catch {}
+    }
+    try { flushState(Date.now()); } catch {}
   }
 
   registerRenderers();
@@ -2696,8 +3137,9 @@ export function installSubsessions(pi, channel, options = {}) {
   });
 
   function reload(ctx, reason) {
-    if (S.ctx || S.subs.length) leaveSession(reason);
+    const pending = S.ctx || S.subs.length ? leaveSession(reason) : Promise.resolve();
     loadSession(ctx, true);
+    return pending;
   }
   pi.on("agent_start", () => publishParentStatus(true));
   pi.on("agent_end", () => {
@@ -2713,26 +3155,26 @@ export function installSubsessions(pi, channel, options = {}) {
   });
   pi.on("session_switch", (_event, ctx) => {
     if (ctx?.agent?.kind !== "main") return;
-    reload(ctx, en ? "The parent session changed." : "父会话已切换。");
+    return reload(ctx, en ? "The parent session changed." : "父会话已切换。");
   });
   pi.on("session_branch", (_event, ctx) => {
     if (ctx?.agent?.kind !== "main") return;
-    reload(ctx, en ? "The parent stopped its turn or moved to another branch." : "父会话中止了当前回合或切换了分支。");
+    return reload(ctx, en ? "The parent stopped its turn or moved to another branch." : "父会话中止了当前回合或切换了分支。");
   });
   pi.on("session_tree", (_event, ctx) => {
     if (ctx?.agent?.kind !== "main") return;
-    reload(ctx, en ? "The parent stopped its turn or moved to another branch." : "父会话中止了当前回合或切换了分支。");
+    return reload(ctx, en ? "The parent stopped its turn or moved to another branch." : "父会话中止了当前回合或切换了分支。");
   });
   // "before" events are cancellable (e.g. opening a busy tab read-only).
   // Only the committed switch/branch/tree events above retire the owner.
   pi.on("session_clear", (_event, ctx) => {
     if (ctx?.agent?.kind !== "main") return;
-    reload(ctx, en ? "The parent conversation was cleared." : "父会话已清空上下文。");
+    return reload(ctx, en ? "The parent conversation was cleared." : "父会话已清空上下文。");
   });
   pi.on("session_shutdown", () => {
     for (const off of dockRestore.splice(0)) off();
     dockDecorated = false;
-    leaveSession(en ? "The parent session closed." : "父会话已关闭。");
+    return leaveSession(en ? "The parent session closed." : "父会话已关闭。");
   });
   const busy = () =>
     S.subs.some((sub) => sub.state === "running" || sub.state === "waiting" || sub.starting || Boolean(sub.turn));

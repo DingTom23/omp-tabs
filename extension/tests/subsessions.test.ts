@@ -1318,6 +1318,375 @@ test("corrupt persisted blocks and escapes are normalized instead of crashing se
   expect(snap.subs[0].prompt).toMatchObject({ title: "t\nline", options: [null, { label: "ok", detail: "d" }] });
 });
 
+test("missing startAsyncJob keeps a finished worker intact on continue and cleans up a fresh spawn", async () => {
+  const h = harness();
+  h.fire("session_start");
+  const startAsyncJob = h.ctx.startAsyncJob;
+  delete h.ctx.startAsyncJob;
+  let error;
+  try {
+    await h.call({ action: "spawn", name: "NoJob", prompt: "work" });
+  } catch (e) {
+    error = e;
+  }
+  expect(String(error)).toContain("startAsyncJob");
+  expect(children).toHaveLength(1);
+  expect(children[0].disposed).toBe(true);
+  expect(existsSync(children[0].env.OMP_TABS_CHILD_DIR)).toBe(false);
+  expect(h.snap().subs).toEqual([]);
+  expect(h.widgets.has("omp-tabs-subsessions")).toBe(false);
+
+  h.ctx.startAsyncJob = startAsyncJob;
+  await h.call({ action: "spawn", name: "Keep", prompt: "work" });
+  const child = children.at(-1);
+  const id = h.snap().subs[0].id;
+  expect(child.requests.some((r) => r.type === "prompt")).toBe(true);
+  child.finish("first answer");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+  expect(h.snap().subs[0]).toMatchObject({ state: "completed", report: "first answer" });
+
+  delete h.ctx.startAsyncJob;
+  error = undefined;
+  try {
+    await h.call({ action: "send", id, message: "continue" });
+  } catch (e) {
+    error = e;
+  }
+  expect(String(error)).toContain("startAsyncJob");
+  const snap = h.snap().subs[0];
+  expect(snap.state).toBe("completed");
+  expect(snap.report).toBe("first answer");
+  expect(snap.blocks.filter((b) => b.k === "msg")).toHaveLength(0);
+  expect(h.jobs).toHaveLength(1);
+  expect(children).toHaveLength(2);
+  expect(child.disposed).toBe(false);
+
+  h.ctx.startAsyncJob = startAsyncJob;
+  await h.call({ action: "send", id, message: "continue again" });
+  expect(h.jobs).toHaveLength(2);
+  await until(() => child.requests.filter((r) => r.type === "prompt").length === 2);
+  child.finish("second answer");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+  expect(h.snap().subs[0]).toMatchObject({ state: "completed", report: "second answer" });
+});
+
+test("unexpected child exit settles an active turn once instead of sticking", async () => {
+  const h = harness({ crossInstance: true });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Exit", prompt: "work" });
+  const child = children.at(-1);
+  expect(await until(() => child.current)).toBe(true);
+  expect(existsSync(pendingReportPath(child.env.OMP_TABS_CHILD_DIR))).toBe(true);
+  child.exited = true;
+  child.onExit(1, null, "process exited");
+  expect(await until(() => h.snap().subs[0].state === "failed")).toBe(true);
+  expect(h.snap().subs[0]).toMatchObject({ state: "failed", error: "process exited" });
+  expect(h.supervisor.busy()).toBe(false);
+  expect(h.messages).toHaveLength(1);
+  expect(h.messages[0].message.content).toContain("process exited");
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+
+  // Once settled, another send can relaunch with the saved session id.
+  child.disposed = true;
+  await h.call({ action: "send", id: "s1", message: "retry" });
+  await until(() => children.length === 2 && Boolean(children[1].current));
+  children[1].finish("recovered");
+  await until(() => h.snap().subs[0].state === "completed");
+});
+
+test("startAsyncJob refusal on continue settles failed and allows another send", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Refuse", prompt: "work" });
+  const child = children.at(-1);
+  child.finish("done");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+  const startAsyncJob = h.ctx.startAsyncJob;
+  let fail = true;
+  h.ctx.startAsyncJob = (...args) => {
+    if (fail) {
+      fail = false;
+      throw new Error("job limit reached");
+    }
+    return startAsyncJob(...args);
+  };
+  let error;
+  try {
+    await h.call({ action: "send", id: "s1", message: "more" });
+  } catch (e) {
+    error = e;
+  }
+  expect(String(error)).toContain("job limit");
+  expect(h.snap().subs[0]).toMatchObject({ state: "failed", error: "job limit reached" });
+  expect(h.supervisor.busy()).toBe(false);
+
+  await h.call({ action: "send", id: "s1", message: "retry" });
+  expect(h.jobs).toHaveLength(2);
+  await until(() => child.requests.filter((r) => r.type === "prompt").length === 2);
+  child.finish("second");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+  expect(h.snap().subs[0]).toMatchObject({ state: "completed", report: "second" });
+});
+
+test("stop during ensureChild startup disposes the child once and settles cancelled", async () => {
+  const made = [];
+  let pendingReady = false;
+  class ReadyChild extends FakeChild {
+    constructor(config) {
+      super(config);
+      this.disposeCount = 0;
+      if (pendingReady) this.ready = new Promise(() => {});
+    }
+    async dispose() {
+      this.disposeCount += 1;
+      this.disposed = true;
+    }
+  }
+  const h = harness({
+    createChild: (config) => {
+      const child = new ReadyChild(config);
+      made.push(child);
+      return child;
+    },
+  });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Starting", prompt: "first" });
+  const first = children.at(-1);
+  first.finish("done");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+
+  first.exited = true;
+  first.disposed = true;
+  pendingReady = true;
+  const sending = h.call({ action: "send", id: "s1", message: "again" });
+  await until(() => made.length === 2);
+  const second = made[1];
+  const bridge = second.env.OMP_TABS_CHILD_DIR;
+  expect(existsSync(bridge)).toBe(true);
+  await h.call({ action: "stop", id: "s1" });
+  await sending;
+  await until(() => h.snap()?.subs[0]?.state === "cancelled");
+  expect(second.disposed).toBe(true);
+  expect(second.disposeCount).toBe(1);
+  expect(existsSync(bridge)).toBe(false);
+  expect(h.snap().subs[0].report).toContain("stopped");
+  await h.jobs.at(-1).done;
+
+  // The cancelled worker can still be continued with a fresh child.
+  pendingReady = false;
+  await h.call({ action: "send", id: "s1", message: "after stop" });
+  await until(() => made.length === 3 && Boolean(made[2].current));
+  expect(made[2].disposed).toBe(false);
+  made[2].finish("recovered");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+  expect(h.snap().subs[0]).toMatchObject({ state: "completed", report: "recovered" });
+});
+
+test("reload awaits slow disposal and blocks a second child for the same session", async () => {
+  const log = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  class SlowDisposeChild extends FakeChild {
+    async dispose() {
+      this.disposed = true;
+      log.push("dispose-start:" + this.sessionId);
+      await gate;
+      log.push("dispose-end:" + this.sessionId);
+    }
+  }
+  let first = true;
+  const h = harness({
+    createChild: (config) => {
+      const sid = config.args[config.args.indexOf("--session-id") + 1];
+      log.push("create:" + sid);
+      const child = first ? new SlowDisposeChild(config) : new FakeChild(config);
+      first = false;
+      return child;
+    },
+  });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Slow", prompt: "work" });
+  const old = children.at(-1);
+  old.finish("done");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+
+  const switching = h.fire("session_switch", { reason: "resume" });
+  expect(switching).toBeInstanceOf(Promise);
+  let switched = false;
+  switching.then(() => { switched = true; });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(switched).toBe(false);
+
+  const send = h.call({ action: "send", id: "s1", message: "next" });
+  await send;
+  expect(children).toHaveLength(1);
+  release();
+  await switching;
+  expect(switched).toBe(true);
+  await until(() => children.length === 2);
+  expect(log.indexOf("dispose-end:" + old.sessionId)).toBeLessThan(log.lastIndexOf("create:" + old.sessionId));
+  expect(await until(() => children[1].requests.some((r) => r.type === "prompt"))).toBe(true);
+  children[1].finish("resumed");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+  expect(h.snap().subs[0]).toMatchObject({ state: "completed", report: "resumed" });
+});
+
+test("reload while ensureChild is pending cancels startup without leaking the child", async () => {
+  let pendingReady = false;
+  class PendingReadyChild extends FakeChild {
+    constructor(config) {
+      super(config);
+      this.disposeCount = 0;
+      if (pendingReady) this.ready = new Promise(() => {});
+    }
+    async dispose() {
+      this.disposeCount += 1;
+      this.disposed = true;
+    }
+  }
+  const h = harness({ createChild: (config) => new PendingReadyChild(config) });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "SlowStart", prompt: "work" });
+  const first = children.at(-1);
+  first.finish("done");
+  await h.jobs.at(-1).done;
+  h.supervisor.poll();
+
+  first.exited = true;
+  first.disposed = true;
+  pendingReady = true;
+  const send = h.call({ action: "send", id: "s1", message: "next" });
+  await until(() => children.length === 2);
+  const pending = children[1];
+  const bridge = pending.env.OMP_TABS_CHILD_DIR;
+  const switching = h.fire("session_switch", { reason: "resume" });
+  await switching;
+  expect(pending.disposed).toBe(true);
+  expect(pending.disposeCount).toBe(1);
+  expect(existsSync(bridge)).toBe(false);
+  expect(h.snap().subs[0].state).toBe("cancelled");
+  await send;
+  expect(children).toHaveLength(2);
+});
+
+test("pending report consume is atomic and refuses to steal another turn", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-subs-marker-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  writePendingReport(dir, { turnId: "turn-1", at: 1 });
+  expect(consumePendingReport(dir, "turn-2")).toBeUndefined();
+  expect(existsSync(pendingReportPath(dir))).toBe(true);
+  expect(consumePendingReport(dir, "turn-1")).toMatchObject({ turnId: "turn-1" });
+  expect(existsSync(pendingReportPath(dir))).toBe(false);
+  expect(consumePendingReport(dir, "turn-1")).toBeUndefined();
+  expect(readdirSync(dir).filter((name) => name.includes(".claim-"))).toHaveLength(0);
+});
+
+test("cross-instance report wake failure retries once without duplicating", async () => {
+  const h = harness({ crossInstance: true });
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Wake", prompt: "work" });
+  const child = children.at(-1);
+  expect(await until(() => child.current)).toBe(true);
+  const original = h.pi.sendMessage.bind(h.pi);
+  let failures = 1;
+  h.pi.sendMessage = (...args) => {
+    if (failures-- > 0) throw new Error("parent busy");
+    return original(...args);
+  };
+  child.finish("final answer");
+  expect(await until(() => h.snap().subs[0].state === "completed")).toBe(true);
+  expect(h.messages).toHaveLength(0);
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+  expect(h.messages[0].message.content).toContain("final answer");
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+});
+
+test("outbox claims items once and retries a failed ack without resending", async () => {
+  const h = harness();
+  h.fire("session_start");
+  await h.call({ action: "spawn", name: "Outbox", prompt: "work" });
+  const child = children.at(-1);
+  const bridge = child.env.OMP_TABS_CHILD_DIR;
+  const outbox = join(bridge, "outbox");
+  const ackDir = join(bridge, "ack");
+  mkdirSync(join(ackDir, "m1.json"));
+  writeFileSync(join(outbox, "m1.json"), JSON.stringify({ id: "m1", text: "hello" }));
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+  expect(readdirSync(outbox).filter((name) => name.includes(".processing"))).toHaveLength(0);
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+  rmSync(join(ackDir, "m1.json"), { recursive: true, force: true });
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+  expect(JSON.parse(readFileSync(join(ackDir, "m1.json"), "utf8"))).toEqual({ ok: true });
+
+  // Recreating a handled id is still deduplicated; a new id is delivered.
+  writeFileSync(join(outbox, "m1.json"), JSON.stringify({ id: "m1", text: "hello again" }));
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(1);
+  writeFileSync(join(outbox, "m2.json"), JSON.stringify({ id: "m2", text: "second" }));
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(2);
+
+  // Corrupt items do not block valid ones or crash the poll tick.
+  writeFileSync(join(outbox, "bad.json"), "{not json");
+  writeFileSync(join(outbox, "m3.json"), JSON.stringify({ id: "m3", text: "third" }));
+  const manager = h.ctx.sessionManager;
+  h.ctx.sessionManager = undefined;
+  expect(() => h.supervisor.poll()).not.toThrow();
+  h.ctx.sessionManager = manager;
+  h.supervisor.poll();
+  expect(h.messages).toHaveLength(3);
+  expect(existsSync(join(outbox, "bad.json"))).toBe(false);
+});
+
+test("persisted transcript cache is capped on load and stale anchor rows are dropped", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omp-subs-cache-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const sessionId = "33333333-3333-4333-8333-333333333333";
+  mkdirSync(join(dir, STATE_DIR), { recursive: true });
+  const blocks = Array.from({ length: 200 }, (_, i) => ({ k: "say", text: "line " + i }));
+  writeFileSync(
+    join(dir, STATE_DIR, sessionId + ".json"),
+    JSON.stringify({
+      v: 1,
+      parent: sessionId,
+      nextRef: 3,
+      subs: [
+        { id: "s1", ref: 1, name: "Keep", state: "completed", modelKey: "p/m", model: "M", createdAt: 1, startedAt: 1, endedAt: 2, blocks, report: "ok" },
+        { id: "s2", ref: 2, name: "Zombie", state: "completed", modelKey: "p/m", model: "M", createdAt: 1, startedAt: 1, endedAt: 2, blocks: [], report: "stale" },
+      ],
+    }),
+  );
+  const h = harness({ dir, sessionId });
+  h.piBranch.push({
+    type: "custom",
+    customType: ANCHOR_TYPE,
+    data: { id: "s1", ref: 1, name: "Keep", sessionId: "child-keep", modelKey: "p/m", model: "M", createdAt: 1 },
+  });
+  h.fire("session_start");
+  const snap = h.snap();
+  expect(snap.subs.map((s) => s.id)).toEqual(["s1"]);
+  expect(snap.subs[0].blocks).toHaveLength(140);
+  expect(snap.subs[0].blocks.at(-1).text).toBe("line 199");
+  const persisted = h.readState();
+  expect(persisted.subs.map((s) => s.id)).toEqual(["s1"]);
+  expect(persisted.subs[0].blocks).toHaveLength(140);
+});
+
 test("subsession frames strip terminal escapes before snapshots and persisted state", async () => {
   const h = harness();
   h.fire("session_start");
